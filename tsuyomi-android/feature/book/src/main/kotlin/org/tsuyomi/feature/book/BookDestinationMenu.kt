@@ -71,8 +71,10 @@ fun BookDestinationMenu(
     onToggleCollection: (String) -> Unit,
     onApplyWebsite: ((String) -> Unit)?,
     onDismiss: () -> Unit,
+    onApplyFlatWebsite: (() -> Unit)? = null,
+    flatWebsiteUnavailableReason: String? = null,
 ) {
-    val websiteRows = if (onApplyWebsite == null) 0 else
+    val websiteRows = if (onApplyWebsite == null && onApplyFlatWebsite == null) 0 else
         1 + if (loadingRemoteTargets || remoteTargets.isEmpty() || !websiteGroupingEnabled) 1 else remoteTargets.size
     if (itemIndex == 0) {
     DestinationMenuItem(
@@ -90,12 +92,20 @@ fun BookDestinationMenu(
     )
         return
     }
-    if (onApplyWebsite != null && itemIndex <= websiteRows) {
+    if ((onApplyWebsite != null || onApplyFlatWebsite != null) && itemIndex <= websiteRows) {
         if (itemIndex == 1) {
             DestinationSectionLabel("网站收藏")
             return
         }
         when {
+        onApplyFlatWebsite != null && flatWebsiteUnavailableReason != null -> DestinationStatusRow(flatWebsiteUnavailableReason)
+        onApplyFlatWebsite != null -> DestinationMenuItem(
+            label = "全部网站收藏",
+            icon = TsuyomiIcons.Mirror,
+            selected = false,
+            modifier = Modifier.testTag("detail-apply-website-destination"),
+            onClick = { onApplyFlatWebsite(); onDismiss() },
+        )
         loadingRemoteTargets -> DestinationStatusRow(
             if (websiteGroupingEnabled) "正在读取网站目标…" else "正在读取网站书架…",
         )
@@ -111,7 +121,7 @@ fun BookDestinationMenu(
                 selected = false,
                 modifier = Modifier.testTag("detail-apply-website-destination"),
                 onClick = {
-                    onApplyWebsite(defaultTarget.targetId)
+                    requireNotNull(onApplyWebsite)(defaultTarget.targetId)
                     onDismiss()
                 },
             )
@@ -128,14 +138,14 @@ fun BookDestinationMenu(
                     Modifier
                 },
                 onClick = {
-                    onApplyWebsite(target.targetId)
+                    requireNotNull(onApplyWebsite)(target.targetId)
                     onDismiss()
                 },
             )
         }
     }
     }
-    if (onApplyWebsite != null && itemIndex <= websiteRows) return
+    if ((onApplyWebsite != null || onApplyFlatWebsite != null) && itemIndex <= websiteRows) return
     if (itemIndex == 1 + websiteRows) {
         DestinationSectionLabel("本地收藏夹")
         return

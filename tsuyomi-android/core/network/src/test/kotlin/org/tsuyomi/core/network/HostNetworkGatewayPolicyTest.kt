@@ -24,6 +24,77 @@ import org.tsuyomi.shared.sourcecontract.SourceCookieMode
 
 class HostNetworkGatewayPolicyTest {
     @Test
+    fun retired_response_epoch_cannot_publish_raw_cache_after_response_admission() = runBlocking {
+        var retireAfterResponse = false
+        var responseReturned = false
+        var revision = 0L
+        var calls = 0
+        var body = "retained response"
+        val gateway = HostNetworkGateway(HostHttpTransport { received ->
+            calls++
+            if (retireAfterResponse) responseReturned = true
+            HostHttpResponse(200, received.url, responseHeaders("content-type" to "text/html; charset=utf-8"), body.encodeToByteArray())
+        })
+        val retained = request(url = "https://www.wenku8.net/book/retained.htm",
+            cache = NetworkCacheMode.DEFAULT, semanticCacheKey = "retained:1")
+        assertEquals("retained response", gateway.request(grant, retained).text)
+        val late = request(url = "https://www.wenku8.net/book/retired.htm",
+            cache = NetworkCacheMode.DEFAULT, semanticCacheKey = "retired:1")
+        val capturedRevision = revision
+        body = "retired response"
+        retireAfterResponse = true
+        try {
+            gateway.request(grant, late, admission = {
+                if (revision != capturedRevision) throw CancellationException("Original option epoch retired")
+                // Let response admission pass, then commit off/on before decoding/publication.
+                // Existing admission is the scheduling seam; no decoder or production test hook.
+                if (responseReturned && retireAfterResponse) {
+                    revision += 2
+                    retireAfterResponse = false
+                }
+            })
+            throw AssertionError("A retired decoded response was delivered and cached")
+        } catch (_: CancellationException) { }
+        assertEquals(HostNetworkError.OFFLINE_MISS, assertHostFailure {
+            gateway.request(grant, late.copy(cache = NetworkCacheMode.OFFLINE_ONLY))
+        }.error)
+        val restored = gateway.request(grant, retained.copy(cache = NetworkCacheMode.OFFLINE_ONLY),
+            admission = { throw CancellationException("Network admission must not gate retained local cache") })
+        assertEquals("retained response", restored.text)
+        assertEquals(NetworkCacheState.STALE_OFFLINE, restored.cacheState)
+        assertEquals(2, calls)
+        body = "fresh response"
+        val freshRevision = revision
+        assertEquals("fresh response", gateway.request(grant, late, admission = {
+            if (revision != freshRevision) throw CancellationException("New explicit request retired")
+        }).text)
+        assertEquals("fresh response", gateway.request(grant, late.copy(cache = NetworkCacheMode.OFFLINE_ONLY)).text)
+        assertEquals(3, calls)
+    }
+
+    @Test
+    fun ordinary_redirect_rechecks_admission_after_previous_hop_was_admitted() = runBlocking {
+        var retired = false
+        val calls = mutableListOf<HostHttpRequest>()
+        val gateway = HostNetworkGateway(HostHttpTransport { received ->
+            calls += received
+            if (calls.size == 1) HostHttpResponse(302, received.url,
+                responseHeaders("location" to "/ordinary-next"), byteArrayOf())
+            else HostHttpResponse(200, received.url, responseHeaders(), "fixture".encodeToByteArray())
+        })
+        try {
+            gateway.request(grant.copy(remoteAddPolicy = null), request(), admission = {
+                if (retired) throw CancellationException("Original option epoch retired")
+                // The previous response passes its check; the option changes immediately after
+                // that admission. The next physical hop still needs its own current authority.
+                if (calls.isNotEmpty()) retired = true
+            })
+            throw AssertionError("Retired ordinary redirect admitted")
+        } catch (_: CancellationException) { }
+        assertEquals(1, calls.size)
+    }
+
+    @Test
     fun foreground_and_background_gateways_share_a_source_lane_across_versions() = runBlocking {
         val release = CompletableDeferred<Unit>()
         val calls = mutableListOf<String>()
@@ -49,6 +120,47 @@ class HostNetworkGatewayPolicyTest {
             background.await()
         }
         assertEquals(listOf("foreground", "other-source", "background"), calls)
+    }
+
+    @Test
+    fun search_admission_runs_after_shared_lane_and_retired_child_never_transports() = runBlocking {
+        val release = CompletableDeferred<Unit>()
+        var calls = 0
+        var admitted = false
+        val foreground = async(start = CoroutineStart.UNDISPATCHED) {
+            HostNetworkGateway(HostHttpTransport { received ->
+                calls++; release.await()
+                HostHttpResponse(200, received.url, responseHeaders(), "fixture".encodeToByteArray())
+            }).request(grant, request())
+        }
+        val child = async(start = CoroutineStart.UNDISPATCHED) {
+            HostNetworkGateway(HostHttpTransport { received ->
+                calls++
+                HostHttpResponse(200, received.url, responseHeaders(), "fixture".encodeToByteArray())
+            }).request(grant, request(), admission = {
+                admitted = true
+                throw CancellationException("Exact search lease retired while waiting")
+            })
+        }
+        assertEquals(1, calls)
+        assertTrue(!admitted)
+        release.complete(Unit); foreground.await()
+        try { child.await(); error("Retired child transported") } catch (_: CancellationException) { }
+        assertTrue(admitted)
+        assertEquals(1, calls)
+    }
+
+    @Test
+    fun network_only_never_reads_or_writes_raw_cache() = runBlocking {
+        val cache = object : HostNetworkCache {
+            override fun get(key: HostNetworkCacheKey): org.tsuyomi.shared.sourcecontract.SourceNetworkResponse? = error("Raw cache read")
+            override fun put(key: HostNetworkCacheKey, response: org.tsuyomi.shared.sourcecontract.SourceNetworkResponse) = error("Raw cache write")
+            override fun remove(key: HostNetworkCacheKey) = error("Raw cache removal")
+        }
+        val transport = RecordingTransport()
+        val gateway = HostNetworkGateway(transport, cache)
+        assertEquals(NetworkCacheState.BYPASSED, gateway.request(grant, request(cache = NetworkCacheMode.NETWORK_ONLY)).cacheState)
+        assertEquals(1, transport.requests.size)
     }
 
     @Test
@@ -203,7 +315,7 @@ class HostNetworkGatewayPolicyTest {
         })
         val noCookieGrant = grant.copy(cookieMode = SourceCookieMode.NONE, cookieOrigins = emptySet())
         val importFailure = runCatching {
-            gateway.importSourceCookies(noCookieGrant, HttpsOrigin("https://www.wenku8.net"), "handoff=unapproved")
+            gateway.importSourceCookies(noCookieGrant, HttpsOrigin("https://www.wenku8.net"), "handoff=unapproved", null)
         }.exceptionOrNull()
         assertTrue(importFailure is IllegalArgumentException)
 
@@ -227,9 +339,9 @@ class HostNetworkGatewayPolicyTest {
             HostHttpResponse(status = 200, finalUrl = received.url, headers = responseHeaders("set-cookie" to "server=approved; Path=/; Secure"), bytes = "fixture".encodeToByteArray())
         })
 
-        gateway.importSourceCookies(scopedGrant, wwwOrigin, "handoff=approved")
+        gateway.importSourceCookies(scopedGrant, wwwOrigin, "handoff=approved", null)
         val importFailure = runCatching {
-            gateway.importSourceCookies(scopedGrant, apiOrigin, "handoff=unapproved")
+            gateway.importSourceCookies(scopedGrant, apiOrigin, "handoff=unapproved", null)
         }.exceptionOrNull()
         assertTrue(importFailure is IllegalArgumentException)
 
@@ -376,7 +488,7 @@ class HostNetworkGatewayPolicyTest {
             requests += request
             HostHttpResponse(200, request.url, responseHeaders("content-type" to "image/jpeg"), byteArrayOf(1, 2, 3))
         })
-        gateway.importSourceCookies(mediaGrant, sourceOrigin, "session=verified")
+        gateway.importSourceCookies(mediaGrant, sourceOrigin, "session=verified", null)
 
         val response = gateway.fetchMedia(
             grant = mediaGrant,

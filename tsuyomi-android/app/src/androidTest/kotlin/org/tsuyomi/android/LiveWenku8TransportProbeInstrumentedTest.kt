@@ -13,7 +13,7 @@ import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.tsuyomi.core.network.DirectActionTokenRegistry
-import org.tsuyomi.core.network.UrlConnectionHostHttpTransport
+import org.tsuyomi.core.network.OkHttpHostHttpTransport
 import org.tsuyomi.core.security.SourceCredentialPartition
 import org.tsuyomi.core.security.VerifiedBrowserSessionStore
 import org.tsuyomi.shared.sourcecontract.HttpsOrigin
@@ -56,7 +56,7 @@ class LiveWenku8TransportProbeInstrumentedTest {
                 SourceGatewayFactory.create(
                     context,
                     packageInfo,
-                    transport = UrlConnectionHostHttpTransport(),
+                    transport = OkHttpHostHttpTransport(),
                     directActionTokens = DirectActionTokenRegistry(),
                 ),
             ).use { client -> client.search(PUBLIC_QUERY) }

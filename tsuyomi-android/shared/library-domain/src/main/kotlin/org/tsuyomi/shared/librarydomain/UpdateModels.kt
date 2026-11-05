@@ -94,7 +94,7 @@ private val SAFE_UPDATE_REASON = Regex("^[a-z][a-z0-9._-]{0,127}$")
 
 /** A source check either has signed-source evidence or a safe terminal source-unavailable reason. */
 sealed interface UpdateProbeResult {
-    data class Checked(val evidence: SourceUpdateProbeResult) : UpdateProbeResult
+    data class Checked(val evidence: SourceUpdateProbeResult, val publication: UpdatePublicationLease) : UpdateProbeResult
 
     data class Unavailable(val identity: BookIdentity.Remote, val reason: String) : UpdateProbeResult {
         init {
@@ -104,14 +104,30 @@ sealed interface UpdateProbeResult {
 }
 
 
-/**
- * The source boundary for update checks. Checked evidence is revalidated before commit; an
- * unavailable result carries only a safe reason and cannot update a baseline.
- */
+/** Host-only captured authority, never serialized or passed to a source extension. */
+class UpdatePublicationLease(
+    val identity: BookIdentity.Remote,
+    val sourceVersion: String,
+    val packageSha256: String,
+    val sourceGeneration: Long,
+    val capabilitySetFingerprint: String,
+    private val publication: suspend (suspend () -> Boolean) -> Boolean,
+    private val admission: suspend () -> Boolean,
+) {
+    init {
+        require(sourceVersion.isNotBlank() && packageSha256.length == 64 && packageSha256.all { it in 'a'..'f' || it in '0'..'9' })
+        require(sourceGeneration >= 0 && capabilitySetFingerprint.isNotBlank())
+    }
+    /** Checked inside the commit owner's transaction, including after the last staged write. */
+    suspend fun isCurrent(): Boolean = admission()
+    /** The application lifecycle owner surrounds the entire short durable commit, never transport. */
+    suspend fun publish(commit: suspend () -> Boolean): Boolean = publication(commit)
+    override fun toString(): String = "UpdatePublicationLease(redacted)"
+}
+
+/** Every checked result owns a captured publication lease; no detached validity Boolean. */
 interface UpdateProbe {
     suspend fun check(candidate: UpdateCandidate, previousAnchor: String?): UpdateProbeResult
-
-    suspend fun isStillValid(candidate: UpdateCandidate): Boolean = true
 }
 
 /** Opaque, short-lived, durable compare-and-set token returned after acknowledgement. */
@@ -159,14 +175,16 @@ interface UpdateStore {
     suspend fun recordSkipped(lease: UpdateSessionLease, candidate: UpdateCandidate, reason: String, now: Long): Boolean
 
     /**
-     * Commits only if the lease is live and candidate remains eligible. False means the probe result
-     * was deliberately discarded and must not be replayed.
+     * Commits only while session/candidate and the captured publication authority remain current.
+     * Admission runs inside the commit transaction before writes and after its final staged write;
+     * retirement rolls all staged evidence back. False means deliberate discard, never replay.
      */
     suspend fun recordProbe(
         lease: UpdateSessionLease,
         candidate: UpdateCandidate,
         result: SourceUpdateProbeResult,
         now: Long,
+        publication: UpdatePublicationLease,
     ): Boolean
 
     /** Records source unavailability without requiring package/version evidence that no longer exists. */

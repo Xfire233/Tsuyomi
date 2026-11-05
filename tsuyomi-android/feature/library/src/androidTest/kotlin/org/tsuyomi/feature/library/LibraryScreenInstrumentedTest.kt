@@ -169,6 +169,53 @@ class LibraryScreenInstrumentedTest {
     }
 
     @Test
+    fun mountedCoverRebindsNullUrlAndChangedUrlOrReferrerForTheSameBook() {
+        var mounted by mutableStateOf(entry("metadata-cover", "封面元数据更新"))
+        val identity = mounted.book.identity
+        val events = mutableListOf<Triple<String?, String?, Boolean>>()
+        composeRule.setContent {
+            DisplayEnvironmentProvider(environment) {
+                TsuyomiTheme(environment) {
+                    ProductionBookCover(
+                        entry = mounted,
+                        coverState = { org.tsuyomi.core.media.api.CoverUiState.Fallback(
+                            org.tsuyomi.core.media.api.FallbackSpec(it.book.title, null)) },
+                        onCoverVisibility = { entry, visible ->
+                            assertEquals(identity, entry.book.identity)
+                            events += Triple(entry.book.coverUrl, entry.book.canonicalUrl, visible)
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+            }
+        }
+        composeRule.runOnIdle {
+            assertEquals(listOf(Triple(null, null, true)), events)
+            events.clear()
+            mounted = mounted.copy(book = mounted.book.copy(
+                coverUrl = "https://example.com/first.png", canonicalUrl = "https://example.com/book/first"))
+        }
+        composeRule.runOnIdle {
+            assertEquals(listOf(Triple(null, null, false),
+                Triple("https://example.com/first.png", "https://example.com/book/first", true)), events)
+            events.clear()
+            mounted = mounted.copy(book = mounted.book.copy(canonicalUrl = "https://example.com/book/updated"))
+        }
+        composeRule.runOnIdle {
+            assertEquals(listOf(
+                Triple("https://example.com/first.png", "https://example.com/book/first", false),
+                Triple("https://example.com/first.png", "https://example.com/book/updated", true)), events)
+            events.clear()
+            mounted = mounted.copy(book = mounted.book.copy(coverUrl = "https://example.com/replacement.png"))
+        }
+        composeRule.runOnIdle {
+            assertEquals(listOf(
+                Triple("https://example.com/first.png", "https://example.com/book/updated", false),
+                Triple("https://example.com/replacement.png", "https://example.com/book/updated", true)), events)
+        }
+    }
+
+    @Test
     fun einkBookLongPressAndSemanticLongClickSelectExactMembersInEveryLayout() {
         val first = entry("select-first", "第一本选择书")
         val second = entry("select-second", "第二本选择书")

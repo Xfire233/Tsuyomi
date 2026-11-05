@@ -215,6 +215,10 @@ internal data class SourceRemotePolicyEntity(
     @ColumnInfo(name = "first_import_prompt_dismissed") val firstImportPromptDismissed: Boolean,
     @ColumnInfo(name = "remove_writeback_enabled", defaultValue = "0") val removeWritebackEnabled: Boolean = false,
     @ColumnInfo(name = "move_writeback_enabled", defaultValue = "0") val moveWritebackEnabled: Boolean = false,
+    @ColumnInfo(name = "source_enabled", defaultValue = "1") val sourceEnabled: Boolean = true,
+    @ColumnInfo(name = "favorites_pull_enabled", defaultValue = "1") val favoritesPullEnabled: Boolean = true,
+    @ColumnInfo(name = "source_enabled_revision", defaultValue = "0") val sourceEnabledRevision: Long = 0,
+    @ColumnInfo(name = "favorites_pull_revision", defaultValue = "0") val favoritesPullRevision: Long = 0,
 )
 
 @Entity(tableName = "remote_mirror_bindings")
@@ -283,6 +287,11 @@ internal data class RemoteLibraryReconciliationEntity(
     @ColumnInfo(name = "operation", defaultValue = "'ADD'") val operation: String = "ADD",
     @ColumnInfo(name = "target_id") val targetId: String? = null,
     @ColumnInfo(name = "target_name") val targetName: String? = null,
+    @ColumnInfo(name = "credential_authority") val credentialAuthority: String? = null,
+    @ColumnInfo(name = "credential_storage_revision") val credentialStorageRevision: String? = null,
+    @ColumnInfo(name = "account_id") val accountId: String? = null,
+    @ColumnInfo(name = "write_identity_mode") val writeIdentityMode: String? = null,
+    @ColumnInfo(name = "captured_owner_generation") val capturedOwnerGeneration: Long? = null,
 )
 
 @Entity(

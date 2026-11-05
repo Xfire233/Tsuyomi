@@ -474,6 +474,57 @@ Java_org_tsuyomi_source_quickjsruntime_QuickJsNative_evaluateModule(
     runPendingJobs(env, handle.get());
 }
 
+extern "C" JNIEXPORT void JNICALL
+Java_org_tsuyomi_source_quickjsruntime_QuickJsNative_requireFunctions(
+    JNIEnv* env, jclass, jlong nativeHandle, jobjectArray names
+) {
+    auto handle = fromHandle(nativeHandle);
+    if (handle == nullptr || handle->context == nullptr) { throwStable(env, "CLOSED"); return; }
+    // Match the Kotlin bound for the complete authenticated source-policy export union.
+    if (names == nullptr || env->GetArrayLength(names) < 1 || env->GetArrayLength(names) > 23) {
+        throwStable(env, "INVALID_ARGUMENTS"); return;
+    }
+    auto* context = handle->context;
+    JSValue global = JS_GetGlobalObject(context);
+    JSAtom extensionAtom = JS_NewAtom(context, "tsuyomiExtension");
+    JSPropertyDescriptor extensionDescriptor{};
+    const int found = JS_GetOwnProperty(context, &extensionDescriptor, global, extensionAtom);
+    JS_FreeAtom(context, extensionAtom);
+    JS_FreeValue(context, global);
+    bool valid = found == 1 && JS_IsUndefined(extensionDescriptor.getter) &&
+        JS_IsUndefined(extensionDescriptor.setter) && JS_IsObject(extensionDescriptor.value) &&
+        !JS_IsProxy(extensionDescriptor.value);
+    if (valid) {
+        const jsize count = env->GetArrayLength(names);
+        for (jsize index = 0; index < count && valid; ++index) {
+            auto name = static_cast<jstring>(env->GetObjectArrayElement(names, index));
+            if (name == nullptr) { valid = false; break; }
+            const char* chars = env->GetStringUTFChars(name, nullptr);
+            if (chars == nullptr) { env->DeleteLocalRef(name); valid = false; break; }
+            JSAtom atom = JS_NewAtom(context, chars);
+            env->ReleaseStringUTFChars(name, chars);
+            env->DeleteLocalRef(name);
+            JSPropertyDescriptor descriptor{};
+            const int own = JS_GetOwnProperty(context, &descriptor, extensionDescriptor.value, atom);
+            JS_FreeAtom(context, atom);
+            valid = own == 1 && JS_IsUndefined(descriptor.getter) && JS_IsUndefined(descriptor.setter) &&
+                JS_IsFunction(context, descriptor.value) && !JS_IsProxy(descriptor.value);
+            if (own == 1) {
+                JS_FreeValue(context, descriptor.value);
+                JS_FreeValue(context, descriptor.getter);
+                JS_FreeValue(context, descriptor.setter);
+            }
+        }
+    }
+    if (found == 1) {
+        JS_FreeValue(context, extensionDescriptor.value);
+        JS_FreeValue(context, extensionDescriptor.getter);
+        JS_FreeValue(context, extensionDescriptor.setter);
+    }
+    if (JS_HasException(context)) { throwJsFailure(env, handle.get()); return; }
+    if (!valid && !env->ExceptionCheck()) throwStable(env, "MISSING_FUNCTION");
+}
+
 extern "C" JNIEXPORT jbyteArray JNICALL
 Java_org_tsuyomi_source_quickjsruntime_QuickJsNative_callJson(
     JNIEnv* env,

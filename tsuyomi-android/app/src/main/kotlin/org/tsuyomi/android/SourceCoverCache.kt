@@ -27,6 +27,16 @@ import org.tsuyomi.core.network.DirectActionTokenRegistry
 import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.sourcecontract.SourceBookSummary
 import org.tsuyomi.source.extensionmanager.VerifiedHxpPackage
+import org.tsuyomi.core.media.api.SourceMediaReference
+import org.tsuyomi.source.extensionmanager.SourceMediaOwner
+import org.tsuyomi.source.extensionmanager.SourceReadLease
+import org.tsuyomi.shared.sourcecontract.ReaderBlock
+import org.tsuyomi.shared.sourcecontract.ReaderResourceRef
+import org.tsuyomi.shared.sourcecontract.nestedBlocks
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /**
  * The display-facing identity of one bounded cover-cache partition. None of its fields contains
@@ -46,6 +56,14 @@ internal data class SourceCoverCacheState(
 internal class SourceCoverCache(
     private val context: Context,
     private val isPackageTrusted: (VerifiedHxpPackage) -> Boolean = OfficialRepositoryConfiguration.admission(context),
+    private val admission: suspend () -> Unit = {},
+    private val publicationAdmission: () -> Unit = {},
+    private val credentialAuthority: String? = null,
+    private val sourceSession: (VerifiedHxpPackage) -> SourceFlowSession? = { null },
+    private val sourceLease: (suspend (VerifiedHxpPackage, SourceFlowSession?) -> SourceReadLease)? = null,
+    private val sourceCurrent: ((VerifiedHxpPackage, SourceFlowSession?) -> (() -> Boolean))? = null,
+    private val library: org.tsuyomi.core.database.RoomLibraryRepository =
+        (context.applicationContext as TsuyomiApplication).libraryRepository,
 ) {
     private data class Partition(
         val sourceId: String,
@@ -57,30 +75,167 @@ internal class SourceCoverCache(
     @Volatile
     private var activePartition: Partition? = null
     private var activeState = SourceCoverCacheState(null, null, null, null)
+    private var activeSession: SourceFlowSession? = null
+    private var activeOwnerGeneration = -1L
+    private var activeRetirement = -1L
+    private var generation = 0L
 
     /** Resolves only an admitted active archive; absence is a real authority boundary. */
-    fun resolve(packageInfo: VerifiedHxpPackage?): SourceCoverCacheState {
+    fun resolve(packageInfo: VerifiedHxpPackage?, capturedCredentialPartition: String? = null,
+        ownerGeneration: Long = 0L, retirement: Long = 0L): SourceCoverCacheState {
         if (packageInfo == null || !isPackageTrusted(packageInfo)) {
             clear()
             return activeState
         }
-        val credentialRevision = SourceGatewayFactory.mediaCredentialRevision(context, packageInfo)
+        val nativeCredentialRevision = if (packageInfo.sourcePolicy != null)
+            SourceGatewayFactory.mediaCredentialRevision(context, packageInfo) else null
+        val credentialRevision = capturedCredentialPartition ?: credentialAuthority ?: nativeCredentialRevision
+            ?: SourceGatewayFactory.mediaCredentialRevision(context, packageInfo)
         val partition = Partition(
             sourceId = packageInfo.manifest.sourceId.value,
             packageRevision = packageInfo.packageSha256,
             credentialRevision = credentialRevision,
         )
-        if (partition == activePartition) return activeState
-
+        val capturedSession = sourceSession(packageInfo)
+        val capturedClient = capturedSession?.projections
+        if (partition == activePartition && capturedSession === activeSession &&
+            activeOwnerGeneration == ownerGeneration && activeRetirement == retirement) return activeState
+        val current = sourceCurrent?.invoke(packageInfo, capturedSession)
+        val capturedGeneration = ++generation
         val gateway = Phase2SourceGateway.create(context, packageInfo, directActionTokens)
-        fun requireCurrentAuthority() {
-            check(activePartition === partition && isPackageTrusted(packageInfo)) { "source-cover-authority-changed" }
+        val grant = SourceGatewayFactory.networkGrant(packageInfo)
+        fun requireCurrentOwner() {
+            if (activePartition !== partition || generation != capturedGeneration || current?.invoke() == false)
+                throw CancellationException("Source media owner retired")
         }
-        val fetcher = CoverMediaFetcher { url, referrerUrl ->
-            requireCurrentAuthority()
-            val payload = gateway.fetchMedia(SourceGatewayFactory.networkGrant(packageInfo), url, referrerUrl)
-            requireCurrentAuthority()
-            CoverMediaPayload(payload.bytes, payload.contentType)
+        fun requireCurrentAuthority() {
+            requireCurrentOwner()
+            if (!isPackageTrusted(packageInfo)) throw CancellationException("Source media trust retired")
+            if (nativeCredentialRevision != null && SourceGatewayFactory.mediaCredentialRevision(context, packageInfo) != nativeCredentialRevision)
+                throw CancellationException("Source media credentials retired")
+        }
+        suspend fun admitOwner() {
+            admission()
+            withContext(Dispatchers.IO) { requireCurrentAuthority() }
+        }
+        suspend fun admitOptionRevision(revision: Long) {
+            val options = library.sourceRemotePolicy(partition.sourceId)
+            if (options?.sourceEnabled == false || (options?.sourceEnabledRevision ?: 0L) != revision)
+                throw SourceOptionRetired("source-disabled")
+        }
+        suspend fun captureOptionAdmission(): suspend () -> Unit {
+            val revision = library.sourceRemotePolicy(partition.sourceId)?.sourceEnabledRevision ?: 0L
+            // Capture while preparing local reads too, but reject only if this request needs HTTP.
+            return { admitOptionRevision(revision) }
+        }
+        suspend fun captureMediaOwner(): SourceMediaOwner {
+            admitOwner()
+            val lease = (if (capturedClient != null) sourceLease?.invoke(packageInfo, capturedSession) else null) ?: SourceReadLease(partition.sourceId,
+                partition.packageRevision, requireNotNull(packageInfo.effectiveGrantFingerprint),
+                capturedGeneration, capturedGeneration,
+                SourceGatewayFactory.searchCredentialAuthority(context, packageInfo), ::admitOwner)
+            return capturedClient?.mediaOwner(lease) ?: SourceMediaOwner.capture(packageInfo, gateway, grant, lease)
+        }
+        val fetcher = object : CoverMediaFetcher {
+            override fun checkCurrent() = requireCurrentOwner()
+            override suspend fun admit() = admitOwner()
+            override suspend fun fetch(url: String, referrerUrl: String?): CoverMediaPayload {
+                val admitOptions = captureOptionAdmission()
+                val admitNetwork: suspend () -> Unit = { admitOwner(); admitOptions() }
+                admitNetwork()
+                val payload = gateway.fetchSourceMedia(grant, url, referrerUrl, null, admitNetwork)
+                admitNetwork()
+                return CoverMediaPayload(payload.bytes, payload.contentType)
+            }
+            override fun prepare(request: CoverRequest): CoverMediaFetcher {
+                val reference = request.sourceReference
+                val book = when (reference) {
+                    is SourceMediaReference.Cover -> BookIdentity.Remote(reference.sourceId, reference.remoteBookId)
+                    is SourceMediaReference.Chapter -> reference.document.identity.book as? BookIdentity.Remote
+                    is SourceMediaReference.Forum -> BookIdentity.Remote(reference.sourceId, reference.remoteBookId)
+                    null -> null
+                }
+                val chapter = (reference as? SourceMediaReference.Chapter)?.chapter
+                fun admitReference() {
+                    requireCurrentOwner()
+                    when (reference) {
+                        is SourceMediaReference.Cover -> require(reference.coverUrl == request.transportUrl && reference.canonicalReferrer == request.referrerUrl)
+                        is SourceMediaReference.Chapter -> {
+                            reference.admission()
+                            require(reference.document.identity.contentId == reference.chapter.chapterId && reference.chapter.url == request.referrerUrl &&
+                                reference.document.blocks.any { root -> root.nestedBlocks().any { block ->
+                                    block is ReaderBlock.Image && (block.resource as? ReaderResourceRef.RemoteHttps)?.url == request.transportUrl
+                                } })
+                        }
+                        is SourceMediaReference.Forum -> {
+                            reference.admission()
+                            require(reference.canonicalReferrer == request.referrerUrl &&
+                                (reference.image.resource as? ReaderResourceRef.RemoteHttps)?.url == request.transportUrl)
+                        }
+                        null -> Unit // No native permission; the ordinary protected-referrer guard still applies.
+                    }
+                    require(book == null || book.sourceId == partition.sourceId)
+                }
+                return object : CoverMediaFetcher {
+                    private val preparation = Mutex()
+                    @Volatile private var networkAdmission: (suspend () -> Unit)? = null
+                    @Volatile private var networkUsed = false
+                    private var optionRevision = 0L
+                    private val inheritedNetworkAdmission = when (reference) {
+                        is SourceMediaReference.Chapter -> reference.networkAdmission
+                        is SourceMediaReference.Forum -> reference.networkAdmission
+                        else -> null
+                    }
+                    private suspend fun prepareAdmission(): suspend () -> Unit = networkAdmission ?: preparation.withLock {
+                        networkAdmission ?: run {
+                            val revision = library.sourceRemotePolicy(partition.sourceId)?.sourceEnabledRevision ?: 0L
+                            optionRevision = revision
+                            val gate: suspend () -> Unit = { admitOptionRevision(revision) }
+                            networkAdmission = gate
+                            gate
+                        }
+                    }
+                    override val ownerIdentity: Any = reference ?: this
+                    override fun checkCurrent() = admitReference()
+                    override suspend fun admit() {
+                        admitReference()
+                        val admitOptions = prepareAdmission()
+                        admitOwner()
+                        if (networkUsed) inheritedNetworkAdmission?.invoke()
+                        if (networkUsed) admitOptions()
+                        admitReference()
+                    }
+                    override suspend fun admitPublication(action: () -> Unit) {
+                        SourceGatewayFactory.withSourcePublication(context) {
+                            admit()
+                            val publish: suspend () -> Unit = {
+                                withContext(Dispatchers.Main.immediate) {
+                                    SourceGatewayFactory.withSourceCredentialPublication(context) {
+                                        requireCurrentAuthority()
+                                        publicationAdmission()
+                                        checkCurrent()
+                                        action()
+                                    }
+                                }
+                            }
+                            if (networkUsed) library.withSourceEnabledRevision(partition.sourceId, optionRevision, publish)
+                            else publish()
+                        }
+                    }
+                    override suspend fun fetch(url: String, referrerUrl: String?): CoverMediaPayload {
+                        admit()
+                        require(url == request.transportUrl && referrerUrl == request.referrerUrl)
+                        networkUsed = true
+                        val admitNetwork: suspend () -> Unit = { admit() }
+                        admitNetwork()
+                        val payload = if (book != null && packageInfo.sourcePolicy != null && referrerUrl != null) {
+                            captureMediaOwner().fetch(book, chapter, url, referrerUrl, admitNetwork)
+                        } else gateway.fetchSourceMedia(grant, url, referrerUrl, null, admitNetwork)
+                        admitNetwork()
+                        return CoverMediaPayload(payload.bytes, payload.contentType)
+                    }
+                }
+            }
         }
         val network = packageInfo.manifest.capabilities.network
         activePartition = null
@@ -95,6 +250,9 @@ internal class SourceCoverCache(
             mediaFetcher = fetcher,
         )
         activePartition = partition
+        activeSession = capturedSession
+        activeOwnerGeneration = ownerGeneration
+        activeRetirement = retirement
         activeState = SourceCoverCacheState(
             repository = repository,
             sourceId = partition.sourceId,
@@ -105,6 +263,8 @@ internal class SourceCoverCache(
     }
 
     fun clear() {
+        generation++
+        activeSession = null
         activePartition = null
         activeState.repository?.close()
         activeState = SourceCoverCacheState(null, null, null, null)
@@ -206,6 +366,7 @@ internal class SourceCoverPresenter : Closeable {
                     targetWidthPx = SOURCE_COVER_WIDTH_PX,
                     targetHeightPx = SOURCE_COVER_HEIGHT_PX,
                     fallback = fallback,
+                    sourceReference = SourceMediaReference.Cover(book.identity.sourceId, book.identity.remoteBookId, book.coverUrl, book.canonicalUrl),
                 ),
             ).collect { next -> retain(key, preserveRenderableCover(states[key], next)) }
         }

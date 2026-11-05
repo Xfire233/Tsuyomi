@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
@@ -151,17 +152,25 @@ internal fun ReaderReadingInfoBar(
     continuous: Boolean,
     visible: Boolean,
     modifier: Modifier = Modifier,
+    chapterContentComplete: Boolean = true,
 ) {
     if (!visible) return
     val displayPosition = if (progress == position.progress) position else {
         ReaderPosition.fromProgress(progress, position.pageCount, position.pageStep)
+    }
+    val positionLabel = when {
+        !chapterContentComplete -> boundedReaderPositionLabel(displayPosition, continuous)
+        continuous -> stringResource(R.string.reader_chapter_percent, progress)
+        else -> stringResource(R.string.reader_page_progress, displayPosition.page, displayPosition.pageCount, progress)
     }
     Surface(
         modifier = modifier
             .fillMaxWidth()
             .testTag("reader-reading-info")
             .semantics(mergeDescendants = true) {
-                stateDescription = if (continuous) {
+                stateDescription = if (!chapterContentComplete) {
+                    positionLabel
+                } else if (continuous) {
                     "本章进度 $progress%"
                 } else {
                     "本章进度 $progress%，第 ${displayPosition.page} / ${displayPosition.pageCount} 页"
@@ -184,27 +193,27 @@ internal fun ReaderReadingInfoBar(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    if (continuous) {
-                        stringResource(R.string.reader_chapter_percent, progress)
-                    } else {
-                        stringResource(
-                            R.string.reader_page_progress,
-                            displayPosition.page,
-                            displayPosition.pageCount,
-                            progress,
-                        )
-                    },
+                    positionLabel,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            LinearProgressIndicator(
-                progress = { progress.coerceIn(0, 100) / 100f },
-                modifier = Modifier.fillMaxWidth().height(3.dp),
-            )
+            if (chapterContentComplete) {
+                LinearProgressIndicator(
+                    progress = { progress.coerceIn(0, 100) / 100f },
+                    modifier = Modifier.fillMaxWidth().height(3.dp),
+                )
+            } else {
+                Spacer(Modifier.fillMaxWidth().height(3.dp))
+            }
         }
     }
 }
+
+@Composable
+private fun boundedReaderPositionLabel(position: ReaderPosition, continuous: Boolean): String =
+    if (continuous) stringResource(R.string.reader_bounded_content, position.page)
+    else stringResource(R.string.reader_bounded_page, position.page)
 
 @Composable
 internal fun ReaderBottomChrome(
@@ -228,6 +237,9 @@ internal fun ReaderBottomChrome(
     modifier: Modifier = Modifier,
     onSeekCancel: () -> Unit = {},
     singlePosition: Boolean = !continuousSeek && position.selectablePageCount <= 1,
+    canPreviousChapter: Boolean = (chapterIndex > 0),
+    canNextChapter: Boolean = (chapterIndex >= 0 && chapterIndex < chapterCount - 1),
+    chapterContentComplete: Boolean = true,
 ) {
     val compactHeightPx = with(LocalDensity.current) { 600.dp.roundToPx() }
     val compact = LocalWindowInfo.current.containerSize.height < compactHeightPx
@@ -237,6 +249,8 @@ internal fun ReaderBottomChrome(
         continuousSeek -> ReaderPosition.fromProgress(preview, position.pageCount, position.pageStep)
         else -> ReaderPosition.fromSeekProgress(preview, position.pageCount, position.pageStep)
     }
+    val boundedPositionLabel = if (!chapterContentComplete) boundedReaderPositionLabel(previewPosition, continuousSeek) else ""
+    val seekConfirmationLabel = if (chapterContentComplete) "确认本章定位" else stringResource(R.string.reader_confirm_bounded_seek)
     val selectableStops = position.selectablePageCount
     val sliderSteps = if (continuousSeek) 0 else (selectableStops - 2).coerceAtLeast(0)
     var interactionProgress by remember { mutableIntStateOf(preview) }
@@ -271,7 +285,8 @@ internal fun ReaderBottomChrome(
                         enabled = canPreviousPage,
                     )
                     Text(
-                        stringResource(R.string.reader_page_progress, previewPosition.page, position.pageCount, previewPosition.progress),
+                        if (chapterContentComplete) stringResource(R.string.reader_page_progress, previewPosition.page, position.pageCount, previewPosition.progress)
+                        else boundedPositionLabel,
                         modifier = Modifier.weight(1.2f).testTag("reader-page-progress"),
                         style = MaterialTheme.typography.labelSmall,
                         textAlign = TextAlign.Center,
@@ -285,7 +300,13 @@ internal fun ReaderBottomChrome(
                     )
                 }
             } else {
-                if (!continuousSeek) {
+                if (!chapterContentComplete) {
+                    Text(
+                        boundedPositionLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (seekPreview == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary,
+                    )
+                } else if (!continuousSeek) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             stringResource(R.string.reader_chapter_percent, preview),
@@ -312,10 +333,12 @@ internal fun ReaderBottomChrome(
                 }
             }
             if (singlePosition) {
+                val positionLabel = if (chapterContentComplete) stringResource(R.string.reader_page_count, position.page, position.pageCount)
+                    else boundedReaderPositionLabel(position, continuousSeek)
                 Text(
-                    stringResource(R.string.reader_page_count, position.page, position.pageCount),
+                    positionLabel,
                     modifier = Modifier.fillMaxWidth().testTag("reader-chapter-position").semantics {
-                        stateDescription = "本章第 ${position.page} 页，共 ${position.pageCount} 页"
+                        stateDescription = if (chapterContentComplete) "本章第 ${position.page} 页，共 ${position.pageCount} 页" else positionLabel
                     },
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -348,13 +371,16 @@ internal fun ReaderBottomChrome(
                             interactionProgress = target
                             onSeekPreview(target)
                         },
-                        label = stringResource(R.string.reader_chapter_percent, if (eInk) previewPosition.progress else preview),
+                        label = if (chapterContentComplete) stringResource(R.string.reader_chapter_percent, if (eInk) previewPosition.progress else preview)
+                            else boundedPositionLabel,
                         onValueChangeFinished = { onSeekCommit(interactionProgress) },
                         onValueChangeCancelled = onSeekCancel,
                         valueRange = if (eInk) 0f..(selectableStops - 1).toFloat() else 0f..100f,
                         steps = sliderSteps,
                         enabled = true,
-                        valueDescription = if (continuousSeek) {
+                        valueDescription = if (!chapterContentComplete) {
+                            boundedPositionLabel
+                        } else if (continuousSeek) {
                             "本章目标 $preview%"
                         } else {
                             "本章目标第 ${previewPosition.page} 页，共 ${previewPosition.pageCount} 页"
@@ -364,7 +390,7 @@ internal fun ReaderBottomChrome(
                             .testTag("reader-chapter-progress-slider")
                             .semantics {
                                 customActions = listOf(
-                                    CustomAccessibilityAction("确认本章定位") {
+                                    CustomAccessibilityAction(seekConfirmationLabel) {
                                         onSeekCommit(interactionProgress)
                                         true
                                     },
@@ -379,7 +405,7 @@ internal fun ReaderBottomChrome(
                     icon = TsuyomiIcons.Previous,
                     label = stringResource(R.string.reader_previous_chapter),
                     compact = compact,
-                    enabled = chapterIndex > 0,
+                    enabled = canPreviousChapter,
                     eInk = eInk,
                     onClick = onPreviousChapter,
                     modifier = actionModifier,
@@ -404,7 +430,7 @@ internal fun ReaderBottomChrome(
                     icon = TsuyomiIcons.Next,
                     label = stringResource(R.string.reader_next_chapter),
                     compact = compact,
-                    enabled = chapterIndex >= 0 && chapterIndex < chapterCount - 1,
+                    enabled = canNextChapter,
                     eInk = eInk,
                     onClick = onNextChapter,
                     modifier = actionModifier,
@@ -573,6 +599,7 @@ internal fun ReaderAuxiliarySheet(
     onSelectBookmark: (ReaderLocator) -> Unit,
     onRemoveBookmark: (ReaderLocator) -> Unit,
     currentFragment: String? = null,
+    directoryControls: (@Composable () -> Unit)? = null,
 ) {
     val currentTargetKey = readerNavigationKey(currentContentId, currentFragment)
     if (LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK) {
@@ -585,6 +612,7 @@ internal fun ReaderAuxiliarySheet(
             onSelectContent = onSelectContent,
             onSelectBookmark = onSelectBookmark,
             onRemoveBookmark = onRemoveBookmark,
+            directoryControls = directoryControls,
         )
         return
     }
@@ -613,6 +641,7 @@ internal fun ReaderAuxiliarySheet(
             selectedKey = state.selectedTab.name,
             onSelect = { state.select(ReaderAuxiliaryTab.valueOf(it)) },
         )
+        if (state.selectedTab == ReaderAuxiliaryTab.CONTENTS) directoryControls?.invoke()
         if (state.selectedTab == ReaderAuxiliaryTab.CONTENTS && !controller.isExpanded) {
             Row(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = TsuyomiSpacing.Md),
@@ -729,6 +758,7 @@ private fun ReaderEInkAuxiliaryDialog(
     onSelectContent: (ReaderNavigationTarget) -> Unit,
     onSelectBookmark: (ReaderLocator) -> Unit,
     onRemoveBookmark: (ReaderLocator) -> Unit,
+    directoryControls: (@Composable () -> Unit)?,
 ) {
     val focusManager = LocalFocusManager.current
     LaunchedEffect(state.selectedTab) {
@@ -773,6 +803,7 @@ private fun ReaderEInkAuxiliaryDialog(
                         },
                     )
                     Column(Modifier.weight(1f).fillMaxHeight().testTag("reader-eink-auxiliary-content")) {
+                        if (state.selectedTab == ReaderAuxiliaryTab.CONTENTS) directoryControls?.invoke()
                         when (state.selectedTab) {
                             ReaderAuxiliaryTab.CONTENTS -> ReaderEInkDirectoryPager(
                                 navigationTargets = navigationTargets,

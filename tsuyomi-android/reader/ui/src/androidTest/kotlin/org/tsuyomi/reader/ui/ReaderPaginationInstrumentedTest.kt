@@ -80,6 +80,62 @@ class ReaderPaginationInstrumentedTest {
     val composeRule = createComposeRule()
 
     @Test
+    @OptIn(ExperimentalTestApi::class)
+    fun measuredInitialMountRetainsAnExactRestoredTargetInsideTheVisibleLine() {
+        val text = "A measured canonical line contains several distinct exact character positions. ".repeat(80)
+        val document = ReaderDocument(DocumentIdentity(BookIdentity.Remote("org.tsuyomi.reader.test", "inside-line-mount"), "body", "stable"),
+            "Exact restored target", listOf(ReaderBlock.Paragraph("paragraph", text)))
+        val restored = mutableStateOf<ReaderLocator?>(null)
+        val generation = mutableStateOf(1L)
+        val mounts = java.util.concurrent.CopyOnWriteArrayList<ReaderLocator>()
+        val ordinaryWrites = AtomicInteger()
+        val environment = standardEnvironment()
+        composeRule.setContent {
+            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(420.dp, 760.dp))) {
+                DisplayEnvironmentProvider(environment) { TsuyomiTheme(environment) {
+                    ReaderSurface(document = document,
+                        auxiliarySheetState = rememberReaderAuxiliarySheetState(document.identity.book),
+                        restoredLocator = restored.value, restorationGeneration = generation.value,
+                        onLocatorChanged = { _, _ -> ordinaryWrites.incrementAndGet() },
+                        onMountedLocator = { locator, _ -> mounts += locator },
+                        navigationTargets = listOf(ReaderNavigationTarget("body", document.title)), currentContentId = "body",
+                        bookmarks = emptyList(), onToggleBookmark = {}, onRemoveBookmark = {}, onSelectBookmark = {},
+                        requestedFlow = "scroll", hasFlowOverride = false, onFlowOverrideChanged = {},
+                        onSelectContent = {}, onNavigateLink = {}, onNavigateUp = {}, onReturnToOrigin = {},
+                        preferences = PortableReaderPreferences(flow = "scroll", fontScale = 1.0))
+                } }
+            }
+        }
+        composeRule.waitUntil { mounts.size == 1 }
+        val layouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
+        composeRule.onNodeWithText(text, useUnmergedTree = true)
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+        val layout = layouts.single()
+        assertTrue(layout.lineCount > 3)
+        val offset = layout.getLineStart(2) + 2
+        assertTrue(offset < layout.getLineEnd(2, visibleEnd = true))
+        assertTrue(offset != layout.getLineStart(layout.getLineForOffset(offset)))
+        val resolver = org.tsuyomi.reader.engine.ReaderDocumentSession(document, null, org.tsuyomi.reader.engine.ReaderPresentation.PAGED)
+        resolver.navigateToBlock(0, offset)
+        val saved = resolver.capture(Instant.parse("2026-10-16T00:00:00Z"))
+        composeRule.runOnIdle { restored.value = saved; generation.value += 1L }
+        composeRule.waitUntil { mounts.size == 2 }
+        composeRule.waitForIdle()
+        assertEquals(saved.bookmarkPositionKey(), mounts.last().bookmarkPositionKey())
+        assertEquals(offset, mounts.last().characterOffset)
+        assertEquals(org.tsuyomi.shared.locator.LocatorPrecision.EXACT, mounts.last().precision)
+        assertEquals(0, ordinaryWrites.get())
+        val visibleLayouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
+        val paragraph = composeRule.onNodeWithText(text, useUnmergedTree = true)
+        paragraph.performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(visibleLayouts) }
+        val restoredLayout = visibleLayouts.single()
+        val line = restoredLayout.getLineForOffset(offset)
+        val targetTop = paragraph.fetchSemanticsNode().positionInRoot.y + restoredLayout.getLineTop(line)
+        val viewport = composeRule.onNodeWithTag("reader-document-scroll").fetchSemanticsNode().boundsInRoot
+        assertTrue(targetTop + restoredLayout.getLineBottom(line) - restoredLayout.getLineTop(line) > viewport.top && targetTop < viewport.bottom)
+    }
+
+    @Test
     fun persistedTypographyUpdatesAndResetReachTheMountedReader() {
         val initial = PortableReaderPreferences(flow = "paged", fontScale = 1.0, lineHeight = 1.5, theme = "paper")
         val preferences = mutableStateOf(initial)

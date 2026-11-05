@@ -106,6 +106,7 @@ import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.sourcecontract.ReaderNavigationTarget
 import org.tsuyomi.shared.sourcecontract.RemoteTarget
 import org.tsuyomi.shared.sourcecontract.SourceBookSummary
+import org.tsuyomi.shared.sourcecontract.SourceAuthorReference
 import kotlin.math.abs
 
 
@@ -151,7 +152,8 @@ class BookDetailInstrumentedTest {
                                     cacheState = DetailCacheState(),
                                     onCacheAction = {},
                                     onSetRating = {},
-                                    onSearchAuthor = {},
+                                    onSearchAuthor = null,
+                                    onSearchSourceAuthor = {},
                                     onToggleUnreadOnly = {},
                                     onToggleOrder = {},
                                     onSelectChapter = {},
@@ -755,6 +757,115 @@ class BookDetailInstrumentedTest {
         compose.onNodeWithContentDescription("网站收藏移动结果待确认", useUnmergedTree = true).assertIsDisplayed()
         compose.onNodeWithText("重试移动网站收藏").assertIsDisplayed()
         compose.onNodeWithText("仅解除锁定").assertDoesNotExist()
+    }
+
+    @Test
+    fun nativeConfirmedWebsiteOutcomesRenderWithoutLegacyCapabilitiesAndReplaceStaleSuccess() {
+        val book = sourceBook()
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val added = context.getString(R.string.book_mutation_success, "加入网站收藏")
+        val removed = context.getString(R.string.book_mutation_success, "从远程书架移除")
+        val removing = context.getString(R.string.book_mutation_working, "从远程书架移除")
+        val inLibrary = context.getString(R.string.book_in_library)
+        var localState by mutableStateOf(DetailLocalState(
+            inLibrary = true,
+            rating = 3,
+            progressChapterId = "c1",
+            // Native favorites must not depend on the legacy remote-library capability gates.
+            remoteRemoveEnabled = false,
+            remoteMoveEnabled = false,
+            reconciliationReadOnly = true,
+        ))
+        var mutation by mutableStateOf<DetailMutationStatus?>(null)
+        var localAddCalls = 0
+        var localRemoveCalls = 0
+        compose.setContent {
+            DisplayEnvironmentProvider(standardTestEnvironment) {
+                MaterialTheme {
+                    BookDetailScreen(
+                        state = BookScreenState.Content(bookDetail(book, "简介", emptyList(), "连载")),
+                        directoryState = BookScreenState.Content(BookDirectory(book.identity, listOf(chapter("c1", "第一章", "第一卷")))),
+                        localState = localState,
+                        mutation = mutation,
+                        coverState = CoverUiState.Fallback(FallbackSpec(book.title, book.identity.sourceId)),
+                        unreadOnly = false,
+                        descending = false,
+                        selectedChapterId = null,
+                        cacheState = DetailCacheState(),
+                        onCacheAction = {},
+                        onSetRating = { localState = localState.copy(rating = it) },
+                        onSearchAuthor = null,
+                        onToggleUnreadOnly = {},
+                        onToggleOrder = {},
+                        onSelectChapter = {},
+                        onContinueReading = {},
+                        onAddToLibrary = { localAddCalls++ },
+                        onRequestRemoveFromLibrary = { localRemoveCalls++ },
+                        onRetry = {},
+                        onUseOfflineCache = {},
+                        onOpenVerification = {},
+                        onKeepDefaultLibrary = {},
+                    )
+                }
+            }
+        }
+
+        fun assertLocalMembershipAndControls(rating: Int) {
+            compose.onNodeWithTag("detail-library-action")
+                .assertIsSelected().assert(hasStateDescription(inLibrary))
+            compose.onNodeWithText(inLibrary).assertIsDisplayed().assertIsEnabled()
+            compose.onNodeWithTag("detail-rating-star-$rating-touch").assertIsEnabled().assertIsSelected()
+            compose.onNodeWithTag("detail-chapter-c1").assert(hasStateDescription("未读，当前阅读"))
+            compose.onNodeWithTag("detail-reading-fab").assertIsDisplayed().assertIsEnabled()
+            compose.runOnIdle {
+                assertTrue(localState.inLibrary)
+                assertEquals("c1", localState.progressChapterId)
+                assertEquals(0, localAddCalls)
+                assertEquals(0, localRemoveCalls)
+            }
+        }
+        compose.onNodeWithText(added).assertDoesNotExist()
+        compose.onNodeWithText(removed).assertDoesNotExist()
+        assertLocalMembershipAndControls(3)
+
+        // These are the route owner's published inputs, not a website or route-to-UI fixture.
+        compose.runOnIdle {
+            mutation = DetailMutationStatus(DetailMutationOperation.ADD_TO_REMOTE, DetailMutationPhase.SUCCESS)
+        }
+        compose.onAllNodesWithText(added).assertCountEquals(1)
+        compose.onNodeWithText(added).assertIsDisplayed()
+        compose.onNodeWithText(removed).assertDoesNotExist()
+        assertLocalMembershipAndControls(3)
+
+        // A cancelled confirmation publishes no replacement mutation; the route-owner tests own
+        // cancellation. Recomposition with that retained ADD must keep its visible confirmed result.
+        compose.onNodeWithTag("detail-rating-star-4-touch").performClick()
+        compose.onAllNodesWithText(added).assertCountEquals(1)
+        compose.onNodeWithText(added).assertIsDisplayed()
+        compose.onNodeWithText(removed).assertDoesNotExist()
+        assertLocalMembershipAndControls(4)
+
+        compose.runOnIdle {
+            mutation = DetailMutationStatus(DetailMutationOperation.REMOVE_FROM_REMOTE, DetailMutationPhase.WORKING)
+        }
+        compose.onNodeWithText(added).assertDoesNotExist()
+        compose.onNodeWithText(removed).assertDoesNotExist()
+        compose.onNodeWithText(removing).assertIsDisplayed()
+        compose.onNodeWithText(inLibrary).assertIsNotEnabled()
+
+        compose.runOnIdle {
+            mutation = DetailMutationStatus(DetailMutationOperation.REMOVE_FROM_REMOTE, DetailMutationPhase.SUCCESS)
+        }
+        compose.onAllNodesWithText(removed).assertCountEquals(1)
+        compose.onNodeWithText(removed).assertIsDisplayed()
+        compose.onNodeWithText(added).assertDoesNotExist()
+        compose.onNodeWithText(removing).assertDoesNotExist()
+        assertLocalMembershipAndControls(4)
+        compose.onNodeWithText(inLibrary).performClick()
+        compose.runOnIdle {
+            assertEquals(1, localRemoveCalls)
+            assertTrue(localState.inLibrary)
+        }
     }
 
     @OptIn(ExperimentalTestApi::class)
@@ -2169,6 +2280,87 @@ class BookDetailInstrumentedTest {
         assertTrue(removed)
     }
 
+    @Test
+    fun sourceMetadataDetailUsesQualifiedActionsAndCapabilityNotSourceName() {
+        val book = sourceBook()
+        val author = requireNotNull(book.authorReference)
+        var detail by mutableStateOf(bookDetail(book, "真实来源简介", listOf("来源标签")).copy(directoryAvailable = false))
+        var sourceTagsSupported by mutableStateOf(true)
+        var eink by mutableStateOf(false)
+        val authors = mutableListOf<SourceAuthorReference>()
+        val tags = mutableListOf<Pair<BookIdentity.Remote, String>>()
+        var legacyAuthorCalls = 0
+        var readingCalls = 0
+        var addTagCalls = 0
+        compose.setContent {
+            val environment = if (eink) standardTestEnvironment.copy(
+                preferences = DisplayPreferences(displayPreference = DisplayPreference.EINK),
+                effectiveProfile = DisplayProfile.EINK, decisionReason = DisplayDecisionReason.MANUAL_EINK,
+                motionPolicy = MotionPolicy.INSTANT) else standardTestEnvironment
+            DisplayEnvironmentProvider(environment) {
+                MaterialTheme(typography = TsuyomiTypography) {
+                    BookDetailScreen(
+                        state = BookScreenState.Content(detail),
+                        // A previously cached directory must not manufacture current reading capability.
+                        directoryState = BookScreenState.Content(BookDirectory(book.identity, listOf(chapter("c1", "第一章", "第一卷")))),
+                        localState = DetailLocalState(localTags = listOf("本地标签"), localTagsEditable = true),
+                        mutation = null, coverState = CoverUiState.Fallback(FallbackSpec(book.title, book.identity.sourceId)),
+                        unreadOnly = false, descending = false, selectedChapterId = null, cacheState = DetailCacheState(),
+                        onCacheAction = {}, onSetRating = {}, onSearchAuthor = { legacyAuthorCalls++ },
+                        onSearchSourceAuthor = { authors += it },
+                        onSearchSourceTag = if (sourceTagsSupported) { identity, tag -> tags += identity to tag } else null,
+                        onToggleUnreadOnly = {}, onToggleOrder = {}, onSelectChapter = {},
+                        onContinueReading = { readingCalls++ }, onAddToLibrary = {}, onRequestRemoveFromLibrary = {},
+                        onRetry = {}, onUseOfflineCache = {}, onOpenVerification = {}, onKeepDefaultLibrary = {},
+                        onOpenTagEditor = { addTagCalls++ },
+                    )
+                }
+            }
+        }
+        compose.onNodeWithTag("detail-author").performClick()
+        compose.onNodeWithText("来源标签").performClick()
+        compose.onNodeWithText("本地标签").assert(hasClickAction().not())
+        compose.onNodeWithTag("detail-add-tag").performClick()
+        compose.runOnIdle {
+            assertEquals(listOf(author), authors)
+            assertEquals(listOf(book.identity to "来源标签"), tags)
+            assertEquals(0, legacyAuthorCalls)
+            assertEquals(1, addTagCalls)
+        }
+        for (profile in listOf(false, true)) {
+            compose.runOnIdle { eink = profile }
+            compose.onNodeWithTag("detail-reading-fab").assertDoesNotExist()
+            compose.onNodeWithTag("detail-unread-filter").assertDoesNotExist()
+            compose.onNodeWithTag("detail-chapter-c1").assertDoesNotExist()
+            compose.onNodeWithText("真实来源简介").assertIsDisplayed()
+        }
+        compose.runOnIdle { eink = false; detail = detail.copy(authorReference = null); sourceTagsSupported = false }
+        compose.onNodeWithTag("detail-author").assert(hasClickAction().not())
+        compose.onNodeWithText("来源标签").assert(hasClickAction().not())
+        compose.runOnIdle { assertEquals(0, readingCalls); assertEquals(0, legacyAuthorCalls) }
+    }
+
+    @Test
+    fun metadataOnlyTopBarRetainsValidWebsiteActionButHasNoReadingCacheControl() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        var websiteCalls = 0
+        var cacheCalls = 0
+        compose.setContent {
+            DisplayEnvironmentProvider(standardTestEnvironment) {
+                MaterialTheme {
+                    BookDetailTopBar(title = "来源作品", inLibrary = false, directoryAvailable = false,
+                        onNavigateUp = {}, onCacheDetail = { cacheCalls++ }, onRefresh = {}, onRemoveFromLibrary = {},
+                        onOpenWebsite = { websiteCalls++ })
+                }
+            }
+        }
+        compose.onNodeWithContentDescription(context.getString(R.string.book_cache_detail)).assertDoesNotExist()
+        compose.onNodeWithContentDescription("更多操作").performClick()
+        compose.onNodeWithText(context.getString(R.string.book_stop_update_checks)).assertDoesNotExist()
+        compose.onNodeWithText(context.getString(R.string.book_open_source_website)).performClick()
+        compose.runOnIdle { assertEquals(1, websiteCalls); assertEquals(0, cacheCalls) }
+    }
+
     private companion object {
         val standardTestViewport = DpSize((1080f * 160f / 420f).dp, (2400f * 160f / 420f).dp)
         val standardTestEnvironment = DisplayEnvironment(
@@ -2190,6 +2382,7 @@ class BookDetailInstrumentedTest {
         author = "作者",
         coverUrl = null,
         canonicalUrl = "https://example.com/book/1",
+        authorReference = SourceAuthorReference("org.tsuyomi.fixture", "author-1", "作者"),
     )
 
     private fun bookDetail(
@@ -2206,6 +2399,7 @@ class BookDetailInstrumentedTest {
         tags = tags,
         status = status,
         lastUpdatedDate = lastUpdatedDate,
+        authorReference = book.authorReference,
     )
 
     private fun chapter(id: String, title: String, volume: String): ReaderNavigationTarget = ReaderNavigationTarget(

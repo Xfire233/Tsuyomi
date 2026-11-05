@@ -5,6 +5,9 @@
 package org.tsuyomi.feature.book
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.BorderStroke
 import org.tsuyomi.core.ui.theme.TsuyomiEInkPalette
 import androidx.compose.foundation.border
@@ -25,6 +28,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -52,7 +56,6 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.unit.dp
@@ -81,6 +84,7 @@ import org.tsuyomi.core.ui.components.TsuyomiTopBar
 import org.tsuyomi.core.ui.components.TsuyomiTopBarAction
 import org.tsuyomi.core.ui.icons.TsuyomiIcons
 import org.tsuyomi.core.ui.theme.TsuyomiSpacing
+import org.tsuyomi.core.ui.theme.tsuyomiFocusRing
 import org.tsuyomi.core.ui.theme.link
 
 private const val DETAIL_INTRODUCTION_PREVIEW_LINES = 3
@@ -104,9 +108,11 @@ fun BookDetailTopBar(
     onMoveRemote: () -> Unit = {},
     updateChecksExcluded: Boolean = false,
     onToggleUpdateChecksExcluded: () -> Unit = {},
+    directoryAvailable: Boolean = true,
+    onOpenWebsite: (() -> Unit)? = null,
 ) {
     val actions = buildList {
-        add(
+        if (directoryAvailable) add(
             TsuyomiTopBarAction(
                 icon = TsuyomiIcons.Cache,
                 label = stringResource(R.string.book_cache_detail),
@@ -130,7 +136,10 @@ fun BookDetailTopBar(
         if (remoteRemoveAvailable) {
             add(TsuyomiOverflowAction(stringResource(R.string.book_remove_from_remote), onRemoveFromRemote, destructive = true))
         }
-        add(
+        onOpenWebsite?.let { callback ->
+            add(TsuyomiOverflowAction(stringResource(R.string.book_open_source_website), callback))
+        }
+        if (directoryAvailable) add(
             TsuyomiOverflowAction(
                 label = stringResource(
                     if (updateChecksExcluded) R.string.book_resume_update_checks else R.string.book_stop_update_checks,
@@ -413,11 +422,6 @@ private fun DetailAuthor(author: String?, onSearchAuthor: ((String) -> Unit)?, p
                 val linkStyles = TextLinkStyles(
                     style = SpanStyle(
                         color = MaterialTheme.colorScheme.link,
-                        textDecoration = if (LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.STANDARD) {
-                            TextDecoration.Underline
-                        } else {
-                            null
-                        },
                     ),
                 )
                 val searchLabel = stringResource(R.string.book_search_author, value)
@@ -619,6 +623,8 @@ internal fun DetailTagActionsModule(
     onTagDraftChange: (String) -> Unit,
     onDismissTagEditor: () -> Unit,
     onConfirmTag: () -> Unit,
+    sourceSearchTags: Set<String> = emptySet(),
+    onSearchTag: ((String) -> Unit)? = null,
 ) {
     val addTagMutation = mutation?.takeIf { it.operation == DetailMutationOperation.ADD_TAG }
     val addTagWorking = addTagMutation?.phase == DetailMutationPhase.WORKING
@@ -652,7 +658,9 @@ internal fun DetailTagActionsModule(
                 minHorizontalGap = TsuyomiSpacing.Xs,
                 verticalGap = TsuyomiSpacing.Xs,
             ) {
-                tags.forEach { tag -> DetailTagLabel(tag) }
+                tags.forEach { tag ->
+                    DetailTagLabel(tag, onSearchTag?.takeIf { tag in sourceSearchTags }?.let { callback -> { callback(tag) } })
+                }
             }
         }
         Row(
@@ -823,10 +831,19 @@ private fun JustifiedTagFlow(
 }
 
 @Composable
-internal fun DetailTagLabel(text: String) {
+internal fun DetailTagLabel(text: String, onClick: (() -> Unit)? = null) {
     val eink = LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK
+    val interaction = if (onClick == null) Modifier else {
+        val source = remember { MutableInteractionSource() }
+        val focused by source.collectIsFocusedAsState()
+        Modifier.widthIn(min = 48.dp)
+            .tsuyomiFocusRing(MaterialTheme.shapes.small, focused, MaterialTheme.colorScheme.primary)
+            .clickable(interactionSource = source, indication = if (eink) null else LocalIndication.current,
+                role = Role.Button, onClickLabel = stringResource(R.string.book_search_source_tag, text), onClick = onClick)
+    }
     Box(
-        modifier = Modifier.heightIn(min = 48.dp),
+        modifier = Modifier.heightIn(min = 48.dp)
+            .then(interaction),
         contentAlignment = Alignment.Center,
     ) {
         Surface(
@@ -984,6 +1001,7 @@ internal fun mutationMessage(status: DetailMutationStatus): String {
         DetailMutationOperation.SET_RATING -> stringResource(R.string.book_mutation_rating)
         DetailMutationOperation.ADD_TAG -> stringResource(R.string.book_mutation_tag)
         DetailMutationOperation.TOGGLE_READ_LATER -> stringResource(R.string.book_mutation_read_later)
+        DetailMutationOperation.ADD_TO_REMOTE -> "加入网站收藏"
         DetailMutationOperation.REMOVE_FROM_REMOTE -> "从远程书架移除"
         DetailMutationOperation.MOVE_REMOTE -> "移动远程分类"
         DetailMutationOperation.RECONCILE_RETRY -> "重试远端同步"

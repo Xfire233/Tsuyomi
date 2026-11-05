@@ -44,6 +44,7 @@ import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -89,6 +90,8 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
@@ -165,6 +168,68 @@ import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.sourcecontract.ReaderNavigationTarget
 import org.tsuyomi.shared.sourcecontract.ReaderReadingDirection
 import org.tsuyomi.shared.sourcecontract.ReaderDocumentPresentation
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.focus.onFocusChanged
+
+/** References canonical body images only; presentation avatars/signatures never enter this list. */
+private class ReaderIllustrations(document: ReaderDocument) {
+    val images = buildList<ReaderBlock.Image> {
+        fun append(blocks: List<ReaderBlock>) {
+            for (block in blocks) when (block) {
+                is ReaderBlock.Image -> add(block)
+                is ReaderBlock.Post -> append(block.blocks)
+                is ReaderBlock.Note -> append(block.blocks)
+                is ReaderBlock.Listing -> block.items.forEach { append(it.blocks) }
+                else -> Unit
+            }
+        }
+        if (!(document.identity.book is BookIdentity.Local && document.blocks.all { it is ReaderBlock.Image })) {
+            append(document.blocks)
+        }
+    }
+    private val indices = images.withIndex().associate { it.value.blockId to it.index }
+    // Multiple measured mounts may coexist during the existing page transition.
+    class Hit(val index: Int) {
+        var origin = Offset.Zero
+        var viewport = IntSize.Zero
+        var clip = Rect.Zero
+        var bitmapSize = IntSize.Zero
+        var bounds = Rect.Zero
+            private set
+        fun updateBounds() {
+            val width = viewport.width.toFloat()
+            val height = viewport.height.toFloat()
+            val fit = if (bitmapSize.width > 0 && bitmapSize.height > 0) {
+                minOf(width / bitmapSize.width, height / bitmapSize.height)
+            } else null
+            val imageWidth = if (fit != null) bitmapSize.width * fit else width
+            val imageHeight = if (fit != null) bitmapSize.height * fit else height
+            val left = origin.x + (width - imageWidth) / 2f
+            val top = origin.y + (height - imageHeight) / 2f
+            bounds = Rect(left, top, left + imageWidth, top + imageHeight).intersect(clip)
+        }
+    }
+    val hits = LinkedHashSet<Hit>()
+    var selected by mutableStateOf<Int?>(null)
+    var canvasOrigin = Offset.Zero
+    var onOpening: (() -> Boolean)? = null
+    fun open(index: Int) { if (onOpening?.invoke() == true) selected = index }
+    fun index(block: ReaderBlock.Image): Int? = indices[block.blockId]?.takeIf { images[it] == block }
+    fun openAt(position: Offset): Boolean {
+        val point = position + canvasOrigin
+        val hit = hits.lastOrNull { it.bounds.contains(point) } ?: return false
+        open(hit.index)
+        return true
+    }
+}
+
+private val LocalReaderIllustrations = staticCompositionLocalOf<ReaderIllustrations?> { null }
 private class ReaderImageVisibilityOwner(private val scope: CoroutineScope) {
     private class MountedImage(val block: ReaderBlock.Image, var count: Int, var release: (ReaderBlock.Image) -> Unit)
     private val mounted = HashMap<String, MountedImage>()
@@ -222,6 +287,7 @@ private class ReaderImageVisibilityOwner(private val scope: CoroutineScope) {
 
 private val LocalReaderImageVisibilityOwner = staticCompositionLocalOf<ReaderImageVisibilityOwner?> { null }
 private val LocalReaderImageHidden = staticCompositionLocalOf<(ReaderBlock.Image) -> Unit> { {} }
+private val LocalReaderPostJump = staticCompositionLocalOf<((String) -> Unit)?> { null }
 
 
 @Stable
@@ -271,6 +337,148 @@ private fun Modifier.readerArtworkGestures(zoom: ReaderArtworkZoom, enabled: Boo
             } while (event.changes.any { it.pressed })
         }
     }
+
+/** A modal media subscriber, never a second Reader session or navigation/progress owner. */
+@Composable
+private fun ReaderIllustrationGallery(
+    images: List<ReaderBlock.Image>, selected: Int, states: Map<String, CoverUiState>,
+    onVisible: (ReaderBlock.Image) -> Unit, onRetry: (ReaderBlock.Image) -> Unit,
+    onSelect: (Int) -> Unit, onClose: () -> Unit,
+) {
+    val block = images[selected]
+    val zoom = remember(block) { ReaderArtworkZoom() }
+    var viewport by remember { mutableStateOf(IntSize.Zero) }
+    val focus = remember { FocusRequester() }
+    var imageFocused by remember { mutableStateOf(false) }
+    val visibilityOwner = LocalReaderImageVisibilityOwner.current
+    val onHidden = LocalReaderImageHidden.current
+    DisposableEffect(block, visibilityOwner) {
+        visibilityOwner?.mount(block, onVisible, onHidden)
+        onDispose { visibilityOwner?.unmount(block) }
+    }
+    val state = states[block.blockId]
+    val bitmap = when (state) {
+        is CoverUiState.Ready -> state.bitmap
+        is CoverUiState.StaleReady -> state.bitmap
+        else -> null
+    }
+    LaunchedEffect(zoom, bitmap, viewport) {
+        zoom.fittedSize = if (bitmap != null && viewport.width > 0 && viewport.height > 0) {
+            val fit = minOf(viewport.width.toFloat() / bitmap.width, viewport.height.toFloat() / bitmap.height)
+            IntSize((bitmap.width * fit).roundToInt(), (bitmap.height * fit).roundToInt())
+        } else viewport
+        if (bitmap == null) zoom.reset()
+        else zoom.transform(1f, Offset.Zero, Offset(viewport.width / 2f, viewport.height / 2f), viewport)
+    }
+    fun select(delta: Int) { (selected + delta).takeIf { it in images.indices }?.let(onSelect) }
+    fun resize(factor: Float) {
+        if (bitmap != null) zoom.transform(factor, Offset.Zero,
+            Offset(viewport.width / 2f, viewport.height / 2f), viewport)
+    }
+    fun pan(x: Float, y: Float) {
+        if (bitmap != null) zoom.transform(1f,
+            Offset(x, y) * (minOf(viewport.width, viewport.height) / 8f),
+            Offset(viewport.width / 2f, viewport.height / 2f), viewport)
+    }
+    val panLeft = stringResource(R.string.reader_pan_artwork_left)
+    val panRight = stringResource(R.string.reader_pan_artwork_right)
+    val panUp = stringResource(R.string.reader_pan_artwork_up)
+    val panDown = stringResource(R.string.reader_pan_artwork_down)
+    val panActions = remember(zoom, viewport, bitmap, panLeft, panRight, panUp, panDown) {
+        listOf(
+            CustomAccessibilityAction(panLeft) { pan(1f, 0f); true },
+            CustomAccessibilityAction(panRight) { pan(-1f, 0f); true },
+            CustomAccessibilityAction(panUp) { pan(0f, 1f); true },
+            CustomAccessibilityAction(panDown) { pan(0f, -1f); true },
+        )
+    }
+    val scaleLabel = stringResource(R.string.reader_gallery_scale, (zoom.scale * 100).roundToInt())
+    Dialog(onDismissRequest = onClose, properties = DialogProperties(
+        usePlatformDefaultWidth = false, decorFitsSystemWindows = false,
+    )) {
+        LaunchedEffect(Unit) { focus.requestFocus() }
+        Surface(Modifier.fillMaxSize().testTag("reader-illustration-gallery"), color = MaterialTheme.colorScheme.surface) {
+            Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)
+                .onPreviewKeyEvent { event ->
+                    when (event.key) {
+                        Key.Escape -> { if (event.type == KeyEventType.KeyUp) onClose(); true }
+                        Key.Equals -> { if (event.type == KeyEventType.KeyUp) resize(1.25f); true }
+                        Key.Minus -> { if (event.type == KeyEventType.KeyUp) resize(0.8f); true }
+                        Key.MoveHome -> { if (event.type == KeyEventType.KeyUp) zoom.reset(); true }
+                        Key.DirectionLeft, Key.DirectionRight -> {
+                            if (!imageFocused) return@onPreviewKeyEvent false
+                            if (event.type == KeyEventType.KeyUp) {
+                                val left = event.key == Key.DirectionLeft
+                                if (zoom.zoomed) pan(if (left) 1f else -1f, 0f) else select(if (left) -1 else 1)
+                            }
+                            true
+                        }
+                        Key.DirectionUp, Key.DirectionDown -> if (imageFocused && zoom.zoomed) {
+                            if (event.type == KeyEventType.KeyUp) pan(0f, if (event.key == Key.DirectionUp) 1f else -1f)
+                            true
+                        } else false
+                        // Volume paging must never reach the underlying Reader.
+                        Key.VolumeUp, Key.VolumeDown -> true
+                        else -> false
+                    }
+                }) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    TsuyomiButton(stringResource(R.string.reader_gallery_close), onClose, style = TsuyomiButtonStyle.TEXT)
+                    Text(stringResource(R.string.reader_gallery_position, selected + 1, images.size),
+                        Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                }
+                Box(Modifier.weight(1f).fillMaxWidth().clipToBounds().onSizeChanged { viewport = it }
+                    .focusRequester(focus).onFocusChanged { imageFocused = it.isFocused }
+                    .focusable().testTag("reader-gallery-image")
+                    .semantics {
+                        stateDescription = scaleLabel
+                        customActions = panActions
+                    }
+                    .readerArtworkGestures(zoom, enabled = bitmap != null)
+                    .pointerInput(selected, zoom) {
+                        var distance = 0f
+                        var fitted = false
+                        detectHorizontalDragGestures(
+                            onDragStart = { distance = 0f; fitted = !zoom.zoomed },
+                            onHorizontalDrag = { change, amount ->
+                                if (fitted && !zoom.zoomed) { distance += amount; change.consume() }
+                                else fitted = false
+                            },
+                            onDragEnd = {
+                                if (fitted && !zoom.zoomed && abs(distance) >= size.width * ReaderPageSwipeThresholdFraction) {
+                                    select(if (distance < 0f) 1 else -1)
+                                }
+                            },
+                            onDragCancel = { fitted = false },
+                        )
+                    }) {
+                    HostMediaImage(state, block.altText, { onRetry(block) }, Modifier.fillMaxSize(),
+                        imageModifier = Modifier.graphicsLayer {
+                            scaleX = zoom.scale; scaleY = zoom.scale
+                            translationX = zoom.offset.x; translationY = zoom.offset.y
+                        })
+                }
+                // Bounded height leaves image space at large type; every command remains reachable.
+                Column(Modifier.fillMaxWidth().height(112.dp).verticalScroll(rememberScrollState())) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                        TsuyomiButton(stringResource(R.string.reader_gallery_previous), { select(-1) },
+                            enabled = selected > 0, style = TsuyomiButtonStyle.TEXT)
+                        TsuyomiButton(stringResource(R.string.reader_gallery_next), { select(1) },
+                            enabled = selected < images.lastIndex, style = TsuyomiButtonStyle.TEXT)
+                    }
+                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+                        TsuyomiButton(stringResource(R.string.reader_zoom_out_artwork), { resize(0.8f) },
+                            enabled = bitmap != null && zoom.zoomed, style = TsuyomiButtonStyle.TEXT)
+                        TsuyomiButton(stringResource(R.string.reader_zoom_in_artwork), { resize(1.25f) },
+                            enabled = bitmap != null && zoom.scale < 5f, style = TsuyomiButtonStyle.TEXT)
+                        TsuyomiButton(stringResource(R.string.reader_reset_artwork), zoom::reset,
+                            style = TsuyomiButtonStyle.TEXT)
+                    }
+                }
+            }
+        }
+    }
+}
 
 private enum class ReaderOverlay {
     AUXILIARY,
@@ -377,14 +585,27 @@ fun ReaderSurface(
     onReturnToOrigin: (ReaderLocator) -> Unit,
     returnAnchorState: ReaderReturnAnchorState? = null,
     onImageHidden: (ReaderBlock.Image) -> Unit = {},
+    /** Media authority/content lifetime, independent of same-document locator restoration. */
+    imageVisibilityGeneration: Long = 0L,
     onSelectAdjacentContent: ((ReaderNavigationTarget, Boolean) -> Unit)? = null,
     chapterNavigationEnabled: Boolean = true,
+    directoryControls: (@Composable (onDismissDirectory: () -> Unit) -> Unit)? = null,
+    showPostHeaders: Boolean = true,
+    postPresentation: List<org.tsuyomi.shared.sourcecontract.ForumPostPresentation> = emptyList(),
+    adjacentNavigation: ReaderAdjacentNavigation? = null,
+    storyEndLabel: String? = null,
+    onSelectPost: ((String) -> Unit)? = null,
+    /** False for admitted readable content whose full chapter boundary is still unresolved. */
+    chapterContentComplete: Boolean = true,
+    /** First measured settled viewport per document session, not an ordinary reading advance. */
+    onMountedLocator: ((ReaderLocator, LocatorPrecision) -> Unit)? = null,
 ) {
     val effectiveReturnAnchorState = returnAnchorState
         ?: rememberReaderReturnAnchorState(document.identity.book)
     val imageVisibilityScope = rememberCoroutineScope()
-    val imageVisibilityOwner = remember(document) { ReaderImageVisibilityOwner(imageVisibilityScope) }
+    val imageVisibilityOwner = remember(document, imageVisibilityGeneration) { ReaderImageVisibilityOwner(imageVisibilityScope) }
     DisposableEffect(imageVisibilityOwner) { onDispose { imageVisibilityOwner.close() } }
+    val illustrations = remember(document, imageVisibilityGeneration) { ReaderIllustrations(document) }
     var activeTheme by remember(document.identity.book) { mutableStateOf(readerTheme(preferences.theme)) }
     var activeForegroundColor by remember(document.identity.book) { mutableStateOf(preferences.foregroundColor) }
     var activeBackgroundColor by remember(document.identity.book) { mutableStateOf(preferences.backgroundColor) }
@@ -401,6 +622,7 @@ fun ReaderSurface(
         CompositionLocalProvider(
             LocalReaderImageVisibilityOwner provides imageVisibilityOwner,
             LocalReaderImageHidden provides onImageHidden,
+            LocalReaderIllustrations provides illustrations,
         ) {
         ReaderSurfaceContent(
             document = document,
@@ -408,6 +630,7 @@ fun ReaderSurface(
             restoredLocator = restoredLocator,
             restorationGeneration = restorationGeneration,
             onLocatorChanged = onLocatorChanged,
+            onMountedLocator = onMountedLocator,
             navigationTargets = navigationTargets,
             currentContentId = currentContentId,
             bookmarks = bookmarks,
@@ -422,6 +645,13 @@ fun ReaderSurface(
             onSelectContent = onSelectContent,
             onSelectAdjacentContent = onSelectAdjacentContent,
             chapterNavigationEnabled = chapterNavigationEnabled,
+            directoryControls = directoryControls,
+            showPostHeaders = showPostHeaders,
+            postPresentation = postPresentation,
+            adjacentNavigation = adjacentNavigation,
+            storyEndLabel = storyEndLabel,
+            chapterContentComplete = chapterContentComplete,
+            onSelectPost = onSelectPost,
             onNavigateLink = onNavigateLink,
             onNavigateUp = onNavigateUp,
             onChapterCompleted = onChapterCompleted,
@@ -437,6 +667,24 @@ fun ReaderSurface(
             },
             modifier = modifier,
         )
+        }
+    }
+    // Outside Reader appearance: gallery commands always use neutral host chrome.
+    illustrations.selected?.let { selected ->
+        val environment = LocalDisplayEnvironment.current
+        MaterialTheme(colorScheme = when {
+            environment.effectiveProfile == DisplayProfile.EINK -> TsuyomiEInkColorScheme
+            environment.effectiveDarkTheme -> TsuyomiDarkColorScheme
+            else -> TsuyomiLightColorScheme
+        }) {
+            CompositionLocalProvider(
+                LocalReaderImageVisibilityOwner provides imageVisibilityOwner,
+                LocalReaderImageHidden provides onImageHidden,
+            ) {
+                ReaderIllustrationGallery(illustrations.images, selected, imageStates,
+                    onImageVisible, onRetryImage, onSelect = { illustrations.selected = it },
+                    onClose = { illustrations.selected = null })
+            }
         }
     }
 }
@@ -470,6 +718,7 @@ private fun ReaderSurfaceContent(
     restoredLocator: ReaderLocator?,
     restorationGeneration: Long,
     onLocatorChanged: (ReaderLocator, LocatorPrecision) -> Unit,
+    onMountedLocator: ((ReaderLocator, LocatorPrecision) -> Unit)?,
     navigationTargets: List<ReaderNavigationTarget>,
     currentContentId: String,
     bookmarks: List<ReaderLocator>,
@@ -484,6 +733,13 @@ private fun ReaderSurfaceContent(
     onSelectContent: (ReaderNavigationTarget) -> Unit,
     onSelectAdjacentContent: ((ReaderNavigationTarget, Boolean) -> Unit)?,
     chapterNavigationEnabled: Boolean,
+    directoryControls: (@Composable (onDismissDirectory: () -> Unit) -> Unit)?,
+    showPostHeaders: Boolean,
+    postPresentation: List<org.tsuyomi.shared.sourcecontract.ForumPostPresentation>,
+    adjacentNavigation: ReaderAdjacentNavigation?,
+    storyEndLabel: String?,
+    chapterContentComplete: Boolean,
+    onSelectPost: ((String) -> Unit)?,
     onNavigateLink: (ReaderLinkTarget) -> Unit,
     onNavigateUp: () -> Unit,
     onChapterCompleted: (String) -> Unit,
@@ -496,11 +752,12 @@ private fun ReaderSurfaceContent(
     modifier: Modifier,
 ) {
     val eInk = LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK
+    val illustrations = LocalReaderIllustrations.current
     var eInkFlow by rememberSaveable(document.identity.book.storageKey) { mutableStateOf<String?>(null) }
     val profileRequestedFlow = if (eInk) (eInkFlow ?: "paged").takeUnless { it == "scroll" } ?: "paged" else requestedFlow
     var settings by rememberSaveable(
         document.identity.book.storageKey,
-        stateSaver = ReaderSettingsSaver,
+        stateSaver = remember(profileRequestedFlow) { readerSettingsSaver(profileRequestedFlow.readerFlow()) },
     ) {
         mutableStateOf(preferences.readerSettings(profileRequestedFlow))
     }
@@ -533,13 +790,16 @@ private fun ReaderSurfaceContent(
     ) {
         ReaderDocumentSession(document, restoredLocator, effectivePresentation)
     }
-    val previewLayoutKey = LayoutKey(
-        "$eInk:${document.presentation}:${document.readingDirection}:${effectivePresentation.name}:" +
-            "${viewportSize.width}x${viewportSize.height}:" +
-            "${settings.fontSize}:${settings.lineHeight}:${settings.horizontalMargin}:${settings.verticalMargin}:" +
-            "${settings.paragraphSpacing}:${settings.fontFamily}:${settings.fontWeight}:${settings.letterSpacing}:" +
-            "${settings.firstLineIndent}:${settings.textAlignment}",
-    )
+    val previewLayoutKey = remember(eInk, document.presentation, document.readingDirection, effectivePresentation,
+        viewportSize, settings, showPostHeaders, restorationGeneration) {
+        LayoutKey(
+            "$eInk:${document.presentation}:${document.readingDirection}:${effectivePresentation.name}:" +
+                "${viewportSize.width}x${viewportSize.height}:" +
+                "${settings.fontSize}:${settings.lineHeight}:${settings.horizontalMargin}:${settings.verticalMargin}:" +
+                "${settings.paragraphSpacing}:${settings.fontFamily}:${settings.fontWeight}:${settings.letterSpacing}:" +
+                "${settings.firstLineIndent}:${settings.textAlignment}:postHeaders=$showPostHeaders:document=$restorationGeneration",
+        )
+    }
     val previewEpochs = remember(session, previewLayoutKey) {
         ReaderEpochs(
             document = session.identity,
@@ -556,13 +816,14 @@ private fun ReaderSurfaceContent(
     var renderedCodePointOffset by remember(session) { mutableIntStateOf(session.position.characterOffset) }
     var renderedPositionIsExact by remember(session) { mutableStateOf(true) }
     var internalNavigationGeneration by remember(session) { mutableLongStateOf(0L) }
+    val mountedViewportObserved = if (onMountedLocator != null) remember(session) { mutableStateOf(false) } else null
     var scrollStep by remember(session) { mutableStateOf(ReaderScrollStep(0L, 0)) }
     var pageTurnGeneration by remember(session) { mutableLongStateOf(0L) }
     var pageTurnTargetIndex by remember(session) { mutableIntStateOf(-1) }
-    val rawLayoutItems = rememberReaderLayoutItems(document)
+    val rawLayoutItems = rememberReaderLayoutItems(document, showPostHeaders, postPresentation)
     val rightToLeft = document.readingDirection == ReaderReadingDirection.RTL
     val physicalForward = if (rightToLeft) -1 else 1
-    val artworkZoom = remember(session, previewLayoutKey, internalNavigationGeneration) { ReaderArtworkZoom() }
+    val artworkZoom = remember(session, previewLayoutKey) { ReaderArtworkZoom() }
     LaunchedEffect(renderedBlockIndex, renderedCodePointOffset) {
         if (effectivePresentation != ReaderPresentation.SCROLL) artworkZoom.reset()
     }
@@ -589,15 +850,21 @@ private fun ReaderSurfaceContent(
             )
         }
     }
-    val imageSizesPx = remember(imageStates) {
+    // Keep measured scalar dimensions after a visibility release; dropping a bitmap must not
+    // repaginate back to an unknown-ratio placeholder and remount the same image.
+    val measuredImageSizes = remember(document) { HashMap<String, IntSize>() }
+    val imageSizesPx = if (effectivePresentation == ReaderPresentation.SCROLL) emptyMap() else remember(document, imageStates) {
         buildMap {
+            putAll(measuredImageSizes)
             for ((blockId, state) in imageStates) {
                 val bitmap = when (state) {
                     is CoverUiState.Ready -> state.bitmap
                     is CoverUiState.StaleReady -> state.bitmap
                     else -> null
                 } ?: continue
-                put(blockId, IntSize(bitmap.width, bitmap.height))
+                val size = IntSize(bitmap.width, bitmap.height)
+                measuredImageSizes[blockId] = size
+                put(blockId, size)
             }
         }
     }
@@ -624,7 +891,13 @@ private fun ReaderSurfaceContent(
         val size = image?.let {
             val width = it.width
             val height = it.height
-            imageSizesPx[it.blockId] ?: if (width != null && height != null) IntSize(width, height) else null
+            val bitmap = when (val state = imageStates[it.blockId]) {
+                is CoverUiState.Ready -> state.bitmap
+                is CoverUiState.StaleReady -> state.bitmap
+                else -> null
+            }
+            bitmap?.let { decoded -> IntSize(decoded.width, decoded.height) }
+                ?: if (width != null && height != null) IntSize(width, height) else null
         }
         artworkZoom.fittedSize = if (artworkOnly && pageStep == 1 && size != null && size.width > 0 && size.height > 0) {
             val fit = minOf(viewportSize.width.toFloat() / size.width, viewportSize.height.toFloat() / size.height)
@@ -673,6 +946,16 @@ private fun ReaderSurfaceContent(
     var seekPreview by remember(session) { mutableStateOf<Int?>(null) }
     var pagedSeekLayout by remember(session) { mutableStateOf<ReaderPageLayout?>(null) }
     var scrollSeekPhase by remember(session) { mutableStateOf(ScrollSeekPhase.IDLE) }
+    SideEffect {
+        illustrations?.onOpening = {
+            if (overlay != null || seekPreview != null) false else {
+                pageDragJob?.cancel()
+                pageDragOffsetPx = 0f
+                pageDragSettling = false
+                true
+            }
+        }
+    }
     val seekCallbackLifetime = remember(session, pageLayout, eInk, seekGestureGeneration) { ReaderCallbackLifetime() }
     val currentSeekCallbackLifetime by rememberUpdatedState(seekCallbackLifetime)
     DisposableEffect(seekCallbackLifetime) {
@@ -683,7 +966,7 @@ private fun ReaderSurfaceContent(
     }
     var readingInfoHeightPx by remember(document.identity) { mutableIntStateOf(0) }
     var bottomChromeHeightPx by remember(document.identity) { mutableIntStateOf(0) }
-    val tableScrollStates = remember(session, previewLayoutKey, pageLayout, internalNavigationGeneration, density.density, density.fontScale) {
+    val tableScrollStates = remember(session, previewLayoutKey, pageLayout, density.density, density.fontScale) {
         mutableMapOf<String, ScrollState>()
     }
     val directoryPositions = remember(document, navigationTargets, currentContentId) {
@@ -715,9 +998,12 @@ private fun ReaderSurfaceContent(
     val readerView = LocalView.current
     val activity = LocalActivity.current
     val latestOnLocatorChanged by rememberUpdatedState(onLocatorChanged)
-    val visiblePositionIsExact = renderedPositionIsExact && if (effectivePresentation == ReaderPresentation.SCROLL) {
-        readerPositionIsExact(layoutItems, renderedBlockIndex, renderedCodePointOffset)
-    } else pageLayout.pages.getOrNull(renderedPageIndex)?.positionIsExact != false
+    val visiblePositionIsExact = remember(pageLayout, effectivePresentation, renderedPositionIsExact,
+        renderedBlockIndex, renderedCodePointOffset, renderedPageIndex) {
+        renderedPositionIsExact && if (effectivePresentation == ReaderPresentation.SCROLL) {
+            readerPositionIsExact(pageLayout, renderedBlockIndex, renderedCodePointOffset)
+        } else pageLayout.pages.getOrNull(renderedPageIndex)?.positionIsExact != false
+    }
     val committedBookmarkLocator = remember(session, renderedBlockIndex, renderedCodePointOffset, visiblePositionIsExact) {
         session.previewPositionAtBlock(renderedBlockIndex, renderedCodePointOffset, exact = visiblePositionIsExact).locator
     }
@@ -742,25 +1028,39 @@ private fun ReaderSurfaceContent(
         codePointOffset: Int = 0,
         ordinaryAdvance: Boolean = true,
         exact: Boolean = true,
+        onPositionChanged: (ReaderLocator, LocatorPrecision) -> Unit = latestOnLocatorChanged,
     ): ReaderLocator {
-        val isExact = exact && readerPositionIsExact(layoutItems, blockIndex, codePointOffset)
+        val isExact = exact && readerPositionIsExact(pageLayout, blockIndex, codePointOffset)
         val resolved = session.navigateToBlock(blockIndex.coerceIn(document.blocks.indices), codePointOffset, isExact)
         renderedPageOverride = null
         renderedBlockIndex = resolved.blockIndex
         renderedCodePointOffset = resolved.characterOffset
         renderedPositionIsExact = resolved.precision == LocatorPrecision.EXACT
         val locator = session.capture()
-        latestOnLocatorChanged(locator, resolved.precision)
+        onPositionChanged(locator, resolved.precision)
         if (ordinaryAdvance) returnAnchorState.ordinaryAdvance()
         return locator
     }
+    fun beginInternalNavigation() {
+        // Navigation retires callbacks/gestures, not the mounted body or its prepared layout.
+        internalNavigationGeneration++
+        seekCallbackLifetime.active = false
+        seekGestureGeneration++
+        pageDragJob?.cancel()
+        pageDragOffsetPx = 0f
+        pageDragSettling = false
+        pageTurnTargetIndex = -1
+        scrollSeekPhase = ScrollSeekPhase.IDLE
+        artworkZoom.reset()
+    }
     fun jumpWithinDocument(blockIndex: Int, codePointOffset: Int, persist: Boolean = true) {
         val origin = committedBookmarkLocator
+        beginInternalNavigation()
         val target = if (persist) {
             commitPosition(blockIndex, codePointOffset, ordinaryAdvance = false)
         } else {
             val preview = session.previewPositionAtBlock(blockIndex, codePointOffset,
-                exact = readerPositionIsExact(layoutItems, blockIndex, codePointOffset))
+                exact = readerPositionIsExact(pageLayout, blockIndex, codePointOffset))
             renderedBlockIndex = preview.blockIndex
             renderedCodePointOffset = preview.characterOffset
             renderedPositionIsExact = preview.precision == LocatorPrecision.EXACT
@@ -768,7 +1068,6 @@ private fun ReaderSurfaceContent(
             preview.locator
         }
         returnAnchorState.commitInternalJump(origin, target)
-        internalNavigationGeneration++
     }
 
     fun dispatchInlineAction(kind: ReaderInlineKind) {
@@ -906,7 +1205,7 @@ private fun ReaderSurfaceContent(
     }
 
     fun reportChapterCompletion() {
-        if (atChapterEnd && !chapterCompletionReported) {
+        if (chapterContentComplete && atChapterEnd && !chapterCompletionReported) {
             chapterCompletionReported = true
             onChapterCompleted(currentContentId)
         }
@@ -915,6 +1214,12 @@ private fun ReaderSurfaceContent(
     fun selectAdjacentChapter(direction: Int, edgeGesture: Boolean = false): Boolean {
         if (!chapterNavigationEnabled) return false
         if (direction > 0 && !edgeGesture) reportChapterCompletion()
+        adjacentNavigation?.let { navigation ->
+            if (if (direction > 0) !navigation.nextAvailable else !navigation.previousAvailable) return false
+            navigation.onNavigate(direction > 0, edgeGesture && direction < 0)
+            if (!edgeGesture) returnAnchorState.ordinaryAdvance()
+            return true
+        }
         if (currentContentIndex < 0) return false
         val currentTarget = navigationTargets[currentContentIndex]
         var targetIndex = currentContentIndex + if (direction < 0) -1 else 1
@@ -932,15 +1237,19 @@ private fun ReaderSurfaceContent(
             if (edgeGesture && direction < 0) {
                 val currentStart = directoryPositions.getOrNull(currentContentIndex) ?: return false
                 if (currentStart.second > 0) {
+                    beginInternalNavigation()
                     commitPosition(currentStart.first, currentStart.second - 1, ordinaryAdvance = false)
                 } else {
                     val endBlock = currentStart.first - 1
                     if (endBlock < blockIndex) return false
                     val text = document.blocks[endBlock].canonicalAnchorText()
+                    beginInternalNavigation()
                     commitPosition(endBlock, text.codePointCount(0, text.length), ordinaryAdvance = false)
                 }
-            } else commitPosition(blockIndex, anchor.codePointOffset, ordinaryAdvance = false)
-            internalNavigationGeneration++
+            } else {
+                beginInternalNavigation()
+                commitPosition(blockIndex, anchor.codePointOffset, ordinaryAdvance = false)
+            }
         } else if (edgeGesture && onSelectAdjacentContent != null) {
             onSelectAdjacentContent(target, direction < 0)
         } else onSelectContent(target)
@@ -955,7 +1264,7 @@ private fun ReaderSurfaceContent(
     }
 
     fun turnRenderedPage(direction: Int): Boolean {
-        if (seekPreview != null || artworkZoom.zoomed) return false
+        if (seekPreview != null || artworkZoom.zoomed || illustrations?.selected != null) return false
         if (effectivePresentation == ReaderPresentation.SCROLL) {
             scrollStep = ReaderScrollStep(scrollStep.generation + 1L, if (direction < 0) -1 else 1)
             return true
@@ -972,7 +1281,7 @@ private fun ReaderSurfaceContent(
     }
 
     fun updatePageDrag(dragAmount: Float) {
-        if (!pageDragInteractive || pageDragSettling || seekPreview != null || pageLayout.pages.isEmpty()) return
+        if (!pageDragInteractive || pageDragSettling || seekPreview != null || illustrations?.selected != null || pageLayout.pages.isEmpty()) return
         val proposed = (pageDragOffsetPx + dragAmount).coerceIn(-viewportSize.width.toFloat(), viewportSize.width.toFloat())
         val direction = (if (proposed < 0f) 1 else -1) * physicalForward
         pageDragOffsetPx = if (proposed == 0f || pageTarget(direction) != null) proposed else 0f
@@ -1001,7 +1310,7 @@ private fun ReaderSurfaceContent(
                 )
             }
             currentCoroutineContext().ensureActive()
-            if (currentPageLayout !== pageLayout || currentSession !== session) return@launch
+            if (currentPageLayout !== pageLayout || currentSession !== session || illustrations?.selected != null) return@launch
             if (shouldCommit) {
                 pageTurnTargetIndex = -1
                 commitPage(requireNotNull(targetPage))
@@ -1181,7 +1490,7 @@ private fun ReaderSurfaceContent(
             .focusRequester(readerFocusRequester)
             .focusable()
             .onPreviewKeyEvent { event ->
-                if (overlay != null) return@onPreviewKeyEvent false
+                if (overlay != null || illustrations?.selected != null) return@onPreviewKeyEvent false
                 if (artworkOnly && seekPreview == null) {
                     val handled = when (event.key) {
                         Key.Equals -> { if (event.type == KeyEventType.KeyUp) artworkZoom.transform(1.25f, Offset.Zero,
@@ -1238,10 +1547,14 @@ private fun ReaderSurfaceContent(
                         modifier = Modifier
                             .fillMaxSize()
                             .onSizeChanged { viewportSize = it }
+                            .onGloballyPositioned { illustrations?.canvasOrigin = it.positionInWindow() }
                             .testTag("reader-content-surface")
                             .readerTapZones(
                                 pagingEnabled = !eInk && effectiveFlow != ReaderFlow.SCROLL && seekPreview == null,
                                 tapPagingEnabled = effectiveFlow != ReaderFlow.SCROLL && seekPreview == null,
+                                onOpenImage = if (illustrations?.images?.isNotEmpty() == true) { position ->
+                                    if (overlay == null && seekPreview == null) illustrations.openAt(position)
+                                } else null,
                                 onPrevious = { turnRenderedPage(-1) },
                                 onCenter = { chromeVisible = !chromeVisible },
                                 onNext = { turnRenderedPage(1) },
@@ -1258,9 +1571,24 @@ private fun ReaderSurfaceContent(
                         color = MaterialTheme.colorScheme.background,
                         contentColor = MaterialTheme.colorScheme.onBackground,
                     ) {
-                        key(session, previewLayoutKey, pageLayout, internalNavigationGeneration, density.density, density.fontScale) {
-                            val callbackLifetime = remember { ReaderCallbackLifetime() }
+                        key(session, previewLayoutKey, pageLayout, density.density, density.fontScale) {
+                            val bodyNavigationGeneration = internalNavigationGeneration
+                            val callbackLifetime = remember(bodyNavigationGeneration) { ReaderCallbackLifetime() }
                             DisposableEffect(callbackLifetime) { onDispose { callbackLifetime.active = false } }
+                            fun callbackIsCurrent() = callbackLifetime.active &&
+                                internalNavigationGeneration == bodyNavigationGeneration
+                            val postJump: ((String) -> Unit)? = onSelectPost?.let { selectPost -> { pid: String ->
+                                if (callbackIsCurrent() && chapterNavigationEnabled && overlay == null) {
+                                    cancelSeek()
+                                    val index = document.blocks.indexOfFirst { (it as? ReaderBlock.Post)?.postId == pid }
+                                    if (index >= 0) jumpWithinDocument(index, 0)
+                                    else {
+                                        returnAnchorState.requestExternalJump(committedBookmarkLocator)
+                                        selectPost(pid)
+                                    }
+                                }
+                            } }
+                            CompositionLocalProvider(LocalReaderPostJump provides postJump) {
                             ReaderDocumentBody(
                                 document = document,
                                 layoutItems = layoutItems,
@@ -1283,23 +1611,32 @@ private fun ReaderSurfaceContent(
                                 seeking = seekPreview != null,
                                 scrollSeekPhase = scrollSeekPhase,
                                 scrollStep = scrollStep,
-                                onSettledPositionChanged = { index, offset, exact ->
-                                    if (callbackLifetime.active) commitPosition(index, offset, exact = exact)
+                                navigationGeneration = bodyNavigationGeneration,
+                                observeInitialViewport = mountedViewportObserved?.value == false,
+                                onSettledPositionChanged = { index, offset, exact, ordinaryAdvance ->
+                                    if (callbackIsCurrent() && illustrations?.selected == null) {
+                                        if (ordinaryAdvance) commitPosition(index, offset, exact = exact)
+                                        else onMountedLocator?.let { observed ->
+                                            mountedViewportObserved?.value = true
+                                            commitPosition(index, offset, ordinaryAdvance = false, exact = exact, onPositionChanged = observed)
+                                        }
+                                    }
                                 },
-                                onScrollPreviewRestored = { if (callbackLifetime.active) scrollSeekPhase = ScrollSeekPhase.IDLE },
-                                onScrollPreviewVisualCommit = { if (callbackLifetime.active) recordScrollPreviewVisualCommit() },
-                                onScrollAtEndChanged = { if (callbackLifetime.active) scrollViewportAtEnd = it },
+                                onScrollPreviewRestored = { if (callbackIsCurrent()) scrollSeekPhase = ScrollSeekPhase.IDLE },
+                                onScrollPreviewVisualCommit = { if (callbackIsCurrent()) recordScrollPreviewVisualCommit() },
+                                onScrollAtEndChanged = { if (callbackIsCurrent()) scrollViewportAtEnd = it },
                                 chapterEdgeEnabled = !eInk && overlay == null && seekPreview == null &&
-                                    !artworkZoom.zoomed && chapterNavigationEnabled &&
-                                    document.kind == org.tsuyomi.shared.sourcecontract.ReaderDocumentKind.CHAPTER,
-                                onChapterEdge = { selectAdjacentChapter(it, edgeGesture = true) },
-                                canPreviousChapter = currentContentIndex > 0,
-                                canNextChapter = currentContentIndex in 0 until navigationTargets.lastIndex,
+                                    !artworkZoom.zoomed && illustrations?.selected == null && chapterNavigationEnabled &&
+                                    (document.kind == org.tsuyomi.shared.sourcecontract.ReaderDocumentKind.CHAPTER ||
+                                        adjacentNavigation?.scrollContinuationEnabled == true),
+                                onChapterEdge = { if (callbackIsCurrent()) selectAdjacentChapter(it, edgeGesture = true) },
+                                canPreviousChapter = adjacentNavigation?.previousAvailable ?: (currentContentIndex > 0),
+                                canNextChapter = adjacentNavigation?.nextAvailable ?: (currentContentIndex in 0 until navigationTargets.lastIndex),
                                 imageStates = imageStates,
-                                onImageVisible = { if (callbackLifetime.active) onImageVisible(it) },
-                                onRetryImage = { if (callbackLifetime.active) onRetryImage(it) },
+                                onImageVisible = { if (callbackIsCurrent()) onImageVisible(it) },
+                                onRetryImage = { if (callbackIsCurrent()) onRetryImage(it) },
                                 onInlineAction = {
-                                    if (callbackLifetime.active) {
+                                    if (callbackIsCurrent()) {
                                         cancelSeek()
                                         dispatchInlineAction(it)
                                     }
@@ -1313,6 +1650,21 @@ private fun ReaderSurfaceContent(
                                         translationY = artworkZoom.offset.y
                                     },
                             )
+                            }
+                        }
+                    }
+                    // Host evidence supplies the status; mounted geometry decides when to show it.
+                    // This overlay never becomes prose or changes the semantic/page layout.
+                    if (storyEndLabel != null && atChapterEnd && seekPreview == null && overlay == null) {
+                        Surface(
+                            modifier = Modifier.align(Alignment.BottomCenter)
+                                .padding(start = TsuyomiSpacing.Md, end = TsuyomiSpacing.Md,
+                                    bottom = with(density) { bottomChromeOverlapPx.toDp() } + TsuyomiSpacing.Md),
+                            color = MaterialTheme.colorScheme.surface,
+                            contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                        ) {
+                            Text(storyEndLabel, modifier = Modifier.padding(TsuyomiSpacing.Xs),
+                                style = MaterialTheme.typography.labelMedium)
                         }
                     }
                     if (artworkOnly && artworkZoom.zoomed && overlay == null) {
@@ -1349,6 +1701,7 @@ private fun ReaderSurfaceContent(
                     position = displayPosition,
                     continuous = effectivePresentation == ReaderPresentation.SCROLL,
                     visible = settings.progressVisible,
+                    chapterContentComplete = chapterContentComplete,
                     modifier = Modifier.onSizeChanged { readingInfoHeightPx = it.height },
                 )
             }
@@ -1388,6 +1741,8 @@ private fun ReaderSurfaceContent(
                 ReaderBottomChrome(
                     chapterIndex = currentContentIndex,
                     chapterCount = navigationTargets.size,
+                    canPreviousChapter = adjacentNavigation?.previousAvailable ?: (currentContentIndex > 0),
+                    canNextChapter = adjacentNavigation?.nextAvailable ?: (currentContentIndex in 0 until navigationTargets.lastIndex),
                     chapterProgress = when {
                         eInk -> renderedPageIndex
                         effectivePresentation == ReaderPresentation.SCROLL -> readerPosition.progress
@@ -1401,6 +1756,7 @@ private fun ReaderSurfaceContent(
                     onPreviousPage = { turnRenderedPage(-1) },
                     onNextPage = { turnRenderedPage(1) },
                     continuousSeek = effectivePresentation == ReaderPresentation.SCROLL,
+                    chapterContentComplete = chapterContentComplete,
                     seekPreview = seekPreview,
                     onSeekPreview = preview@{ target ->
                         if (!seekCallbackLifetime.active || currentSeekCallbackLifetime !== seekCallbackLifetime) return@preview
@@ -1455,6 +1811,7 @@ private fun ReaderSurfaceContent(
             navigationTargets = navigationTargets,
             currentContentId = currentContentId,
             currentFragment = navigationTargets.getOrNull(currentContentIndex)?.fragment,
+            directoryControls = if (directoryControls != null) ({ directoryControls { overlay = null } }) else null,
             bookmarks = bookmarks,
             onDismiss = { overlay = null },
             onSelectContent = { target ->
@@ -1509,7 +1866,9 @@ private fun ReaderDocumentBody(
     seeking: Boolean,
     scrollSeekPhase: ScrollSeekPhase,
     scrollStep: ReaderScrollStep,
-    onSettledPositionChanged: (Int, Int, Boolean) -> Unit,
+    navigationGeneration: Long,
+    observeInitialViewport: Boolean,
+    onSettledPositionChanged: (Int, Int, Boolean, Boolean) -> Unit,
     onScrollPreviewRestored: () -> Unit,
     onScrollPreviewVisualCommit: () -> Unit,
     onScrollAtEndChanged: (Boolean) -> Unit,
@@ -1525,14 +1884,16 @@ private fun ReaderDocumentBody(
 ) {
     val density = LocalDensity.current
     val bodyStyle = readerBodyStyle(settings)
-    val initialItem = layoutItems.getOrNull(readerLayoutItemIndexForPosition(layoutItems, settledIndex, settledCodePointOffset))
-    if (initialItem?.kind == ReaderLayoutItemKind.TABLE_ROW && initialItem.block.blockId !in tableScrollStates) {
+    val initialItem = remember(pageLayout, settledIndex, settledCodePointOffset) {
+        layoutItems.getOrNull(pageLayout.itemIndexFor(settledIndex, settledCodePointOffset))
+    }
+    fun tableSemanticScrollOffset(item: ReaderLayoutItem): Int {
         val margin = with(density) { settings.horizontalMargin.dp.roundToPx() }
         val width = viewportWidthPx - margin * 2
-        val columnWidth = readerTableColumnWidthPx(initialItem, if (flow == ReaderFlow.DUAL) (width - margin) / 2 else width,
+        val columnWidth = readerTableColumnWidthPx(item, if (flow == ReaderFlow.DUAL) (width - margin) / 2 else width,
             bodyStyle, density)
-        val cells = initialItem.tableCells.orEmpty()
-        var offset = (settledCodePointOffset - initialItem.rootCodePointStart).coerceAtLeast(0)
+        val cells = item.tableCells.orEmpty()
+        var offset = (settledCodePointOffset - item.rootCodePointStart).coerceAtLeast(0)
         var column = 0
         while (column < cells.lastIndex) {
             val length = cells[column].sourceCodePointLength
@@ -1540,12 +1901,25 @@ private fun ReaderDocumentBody(
             offset -= length + 1
             column++
         }
-        tableScrollStates[initialItem.block.blockId] = ScrollState(column * columnWidth)
+        return column * columnWidth
+    }
+    if (initialItem?.kind == ReaderLayoutItemKind.TABLE_ROW && initialItem.block.blockId !in tableScrollStates) {
+        tableScrollStates[initialItem.block.blockId] = ScrollState(tableSemanticScrollOffset(initialItem))
+    }
+    var consumedTableNavigationGeneration by remember { mutableLongStateOf(navigationGeneration) }
+    LaunchedEffect(navigationGeneration) {
+        if (consumedTableNavigationGeneration != navigationGeneration) {
+            if (initialItem?.kind == ReaderLayoutItemKind.TABLE_ROW) {
+                tableScrollStates[initialItem.block.blockId]?.scrollTo(tableSemanticScrollOffset(initialItem))
+                currentCoroutineContext().ensureActive()
+            }
+            consumedTableNavigationGeneration = navigationGeneration
+        }
     }
     when (flow) {
         ReaderFlow.SCROLL -> ScrollReaderBody(
             document = document,
-            layoutItems = layoutItems,
+            pageLayout = pageLayout,
             tableScrollStates = tableScrollStates,
             settings = settings,
             settledIndex = settledIndex,
@@ -1555,6 +1929,8 @@ private fun ReaderDocumentBody(
             seeking = seeking,
             seekPhase = scrollSeekPhase,
             scrollStep = scrollStep,
+            navigationGeneration = navigationGeneration,
+            observeInitialViewport = observeInitialViewport,
             onSettledPositionChanged = onSettledPositionChanged,
             onPreviewRestored = onScrollPreviewRestored,
             onPreviewVisualCommit = onScrollPreviewVisualCommit,
@@ -1584,6 +1960,10 @@ private fun ReaderDocumentBody(
             onImageVisible = onImageVisible,
             onRetryImage = onRetryImage,
             onInlineAction = onInlineAction,
+            settledIndex = settledIndex,
+            settledCodePointOffset = settledCodePointOffset,
+            observeInitialViewport = observeInitialViewport,
+            onSettledPositionChanged = onSettledPositionChanged,
             modifier = modifier,
         )
         ReaderFlow.DUAL -> PagedReaderBody(
@@ -1601,6 +1981,10 @@ private fun ReaderDocumentBody(
             onImageVisible = onImageVisible,
             onRetryImage = onRetryImage,
             onInlineAction = onInlineAction,
+            settledIndex = settledIndex,
+            settledCodePointOffset = settledCodePointOffset,
+            observeInitialViewport = observeInitialViewport,
+            onSettledPositionChanged = onSettledPositionChanged,
             modifier = modifier,
         )
     }
@@ -1620,7 +2004,7 @@ private data class ScrollSemanticPosition(val blockIndex: Int, val codePointOffs
 @Composable
 private fun ScrollReaderBody(
     document: ReaderDocument,
-    layoutItems: List<ReaderLayoutItem>,
+    pageLayout: ReaderPageLayout,
     tableScrollStates: MutableMap<String, ScrollState>,
     settings: ReaderSettingsUiState,
     settledIndex: Int,
@@ -1630,7 +2014,9 @@ private fun ScrollReaderBody(
     seeking: Boolean,
     seekPhase: ScrollSeekPhase,
     scrollStep: ReaderScrollStep,
-    onSettledPositionChanged: (Int, Int, Boolean) -> Unit,
+    navigationGeneration: Long,
+    observeInitialViewport: Boolean,
+    onSettledPositionChanged: (Int, Int, Boolean, Boolean) -> Unit,
     onPreviewRestored: () -> Unit,
     onPreviewVisualCommit: () -> Unit,
     onAtEndChanged: (Boolean) -> Unit,
@@ -1644,6 +2030,7 @@ private fun ScrollReaderBody(
     onInlineAction: (ReaderInlineKind) -> Unit,
     modifier: Modifier,
 ) {
+    val layoutItems = pageLayout.items
     val density = LocalDensity.current
     val artworkOnly = remember(document, layoutItems) {
         document.identity.book is BookIdentity.Local &&
@@ -1659,7 +2046,9 @@ private fun ScrollReaderBody(
     val textMeasurer = rememberTextMeasurer(cacheSize = 1)
     val bodyStyle = readerBodyStyle(settings)
     val headingStyle = readerHeadingStyle(settings)
-    val initialItemIndex = readerLayoutItemIndexForPosition(layoutItems, settledIndex, settledCodePointOffset)
+    val initialItemIndex = remember(pageLayout, settledIndex, settledCodePointOffset) {
+        pageLayout.itemIndexFor(settledIndex, settledCodePointOffset, includeLeadingDecoration = true)
+    }
     val initialOffset = remember(layoutItems, initialItemIndex, settledCodePointOffset, textWidth, verticalMarginPx, bodyStyle, headingStyle) {
         val item = layoutItems.getOrNull(initialItemIndex)
         val richText = item?.richText
@@ -1712,8 +2101,19 @@ private fun ScrollReaderBody(
     val textLayouts = remember { mutableStateMapOf<Int, TextLayoutResult>() }
     val tableLayouts = remember { mutableStateMapOf<Pair<Int, Int>, TextLayoutResult>() }
     var openingViewport by remember(listState) { mutableStateOf<ScrollViewport?>(null) }
+    var mountedPositionObserved by remember(listState) { mutableStateOf(false) }
     var consumedScrollStepGeneration by remember { mutableLongStateOf(scrollStep.generation) }
-    LaunchedEffect(scrollStep) {
+    var consumedNavigationGeneration by remember { mutableLongStateOf(navigationGeneration) }
+    LaunchedEffect(navigationGeneration) {
+        if (navigationGeneration != consumedNavigationGeneration) {
+            openingViewport = null
+            consumedScrollStepGeneration = scrollStep.generation
+            listState.scrollToItem(initialItemIndex, initialOffset)
+            currentCoroutineContext().ensureActive()
+            consumedNavigationGeneration = navigationGeneration
+        }
+    }
+    LaunchedEffect(scrollStep, navigationGeneration) {
         if (scrollStep.generation > consumedScrollStepGeneration && seekPhase == ScrollSeekPhase.IDLE) {
             consumedScrollStepGeneration = scrollStep.generation
             val viewport = listState.layoutInfo
@@ -1722,10 +2122,8 @@ private fun ScrollReaderBody(
             currentCoroutineContext().ensureActive()
         }
     }
-    val previewItemIndex = remember(layoutItems, displayIndex) {
-        readerLayoutItemIndexForPosition(layoutItems, displayIndex, 0)
-    }
-    LaunchedEffect(seekPhase, seeking, previewItemIndex) {
+    val previewItemIndex = pageLayout.itemIndexFor(displayIndex, 0)
+    LaunchedEffect(seekPhase, seeking, previewItemIndex, navigationGeneration) {
         when (seekPhase) {
             ScrollSeekPhase.PREVIEWING -> if (seeking) {
                 if (openingViewport == null) {
@@ -1747,16 +2145,70 @@ private fun ScrollReaderBody(
             ScrollSeekPhase.IDLE -> openingViewport = null
         }
     }
-    LaunchedEffect(listState, seekPhase, layoutItems) {
+    LaunchedEffect(listState, seekPhase, layoutItems, navigationGeneration, observeInitialViewport) {
         if (seekPhase == ScrollSeekPhase.IDLE) {
+            // A new mounted body must publish its first measured viewport without user input.
+            // Collector restarts during seek/navigation still discard their restoration echo.
+            val reportInitialMount = observeInitialViewport && !mountedPositionObserved
             snapshotFlow {
+                if (consumedNavigationGeneration != navigationGeneration) return@snapshotFlow null
                 if (listState.isScrollInProgress) return@snapshotFlow null
-                val index = listState.firstVisibleItemIndex
+                val first = listState.firstVisibleItemIndex
+                val viewport = listState.layoutInfo
+                if (viewport.visibleItemsInfo.isEmpty()) return@snapshotFlow null
+                // Keep this decision fixed for the collector lifetime: consuming the mount is not viewport movement.
+                if (reportInitialMount) {
+                    val targetIndex = pageLayout.itemIndexFor(settledIndex, settledCodePointOffset)
+                    val targetInfo = viewport.visibleItemsInfo.firstOrNull { it.index == targetIndex }
+                    val target = layoutItems.getOrNull(targetIndex)
+                    if (targetInfo != null && target?.canonical == true && target.rootBlockIndex == settledIndex) {
+                        val paragraphTop = if (targetIndex > 0 && !target.continuation && !artworkOnly)
+                            with(density) { settings.paragraphSpacing.dp.roundToPx() } else 0
+                        val quoteTop = if (target.block is ReaderBlock.Quote) with(density) { 8.dp.roundToPx() } else 0
+                        var local = settledCodePointOffset - target.rootCodePointStart
+                        val richText = target.richText
+                        val targetVisible = if (richText != null && richText.containsCodePointOffset(local)) {
+                            val layout = textLayouts[targetIndex] ?: return@snapshotFlow null
+                            val line = layout.getLineForOffset(richText.displayOffsetAt(local))
+                            val top = targetInfo.offset + paragraphTop + quoteTop
+                            top + layout.getLineBottom(line) > viewport.viewportStartOffset &&
+                                top + layout.getLineTop(line) < viewport.viewportEndOffset
+                        } else if (richText != null) false else if (target.kind == ReaderLayoutItemKind.TABLE_ROW) {
+                            val columnWidth = readerTableColumnWidthPx(target, textWidth, bodyStyle, density)
+                            val tableScroll = tableScrollStates[target.block.blockId]
+                            if (tableScroll?.isScrollInProgress == true) return@snapshotFlow null
+                            var column = 0
+                            val cells = target.tableCells.orEmpty()
+                            while (column < cells.lastIndex && local > cells[column].sourceCodePointLength) {
+                                local -= cells[column].sourceCodePointLength + 1
+                                column++
+                            }
+                            val cell = cells.getOrNull(column) ?: return@snapshotFlow null
+                            val layout = tableLayouts[targetIndex to column] ?: return@snapshotFlow null
+                            val cursor = layout.getCursorRect(cell.displayOffsetAt(local))
+                            val padding = with(density) { 4.dp.toPx() }
+                            val top = targetInfo.offset + paragraphTop + padding
+                            val left = column * columnWidth + padding - (tableScroll?.value ?: 0)
+                            top + cursor.bottom > viewport.viewportStartOffset && top + cursor.top < viewport.viewportEndOffset &&
+                                left + cursor.right >= 0f && left + cursor.left < textWidth
+                        } else targetInfo.offset + targetInfo.size > viewport.viewportStartOffset && targetInfo.offset < viewport.viewportEndOffset
+                        if (targetVisible) {
+                            // The restored canonical target is inside the measured viewport, not necessarily at its line start.
+                            return@snapshotFlow ScrollSemanticPosition(settledIndex, settledCodePointOffset,
+                                readerPositionIsExact(pageLayout, settledIndex, settledCodePointOffset))
+                        }
+                    }
+                }
+                val visible = viewport.visibleItemsInfo.firstOrNull { layoutItems.getOrNull(it.index)?.canonical == true }
+                val index = visible?.index ?: first
                 val item = layoutItems.getOrNull(index) ?: return@snapshotFlow null
+                val scrollOffset = if (index == first) listState.firstVisibleItemScrollOffset else 0
                 val paragraphInset = if (index > 0 && !item.continuation && !artworkOnly)
                     with(density) { settings.paragraphSpacing.dp.roundToPx() } else 0
-                if (item.kind == ReaderLayoutItemKind.TABLE_ROW) {
-                    val top = (listState.firstVisibleItemScrollOffset + listState.layoutInfo.viewportStartOffset -
+                if (!item.canonical) {
+                    ScrollSemanticPosition(item.rootBlockIndex, item.rootCodePointStart, exact = false)
+                } else if (item.kind == ReaderLayoutItemKind.TABLE_ROW) {
+                    val top = (scrollOffset + listState.layoutInfo.viewportStartOffset -
                         with(density) { 4.dp.roundToPx() } - paragraphInset).coerceAtLeast(0).toFloat()
                     var cellOffset = item.rootCodePointStart
                     val columnWidth = readerTableColumnWidthPx(item, textWidth, bodyStyle, density)
@@ -1779,7 +2231,7 @@ private fun ScrollReaderBody(
                 } else {
                     val layout = textLayouts[index] ?: return@snapshotFlow null
                     val quoteInset = if (item.block is ReaderBlock.Quote) with(density) { 8.dp.roundToPx() } else 0
-                    val visibleTop = (listState.firstVisibleItemScrollOffset + listState.layoutInfo.viewportStartOffset - quoteInset - paragraphInset)
+                    val visibleTop = (scrollOffset + listState.layoutInfo.viewportStartOffset - quoteInset - paragraphInset)
                         .coerceAtLeast(0).toFloat()
                     val lineStart = layout.getLineStart(layout.getLineForVerticalPosition(visibleTop))
                     val codePointOffset = item.rootCodePointStart + item.richText.codePointOffsetAt(lineStart)
@@ -1788,14 +2240,19 @@ private fun ScrollReaderBody(
             }
                 .filterNotNull()
                 .distinctUntilChanged()
-                .drop(1)
-                .collect { position -> onSettledPositionChanged(position.blockIndex, position.codePointOffset, position.exact) }
+                .drop(if (reportInitialMount) 0 else 1)
+                .collect { position ->
+                    val ordinaryAdvance = !reportInitialMount || mountedPositionObserved
+                    mountedPositionObserved = true
+                    onSettledPositionChanged(position.blockIndex, position.codePointOffset, position.exact, ordinaryAdvance)
+                }
         }
     }
-    LaunchedEffect(listState) {
+    LaunchedEffect(listState, navigationGeneration) {
         snapshotFlow {
+            if (consumedNavigationGeneration != navigationGeneration) return@snapshotFlow null
             listState.layoutInfo.totalItemsCount > 0 && !listState.canScrollForward
-        }.distinctUntilChanged().collect(onAtEndChanged)
+        }.filterNotNull().distinctUntilChanged().collect(onAtEndChanged)
     }
     var edgeCue by remember(listState) { mutableIntStateOf(0) }
     val latestChapterEdge by rememberUpdatedState(onChapterEdge)
@@ -1901,36 +2358,8 @@ private fun ScrollReaderBody(
     }
 }
 
-private fun readerLayoutItemIndexForPosition(
-    items: List<ReaderLayoutItem>,
-    blockIndex: Int,
-    codePointOffset: Int,
-): Int {
-    if (items.isEmpty()) return 0
-    var candidate = -1
-    items.forEachIndexed { index, item ->
-        if (item.rootBlockIndex != blockIndex) return@forEachIndexed
-        val local = codePointOffset - item.rootCodePointStart
-        val first = item.rootCodePointStart + (item.richText?.codePointOffsetAt(0) ?: 0)
-        if (first == codePointOffset && item.kind != ReaderLayoutItemKind.TABLE_ROW) return index
-        if (item.kind == ReaderLayoutItemKind.CONTENT && item.richText?.containsCodePointOffset(local) == true) return index
-        if (item.kind == ReaderLayoutItemKind.TABLE_ROW) {
-            var cellOffset = 0
-            for (cell in item.tableCells.orEmpty()) {
-                if (cellOffset + cell.codePointOffsetAt(0) == local && cell.displayText.isNotEmpty()) return index
-                if (cell.containsCodePointOffset(local - cellOffset)) return index
-                cellOffset += cell.sourceCodePointLength + 1
-            }
-        }
-        val start = item.rootCodePointStart + (item.richText?.codePointOffsetAt(0) ?: 0)
-        if (start <= codePointOffset && (candidate < 0 || start > items[candidate].rootCodePointStart +
-                (items[candidate].richText?.codePointOffsetAt(0) ?: 0))) candidate = index
-    }
-    return if (candidate >= 0) candidate else items.indexOfFirst { it.rootBlockIndex >= blockIndex }.takeIf { it >= 0 } ?: items.lastIndex
-}
-
-private fun readerPositionIsExact(items: List<ReaderLayoutItem>, blockIndex: Int, codePointOffset: Int): Boolean {
-    val item = items.getOrNull(readerLayoutItemIndexForPosition(items, blockIndex, codePointOffset)) ?: return true
+private fun readerPositionIsExact(layout: ReaderPageLayout, blockIndex: Int, codePointOffset: Int): Boolean {
+    val item = layout.items.getOrNull(layout.itemIndexFor(blockIndex, codePointOffset)) ?: return true
     var local = codePointOffset - item.rootCodePointStart
     item.richText?.let { return it.hasExactCodePointPosition(local) }
     for (cell in item.tableCells.orEmpty()) {
@@ -1958,7 +2387,32 @@ private fun PagedReaderBody(
     onImageVisible: (ReaderBlock.Image) -> Unit,
     onRetryImage: (ReaderBlock.Image) -> Unit,
     onInlineAction: (ReaderInlineKind) -> Unit,
+    settledIndex: Int,
+    settledCodePointOffset: Int,
+    observeInitialViewport: Boolean,
+    onSettledPositionChanged: (Int, Int, Boolean, Boolean) -> Unit,
 ) {
+    val mountedSpreadModifier = if (!observeInitialViewport) Modifier else {
+        var spreadMounted by remember(pageLayout, displayPageIndex) { mutableStateOf(false) }
+        LaunchedEffect(spreadMounted, seeking, pageDragOffsetPx, displayPageIndex) {
+            if (spreadMounted && !seeking && pageDragOffsetPx == 0f) {
+                val targetPage = pageLayout.pageIndexFor(settledIndex, settledCodePointOffset)
+                val count = if (dual && (!pageLayout.artworkOnly || pageLayout.pairArtwork)) 2 else 1
+                val page = pageLayout.pages.getOrNull(targetPage)
+                if (targetPage in displayPageIndex until displayPageIndex + count && page?.segments?.any { segment ->
+                        val item = pageLayout.items[segment.itemIndex]
+                        item.canonical && item.rootBlockIndex == settledIndex
+                    } == true) {
+                    onSettledPositionChanged(settledIndex, settledCodePointOffset,
+                        readerPositionIsExact(pageLayout, settledIndex, settledCodePointOffset), false)
+                }
+            }
+        }
+        Modifier.onGloballyPositioned { coordinates ->
+            if (coordinates.isAttached && !coordinates.boundsInWindow().isEmpty &&
+                pageLayout.pages.getOrNull(displayPageIndex) != null) spreadMounted = true
+        }
+    }
     if (!seeking && pageDragOffsetPx != 0f && dragPageIndex != null) {
         BoxWithConstraints(modifier.clipToBounds()) {
             val widthPx = constraints.maxWidth
@@ -2005,7 +2459,7 @@ private fun PagedReaderBody(
             onImageVisible = onImageVisible,
             onRetryImage = onRetryImage,
             onInlineAction = onInlineAction,
-            modifier = modifier,
+            modifier = modifier.then(if (!seeking) mountedSpreadModifier else Modifier),
         )
         return
     }
@@ -2030,7 +2484,7 @@ private fun PagedReaderBody(
             onImageVisible = onImageVisible,
             onRetryImage = onRetryImage,
             onInlineAction = onInlineAction,
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier.fillMaxSize().then(if (presentation.pageIndex == displayPageIndex) mountedSpreadModifier else Modifier),
         )
     }
 }
@@ -2139,6 +2593,12 @@ private fun ReaderLayoutItemView(
             }
         }
         item.block is ReaderBlock.Image -> {
+            if (item.avatar) {
+                Box(modifier.fillMaxWidth()) {
+                    ReaderImageBlock(item.block, imageState, onImageVisible, onRetryImage, Modifier.size(48.dp), artwork = false)
+                }
+                return
+            }
             val block = item.block
             val bitmap = when (imageState) {
                 is CoverUiState.Ready -> imageState.bitmap
@@ -2181,6 +2641,9 @@ private fun ReaderLayoutItemView(
             val fragmentStyle = if (item.continuation || displayStart > 0) style.copy(textIndent = androidx.compose.ui.text.style.TextIndent.None) else style
             val richText = item.richText
             val end = displayEnd ?: richText.displayText.length
+            val postJumpPid = (item.block as? ReaderBlock.Post)?.replyToPostId?.takeIf {
+                item.key == "${item.block.blockId}:post-header"
+            }
             val textModifier = if (item.block is ReaderBlock.Quote) {
                 modifier.border(1.dp, MaterialTheme.colorScheme.outlineVariant).padding(8.dp)
             } else modifier
@@ -2217,6 +2680,7 @@ private fun ReaderLayoutItemView(
                     style = fragmentStyle,
                     onInlineAction = onInlineAction,
                     onTextLayout = onTextLayout,
+                    postJumpPid = postJumpPid,
                     modifier = textModifier.fillMaxWidth(),
                 )
             }
@@ -2235,11 +2699,18 @@ private fun ReaderInlineText(
     start: Int = 0,
     end: Int = richText.displayText.length,
     measured: MeasuredReaderText? = null,
+    postJumpPid: String? = null,
 ) {
     val density = LocalDensity.current
     val measurer = rememberTextMeasurer()
     val foreground = MaterialTheme.colorScheme.onBackground
     val latestAction by rememberUpdatedState(onInlineAction)
+    val postJump = LocalReaderPostJump.current
+    val latestPostJump by rememberUpdatedState(postJump)
+    val postLabel = postJumpPid?.let { "回复 $it" }
+    val postStart = postLabel?.let { richText.displayText.length - it.length } ?: -1
+    val postActionAvailable = postJump != null && postJumpPid != null && postStart >= 0 &&
+        richText.displayText.text.endsWith(requireNotNull(postLabel)) && end > postStart && start < richText.displayText.length
     BoxWithConstraints(modifier) {
         val measurement = measured ?: remember(richText, start, end, style, constraints.maxWidth, density) {
             measureReaderText(richText, start, end, style, measurer, density, constraints.maxWidth)
@@ -2255,16 +2726,24 @@ private fun ReaderInlineText(
                 text = AnnotatedString(richText.accessibleText(start, end))
                 if (annotationText.isNotEmpty()) contentDescription = annotationText
                 getTextLayoutResult { result -> result.add(layout); true }
-                customActions = actions.map { (label, kind) -> CustomAccessibilityAction(label) { latestAction(kind); true } }
+                customActions = actions.map { (label, kind) -> CustomAccessibilityAction(label) { latestAction(kind); true } } +
+                    if (postActionAvailable) listOf(CustomAccessibilityAction(requireNotNull(postLabel)) {
+                        latestPostJump?.invoke(requireNotNull(postJumpPid)); true
+                    }) else emptyList()
             }
-            .pointerInput(richText, start, end, measurement) {
+            .pointerInput(richText, start, end, measurement, postActionAvailable, postJumpPid) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
-                    val action = richText.actionAt(down.position, measurement, start)
-                    if (action != null) {
+                    val offset = if (postActionAvailable) readerTextHitOffset(layout, down.position)?.plus(start) else null
+                    val selectedPost = offset != null && offset >= postStart
+                    val action = if (selectedPost) null else richText.actionAt(down.position, measurement, start)
+                    if (selectedPost || action != null) {
                         down.consume()
                         val up = waitForUpOrCancellation()
-                        if (up != null) { up.consume(); latestAction(action) }
+                        if (up != null) {
+                            up.consume()
+                            if (selectedPost) latestPostJump?.invoke(requireNotNull(postJumpPid)) else latestAction(requireNotNull(action))
+                        }
                     }
                 }
             }) {
@@ -2338,11 +2817,43 @@ private fun ReaderImageBlock(
         is CoverUiState.StaleReady -> state.bitmap
         else -> null
     }
+    val illustrations = LocalReaderIllustrations.current
+    val index = remember(illustrations, block) { illustrations?.index(block) }
+    val hit = remember(illustrations, index) { index?.let { ReaderIllustrations.Hit(it) } }
+    val openLabel = stringResource(R.string.reader_gallery_open)
+    var imageFocused by remember { mutableStateOf(false) }
+    SideEffect {
+        hit?.let {
+            it.bitmapSize = if (bitmap != null) IntSize(bitmap.width, bitmap.height) else IntSize.Zero
+            it.updateBounds()
+        }
+    }
+    DisposableEffect(illustrations, hit) {
+        if (hit != null) illustrations?.hits?.add(hit)
+        onDispose { if (hit != null) illustrations?.hits?.remove(hit) }
+    }
+    val imageModifier = if (index == null || illustrations == null || hit == null) modifier else modifier
+        .onGloballyPositioned { coordinates ->
+            hit.origin = coordinates.positionInWindow()
+            hit.viewport = coordinates.size
+            hit.clip = coordinates.boundsInWindow()
+            hit.updateBounds()
+        }
+        .semantics(mergeDescendants = true) {
+            onClick(label = openLabel) { illustrations.open(index); true }
+            customActions = listOf(CustomAccessibilityAction(openLabel) { illustrations.open(index); true })
+        }
+        .onPreviewKeyEvent { event ->
+            if (imageFocused && (event.key == Key.Enter || event.key == Key.NumPadEnter || event.key == Key.Spacebar)) {
+                if (event.type == KeyEventType.KeyUp) illustrations.open(index)
+                true
+            } else false
+        }.onFocusChanged { imageFocused = it.isFocused }.focusable()
     if (artwork && bitmap != null) {
         Image(
             bitmap = remember(bitmap) { bitmap.asImageBitmap() },
             contentDescription = block.altText,
-            modifier = modifier,
+            modifier = imageModifier,
             contentScale = ContentScale.Fit,
             colorFilter = if (LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK) EInkGrayscaleColorFilter else null,
         )
@@ -2352,7 +2863,7 @@ private fun ReaderImageBlock(
         state = state,
         altText = block.altText,
         onRetry = { onRetry(block) },
-        modifier = modifier,
+        modifier = imageModifier,
     )
 }
 
@@ -2375,6 +2886,7 @@ private fun Modifier.readerTapZones(
     onDragEnd: () -> Unit,
     onDragCancel: () -> Unit,
     rightToLeft: Boolean,
+    onOpenImage: ((Offset) -> Unit)?,
     artworkActions: List<CustomAccessibilityAction> = emptyList(),
 ): Modifier = semantics {
     onClick(label = "显示或隐藏阅读控制") {
@@ -2400,8 +2912,8 @@ private fun Modifier.readerTapZones(
     } else {
         Modifier
     },
-).pointerInput(onPrevious, onCenter, onNext, tapPagingEnabled, rightToLeft) {
-    detectTapGestures { position ->
+).pointerInput(onPrevious, onCenter, onNext, tapPagingEnabled, rightToLeft, onOpenImage) {
+    detectTapGestures(onDoubleTap = onOpenImage, onLongPress = onOpenImage, onTap = { position ->
         val fraction = (position.x / size.width).coerceIn(0f, 1f)
         if (!tapPagingEnabled) {
             onCenter()
@@ -2412,12 +2924,12 @@ private fun Modifier.readerTapZones(
             fraction > 0.7f -> if (!(if (rightToLeft) onPrevious() else onNext())) onCenter()
             else -> onCenter()
         }
-    }
+    })
 }
 
 private const val ReaderPageSwipeThresholdFraction = 0.18f
 
-private val ReaderSettingsSaver = Saver<ReaderSettingsUiState, List<Any>>(
+private fun readerSettingsSaver(requestedFlow: ReaderFlow) = Saver<ReaderSettingsUiState, List<Any>>(
     save = { state ->
         listOf(
             state.fontSize,
@@ -2447,8 +2959,8 @@ private val ReaderSettingsSaver = Saver<ReaderSettingsUiState, List<Any>>(
             lineHeight = values[1] as Float,
             horizontalMargin = values[2] as Float,
             paragraphSpacing = values[3] as Float,
-            flow = values.getOrNull(4)?.let { runCatching { ReaderFlow.valueOf(it as String) }.getOrNull() }
-                ?: ReaderFlow.PAGED,
+            // Hydrated requested flow outranks the saved renderer's presentation on entry.
+            flow = requestedFlow,
             lockPortrait = values.getOrNull(5) as? Boolean ?: false,
             progressVisible = values.getOrNull(6) as? Boolean ?: true,
             immersive = values.getOrNull(7) as? Boolean ?: false,

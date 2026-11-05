@@ -334,6 +334,24 @@ test('hxp manifest v1 permits only the signed read-only update check grammar', a
   assert.equal(validate(manifest), false);
 });
 
+test('both manifest versions admit only the closed native update opt-in', async () => {
+  for (const version of [1, 2]) {
+    const ajv = createAjv();
+    const validate = ajv.compile(await loadJson(`../schemas/hxp-manifest-v${version}.schema.json`));
+    const manifest = await loadJson(`../fixtures/hxp/${version === 1 ? 'valid-minimal-manifest' : 'valid-local-unsigned-v2-manifest'}.json`);
+    manifest.capabilities.updateCheck = { version: 2, nativeRouting: { version: 1 } };
+    assert.equal(validate(manifest), true, ajv.errorsText(validate.errors));
+    for (const nativeRouting of [null, {}, { version: 2 }, { version: 1, path: '/detail' }]) {
+      manifest.capabilities.updateCheck = { version: 2, nativeRouting };
+      assert.equal(validate(manifest), false);
+    }
+    for (const field of ['origin', 'method', 'path', 'parameters', 'referrerPath']) {
+      manifest.capabilities.updateCheck = { version: 2, nativeRouting: { version: 1 }, [field]: field === 'parameters' ? {} : '/detail' };
+      assert.equal(validate(manifest), false);
+    }
+  }
+});
+
 test('hxp manifest v1 requires signed policies for remote read, targets, and writes', async () => {
   const ajv = createAjv();
   const validate = ajv.compile(await loadJson('../schemas/hxp-manifest-v1.schema.json'));

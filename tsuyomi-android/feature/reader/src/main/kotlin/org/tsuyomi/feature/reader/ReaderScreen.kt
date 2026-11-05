@@ -77,16 +77,26 @@ fun ReaderScreen(
     onUseOfflineCache: () -> Unit,
     onOpenVerification: () -> Unit,
     onImageHidden: (ReaderBlock.Image) -> Unit = {},
+    imageVisibilityGeneration: Long = 0L,
     onSelectAdjacentContent: ((ReaderNavigationTarget, Boolean) -> Unit)? = null,
     onDismissFailure: () -> Unit = {},
+    forum: ForumReaderBinding? = null,
+    retryEnabled: Boolean = true,
+    offlineCacheEnabled: Boolean = true,
+    /** Required entry restoration is an admission barrier, unlike a mounted-document refresh. */
+    presentationReady: Boolean = true,
+    verificationAvailable: Boolean = true,
 ) {
     val auxiliarySheetState = rememberReaderAuxiliarySheetState(bookIdentity)
     val returnAnchorState = rememberReaderReturnAnchorState(bookIdentity)
+    require(forum == null || forum.state.lease.book == bookIdentity && forum.state.document == document) {
+        "Forum binding must name the mounted Reader book/document"
+    }
     LaunchedEffect(failure) {
         if (failure != null) returnAnchorState.navigationFailed()
     }
     when {
-        loading && document == null -> ReaderRouteState(onNavigateUp, modifier) {
+        !presentationReady && document != null || loading && document == null -> ReaderRouteState(onNavigateUp, modifier) {
             StateView(
                 kind = TsuyomiStateKind.LOADING,
                 title = stringResource(R.string.reader_loading_chapter),
@@ -98,9 +108,18 @@ fun ReaderScreen(
             auxiliarySheetState = auxiliarySheetState,
             restoredLocator = restoredLocator,
             restorationGeneration = restorationGeneration,
-            onLocatorChanged = onLocatorChanged,
-            navigationTargets = navigationTargets,
-            currentContentId = currentContentId,
+            onLocatorChanged = { locator, precision ->
+                forum?.let { binding -> binding.onAction(ForumReaderAction.ObservedLocator(binding.state.documentGeneration, document, locator, precision)) }
+                onLocatorChanged(locator, precision)
+            },
+            onMountedLocator = forum?.let { binding -> { locator, precision ->
+                binding.onAction(ForumReaderAction.ObservedLocator(binding.state.documentGeneration, document, locator, precision))
+            } },
+            navigationTargets = forum?.navigationTargets(
+                physicalSectionTitle = stringResource(R.string.reader_forum_physical_directory),
+                ownerSectionTitle = stringResource(R.string.reader_forum_owner_directory),
+            ) ?: navigationTargets,
+            currentContentId = forum?.currentNavigationId() ?: currentContentId,
             bookmarks = bookmarks,
             onToggleBookmark = onToggleBookmark,
             onSelectBookmark = onSelectBookmark,
@@ -109,14 +128,26 @@ fun ReaderScreen(
             hasFlowOverride = hasFlowOverride,
             onFlowOverrideChanged = onFlowOverrideChanged,
             onNavigateLink = onNavigateLink,
-            onSelectContent = onSelectContent,
+            onSelectContent = { target -> if (forum != null) forum.select(target) else onSelectContent(target) },
             onSelectAdjacentContent = onSelectAdjacentContent,
-            chapterNavigationEnabled = !loading,
+            chapterNavigationEnabled = !loading && failure == null && forum?.state?.loading != true && forum?.state?.retired != true,
+            directoryControls = if (forum != null) ({ dismissDirectory -> ForumReaderDirectoryControls(forum, dismissDirectory) }) else null,
+            showPostHeaders = forum?.state?.let { it.repliesEnabled || it.ownerHeaderVisible } ?: true,
+            postPresentation = forum?.state?.postPresentation.orEmpty(),
+            adjacentNavigation = forum?.adjacentNavigation(),
+            chapterContentComplete = forum?.state?.rootOnly != true,
+            storyEndLabel = when {
+                forum?.state?.storyEnded == true -> stringResource(R.string.reader_forum_story_completed)
+                forum?.state?.rootOnly == true && forum.state.storyBoundary == null -> stringResource(R.string.reader_forum_boundary_unresolved)
+                else -> null
+            },
+            onSelectPost = forum?.let { binding -> { pid: String -> binding.onAction(ForumReaderAction.SelectPost(pid)) } },
             onNavigateUp = onNavigateUp,
             onChapterCompleted = onChapterCompleted,
             imageStates = imageStates,
             onImageVisible = onImageVisible,
             onImageHidden = onImageHidden,
+            imageVisibilityGeneration = imageVisibilityGeneration,
             onRetryImage = onRetryImage,
             modifier = modifier,
             preferences = preferences,
@@ -137,15 +168,17 @@ fun ReaderScreen(
                 TsuyomiButton(
                     text = stringResource(R.string.reader_retry),
                     onClick = onRetry,
+                    enabled = retryEnabled,
                     modifier = Modifier.padding(top = 16.dp),
                 )
                 TsuyomiButton(
                     text = stringResource(R.string.reader_offline),
                     onClick = onUseOfflineCache,
+                    enabled = offlineCacheEnabled,
                     modifier = Modifier.padding(top = 8.dp),
                     style = TsuyomiButtonStyle.SECONDARY,
                 )
-                if (failure.code == SourceErrorCode.SESSION_REQUIRED || failure.code == SourceErrorCode.VERIFICATION_REQUIRED) {
+                if (verificationAvailable && (failure.code == SourceErrorCode.SESSION_REQUIRED || failure.code == SourceErrorCode.VERIFICATION_REQUIRED)) {
                     TsuyomiButton(
                         text = stringResource(R.string.reader_open_verification),
                         onClick = onOpenVerification,
@@ -162,13 +195,14 @@ fun ReaderScreen(
             )
         }
     }
-    if (document != null && failure != null && !loading) {
+    forum?.let { ForumReaderDialogs(it, sourceFailureOwnedExternally = failure != null) }
+    if (presentationReady && document != null && failure != null && !loading) {
         TsuyomiDialog(
             title = stringResource(R.string.reader_chapter_failure),
             text = stringResource(readerFailureMessage(failure.code)),
             body = {
                 val diagnostic = stringResource(R.string.reader_diagnostic_id, failure.diagnostic.correlationId)
-                val needsVerification = failure.code == SourceErrorCode.SESSION_REQUIRED || failure.code == SourceErrorCode.VERIFICATION_REQUIRED
+                val needsVerification = verificationAvailable && (failure.code == SourceErrorCode.SESSION_REQUIRED || failure.code == SourceErrorCode.VERIFICATION_REQUIRED)
                 if (LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK) {
                     TsuyomiMeasuredPager(
                         itemCount = if (needsVerification) 3 else 2,
@@ -179,6 +213,7 @@ fun ReaderScreen(
                                 1 -> TsuyomiButton(
                                     text = stringResource(R.string.reader_offline),
                                     onClick = onUseOfflineCache,
+                                    enabled = offlineCacheEnabled,
                                     style = TsuyomiButtonStyle.SECONDARY,
                                 )
                                 else -> TsuyomiButton(
@@ -195,6 +230,7 @@ fun ReaderScreen(
                     TsuyomiButton(
                         text = stringResource(R.string.reader_offline),
                         onClick = onUseOfflineCache,
+                        enabled = offlineCacheEnabled,
                         style = TsuyomiButtonStyle.SECONDARY,
                     )
                     if (needsVerification) {
@@ -208,6 +244,7 @@ fun ReaderScreen(
             onDismissRequest = onDismissFailure,
             confirmLabel = stringResource(R.string.reader_retry),
             onConfirm = onRetry,
+            confirmEnabled = retryEnabled,
             dismissLabel = stringResource(android.R.string.cancel),
         )
     }
@@ -217,12 +254,17 @@ private fun readerFailureMessage(code: SourceErrorCode): Int = when (code) {
     SourceErrorCode.NETWORK_TIMEOUT,
     SourceErrorCode.NETWORK_OFFLINE,
     SourceErrorCode.NETWORK_REDIRECT_DISALLOWED,
-    SourceErrorCode.NETWORK_RESPONSE_TOO_LARGE -> R.string.reader_failure_network
+    SourceErrorCode.NETWORK_RESPONSE_TOO_LARGE,
+    SourceErrorCode.RATE_LIMITED -> R.string.reader_failure_network
     SourceErrorCode.ORIGIN_NOT_GRANTED -> R.string.reader_failure_permission
     SourceErrorCode.SESSION_REQUIRED,
     SourceErrorCode.VERIFICATION_REQUIRED -> R.string.reader_failure_verification
     SourceErrorCode.MALFORMED_SOURCE_RESPONSE,
-    SourceErrorCode.EMPTY_SOURCE_RESPONSE -> R.string.reader_failure_source
+    SourceErrorCode.EMPTY_SOURCE_RESPONSE,
+    SourceErrorCode.INVALID_SEARCH_INPUT,
+    SourceErrorCode.SEARCH_CURSOR_EXPIRED,
+    SourceErrorCode.SEARCH_UPGRADE_REQUIRED,
+    SourceErrorCode.SEARCH_RECOVERY_EXPIRED -> R.string.reader_failure_source
     SourceErrorCode.EXTENSION_RUNTIME_FAILURE,
     SourceErrorCode.EXTENSION_TIMEOUT,
     SourceErrorCode.EXTENSION_CANCELLED -> R.string.reader_failure_runtime

@@ -195,6 +195,15 @@ internal object HxpManifestParser {
         value: JsonObject,
         networkOrigins: Set<HttpsOrigin>,
     ): HxpUpdateCheckCapability {
+        if ("nativeRouting" in value) {
+            value.requireKeys(setOf("version", "nativeRouting"))
+            val routing = value.obj("nativeRouting")
+            routing.requireKeys(setOf("version"))
+            if (value.int("version") != 2 || routing.int("version") != 1) {
+                fail(HxpVerificationError.CAPABILITY_POLICY_VIOLATION)
+            }
+            return HxpUpdateCheckCapability(version = 2, nativeRouting = HxpUpdateCheckNativeRouting())
+        }
         value.requireKeys(
             required = setOf("version", "origin", "method", "path", "parameters"),
             optional = setOf("referrerPath"),

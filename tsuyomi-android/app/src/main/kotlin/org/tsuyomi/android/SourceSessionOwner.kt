@@ -4,9 +4,16 @@
  */
 package org.tsuyomi.android
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.referentialEqualityPolicy
+import androidx.compose.runtime.setValue
 import java.io.Closeable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.tsuyomi.core.network.DirectActionTokenRegistry
 import org.tsuyomi.core.webview.CapturedVerifiedPage
 import org.tsuyomi.shared.sourcecontract.ReaderDocument
@@ -27,26 +34,16 @@ import org.tsuyomi.source.extensionmanager.SourceExtensionClient
 import org.tsuyomi.source.extensionmanager.VerifiedHxpPackage
 
 internal interface SourceFlowSession : Closeable {
-    suspend fun search(query: String, page: Int = 1, offlineOnly: Boolean = false): List<SourceBookSummary>
-    suspend fun searchRequestUrl(query: String, page: Int = 1): String =
-        error("Search request inspection is unavailable")
-    suspend fun searchVerifiedPage(
-        query: String,
-        snapshot: CapturedVerifiedPage,
-        page: Int = 1,
-    ): List<SourceBookSummary> = error("Verified-page search is unavailable")
-    suspend fun authorSearch(author: String, page: Int = 1, offlineOnly: Boolean = false): List<SourceBookSummary> =
-        authorSearchUnavailable()
-    suspend fun authorSearchRequestUrl(author: String, page: Int = 1): String = authorSearchUnavailable()
-    suspend fun authorSearchVerifiedPage(
-        author: String,
-        snapshot: CapturedVerifiedPage,
-        page: Int = 1,
-    ): List<SourceBookSummary> = authorSearchUnavailable()
+    /** Optional only for legacy test sessions; installed companions always expose the real SDK. */
+    val projections: SourceExtensionClient? get() = null
+    val credentialAuthority: String? get() = null
+    val credentialStorageRevision: String? get() = null
+    suspend fun searchDescriptor(): org.tsuyomi.shared.sourcecontract.SourceSearchDescriptor? = null
     suspend fun home(
         selectedFilters: Map<String, String>,
         cursor: String?,
         offlineOnly: Boolean = false,
+        admission: (suspend () -> Unit)? = null,
     ): SourceHomePage = error("Source Home is unavailable")
     suspend fun homeRequestUrl(
         selectedFilters: Map<String, String>,
@@ -56,18 +53,21 @@ internal interface SourceFlowSession : Closeable {
         selectedFilters: Map<String, String>,
         cursor: String?,
         snapshot: CapturedVerifiedPage,
+        admission: (suspend () -> Unit)? = null,
     ): SourceHomePage = error("Verified-page Source Home is unavailable")
-    suspend fun detail(remoteBookId: String, offlineOnly: Boolean = false): SourceBookDetail
+    suspend fun detail(remoteBookId: String, offlineOnly: Boolean = false, admission: (suspend () -> Unit)? = null): SourceBookDetail
     suspend fun detailRequestUrl(remoteBookId: String): String = error("Detail request inspection is unavailable")
     suspend fun detailVerifiedPage(
         remoteBookId: String,
         snapshot: CapturedVerifiedPage,
+        admission: (suspend () -> Unit)? = null,
     ): SourceBookDetail = error("Verified-page detail is unavailable")
-    suspend fun directory(remoteBookId: String, offlineOnly: Boolean = false): SourceDirectory
+    suspend fun directory(remoteBookId: String, offlineOnly: Boolean = false, admission: (suspend () -> Unit)? = null): SourceDirectory
     suspend fun directoryRequestUrl(remoteBookId: String): String = error("Directory request inspection is unavailable")
     suspend fun directoryVerifiedPage(
         remoteBookId: String,
         snapshot: CapturedVerifiedPage,
+        admission: (suspend () -> Unit)? = null,
     ): SourceDirectory = error("Verified-page directory is unavailable")
     suspend fun chapterRequestUrl(chapter: SourceChapter, remoteBookId: String): String =
         error("Chapter request inspection is unavailable")
@@ -75,87 +75,89 @@ internal interface SourceFlowSession : Closeable {
         chapter: SourceChapter,
         remoteBookId: String,
         snapshot: CapturedVerifiedPage,
+        admission: (suspend () -> Unit)? = null,
     ): ReaderDocument = error("Verified-page chapter is unavailable")
-    suspend fun chapter(chapter: SourceChapter, remoteBookId: String, offlineOnly: Boolean = false): ReaderDocument
-    suspend fun listRemoteLibrary(cursor: String?): RemoteLibraryPage
+    suspend fun chapter(chapter: SourceChapter, remoteBookId: String, offlineOnly: Boolean = false, admission: (suspend () -> Unit)? = null): ReaderDocument
+    suspend fun listRemoteLibrary(cursor: String?, admission: (suspend () -> Unit)? = null): RemoteLibraryPage
     suspend fun addRemoteLibrary(remoteBookId: String, directActionToken: String): RemoteLibraryAddResult
     suspend fun removeRemoteLibrary(remoteBookId: String, directActionToken: String): RemoteLibraryRemoveResult
     suspend fun moveRemoteLibrary(remoteBookId: String, targetId: String, directActionToken: String): RemoteLibraryMoveResult
-    suspend fun listRemoteTargets(): RemoteLibraryTargetsResult
+    suspend fun listRemoteTargets(admission: (suspend () -> Unit)? = null): RemoteLibraryTargetsResult
 }
 
-private fun authorSearchUnavailable(): Nothing = throw SourceException(
-    code = SourceErrorCode.EXTENSION_RUNTIME_FAILURE,
-    diagnostic = SourceDiagnostic(
-        correlationId = "author-search-unavailable",
-        stage = "author-search",
-        safeCode = "author-search-unavailable",
-    ),
-)
-
-private class ExtensionSourceFlowSession(
+internal class ExtensionSourceFlowSession(
     private val delegate: SourceExtensionClient,
     private val verifiedPageClient: suspend (CapturedVerifiedPage) -> SourceExtensionClient,
+    override val credentialAuthority: String,
+    override val credentialStorageRevision: String,
 ) : SourceFlowSession {
-    override suspend fun search(query: String, page: Int, offlineOnly: Boolean) = delegate.search(query, page, offlineOnly)
-    override suspend fun searchRequestUrl(query: String, page: Int) = delegate.searchRequestUrl(query, page)
-    override suspend fun searchVerifiedPage(
-        query: String,
-        snapshot: CapturedVerifiedPage,
-        page: Int,
-    ): List<SourceBookSummary> = verifiedPageClient(snapshot).use { client ->
-        client.search(query, page, offlineOnly = false)
-    }
-    override suspend fun authorSearch(author: String, page: Int, offlineOnly: Boolean) =
-        delegate.authorSearch(author, page, offlineOnly)
-    override suspend fun authorSearchRequestUrl(author: String, page: Int) = delegate.authorSearchRequestUrl(author, page)
-    override suspend fun authorSearchVerifiedPage(
-        author: String,
-        snapshot: CapturedVerifiedPage,
-        page: Int,
-    ): List<SourceBookSummary> = verifiedPageClient(snapshot).use { client ->
-        client.authorSearch(author, page, offlineOnly = false)
-    }
-    override suspend fun home(selectedFilters: Map<String, String>, cursor: String?, offlineOnly: Boolean) =
-        delegate.home(selectedFilters, cursor, offlineOnly)
+    override val projections: SourceExtensionClient get() = delegate
+    override suspend fun searchDescriptor() = delegate.searchDescriptor()
+    override suspend fun home(selectedFilters: Map<String, String>, cursor: String?, offlineOnly: Boolean, admission: (suspend () -> Unit)?) =
+        delegate.home(selectedFilters, cursor, offlineOnly, admission)
     override suspend fun homeRequestUrl(selectedFilters: Map<String, String>, cursor: String?) =
         delegate.homeRequestUrl(selectedFilters, cursor)
     override suspend fun homeVerifiedPage(
         selectedFilters: Map<String, String>,
         cursor: String?,
         snapshot: CapturedVerifiedPage,
+        admission: (suspend () -> Unit)?,
     ): SourceHomePage = verifiedPageClient(snapshot).use { client ->
-        client.home(selectedFilters, cursor, offlineOnly = false)
+        client.home(selectedFilters, cursor, offlineOnly = false, admission = admission)
     }
-    override suspend fun detail(remoteBookId: String, offlineOnly: Boolean) = delegate.detail(remoteBookId, offlineOnly)
+    override suspend fun detail(remoteBookId: String, offlineOnly: Boolean, admission: (suspend () -> Unit)?) = nativeProjection { delegate.detail(remoteBookId, offlineOnly, admission) }
     override suspend fun detailRequestUrl(remoteBookId: String) = delegate.detailRequestUrl(remoteBookId)
-    override suspend fun detailVerifiedPage(remoteBookId: String, snapshot: CapturedVerifiedPage) =
-        verifiedPageClient(snapshot).use { client -> client.detail(remoteBookId, offlineOnly = false) }
-    override suspend fun directory(remoteBookId: String, offlineOnly: Boolean) = delegate.directory(remoteBookId, offlineOnly)
+    override suspend fun detailVerifiedPage(remoteBookId: String, snapshot: CapturedVerifiedPage, admission: (suspend () -> Unit)?) =
+        verifiedPageClient(snapshot).use { client -> client.detail(remoteBookId, offlineOnly = false, admission = admission) }
+    override suspend fun directory(remoteBookId: String, offlineOnly: Boolean, admission: (suspend () -> Unit)?) = nativeProjection { delegate.directory(remoteBookId, offlineOnly, admission) }
     override suspend fun directoryRequestUrl(remoteBookId: String) = delegate.directoryRequestUrl(remoteBookId)
-    override suspend fun directoryVerifiedPage(remoteBookId: String, snapshot: CapturedVerifiedPage) =
-        verifiedPageClient(snapshot).use { client -> client.directory(remoteBookId, offlineOnly = false) }
+    override suspend fun directoryVerifiedPage(remoteBookId: String, snapshot: CapturedVerifiedPage, admission: (suspend () -> Unit)?) =
+        verifiedPageClient(snapshot).use { client -> client.directory(remoteBookId, offlineOnly = false, admission = admission) }
     override suspend fun chapterRequestUrl(chapter: SourceChapter, remoteBookId: String) =
         delegate.chapterRequestUrl(chapter, remoteBookId)
     override suspend fun chapterVerifiedPage(
         chapter: SourceChapter,
         remoteBookId: String,
         snapshot: CapturedVerifiedPage,
+        admission: (suspend () -> Unit)?,
     ) = verifiedPageClient(snapshot).use { client ->
-        client.chapter(chapter, remoteBookId, offlineOnly = false)
+        client.chapter(chapter, remoteBookId, offlineOnly = false, admission = admission)
     }
-    override suspend fun chapter(chapter: SourceChapter, remoteBookId: String, offlineOnly: Boolean) =
-        delegate.chapter(chapter, remoteBookId, offlineOnly)
-    override suspend fun listRemoteLibrary(cursor: String?) = delegate.listRemoteLibrary(cursor)
+    override suspend fun chapter(chapter: SourceChapter, remoteBookId: String, offlineOnly: Boolean, admission: (suspend () -> Unit)?) =
+        nativeProjection { delegate.chapter(chapter, remoteBookId, offlineOnly, admission) }
+    override suspend fun listRemoteLibrary(cursor: String?, admission: (suspend () -> Unit)?) = delegate.listRemoteLibrary(cursor, admission)
     override suspend fun addRemoteLibrary(remoteBookId: String, directActionToken: String) =
         delegate.addRemoteLibrary(remoteBookId, directActionToken)
     override suspend fun removeRemoteLibrary(remoteBookId: String, directActionToken: String) =
         delegate.removeRemoteLibrary(remoteBookId, directActionToken)
     override suspend fun moveRemoteLibrary(remoteBookId: String, targetId: String, directActionToken: String) =
         delegate.moveRemoteLibrary(remoteBookId, targetId, directActionToken)
-    override suspend fun listRemoteTargets() = delegate.listRemoteTargets()
-    override fun close() = delegate.close()
+    override suspend fun listRemoteTargets(admission: (suspend () -> Unit)?) = delegate.listRemoteTargets(admission)
+    override fun close() {
+        delegate.close()
+    }
+
 }
+
+internal suspend fun <T> nativeProjection(block: suspend () -> T): T = try {
+    block()
+} catch (error: org.tsuyomi.source.extensionmanager.SourceProjectionException) {
+    val code = when (error.code) {
+        org.tsuyomi.source.extensionmanager.SourceFailureCodeV1.LOGIN_REQUIRED,
+        org.tsuyomi.source.extensionmanager.SourceFailureCodeV1.SESSION_EXPIRED -> SourceErrorCode.SESSION_REQUIRED
+        org.tsuyomi.source.extensionmanager.SourceFailureCodeV1.VERIFICATION_REQUIRED -> SourceErrorCode.VERIFICATION_REQUIRED
+        org.tsuyomi.source.extensionmanager.SourceFailureCodeV1.CANCELLED -> SourceErrorCode.EXTENSION_CANCELLED
+        org.tsuyomi.source.extensionmanager.SourceFailureCodeV1.RATE_LIMITED -> SourceErrorCode.RATE_LIMITED
+        org.tsuyomi.source.extensionmanager.SourceFailureCodeV1.EMPTY_CONTENT -> SourceErrorCode.EMPTY_SOURCE_RESPONSE
+        org.tsuyomi.source.extensionmanager.SourceFailureCodeV1.MALFORMED -> SourceErrorCode.MALFORMED_SOURCE_RESPONSE
+        else -> SourceErrorCode.EXTENSION_RUNTIME_FAILURE
+    }
+    throw SourceException(code, SourceDiagnostic("source-projection", "source-native-read", error.code.wireValue)).apply { initCause(error) }
+}
+
+/** Host-only cause traversal; no source contract or JS field carries recovery authority. */
+internal fun SourceException.nativeReadVerification(): org.tsuyomi.source.extensionmanager.SourceReadVerification? =
+    (cause as? org.tsuyomi.source.extensionmanager.SourceProjectionException)?.readVerification
 
 internal data class ActiveSourceSession(
     val packageInfo: VerifiedHxpPackage,
@@ -209,13 +211,15 @@ internal class SourceSessionOwner(
     private val isPackageTrusted: (VerifiedHxpPackage) -> Boolean,
 ) : Closeable {
     private val lock = Any()
-    private var client: SourceFlowSession? = null
+    private var client by mutableStateOf<SourceFlowSession?>(null, referentialEqualityPolicy())
     private var activePackage: VerifiedHxpPackage? = null
-    private var openGeneration = 0L
+    private var openGeneration by mutableLongStateOf(0L)
     private var statePackageSha256: String? = null
     private var closed = false
     private var opening: PendingSourceOpen? = null
     private var requestedPackageSha256: String? = null
+    private val preparedSessions = mutableSetOf<PreparedSourceSession>()
+    private val preparingSources = mutableMapOf<Any, String>()
 
     suspend fun open(
         packageInfo: VerifiedHxpPackage,
@@ -269,6 +273,7 @@ internal class SourceSessionOwner(
                 is SourceOpenRequest.Unavailable -> {
                     request.invalidated?.completion?.complete(PendingOpenOutcome.UNAVAILABLE)
                     request.previousClient?.close()
+                    discardStalePreparations()
                     return SourceSessionOpenResult.UNAVAILABLE
                 }
                 is SourceOpenRequest.Wait -> {
@@ -278,6 +283,7 @@ internal class SourceSessionOwner(
                 is SourceOpenRequest.Start -> {
                     request.superseded?.completion?.complete(PendingOpenOutcome.SUPERSEDED)
                     request.previousClient?.close()
+                    discardStalePreparations()
                     if (request.packageChanged) {
                         try {
                             if (!performWhenOpening(request.pending) { onPackageChanged() }) {
@@ -394,24 +400,31 @@ internal class SourceSessionOwner(
 
     suspend fun prepare(packageInfo: VerifiedHxpPackage): PreparedSourceSession? {
         if (!isPackageTrusted(packageInfo)) return null
+        val preparation = Any()
         val (expectedPackageSha256, expectedGeneration) = synchronized(lock) {
             checkOpen()
+            preparingSources[preparation] = packageInfo.manifest.sourceId.value
             activePackage?.packageSha256 to openGeneration
         }
-        val preparedClient = openSession(packageInfo)
-        val retained = synchronized(lock) { !closed && isPackageTrusted(packageInfo) }
-        if (!retained) {
-            preparedClient.close()
-            synchronized(lock) { checkOpen() }
-            return null
+        try {
+            val preparedClient = openSession(packageInfo)
+            val prepared = PreparedSourceSession(
+                owner = this,
+                packageInfo = packageInfo,
+                expectedPackageSha256 = expectedPackageSha256,
+                expectedGeneration = expectedGeneration,
+                client = preparedClient,
+            )
+            val registered = synchronized(lock) {
+                if (closed || preparation !in preparingSources || openGeneration != expectedGeneration ||
+                    activePackage?.packageSha256 != expectedPackageSha256 || !isPackageTrusted(packageInfo)) false
+                else { preparedSessions.add(prepared); true }
+            }
+            if (!registered) { preparedClient.close(); return null }
+            return prepared
+        } finally {
+            synchronized(lock) { preparingSources.remove(preparation) }
         }
-        return PreparedSourceSession(
-            owner = this,
-            packageInfo = packageInfo,
-            expectedPackageSha256 = expectedPackageSha256,
-            expectedGeneration = expectedGeneration,
-            client = preparedClient,
-        )
     }
 
     fun commitPrepared(prepared: PreparedSourceSession): Boolean {
@@ -427,6 +440,7 @@ internal class SourceSessionOwner(
                 null
             } else {
                 prepared.consumed = true
+                preparedSessions.remove(prepared)
                 openGeneration += 1
                 val previous = client
                 val invalidated = opening
@@ -438,9 +452,10 @@ internal class SourceSessionOwner(
                 previous to invalidated
             }
         }
-        val (previousClient, invalidated) = committed ?: return false
+        val (previousClient, invalidated) = committed ?: run { discardPrepared(prepared); return false }
         invalidated?.completion?.complete(PendingOpenOutcome.SUPERSEDED)
         previousClient?.close()
+        discardStalePreparations()
         return true
     }
 
@@ -449,11 +464,23 @@ internal class SourceSessionOwner(
             check(prepared.owner === this) { "Prepared session belongs to another owner" }
             if (prepared.consumed) null else {
                 prepared.consumed = true
+                preparedSessions.remove(prepared)
                 prepared.client
             }
         }
         client?.close()
     }
+
+    private fun discardStalePreparations() {
+        val stale = synchronized(lock) {
+            preparedSessions.filter { closed || it.expectedGeneration != openGeneration || !isPackageTrusted(it.packageInfo) }
+                .onEach { it.consumed = true; preparedSessions.remove(it) }
+                .map { it.client }
+        }
+        stale.forEach { it.close() }
+    }
+
+    val generation: Long get() = synchronized(lock) { openGeneration }
 
     fun active(): ActiveSourceSession? = synchronized(lock) {
         checkOpen()
@@ -464,6 +491,20 @@ internal class SourceSessionOwner(
 
     fun clientFor(active: ActiveSourceSession): SourceFlowSession? = synchronized(lock) {
         clientForLocked(active)
+    }
+
+    /** Display-only memory projection, NOT admission: never invokes trust or persisted credential checks. */
+    fun clientForDisplayOnly(packageInfo: VerifiedHxpPackage, expectedOwnerGeneration: Long?): SourceFlowSession? = synchronized(lock) {
+        // Observe completion even while the opening package is not yet published.
+        val capturedClient = client
+        val generation = openGeneration
+        if (closed) return@synchronized null
+        val installed = activePackage ?: return@synchronized null
+        if (installed.packageSha256 != packageInfo.packageSha256 ||
+            installed.manifest.sourceId.value != packageInfo.manifest.sourceId.value ||
+            installed.effectiveGrantFingerprint != packageInfo.effectiveGrantFingerprint ||
+            expectedOwnerGeneration != null && expectedOwnerGeneration != generation) return@synchronized null
+        capturedClient
     }
 
     fun performWithCurrentClient(
@@ -482,6 +523,7 @@ internal class SourceSessionOwner(
         if (
             installed.packageSha256 != active.packageInfo.packageSha256 ||
             installed.manifest.sourceId.value != active.packageInfo.manifest.sourceId.value ||
+            installed.effectiveGrantFingerprint != active.packageInfo.effectiveGrantFingerprint ||
             !isPackageTrusted(installed)
         ) return null
         return client
@@ -507,6 +549,7 @@ internal class SourceSessionOwner(
         if (
             installed.packageSha256 != packageInfo.packageSha256 ||
             installed.manifest.sourceId.value != packageInfo.manifest.sourceId.value ||
+            installed.effectiveGrantFingerprint != packageInfo.effectiveGrantFingerprint ||
             !isPackageTrusted(installed)
         ) return null
         return client
@@ -537,31 +580,46 @@ internal class SourceSessionOwner(
         return open(packageInfo, forceReopen = true, expectedGeneration = generation)
     }
 
-    /** Invalidates pending preparations without permanently closing the reusable session owner. */
-    fun removeSource(sourceId: String): Boolean {
-        val removed: Pair<SourceFlowSession?, PendingSourceOpen?>? = synchronized(lock) {
+    /** Retires only this source's foreground/pending session and prepared opens. */
+    fun removeSource(sourceId: String, onForegroundRemoved: () -> Unit = {}): Boolean {
+        var foregroundRemoved = false
+        val (previousClient, invalidated, discarded) = synchronized(lock) {
             checkOpen()
+            preparingSources.entries.removeAll { it.value == sourceId }
             val active = activePackage
             val activeMatches = active?.manifest?.sourceId?.value == sourceId
             val pending = opening?.takeIf { it.packageInfo.manifest.sourceId.value == sourceId }
-            if (!activeMatches && pending == null) return false
-            openGeneration += 1
+            foregroundRemoved = activeMatches || pending != null
+            val preparations = preparedSessions.filter { foregroundRemoved || it.packageInfo.manifest.sourceId.value == sourceId }
+                .onEach { it.consumed = true; preparedSessions.remove(it) }
             val previous = if (activeMatches) client else null
-            if (activeMatches) {
-                client = null
-                activePackage = null
-            }
-            if (pending != null) opening = null
-            statePackageSha256 = null
-            if (requestedPackageSha256 == active?.packageSha256 || pending != null) {
+            if (foregroundRemoved) {
+                openGeneration += 1
+                if (activeMatches) {
+                    client = null
+                    activePackage = null
+                }
+                if (pending != null) opening = null
+                statePackageSha256 = null
                 requestedPackageSha256 = null
             }
-            previous to pending
+            Triple(previous, pending, preparations)
         }
-        val (previousClient, invalidated) = removed ?: return false
         invalidated?.completion?.complete(PendingOpenOutcome.UNAVAILABLE)
-        previousClient?.close()
-        return true
+        var failure: Exception? = null
+        fun attempt(block: () -> Unit) {
+            try {
+                block()
+            } catch (error: Exception) {
+                val previous = failure
+                if (previous == null) failure = error else if (previous !== error) previous.addSuppressed(error)
+            }
+        }
+        if (foregroundRemoved) attempt(onForegroundRemoved)
+        attempt { previousClient?.close() }
+        discarded.forEach { prepared -> attempt { prepared.client.close() } }
+        failure?.let { throw it }
+        return foregroundRemoved
     }
 
     fun closeActiveClient() {
@@ -578,6 +636,7 @@ internal class SourceSessionOwner(
         }
         invalidated?.completion?.complete(PendingOpenOutcome.UNAVAILABLE)
         activeClient?.close()
+        discardStalePreparations()
     }
 
     override fun close() {
@@ -595,6 +654,7 @@ internal class SourceSessionOwner(
         }
         invalidated?.completion?.complete(PendingOpenOutcome.UNAVAILABLE)
         activeClient?.close()
+        discardStalePreparations()
     }
 
     private fun checkOpen() {
@@ -605,22 +665,51 @@ internal class SourceSessionOwner(
         fun extensionClientFactory(
             context: android.content.Context,
             directActionTokens: DirectActionTokenRegistry,
+            nativeReadLease: suspend (VerifiedHxpPackage, org.tsuyomi.source.extensionmanager.SourcePolicyNativeReadOperation, String, SourceChapter?) -> org.tsuyomi.source.extensionmanager.SourceReadLease = { _, _, _, _ ->
+                throw org.tsuyomi.source.extensionmanager.SourceProjectionException(org.tsuyomi.source.extensionmanager.SourceFailureCodeV1.UNSUPPORTED)
+            },
+            favoriteWriteAdmission: suspend (VerifiedHxpPackage, org.tsuyomi.source.extensionmanager.SourceFavoriteWriteLease) -> Unit = { _, _ ->
+                throw org.tsuyomi.source.extensionmanager.SourceProjectionException(org.tsuyomi.source.extensionmanager.SourceFailureCodeV1.UNSUPPORTED)
+            },
         ): suspend (VerifiedHxpPackage) -> SourceFlowSession = { packageInfo ->
-            val (native, verifiedGet) = Phase2SourceGateway.createSession(context, packageInfo, directActionTokens)
-            ExtensionSourceFlowSession(
-                delegate = SourceExtensionClient.open(packageInfo, native, verifiedGet),
-                verifiedPageClient = { snapshot ->
-                    SourceExtensionClient.open(
-                        packageInfo,
-                        Phase2SourceGateway.createVerifiedPage(
-                            context = context,
-                            packageInfo = packageInfo,
-                            snapshot = snapshot,
-                            directActionTokens = directActionTokens,
-                        ),
-                    )
-                },
-            )
+            var cleanupOwner: Closeable? = null
+            try {
+                withContext(Dispatchers.IO) {
+                    val credentialAuthority = if (packageInfo.sourcePolicy == null) "legacy" else SourceGatewayFactory.searchCredentialAuthority(context, packageInfo)
+                    val credentialRevision = if (packageInfo.sourcePolicy == null) "legacy" else SourceGatewayFactory.credentialStorageRevision(context, packageInfo)
+                    val (native, verifiedGet) = Phase2SourceGateway.createSession(context, packageInfo, directActionTokens)
+                    ExtensionSourceFlowSession(
+                        credentialAuthority = credentialAuthority,
+                        credentialStorageRevision = credentialRevision,
+                        delegate = SourceExtensionClient.open(packageInfo, native, verifiedGet,
+                            nativeReadLease = { operation, book, chapter -> nativeReadLease(packageInfo, operation, book, chapter) },
+                            favoriteWriteAdmission = { lease -> favoriteWriteAdmission(packageInfo, lease) }),
+                        verifiedPageClient = { snapshot ->
+                            SourceExtensionClient.open(
+                                packageInfo,
+                                Phase2SourceGateway.createVerifiedPage(
+                                    context = context,
+                                    packageInfo = packageInfo,
+                                    snapshot = snapshot,
+                                    directActionTokens = directActionTokens,
+                                ),
+                                nativeReadLease = { operation, book, chapter -> nativeReadLease(packageInfo, operation, book, chapter) },
+                                favoriteWriteAdmission = { lease -> favoriteWriteAdmission(packageInfo, lease) },
+                            )
+                        },
+                    ).also { session ->
+                        cleanupOwner = session
+                        if (packageInfo.sourcePolicy != null && (SourceGatewayFactory.searchCredentialAuthority(context, packageInfo) != credentialAuthority ||
+                            SourceGatewayFactory.credentialStorageRevision(context, packageInfo) != credentialRevision)) {
+                            throw CancellationException("Source credentials changed while opening")
+                        }
+                    }
+                }
+            } catch (failure: Throwable) {
+                // Cancellation may discard the IO result before the session owner receives it.
+                cleanupOwner?.close()
+                throw failure
+            }
         }
     }
 }

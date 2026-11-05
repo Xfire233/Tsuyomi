@@ -199,7 +199,7 @@ class ReaderDocumentCache(private val capacity: Int = 5) {
 fun defaultReaderPresentation(isEInk: Boolean): ReaderPresentation =
     if (isEInk) ReaderPresentation.PAGED else ReaderPresentation.SCROLL
 
-private fun readerContentDigest(document: ReaderDocument): String {
+fun readerContentDigest(document: ReaderDocument): String {
     val digest = MessageDigest.getInstance("SHA-256")
     digest.updateField(document.identity.book.storageKey)
     digest.updateField(document.identity.contentId)
@@ -211,6 +211,14 @@ private fun readerContentDigest(document: ReaderDocument): String {
         digest.updateField(target.blockId)
         digest.updateField(target.codePointOffset.toString())
     }
+    return digest.digest().joinToString("") { "%02x".format(it) }
+}
+
+/** Canonical typed-body digest for separately admitted forum decorations, without constructing a document/session. */
+fun readerBodyDigest(blocks: List<ReaderBlock>): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+    digest.updateField(blocks.size.toString())
+    blocks.forEach { it.updateDigest(digest) }
     return digest.digest().joinToString("") { "%02x".format(it) }
 }
 
@@ -283,7 +291,7 @@ private fun MessageDigest.updateField(value: String?) {
     update(bytes)
 }
 
-private fun ReaderBlock.semanticBlockId(): String = (this as? ReaderBlock.Post)?.postId ?: blockId
+internal fun ReaderBlock.semanticBlockId(): String = (this as? ReaderBlock.Post)?.postId ?: blockId
 
 private fun ReaderBlock.anchorDigest(): String = MessageDigest.getInstance("SHA-256")
     .digest(canonicalAnchorText().encodeToByteArray())

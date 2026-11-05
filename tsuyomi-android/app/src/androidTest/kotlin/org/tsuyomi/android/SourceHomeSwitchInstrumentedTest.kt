@@ -56,7 +56,7 @@ internal class SourceHomeSwitchInstrumentedTest : SourceFlowInstrumentedTestFixt
             val navController = navigationController()
             navController.navigate(Routes.SourceHome)
             val owner = routeOwner(installer, flow, navController)
-            assertTrue(owner.uninstallSource(first.manifest.sourceId.value))
+            assertTrue(owner.uninstallSource(first.manifest.sourceId.value, installer.managementRevision))
             assertEquals(Routes.Browse, navController.currentDestination?.route)
             assertEquals(null, installer.activePackage)
             assertTrue(navController.currentBackStack.value.none { it.destination.route == Routes.SourceHome })
@@ -216,16 +216,16 @@ internal class SourceHomeSwitchInstrumentedTest : SourceFlowInstrumentedTestFixt
         check(installer.activateInstalledSource(first.manifest.sourceId.value)?.manifest?.sourceId == first.manifest.sourceId)
         val targetOpening = CompletableDeferred<Unit>()
         val failTargetOpen = CompletableDeferred<Unit>()
-        val searchedSourceIds = mutableListOf<String>()
+        val requestedSourceIds = mutableListOf<String>()
         controller { candidate ->
             if (candidate.manifest.sourceId == home.manifest.sourceId) {
                 targetOpening.complete(Unit)
                 failTargetOpen.await()
                 throw IllegalStateException("fixture-target-open-failed")
             }
-            FakeSession(searchResult = { _, _ ->
-                searchedSourceIds += candidate.manifest.sourceId.value
-                emptyList()
+            FakeSession(detail = { requested ->
+                requestedSourceIds += candidate.manifest.sourceId.value
+                org.tsuyomi.shared.sourcecontract.SourceBookDetail(requested, null, emptyList(), null)
             })
         }.use { flow ->
             flow.open(first)
@@ -235,15 +235,13 @@ internal class SourceHomeSwitchInstrumentedTest : SourceFlowInstrumentedTestFixt
             val switch = async { owner.switchSourceHome(home.manifest.sourceId.value) }
             targetOpening.await()
 
-            flow.updateQuery("kept-active-source")
-            flow.search()
-            assertEquals(listOf(first.manifest.sourceId.value), searchedSourceIds)
+            assertTrue(flow.requestDetail(summary(first.manifest.sourceId.value, "kept-active-source", "Foreground")) is org.tsuyomi.feature.book.SourceBookState.Content)
+            assertEquals(listOf(first.manifest.sourceId.value), requestedSourceIds)
 
             failTargetOpen.complete(Unit)
             assertEquals(SourceHomeSwitchResult.UNAVAILABLE, switch.await())
-            flow.updateQuery("still-active-source")
-            flow.search()
-            assertEquals(listOf(first.manifest.sourceId.value, first.manifest.sourceId.value), searchedSourceIds)
+            assertTrue(flow.requestDetail(summary(first.manifest.sourceId.value, "still-active-source", "Foreground")) is org.tsuyomi.feature.book.SourceBookState.Content)
+            assertEquals(listOf(first.manifest.sourceId.value, first.manifest.sourceId.value), requestedSourceIds)
             assertEquals(first.manifest.sourceId, installer.activePackage?.manifest?.sourceId)
             assertEquals(Routes.SourceHome, navController.currentDestination?.route)
         }
@@ -305,6 +303,74 @@ internal class SourceHomeSwitchInstrumentedTest : SourceFlowInstrumentedTestFixt
             assertEquals(first.manifest.sourceId, installer.activePackage?.manifest?.sourceId)
             assertEquals(Routes.SourceHome, navController.currentDestination?.route)
             assertTrue(installer.state is BrowseUiState.Approval)
+        }
+    }
+
+    @Test
+    fun removingUnavailableOtherSourceDoesNotPopCurrentSourceNavigation() = runBlocking(Dispatchers.Main) {
+        val unavailable = installFixture()
+        val installer = fixtureInstaller
+        val foreground = installSignedSwitchOverlay(installer, "source-switch-home")
+        java.io.File(context.noBackupFilesDir, "extensions/active/${unavailable.manifest.sourceId.value}.hxp").writeText("invalid archive")
+        installer.refreshInstalled()
+        controller { FakeSession() }.use { flow ->
+            flow.open(foreground)
+            val navController = navigationController()
+            navController.navigate(Routes.SourceHome)
+            val entryId = navController.currentBackStackEntry?.id
+            val owner = routeOwner(installer, flow, navController)
+            assertTrue(owner.uninstallSource(unavailable.manifest.sourceId.value, installer.managementRevision))
+            assertEquals(entryId, navController.currentBackStackEntry?.id)
+            assertEquals(Routes.SourceHome, navController.currentDestination?.route)
+            assertEquals(foreground.packageSha256, flow.operationPackage?.packageSha256)
+        }
+    }
+
+    @Test
+    fun navigationAwayDuringCommittedRemovalIsNotPoppedByItsCompletion() = runBlocking(Dispatchers.Main) {
+        val installed = installFixture()
+        val installer = fixtureInstaller
+        val navController = navigationController()
+        controller {
+            object : SourceFlowSession by FakeSession() {
+                override fun close() { navController.navigate(Routes.Library) }
+            }
+        }.use { flow ->
+            flow.open(installed)
+            navController.navigate(Routes.SourceHome)
+            val owner = routeOwner(installer, flow, navController)
+            assertTrue(owner.uninstallSource(installed.manifest.sourceId.value, installer.managementRevision))
+            assertEquals(Routes.Library, navController.currentDestination?.route)
+            assertEquals(null, flow.operationPackage)
+        }
+    }
+
+    @Test
+    fun staleUninstallConfirmationReportsTargetWithoutRetiringSessionOrNavigation() = runBlocking(Dispatchers.Main) {
+        val installed = installFixture()
+        val installer = fixtureInstaller
+        val staleRevision = installer.managementRevision
+        installer.refreshInstalled()
+        val sourceId = installed.manifest.sourceId.value
+        val availability = library.sourceAvailability(sourceId)
+        controller { FakeSession() }.use { flow ->
+            flow.open(installed)
+            val session = flow.sourceMediaSession(installed)
+            val navController = navigationController()
+            navController.navigate(Routes.SourceHome)
+            val entryId = navController.currentBackStackEntry?.id
+            val owner = routeOwner(installer, flow, navController)
+            org.junit.Assert.assertFalse(owner.uninstallSource(sourceId, staleRevision))
+            assertEquals(sourceId, (installer.state as BrowseUiState.Failure).staleUninstallSourceId)
+            assertEquals(availability, library.sourceAvailability(sourceId))
+            org.junit.Assert.assertSame(session, flow.sourceMediaSession(installed))
+            assertEquals(entryId, navController.currentBackStackEntry?.id)
+            assertTrue(java.io.File(context.noBackupFilesDir, "extensions/active/$sourceId.hxp").exists())
+            // Dismissal preserves the current projection; a newly requested confirmation can remove it.
+            installer.dismissFailure()
+            assertTrue(owner.uninstallSource(sourceId, installer.managementRevision))
+            assertEquals(Routes.Browse, navController.currentDestination?.route)
+            assertEquals(null, flow.operationPackage)
         }
     }
 

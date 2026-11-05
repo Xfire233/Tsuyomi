@@ -31,6 +31,18 @@ import org.tsuyomi.shared.sourcecontract.SourceHomeSection
 
 internal class NormalizedSourceReplayInstrumentedTest : SourceFlowInstrumentedTestFixture() {
     @Test
+    fun normalized_detail_retains_qualified_author_and_actual_directory_capability() = runBlocking {
+        val author = org.tsuyomi.shared.sourcecontract.SourceAuthorReference(SOURCE_FLOW_TEST_SOURCE_ID, "42", "作者")
+        val book = summary(SOURCE_FLOW_TEST_SOURCE_ID, "qualified-author", "Metadata").copy(authorReference = author)
+        val detail = SourceBookDetail(book, "Metadata only", listOf("tag"), "complete", directoryAvailable = false)
+        val store = NormalizedSourceStore(context)
+        store.writeDetail(detail)
+        assertEquals(detail, store.readDetail(book.identity))
+        assertEquals(author, store.readDetail(book.identity)?.summary?.authorReference)
+        assertEquals(false, store.readDetail(book.identity)?.directoryAvailable)
+    }
+
+    @Test
     fun validated_detail_directory_and_document_replay_offline_without_raw_transport_cache() = runBlocking {
         val packageInfo = installFixture()
         val identity = BookIdentity.Remote(SOURCE_FLOW_TEST_SOURCE_ID, "1234")
@@ -82,7 +94,7 @@ internal class NormalizedSourceReplayInstrumentedTest : SourceFlowInstrumentedTe
     }
 
     @Test
-    fun normalized_home_preserves_contract_and_partitions_package_credentials_and_query() {
+    fun normalized_home_preserves_contract_and_partitions_package_credentials_and_query() = runBlocking {
         val selectedFilters = linkedMapOf("sort" to "new", "view" to "complete")
         val page = SourceHomePage(
             title = "完结精选",
@@ -361,7 +373,7 @@ internal class NormalizedSourceReplayInstrumentedTest : SourceFlowInstrumentedTe
         }
     }
     @Test
-    fun normalized_detail_preserves_update_date_and_decodes_legacy_detail() {
+    fun normalized_detail_preserves_update_date_and_decodes_legacy_detail() = runBlocking {
         val storedIdentity = BookIdentity.Remote(SOURCE_FLOW_TEST_SOURCE_ID, "1234")
         val legacyIdentity = BookIdentity.Remote(SOURCE_FLOW_TEST_SOURCE_ID, "5678")
         val store = NormalizedSourceStore(context)
@@ -386,6 +398,70 @@ internal class NormalizedSourceReplayInstrumentedTest : SourceFlowInstrumentedTe
         val legacy = store.readDetail(legacyIdentity)
         assertEquals("旧缓存详情", legacy?.summary?.title)
         assertNull(legacy?.lastUpdatedDate)
+    }
+
+    @Test
+    fun modern_normalized_authority_isolated_from_legacy_and_other_installed_owners() = runBlocking {
+        val identity = BookIdentity.Remote("org.tsuyomi.source.esjzone", "1234")
+        val book = summary(identity.sourceId, identity.remoteBookId, "Protected metadata")
+        val detail = SourceBookDetail(book, null, emptyList(), null)
+        val chapter = SourceChapter("chapter-1", "第一章", "https://www.esjzone.cc/forum/1234/chapter-1.html")
+        val directory = SourceDirectory(identity, listOf(chapter))
+        val document = ReaderDocument(DocumentIdentity(identity, chapter.chapterId), chapter.title,
+            listOf(ReaderBlock.Paragraph("p-1", "经过验证的正文")))
+        val store = NormalizedSourceStore(context)
+        store.writeDetail(detail, "modern-owner-a")
+        store.writeDirectory(directory, "modern-owner-a")
+        store.writeDocument(identity, document, "modern-owner-a")
+        assertEquals(detail, store.readDetail(identity, "modern-owner-a"))
+        assertEquals(directory, store.readDirectory(identity, "modern-owner-a"))
+        assertEquals(document, store.readDocument(identity, chapter.chapterId, "modern-owner-a"))
+        listOf<String?>(null, "modern-owner-b").forEach { authority ->
+            assertNull(store.readDetail(identity, authority))
+            assertNull(store.readDirectory(identity, authority))
+            assertNull(store.readDocument(identity, chapter.chapterId, authority))
+        }
+        val legacy = detail.copy(summary = book.copy(title = "Legacy namespace"))
+        store.writeDetail(legacy)
+        assertEquals(legacy, store.readDetail(identity))
+        assertEquals(detail, store.readDetail(identity, "modern-owner-a"))
+    }
+
+    @Test
+    fun rejected_final_replacement_preserves_prior_normalized_records() = runBlocking {
+        val book = summary(SOURCE_FLOW_TEST_SOURCE_ID, "replacement-fence", "Admitted")
+        val chapter = SourceChapter("chapter", "Chapter", "https://www.wenku8.net/novel/1/1/chapter.htm")
+        val detail = SourceBookDetail(book, null, emptyList(), null)
+        val directory = SourceDirectory(book.identity, listOf(chapter))
+        val document = ReaderDocument(DocumentIdentity(book.identity, chapter.chapterId), chapter.title,
+            listOf(ReaderBlock.Paragraph("paragraph", "Admitted text")))
+        val home = SourceHomePage("Admitted Home", 1, emptyList(), emptyMap(),
+            listOf(SourceHomeSection("books", "Books", listOf(book))), nextCursor = null, complete = true)
+        val store = NormalizedSourceStore(context)
+        val authority = "replacement-fence"
+        store.writeDetail(detail, authority)
+        store.writeDirectory(directory, authority)
+        store.writeDocument(book.identity, document, authority)
+        store.writeHome(book.identity.sourceId, "package", "credentials", emptyMap(), null, home)
+
+        suspend fun reject(write: suspend (commit: suspend (() -> Unit) -> Unit) -> Unit) {
+            var replacements = 0
+            val failure = runCatching { write { _ ->
+                replacements++
+                throw CancellationException("Native response retired before replacement")
+            } }.exceptionOrNull()
+            assertTrue(failure is CancellationException)
+            assertEquals(1, replacements)
+        }
+        reject { commit -> store.writeDetail(detail.copy(summary = book.copy(title = "Rejected")), authority, commit) }
+        reject { commit -> store.writeDirectory(directory.copy(chapters = listOf(chapter.copy(title = "Rejected"))), authority, commit) }
+        reject { commit -> store.writeDocument(book.identity, document.copy(title = "Rejected"), authority, commit) }
+        reject { commit -> store.writeHome(book.identity.sourceId, "package", "credentials", emptyMap(), null,
+            home.copy(title = "Rejected"), commit) }
+        assertEquals(detail, store.readDetail(book.identity, authority))
+        assertEquals(directory, store.readDirectory(book.identity, authority))
+        assertEquals(document, store.readDocument(book.identity, chapter.chapterId, authority))
+        assertEquals(home, store.readHome(book.identity.sourceId, "package", "credentials", emptyMap(), null))
     }
 
     private fun legacyDetailFile(identity: BookIdentity.Remote): File {

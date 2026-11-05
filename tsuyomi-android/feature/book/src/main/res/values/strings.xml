@@ -20,6 +20,8 @@
     <string name="book_reconciliation_resync_note">只读取网站收藏；不会解除待确认的锁定。</string>
     <string name="book_reconciliation_resync_success">已重新读取网站收藏，操作结果仍待确认。</string>
     <string name="book_reconciliation_resync_failure">网站收藏读取失败，操作结果仍待确认。</string>
+    <string name="book_reconciliation_read_only">核对网站收藏</string>
+    <string name="book_reconciliation_read_only_note">只读取此账号的网站收藏；完整读取证明所需状态后才解除锁定，不会再次修改网站。</string>
     <string name="book_unresolved_add_marker_description">网站收藏添加结果待确认</string>
     <string name="book_unresolved_move_marker_description">网站收藏移动结果待确认</string>
     <string name="book_unresolved_remove_marker_description">网站收藏移除结果待确认</string>
@@ -84,4 +86,6 @@
     <string name="book_cache_caching">正在缓存</string>
     <string name="book_cache_failed">缓存失败</string>
     <string name="book_cache_cancelled">缓存已取消</string>
+    <string name="book_open_source_website">在来源网站打开</string>
+    <string name="book_search_source_tag">搜索此来源标签：%1$s</string>
 </resources>

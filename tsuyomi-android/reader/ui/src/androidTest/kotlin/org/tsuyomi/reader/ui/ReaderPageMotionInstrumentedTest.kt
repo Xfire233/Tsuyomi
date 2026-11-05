@@ -231,6 +231,9 @@ class ReaderPageMotionInstrumentedTest {
         val restored = mutableStateOf<ReaderLocator?>(null)
         val restorationGeneration = mutableStateOf(0L)
         val returned = AtomicReference<ReaderLocator>()
+        val current = AtomicReference<ReaderLocator>()
+        val mounted = AtomicInteger()
+        val preferences = mutableStateOf(PortableReaderPreferences(flow = "paged"))
         composeRule.setContent {
             DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(420.dp, 760.dp))) {
                 DisplayEnvironmentProvider(standardEnvironment) {
@@ -240,14 +243,15 @@ class ReaderPageMotionInstrumentedTest {
                             auxiliarySheetState = rememberReaderAuxiliarySheetState(motionDocument.identity.book),
                             restoredLocator = restored.value,
                             restorationGeneration = restorationGeneration.value,
-                            onLocatorChanged = { _, _ -> },
+                            onLocatorChanged = { locator, _ -> current.set(locator) },
+                            onMountedLocator = { locator, _ -> current.set(locator); mounted.incrementAndGet() },
                             navigationTargets = listOf(motionChapter),
                             currentContentId = motionChapter.contentId,
                             bookmarks = emptyList(),
                             onToggleBookmark = {},
                             onRemoveBookmark = {},
                             onSelectBookmark = {},
-                            requestedFlow = "paged",
+                            requestedFlow = preferences.value.flow ?: "paged",
                             hasFlowOverride = false,
                             onFlowOverrideChanged = {},
                             onSelectContent = {},
@@ -258,7 +262,7 @@ class ReaderPageMotionInstrumentedTest {
                                 restored.value = locator
                                 restorationGeneration.value += 1L
                             },
-                            preferences = PortableReaderPreferences(flow = "paged"),
+                            preferences = preferences.value,
                         )
                     }
                 }
@@ -282,15 +286,38 @@ class ReaderPageMotionInstrumentedTest {
         composeRule.onNodeWithTag("reader-return-origin").assertDoesNotExist()
 
         seek(0.8f)
+        val beforeRemount = mounted.get()
+        composeRule.runOnIdle {
+            restored.value = requireNotNull(current.get())
+            restorationGeneration.value += 1L
+        }
+        composeRule.waitUntil { mounted.get() == beforeRemount + 1 }
+        composeRule.onNodeWithTag("reader-return-origin").assertIsDisplayed()
+        composeRule.runOnIdle { preferences.value = preferences.value.copy(flow = "scroll", fontScale = 1.2) }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("reader-document-scroll").assertIsDisplayed()
+        composeRule.onNodeWithTag("reader-return-origin").assertIsDisplayed()
+        assertEquals(beforeRemount + 1, mounted.get()) // Flow/reflow is not a second admission or advance.
+        composeRule.runOnIdle {
+            restored.value = requireNotNull(current.get())
+            restorationGeneration.value += 1L
+        }
+        composeRule.waitUntil { mounted.get() == beforeRemount + 2 }
+        val preview = composeRule.onNodeWithTag("reader-chapter-progress-slider")
+        preview.performTouchInput { down(Offset(width * 0.2f, centerY)); moveTo(Offset(width * 0.5f, centerY)) }
+        pressBack()
+        preview.performTouchInput { cancel() }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("reader-return-origin").assertIsDisplayed()
         repeat(2) {
-            composeRule.onNodeWithTag("reader-content-surface").performTouchInput {
-                click(Offset(width * 0.15f, center.y))
+            composeRule.onNodeWithTag("reader-content-surface").performKeyInput {
+                keyDown(Key.VolumeUp); keyUp(Key.VolumeUp)
             }
             composeRule.waitForIdle()
             composeRule.onNodeWithTag("reader-return-origin").assertIsDisplayed()
         }
-        composeRule.onNodeWithTag("reader-content-surface").performTouchInput {
-            click(Offset(width * 0.15f, center.y))
+        composeRule.onNodeWithTag("reader-content-surface").performKeyInput {
+            keyDown(Key.VolumeUp); keyUp(Key.VolumeUp)
         }
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("reader-return-origin").assertDoesNotExist()

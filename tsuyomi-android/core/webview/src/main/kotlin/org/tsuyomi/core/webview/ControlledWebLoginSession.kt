@@ -9,15 +9,25 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.net.Uri
 import android.view.View
+import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceError
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.suspendCancellableCoroutine
 import org.tsuyomi.core.security.SourceCredentialPartition
 import org.tsuyomi.core.security.SourceCredentialStore
@@ -45,7 +55,7 @@ internal data class VerifiedPageNavigationBinding(
     val pageUrl: String,
 )
 
-internal class VerifiedPageNavigationTracker {
+internal class VerifiedPageNavigationTracker(private val onReset: () -> Unit = {}) {
     private var requestUrl: String? = null
     private var currentPageUrl: String? = null
     private var expectedPageUrl: String? = null
@@ -54,6 +64,7 @@ internal class VerifiedPageNavigationTracker {
 
     fun start(requestUrl: String, settledPageUrl: String? = null) {
         require(requestUrl.isNotBlank())
+        onReset()
         this.requestUrl = requestUrl
         currentPageUrl = settledPageUrl?.takeIf { it == requestUrl }
         expectedPageUrl = requestUrl.takeUnless { currentPageUrl != null }
@@ -65,13 +76,15 @@ internal class VerifiedPageNavigationTracker {
         val request = requestUrl ?: return
         when {
             settled && currentPageUrl == targetUrl -> Unit
-            settled && automaticRedirectAvailable && !hasGesture -> {
+            settled && automaticRedirectAvailable && isRedirect && !hasGesture -> {
                 expectedPageUrl = targetUrl
                 settled = false
                 automaticRedirectAvailable = false
             }
             settled -> clear()
             currentPageUrl == null && targetUrl == request -> expectedPageUrl = targetUrl
+            // A site script may reload the exact request before its first load finishes.
+            !hasGesture && targetUrl == request && currentPageUrl == request -> expectedPageUrl = targetUrl
             isRedirect -> {
                 expectedPageUrl = targetUrl
                 automaticRedirectAvailable = false
@@ -115,6 +128,7 @@ internal class VerifiedPageNavigationTracker {
     }
 
     fun clear() {
+        onReset()
         requestUrl = null
         currentPageUrl = null
         expectedPageUrl = null
@@ -157,7 +171,7 @@ internal fun upgradeDeclaredHttpsNavigation(
 /**
  * A user-visible, one-at-a-time login/verification session. Web content is never exposed to an HXP;
  * declared-origin request cookies and the exact current WebView user agent are encrypted into one
- * source/origin partition only after the user explicitly finishes the session.
+ * source/origin partition only after explicit user completion or host-owned verification renewal.
  */
 class ControlledWebLoginSession(
     private val context: Context,
@@ -165,13 +179,25 @@ class ControlledWebLoginSession(
     private val allowedOrigins: Set<HttpsOrigin>,
     private val credentials: SourceCredentialStore,
     private val onBlockedNavigation: (Uri) -> Unit = {},
+    private val requireCookieMetadata: Boolean = false,
+    private val onRenderProcessGone: () -> Unit = {},
 ) {
     private var webView: WebView? = null
+    private val pendingCaptures = mutableSetOf<CancellableContinuation<String>>()
     private var active = false
+    private var rendererGone = false
     private var ownsGlobalSession = false
+    private var replayedLegacyCookies = false
+    private val cleanup = Mutex()
     private var pendingInitialUrl: String? = null
     private var pendingBindVerifiedPage = false
-    private val verifiedPageNavigation = VerifiedPageNavigationTracker()
+    private var mainFrameGeneration = 0L
+    private var finishedGeneration: Long? = null
+    private var mainFrameFailed = false
+    private var mainFrameUrl: String? = null
+    private val verifiedPageNavigation = VerifiedPageNavigationTracker {
+        finishedGeneration = null
+    }
 
     init {
         require(sourceId.isNotBlank())
@@ -181,18 +207,24 @@ class ControlledWebLoginSession(
     @SuppressLint("SetJavaScriptEnabled")
     suspend fun open(initialUrl: String, bindAsVerifiedPage: Boolean = false): WebView {
         check(!active) { "Session is already active" }
+        check(!rendererGone) { "Verification renderer is unavailable; open a new session" }
+        if (requireCookieMetadata && !isCookieMetadataSupported()) {
+            throw CookieMetadataCompletionException(CookieMetadataCompletionFailure.UNSUPPORTED_PROVIDER)
+        }
         GLOBAL_SESSION.lock(this)
         ownsGlobalSession = true
         try {
             val initial = requireAllowed(Uri.parse(initialUrl))
             clearGlobalCookies()
             val restoredSessions = verifiedSessionsFor(initial)
+            replayedLegacyCookies = restoredSessions.any { it.second.cookieInfo == null }
             val initialOrigin = requireNotNull(originOf(initial))
             val restoredUserAgent = restoredSessions
                 .firstOrNull { (origin, _) -> origin.canonical == initialOrigin.canonical }
                 ?.second
                 ?.userAgent
             val view = WebView(context)
+            webView = view
             view.settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
@@ -209,7 +241,38 @@ class ControlledWebLoginSession(
             }
             CookieManager.getInstance().setAcceptThirdPartyCookies(view, false)
             view.webViewClient = object : WebViewClient() {
+                override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                    // Close and renderer loss both retire the identity before doing any cleanup.
+                    if (webView !== view) return true
+                    rendererGone = true
+                    active = false
+                    webView = null
+                    pendingInitialUrl = null
+                    pendingBindVerifiedPage = false
+                    mainFrameFailed = true
+                    mainFrameUrl = null
+                    verifiedPageNavigation.clear()
+                    try {
+                        try {
+                            (view.parent as? ViewGroup)?.removeView(view)
+                        } finally {
+                            // An unusable renderer must not receive stop/load/cache calls.
+                            view.destroy()
+                        }
+                    } finally {
+                        failPendingCaptures()
+                        try {
+                            this@ControlledWebLoginSession.onRenderProcessGone()
+                        } finally {
+                            dispose()
+                        }
+                    }
+                    return true
+                }
+
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                    if (webView !== view || !active) return true
+                    if (request.isForMainFrame) finishedGeneration = null
                     val target = request.url
                     val upgraded = upgradeDeclaredHttpsNavigation(
                         target,
@@ -242,6 +305,11 @@ class ControlledWebLoginSession(
                 }
 
                 override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
+                    if (webView !== view || !active) return
+                    mainFrameGeneration++
+                    finishedGeneration = null
+                    mainFrameFailed = false
+                    mainFrameUrl = null
                     val target = Uri.parse(url)
                     val upgraded = upgradeDeclaredHttpsNavigation(
                         target,
@@ -266,19 +334,44 @@ class ControlledWebLoginSession(
                         return
                     }
                     verifiedPageNavigation.onPageStarted(normalizedAllowedUrl(target))
+                    mainFrameUrl = normalizedAllowedUrl(target)
+                }
+
+                override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, errorResponse: WebResourceResponse) {
+                    if (webView !== view || !active) return
+                    if (request.isForMainFrame) {
+                        mainFrameFailed = true
+                        finishedGeneration = null
+                    }
+                }
+
+                override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
+                    if (webView !== view || !active) return
+                    if (request.isForMainFrame) {
+                        mainFrameFailed = true
+                        finishedGeneration = null
+                    }
                 }
 
                 override fun onPageFinished(view: WebView, url: String) {
+                    if (webView !== view || !active) return
                     val target = Uri.parse(url)
                     if (!isAllowed(target)) {
                         verifiedPageNavigation.clear()
                         return
                     }
-                    verifiedPageNavigation.onPageFinished(normalizedAllowedUrl(target))
+                    val normalizedUrl = normalizedAllowedUrl(target)
+                    verifiedPageNavigation.onPageFinished(normalizedUrl)
+                    val binding = verifiedPageNavigation.bindingFor(normalizedUrl)
+                    if (binding != null && binding.pageUrl == binding.requestUrl && mainFrameUrl == normalizedUrl &&
+                        !mainFrameFailed && view.progress == 100) finishedGeneration = mainFrameGeneration
                 }
             }
-            webView = view
-            restoreCookies(restoredSessions)
+            cleanup.withLock {
+                // A render-loss cleanup cannot release the shared jar while replay is suspended.
+                restoreCookies(restoredSessions)
+                check(webView === view && !rendererGone) { "Verification renderer is unavailable" }
+            }
             active = true
             pendingInitialUrl = initial.toString()
             pendingBindVerifiedPage = bindAsVerifiedPage
@@ -296,33 +389,65 @@ class ControlledWebLoginSession(
             }
             return view
         } catch (failure: Throwable) {
-            webView?.destroy()
-            webView = null
-            pendingInitialUrl = null
-            pendingBindVerifiedPage = false
-            verifiedPageNavigation.clear()
-            active = false
-            releaseGlobalSession()
+            close(failure)
             throw failure
         }
     }
 
-    /** Explicit user completion only. Stores no undeclared-origin cookies and always clears WebView state. */
+    /** User or host-owned renewal completion. Stores no undeclared-origin cookies and clears WebView state. */
     suspend fun finish() {
+        var failure: Throwable? = null
         try {
-            val userAgent = webView?.settings?.userAgentString.orEmpty()
-            val sessions = VerifiedBrowserSessionStore(credentials)
-            allowedOrigins.forEach { origin ->
-                CookieManager.getInstance().getCookie(origin.canonical)?.let { rawCookie ->
-                    sessions.put(
-                        SourceCredentialPartition(sourceId, origin),
-                        VerifiedBrowserSession(rawCookie, userAgent),
-                    )
+            val completion = currentCoroutineContext()
+            val view = checkNotNull(webView) { "Session is not active" }
+            check(active && ownsGlobalSession) { "Session is not active" }
+            view.stopLoading()
+            credentials.withExclusiveAccess {
+                completion.ensureActive()
+                check(active && ownsGlobalSession && webView === view) { "Session is not active" }
+                if (requireCookieMetadata && !isCookieMetadataSupported()) {
+                    throw CookieMetadataCompletionException(CookieMetadataCompletionFailure.UNSUPPORTED_PROVIDER)
+                }
+                val includeMetadata = !replayedLegacyCookies && isCookieMetadataSupported()
+                val sessions = VerifiedBrowserSessionStore(credentials)
+                val candidates = allowedOrigins.mapNotNull { origin ->
+                    val partition = SourceCredentialPartition(sourceId, origin)
+                    val previous = sessions.getSnapshot(partition)?.session
+                    val captured = captureBrowserCookies(origin, view.settings.userAgentString.orEmpty(), includeMetadata)
+                    if (requireCookieMetadata && previous != null && captured == null) incompleteCookieCapture()
+                    if (captured == null || (previous?.cookieInfo != null && captured.cookieInfo == null)) null
+                    else partition to captured
+                }
+                if (requireCookieMetadata && candidates.isEmpty()) incompleteCookieCapture()
+                // Validate every candidate before replacing any encrypted partition. Writes remain
+                // individually atomic, not a cross-origin transaction.
+                candidates.forEach { (partition, session) ->
+                    completion.ensureActive()
+                    check(active && ownsGlobalSession && webView === view) { "Session is not active" }
+                    sessions.put(partition, session)
                 }
             }
+            check(active && ownsGlobalSession && webView === view) { "Session is not active" }
+        } catch (error: Throwable) {
+            failure = error
+            throw error
         } finally {
-            close()
+            close(failure)
         }
+    }
+
+    /** Main-thread load identity only; signed source classification must separately admit its content. */
+    fun renewalGeneration(): Long? {
+        val view = webView ?: return null
+        if (!active || mainFrameFailed || view.progress != 100 || finishedGeneration != mainFrameGeneration) return null
+        val uri = view.url?.let(Uri::parse)?.takeIf(::isAllowed) ?: return null
+        val binding = verifiedPageNavigation.bindingFor(normalizedAllowedUrl(uri)) ?: return null
+        return finishedGeneration.takeIf { binding.pageUrl == binding.requestUrl && mainFrameUrl == binding.pageUrl }
+    }
+
+    suspend fun automaticFinish() {
+        check(!requireCookieMetadata) { "Cookie metadata completion requires explicit user completion" }
+        finish()
     }
 
     suspend fun cancel() = close()
@@ -354,15 +479,23 @@ class ControlledWebLoginSession(
     }
 
     /** Captures only the current allowed top-frame document. The caller must consume it in memory. */
-    suspend fun captureCurrentPage(maxBytes: Int): CapturedVerifiedPage {
+    suspend fun captureCurrentPage(maxBytes: Int, rawTextDocument: Boolean = false): CapturedVerifiedPage {
         require(maxBytes in 1..MAX_SNAPSHOT_BYTES)
         val view = checkNotNull(webView) { "Session is not active" }
         check(active && view.progress == 100) { "Page is not ready" }
-        val rawResult = suspendCancellableCoroutine { continuation ->
-            view.evaluateJavascript(
-                """(function(){var root=document.documentElement;var html=root?root.outerHTML:'';var bytes=new Blob([html]).size;return JSON.stringify({url:window.location.href,html:bytes<=$maxBytes?html:null,oversized:bytes>$maxBytes});})()""",
-            ) { value -> continuation.resume(value) }
+        var capture: CancellableContinuation<String>? = null
+        val rawResult = try {
+            suspendCancellableCoroutine<String> { continuation ->
+                capture = continuation
+                pendingCaptures.add(continuation)
+                view.evaluateJavascript(
+                    """(function(){var root=document.documentElement;var type=(document.contentType||'').split(';')[0].toLowerCase();var body=document.body;var html=${rawTextDocument}&&(type==='application/json'||type==='text/plain')?(body?(body.innerText||body.textContent||''):''):(root?root.outerHTML:'');var bytes=new Blob([html]).size;return JSON.stringify({url:window.location.href,html:bytes<=$maxBytes?html:null,oversized:bytes>$maxBytes});})()""",
+                ) { value -> if (continuation.isActive) continuation.resume(value) }
+            }
+        } finally {
+            capture?.let(pendingCaptures::remove)
         }
+        check(active && webView === view) { "Session is not active" }
         val payload = when (val value = JSONTokener(rawResult).nextValue()) {
             is JSONObject -> value
             is String -> JSONObject(value)
@@ -381,23 +514,52 @@ class ControlledWebLoginSession(
         )
     }
 
-    private suspend fun close() {
-        if (!ownsGlobalSession && !active && webView == null) return
+    private fun failPendingCaptures() {
+        val captures = pendingCaptures.toList()
+        pendingCaptures.clear()
+        captures.forEach { continuation ->
+            if (continuation.isActive) continuation.resumeWith(Result.failure(
+                IllegalStateException("Verification page is no longer active"),
+            ))
+        }
+    }
+
+    private suspend fun close(failure: Throwable? = null) {
         try {
-            pendingInitialUrl = null
-            pendingBindVerifiedPage = false
-            webView?.apply {
-                stopLoading()
-                clearHistory()
-                clearCache(true)
-                destroy()
+            withContext(NonCancellable + Dispatchers.Main.immediate) {
+                cleanup.withLock {
+                    if (!ownsGlobalSession && !active && webView == null) return@withLock
+                    pendingInitialUrl = null
+                    pendingBindVerifiedPage = false
+                    val view = webView
+                    webView = null
+                    active = false
+                    failPendingCaptures()
+                    try {
+                        try {
+                            view?.apply {
+                                (parent as? ViewGroup)?.removeView(this)
+                                try {
+                                    stopLoading()
+                                    clearHistory()
+                                    clearCache(true)
+                                } finally {
+                                    destroy()
+                                }
+                            }
+                        } finally {
+                            clearGlobalCookies()
+                        }
+                    } finally {
+                        verifiedPageNavigation.clear()
+                        active = false
+                        releaseGlobalSession()
+                    }
+                }
             }
-            webView = null
-            clearGlobalCookies()
-        } finally {
-            verifiedPageNavigation.clear()
-            active = false
-            releaseGlobalSession()
+        } catch (cleanupFailure: Throwable) {
+            if (failure == null) throw cleanupFailure
+            if (cleanupFailure !== failure) failure.addSuppressed(cleanupFailure)
         }
     }
 
@@ -445,7 +607,7 @@ class ControlledWebLoginSession(
                         ?.takeIf { it.userAgent == initialSession.userAgent }
                         ?.let { add(origin to it) }
                 }
-            }
+            }.filter { (_, session) -> !requireCookieMetadata || session.cookieInfo != null }
         }.getOrDefault(emptyList())
     }
 
@@ -467,12 +629,14 @@ class ControlledWebLoginSession(
     private suspend fun restoreCookies(sessions: List<Pair<HttpsOrigin, VerifiedBrowserSession>>) {
         val cookies = CookieManager.getInstance()
         sessions.forEach { (origin, session) ->
-            session.requestCookies.split(';').forEach { fragment ->
-                val pair = fragment.trim()
-                if (pair.indexOf('=') > 0) {
-                    suspendCancellableCoroutine { continuation ->
-                        cookies.setCookie(origin.canonical, "$pair; Path=/; Secure") {
-                            continuation.resume(Unit)
+            session.restoreCookieHeaders(origin).forEach { header ->
+                suspendCancellableCoroutine { continuation ->
+                    cookies.setCookie("${origin.canonical}/", header) { accepted ->
+                        if (continuation.isActive) {
+                            if (accepted) continuation.resume(Unit)
+                            else continuation.resumeWith(Result.failure(
+                                CookieMetadataCompletionException(CookieMetadataCompletionFailure.INCOMPLETE_CAPTURE),
+                            ))
                         }
                     }
                 }
@@ -481,15 +645,14 @@ class ControlledWebLoginSession(
         cookies.flush()
     }
 
-    private suspend fun clearGlobalCookies() = suspendCancellableCoroutine { continuation ->
-        CookieManager.getInstance().removeAllCookies { continuation.resume(Unit) }
-        CookieManager.getInstance().flush()
-    }
+    private suspend fun clearGlobalCookies() = clearBrowserCookies()
 
     companion object {
         private val GLOBAL_SESSION = Mutex()
         private val CLEANUP_SCOPE = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         internal const val MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024
+
+        fun isCookieMetadataSupported(): Boolean = cookieMetadataSupported()
 
         internal suspend fun <T> withIdleBrowser(block: suspend () -> T): T? {
             if (!GLOBAL_SESSION.tryLock(VerifiedBrowserGetTransport::class.java)) return null

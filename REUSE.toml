@@ -11,6 +11,7 @@ path = [
   "tsuyomi-android/app/src/main/res/values/strings.xml",
   "tsuyomi-android/app/src/main/res/values/publications.xml",
   "tsuyomi-android/feature/browse/src/main/res/values/strings.xml",
+  "tsuyomi-android/feature/search/src/main/res/values/strings.xml",
   "tsuyomi-android/app/src/main/res/drawable-nodpi/tsuyomi_launcher_artwork.png",
   "tsuyomi-android/feature/settings/src/main/res/raw/apache_license_2_0.txt",
   "tsuyomi-android/reader/ui/src/main/res/values/strings.xml",

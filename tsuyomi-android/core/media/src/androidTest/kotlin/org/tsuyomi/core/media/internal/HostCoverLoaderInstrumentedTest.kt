@@ -25,10 +25,12 @@ import kotlinx.coroutines.withContext
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.tsuyomi.core.media.api.CoverMediaFetcher
+import org.tsuyomi.core.media.api.CoverMediaPayload
 import org.tsuyomi.core.media.api.CoverRequest
 import org.tsuyomi.core.media.api.CoverUiState
 import org.tsuyomi.core.media.api.FallbackSpec
@@ -44,6 +46,111 @@ class HostCoverLoaderInstrumentedTest {
         context.cacheDir.listFiles()
             ?.filter { it.name.startsWith("cover-media-test") }
             ?.forEach(java.io.File::deleteRecursively)
+    }
+
+    @Test
+    fun cancellation_after_memory_publication_keeps_the_cached_bitmap_valid() = runBlocking {
+        val encoded = encodedBitmap(4, 6, Bitmap.CompressFormat.PNG)
+        for (kind in MediaKind.entries) {
+            val url = "https://image.example/published-${kind.name}.png"
+            var requests = 0
+            lateinit var loader: HostCoverLoader
+            val fetcher = object : CoverMediaFetcher {
+                override suspend fun fetch(url: String, referrerUrl: String?): CoverMediaPayload {
+                    requests++
+                    return CoverMediaPayload(encoded, "image/png")
+                }
+
+                override suspend fun admitPublication(action: () -> Unit) {
+                    action()
+                    // Disk publication has no memory entry yet. Cancel only after actual memory transfer.
+                    if (loader.cached(url, 4, 6, kind) != null)
+                        throw CancellationException("Publication owner cancelled on return")
+                }
+            }
+            loader = HostCoverLoader(context, MediaOriginPolicy(setOf(HttpsOrigin("https://image.example"))),
+                "cover-media-test-published-${kind.name}", mediaFetcher = fetcher)
+            try {
+                val failure = runCatching { loader.load(url, null, 4, 6, kind) }.exceptionOrNull()
+                assertTrue(failure is CancellationException)
+                val cached = requireNotNull(loader.cached(url, 4, 6, kind))
+                assertTrue("Memory must not retain a recycled published bitmap", !cached.isRecycled)
+                assertEquals(android.graphics.Color.rgb(20, 40, 60), cached.getPixel(0, 0))
+                val reentered = loader.load(url, null, 4, 6, kind)
+                assertSame(cached, reentered)
+                assertTrue(!reentered.isRecycled)
+                assertEquals(4, reentered.width)
+                assertEquals(6, reentered.height)
+                assertEquals(1, requests)
+            } finally { loader.close() }
+        }
+    }
+
+    @Test
+    fun strictReaderDownloadRejectsRetiredPrecommitAndNeverReportsMemoryAsOffline() = runBlocking {
+        val encoded = ByteArrayOutputStream().use { output ->
+            Bitmap.createBitmap(4, 6, Bitmap.Config.ARGB_8888).run {
+                assertTrue(compress(Bitmap.CompressFormat.PNG, 100, output)); recycle()
+            }
+            output.toByteArray()
+        }
+        var current = true
+        var requests = 0
+        val transport = object : MediaTransport {
+            override suspend fun fetch(url: String, policy: MediaOriginPolicy, maxBytes: Int): EncodedMedia {
+                requests++; policy.requireAllowed(url); current = false
+                return EncodedMedia(encoded, "image/png")
+            }
+        }
+        val loader = HostCoverLoader(context, MediaOriginPolicy(setOf(HttpsOrigin("https://image.example"))),
+            "cover-media-test-forum-retired", transport = transport)
+        try {
+            val error = runCatching {
+                loader.cacheForOffline("https://image.example/retired.png", null, 4, 6, MediaKind.READER_ILLUSTRATION) { move ->
+                    if (!current) throw CancellationException("Forum document retired")
+                    move()
+                }
+            }.exceptionOrNull()
+            assertTrue(error is CancellationException)
+            assertNull(loader.readOffline("https://image.example/retired.png", 4, 6, MediaKind.READER_ILLUSTRATION))
+            assertEquals(1, requests)
+        } finally { loader.close() }
+    }
+
+    @Test
+    fun strictReaderDownloadSurvivesRecreationAndQuotaFailureIsNotSuccess() = runBlocking {
+        val encoded = ByteArrayOutputStream().use { output ->
+            Bitmap.createBitmap(4, 6, Bitmap.Config.ARGB_8888).run {
+                assertTrue(compress(Bitmap.CompressFormat.PNG, 100, output)); recycle()
+            }
+            output.toByteArray()
+        }
+        var requests = 0
+        val policy = MediaOriginPolicy(setOf(HttpsOrigin("https://image.example")))
+        val transport = object : MediaTransport {
+            override suspend fun fetch(url: String, policy: MediaOriginPolicy, maxBytes: Int): EncodedMedia {
+                requests++; policy.requireAllowed(url); return EncodedMedia(encoded, "image/png")
+            }
+        }
+        val loader = HostCoverLoader(context, policy, "cover-media-test-forum-durable", transport = transport)
+        try {
+            loader.cacheForOffline("https://image.example/durable.png", null, 4, 6, MediaKind.READER_ILLUSTRATION) { it() }
+        } finally { loader.close() }
+        val restored = HostCoverLoader(context, policy, "cover-media-test-forum-durable", transport = transport)
+        try {
+            val bitmap = requireNotNull(restored.readOffline("https://image.example/durable.png", 4, 6, MediaKind.READER_ILLUSTRATION))
+            assertEquals(4, bitmap.width); assertEquals(6, bitmap.height)
+            assertNull(restored.readOffline("https://image.example/missing.png", 4, 6, MediaKind.READER_ILLUSTRATION))
+            assertEquals("Offline reads must not fetch even a missing image", 1, requests)
+        } finally { restored.close() }
+        val quota = HostCoverLoader(context, policy, "cover-media-test-forum-quota", transport = transport,
+            diskQuota = org.tsuyomi.core.files.StorageQuota(maxBytes = 1, maxEntries = 1))
+        try {
+            assertTrue(runCatching {
+                quota.cacheForOffline("https://image.example/quota.png", null, 4, 6, MediaKind.READER_ILLUSTRATION) { it() }
+            }.exceptionOrNull() is org.tsuyomi.core.files.StorageException)
+            assertNull(quota.readOffline("https://image.example/quota.png", 4, 6, MediaKind.READER_ILLUSTRATION))
+        } finally { quota.close() }
     }
 
     @Test

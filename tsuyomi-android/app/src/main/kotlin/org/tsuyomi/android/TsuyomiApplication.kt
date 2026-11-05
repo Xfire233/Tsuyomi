@@ -7,6 +7,9 @@ package org.tsuyomi.android
 
 import android.app.Application
 import android.content.BroadcastReceiver
+import android.content.pm.ApplicationInfo
+import android.util.Log
+import org.tsuyomi.core.network.SourceReadTrace
 import androidx.annotation.VisibleForTesting
 import androidx.room.Room
 import androidx.work.WorkManager
@@ -28,6 +31,9 @@ import org.tsuyomi.core.database.MIGRATION_10_11
 import org.tsuyomi.core.database.MIGRATION_11_12
 import org.tsuyomi.core.database.MIGRATION_12_13
 import org.tsuyomi.core.database.MIGRATION_13_14
+import org.tsuyomi.core.database.MIGRATION_14_15
+import org.tsuyomi.core.database.MIGRATION_15_16
+import org.tsuyomi.core.database.MIGRATION_16_17
 import org.tsuyomi.core.database.RoomLibraryRepository
 import org.tsuyomi.core.database.RoomTransferRepository
 import org.tsuyomi.core.database.TsuyomiDatabase
@@ -44,6 +50,11 @@ import org.tsuyomi.core.preferences.createAppPreferencesDataStore
 
 class TsuyomiApplication : Application() {
     internal val extensionMutationMutex = kotlinx.coroutines.sync.Mutex()
+    internal val sourceCredentials by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        org.tsuyomi.core.security.SourceCredentialStore(this)
+    }
+    @set:VisibleForTesting(otherwise = VisibleForTesting.NONE)
+    internal var sourceSearchProviderFactory: ((SourceInstallController) -> SourceSearchSessionProvider)? = null
     internal val officialRepository by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         OfficialRepositoryConfiguration.createClient(this)
     }
@@ -84,7 +95,17 @@ class TsuyomiApplication : Application() {
                 MIGRATION_11_12,
                 MIGRATION_12_13,
                 MIGRATION_13_14,
+                MIGRATION_14_15,
+                MIGRATION_15_16,
+                MIGRATION_16_17,
             )
+            .addCallback(object : androidx.room.RoomDatabase.Callback() {
+                override fun onOpen(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                    // Only native records have captured authority. Process death never replays a write.
+                    db.execSQL("UPDATE remote_library_reconciliation SET state='UNRESOLVED' WHERE credential_authority IS NOT NULL AND state='IN_FLIGHT'")
+                    db.execSQL("UPDATE remote_library_reconciliation SET state='CANCELLED' WHERE credential_authority IS NOT NULL AND state='PENDING_USER_ACTION'")
+                }
+            })
             .build()
     }
     @get:VisibleForTesting(otherwise = VisibleForTesting.PRIVATE)
@@ -131,6 +152,15 @@ class TsuyomiApplication : Application() {
         val parserProcess = "$packageName:publication_parser"
         val processName = Application.getProcessName()
         if (processName == parserProcess || processName.startsWith("$parserProcess:")) return
+        if (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) {
+            SourceReadTrace.installDebugSink { event ->
+                Log.d("TsuyomiReadTrace", "op=${event.operationId} read=${event.readId} req=${event.requestId} " +
+                    "operation=${event.operation} stage=${event.stage} outcome=${event.outcome} reason=${event.reason} " +
+                    "elapsed_us=${event.elapsedUs} first_stage=${event.firstStage} first_reason=${event.firstReason} " +
+                    "first_req=${event.firstRequestId} status=${event.status} bytes=${event.bytes} reads=${event.reads} " +
+                    "count=${event.count} owned=${event.owned} open=${event.open} dropped=${event.droppedEvents}")
+            }
+        }
         updateScope.launch { updateRuntime.restore() }
     }
 

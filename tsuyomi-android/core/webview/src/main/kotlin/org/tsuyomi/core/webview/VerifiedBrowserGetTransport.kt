@@ -8,16 +8,21 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.os.SystemClock
 import android.util.Log
+import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
-import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import java.net.URI
 import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -52,30 +57,12 @@ class VerifiedBrowserGetTransport(
 ) : HostHttpTransport {
     private val appContext = context.applicationContext
     private val credentials = SourceCredentialStore(appContext)
-    private var warmView: WebView? = null
     private var nextRequestAt = 0L
     private var pacingMillis = MIN_INTERVAL_MS
     private var lastFetchAt = 0L
     private var burst = 0
+    private var pendingCapture: CancellableContinuation<String>? = null
 
-    init {
-        // The warm WebView costs a whole sandboxed renderer, so release it when the app leaves the
-        // foreground. Releasing on an idle timer instead would rebuild it mid-read.
-        (appContext as? android.app.Application)?.registerActivityLifecycleCallbacks(
-            object : android.app.Application.ActivityLifecycleCallbacks {
-                override fun onActivityStopped(activity: android.app.Activity) {
-                    warmView?.let(::releaseView)
-                }
-
-                override fun onActivityCreated(activity: android.app.Activity, state: android.os.Bundle?) = Unit
-                override fun onActivityStarted(activity: android.app.Activity) = Unit
-                override fun onActivityResumed(activity: android.app.Activity) = Unit
-                override fun onActivityPaused(activity: android.app.Activity) = Unit
-                override fun onActivitySaveInstanceState(activity: android.app.Activity, state: android.os.Bundle) = Unit
-                override fun onActivityDestroyed(activity: android.app.Activity) = Unit
-            },
-        )
-    }
 
     override suspend fun execute(request: HostHttpRequest): HostHttpResponse {
         if (request.method != NetworkMethod.GET || request.body != null) {
@@ -85,7 +72,6 @@ class VerifiedBrowserGetTransport(
         if (allowedOrigins.none { it.canonical == origin.canonical }) {
             throw HostNetworkException(HostNetworkError.DISALLOWED_ORIGIN)
         }
-        val startedAt = SystemClock.uptimeMillis()
         pace()
         val response = ControlledWebLoginSession.withIdleBrowser {
             withContext(Dispatchers.Main) { fetch(request, origin) }
@@ -95,12 +81,15 @@ class VerifiedBrowserGetTransport(
 
     @SuppressLint("SetJavaScriptEnabled")
     private suspend fun fetch(request: HostHttpRequest, origin: HttpsOrigin): HostHttpResponse {
-        val sessions = restoreSessions(origin)
-        val userAgent = sessions.firstOrNull { it.first.canonical == origin.canonical }?.second?.userAgent
-            ?: sessions.firstOrNull()?.second?.userAgent
-        restoreCookies(sessions)
-        val view = warmView ?: createView()
+        var ownedView: WebView? = null
+        var failure: Throwable? = null
         try {
+            val sessions = restoreSessions(origin)
+            val userAgent = sessions.firstOrNull { it.first.canonical == origin.canonical }?.second?.userAgent
+                ?: sessions.firstOrNull()?.second?.userAgent
+            restoreCookies(sessions)
+            val view = WebView(appContext)
+            ownedView = view
             view.measure(
                 android.view.View.MeasureSpec.makeMeasureSpec(1080, android.view.View.MeasureSpec.EXACTLY),
                 android.view.View.MeasureSpec.makeMeasureSpec(1920, android.view.View.MeasureSpec.EXACTLY),
@@ -118,12 +107,34 @@ class VerifiedBrowserGetTransport(
             CookieManager.getInstance().setAcceptThirdPartyCookies(view, false)
             val finished = Channel<Unit>(Channel.CONFLATED)
             view.webViewClient = object : WebViewClient() {
+                override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                    if (ownedView !== view) return true
+                    val error = HostNetworkException(HostNetworkError.TRANSPORT)
+                    ownedView = null
+                    try {
+                        try {
+                            (view.parent as? ViewGroup)?.removeView(view)
+                        } finally {
+                            // Do not send stop/load/cache calls to an unusable renderer.
+                            view.destroy()
+                        }
+                    } finally {
+                        finished.close(error)
+                        pendingCapture?.let { continuation ->
+                            pendingCapture = null
+                            if (continuation.isActive) continuation.resumeWith(Result.failure(error))
+                        }
+                    }
+                    return true
+                }
+
                 override fun shouldOverrideUrlLoading(view: WebView, webRequest: WebResourceRequest): Boolean {
+                    if (ownedView !== view) return true
                     return originOf(URI(webRequest.url.toString()))?.canonical !in allowedOrigins.map { it.canonical }
                 }
 
                 override fun onPageFinished(view: WebView, url: String) {
-                    finished.trySend(Unit)
+                    if (ownedView === view) finished.trySend(Unit)
                 }
 
                 override fun onReceivedError(
@@ -131,19 +142,23 @@ class VerifiedBrowserGetTransport(
                     request: WebResourceRequest,
                     error: WebResourceError,
                 ) {
-                    finished.trySend(Unit)
+                    if (ownedView === view) finished.trySend(Unit)
                 }
             }
             val extraHeaders = request.referrer?.let { mapOf("Referer" to it.toASCIIString()) }.orEmpty()
             if (extraHeaders.isEmpty()) view.loadUrl(request.url.toString()) else view.loadUrl(request.url.toString(), extraHeaders)
-            awaitSettled(finished, view, request.timeoutMs)
+            val isCurrent = { ownedView === view }
+            awaitSettled(finished, view, request.timeoutMs, isCurrent)
+            if (ownedView !== view) throw HostNetworkException(HostNetworkError.TRANSPORT)
             val html = captureHtml(view, request.maxResponseBytes)
+            if (ownedView !== view) throw HostNetworkException(HostNetworkError.TRANSPORT)
             if (pageMarkersOf(html).contains(ACCESS_DENIED_MARKER)) {
                 noteBlocked()
                 throw HostNetworkException(HostNetworkError.TRANSPORT)
             }
             noteServed()
-            persistCookies(sessions, view.settings.userAgentString.orEmpty())
+            persistCookies(sessions, view.settings.userAgentString.orEmpty(), isCurrent)
+            if (ownedView !== view) throw HostNetworkException(HostNetworkError.TRANSPORT)
             val bytes = encode(html, request.decode)
             if (bytes.size > request.maxResponseBytes) throw HostNetworkException(HostNetworkError.RESPONSE_LIMIT)
             return HostHttpResponse(
@@ -153,8 +168,23 @@ class VerifiedBrowserGetTransport(
                 bytes = bytes,
             )
         } catch (error: Throwable) {
-            releaseView(view)
+            failure = error
             throw error
+        } finally {
+            try {
+                withContext(NonCancellable + Dispatchers.Main.immediate) {
+                    try {
+                        val view = ownedView
+                        ownedView = null
+                        view?.let(::releaseView)
+                    } finally {
+                        clearBrowserCookies()
+                    }
+                }
+            } catch (cleanupFailure: Throwable) {
+                if (failure == null) throw cleanupFailure
+                if (cleanupFailure !== failure) failure.addSuppressed(cleanupFailure)
+            }
         }
     }
 
@@ -184,50 +214,14 @@ class VerifiedBrowserGetTransport(
     }
 
     private fun releaseView(view: WebView) {
-        if (warmView === view) warmView = null
-        runCatching { view.stopLoading() }
-        runCatching { view.destroy() }
+        try {
+            (view.parent as? ViewGroup)?.removeView(view)
+            view.stopLoading()
+        } finally {
+            view.destroy()
+        }
     }
 
-    @SuppressLint("SetJavaScriptEnabled")
-    private fun createView(): WebView {
-        val view = WebView(appContext).also { warmView = it }
-        view.measure(
-            android.view.View.MeasureSpec.makeMeasureSpec(1080, android.view.View.MeasureSpec.EXACTLY),
-            android.view.View.MeasureSpec.makeMeasureSpec(1920, android.view.View.MeasureSpec.EXACTLY),
-        )
-        view.layout(0, 0, 1080, 1920)
-        view.settings.apply {
-            javaScriptEnabled = true
-            domStorageEnabled = true
-            allowFileAccess = false
-            allowContentAccess = false
-            mediaPlaybackRequiresUserGesture = true
-            setSupportMultipleWindows(false)
-        }
-        CookieManager.getInstance().setAcceptThirdPartyCookies(view, false)
-        return view
-    }
-
-    /**
-     * The host's own browsing WebView can already hold an admitted session for this origin while the
-     * encrypted partition is still empty. Adopt that jar once, so a challenged fetch does not
-     * require a separate verification round trip, and record why adoption was impossible.
-     */
-    private fun adoptBrowserSession(
-        origin: HttpsOrigin,
-        store: VerifiedBrowserSessionStore,
-    ): VerifiedBrowserSession {
-        val rawCookie = CookieManager.getInstance().getCookie(origin.canonical)?.takeIf { it.isNotBlank() }
-        if (rawCookie == null) {
-            Log.w(WEBVIEW_TIMING_TAG, "fallback-unavailable reason=no-session ${origin.canonical}")
-            throw HostNetworkException(HostNetworkError.TRANSPORT)
-        }
-        val session = VerifiedBrowserSession(rawCookie, WebSettings.getDefaultUserAgent(appContext))
-        store.put(SourceCredentialPartition(sourceId, origin), session)
-        Log.i(WEBVIEW_TIMING_TAG, "adopted-session ${origin.canonical}")
-        return session
-    }
 
     private fun pageMarkersOf(html: String): String = buildList {
         if (html.contains("Just a moment", ignoreCase = true)) add("just-a-moment")
@@ -243,7 +237,7 @@ class VerifiedBrowserGetTransport(
     private fun restoreSessions(initial: HttpsOrigin): List<Pair<HttpsOrigin, VerifiedBrowserSession>> {
         val store = VerifiedBrowserSessionStore(credentials)
         val initialSession = store.getSnapshot(SourceCredentialPartition(sourceId, initial))?.session
-            ?: adoptBrowserSession(initial, store)
+            ?: throw HostNetworkException(HostNetworkError.TRANSPORT)
         return buildList {
             add(initial to initialSession)
             allowedOrigins.forEach { origin ->
@@ -258,13 +252,17 @@ class VerifiedBrowserGetTransport(
 
     private suspend fun restoreCookies(sessions: List<Pair<HttpsOrigin, VerifiedBrowserSession>>) {
         val cookies = CookieManager.getInstance()
+        // Do not mix scoped records with an earlier source's or legacy replay's global jar.
+        clearBrowserCookies()
         sessions.forEach { (origin, session) ->
-            session.requestCookies.split(';').forEach { fragment ->
-                val pair = fragment.trim()
-                if (pair.indexOf('=') > 0) {
-                    suspendCancellableCoroutine { continuation ->
-                        cookies.setCookie(origin.canonical, "$pair; Path=/; Secure") {
-                            continuation.resume(Unit)
+            session.restoreCookieHeaders(origin).forEach { header ->
+                suspendCancellableCoroutine { continuation ->
+                    cookies.setCookie("${origin.canonical}/", header) { accepted ->
+                        if (continuation.isActive) {
+                            if (accepted) continuation.resume(Unit)
+                            else continuation.resumeWith(Result.failure(
+                                CookieMetadataCompletionException(CookieMetadataCompletionFailure.INCOMPLETE_CAPTURE),
+                            ))
                         }
                     }
                 }
@@ -273,17 +271,45 @@ class VerifiedBrowserGetTransport(
         cookies.flush()
     }
 
-    private fun persistCookies(sessions: List<Pair<HttpsOrigin, VerifiedBrowserSession>>, userAgent: String) {
-        val store = VerifiedBrowserSessionStore(credentials)
-        sessions.forEach { (origin, session) ->
-            val rawCookie = CookieManager.getInstance().getCookie(origin.canonical) ?: return@forEach
-            val agent = userAgent.ifBlank { session.userAgent }
-            if (rawCookie == session.requestCookies && agent == session.userAgent) return@forEach
-            store.put(SourceCredentialPartition(sourceId, origin), VerifiedBrowserSession(rawCookie, agent))
+    private suspend fun persistCookies(
+        sessions: List<Pair<HttpsOrigin, VerifiedBrowserSession>>,
+        userAgent: String,
+        isCurrent: () -> Boolean,
+    ) {
+        val completion = currentCoroutineContext()
+        credentials.withExclusiveAccess {
+            completion.ensureActive()
+            if (!isCurrent()) throw HostNetworkException(HostNetworkError.TRANSPORT)
+            val store = VerifiedBrowserSessionStore(credentials)
+            // Any historical replay taints the shared jar, including overlapping sibling origins.
+            val includeMetadata = sessions.all { it.second.cookieInfo != null } &&
+                ControlledWebLoginSession.isCookieMetadataSupported()
+            val candidates = try {
+                sessions.mapNotNull { (origin, session) ->
+                    val partition = SourceCredentialPartition(sourceId, origin)
+                    if (store.getSnapshot(partition)?.session != session) return@mapNotNull null
+                    if (session.cookieInfo != null && !includeMetadata) return@mapNotNull null
+                    val captured = captureBrowserCookies(origin, userAgent.ifBlank { session.userAgent }, includeMetadata)
+                        ?: return@mapNotNull null
+                    if (captured == session) null else partition to captured
+                }
+            } catch (_: CookieMetadataCompletionException) {
+                // A read cannot silently complete legacy custody or discard prior full metadata.
+                return@withExclusiveAccess
+            }
+            candidates.forEach { (partition, session) ->
+                completion.ensureActive()
+                store.put(partition, session)
+            }
         }
     }
 
-    private suspend fun awaitSettled(finished: Channel<Unit>, view: WebView, timeoutMs: Int) {
+    private suspend fun awaitSettled(
+        finished: Channel<Unit>,
+        view: WebView,
+        timeoutMs: Int,
+        isCurrent: () -> Boolean,
+    ) {
         val budget = timeoutMs.coerceIn(3_000, 25_000).toLong()
         // A challenge interstitial reloads itself when it is solved, and a page reports finished
         // before late scripts mutate the DOM. Keep consuming finish signals inside one bounded
@@ -292,16 +318,22 @@ class VerifiedBrowserGetTransport(
             while (true) {
                 finished.receive()
                 delay(SETTLE_MS)
+                if (!isCurrent()) throw HostNetworkException(HostNetworkError.TRANSPORT)
                 if (!view.title.orEmpty().contains("Just a moment", ignoreCase = true)) return@withTimeoutOrNull
             }
         }
     }
 
     private suspend fun captureHtml(view: WebView, maxBytes: Int): String {
-        val rawResult = suspendCancellableCoroutine { continuation ->
-            view.evaluateJavascript(
-                """(function(){var root=document.documentElement;var html=root?root.outerHTML:'';return JSON.stringify({html:html.length<=$maxBytes?html:null,oversized:html.length>$maxBytes});})()""",
-            ) { value -> continuation.resume(value) }
+        val rawResult = try {
+            suspendCancellableCoroutine<String> { continuation ->
+                pendingCapture = continuation
+                view.evaluateJavascript(
+                    """(function(){var root=document.documentElement;var html=root?root.outerHTML:'';return JSON.stringify({html:html.length<=$maxBytes?html:null,oversized:html.length>$maxBytes});})()""",
+                ) { value -> if (continuation.isActive) continuation.resume(value) }
+            }
+        } finally {
+            pendingCapture = null
         }
         val payload = when (val value = JSONTokener(rawResult).nextValue()) {
             is JSONObject -> value

@@ -18,6 +18,18 @@ import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Semaphore
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ThreadContextElement
+import kotlinx.coroutines.job
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 
 /**
  * Source/origin-partitioned protected credential store. Files are rooted in noBackupFilesDir, are
@@ -29,6 +41,62 @@ class SourceCredentialStore(
 ) {
     private val directory: File = File(context.noBackupFilesDir, DIRECTORY_NAME).canonicalFile
     private val random = SecureRandom()
+    private val lifecycle = lifecycles.computeIfAbsent(directory.path) { CredentialLifecycle() }
+
+    /** All store instances share this directory owner, including replacement and corrupt deletion. */
+    fun <T> withExclusiveAccess(block: () -> T): T {
+        if (lifecycle.access.get() === lifecycle.synchronousAccess) return block()
+        lifecycle.permit.acquire()
+        lifecycle.access.set(lifecycle.synchronousAccess)
+        try { return block() }
+        finally { lifecycle.access.remove(); lifecycle.permit.release() }
+    }
+    /** Publication tokens permit admission reads and their proven-corrupt cleanup, never put/delete. */
+    internal fun <T> withSnapshotAccess(block: () -> T): T =
+        if (lifecycle.access.get()?.active == true) block() else withExclusiveAccess(block)
+
+
+    /** Acquire/release on IO so a synchronous browser writer cannot block the releasing UI thread. */
+    suspend fun <T> withPublication(block: suspend () -> T): T {
+        return withContext(Dispatchers.IO) {
+            currentCoroutineContext().ensureActive()
+            val access = CredentialAccess(currentCoroutineContext().job)
+            lifecycle.permit.acquire()
+            try {
+                currentCoroutineContext().ensureActive()
+                withContext(PublicationContext(lifecycle, access)) { block() }
+            } finally {
+                access.active = false
+                lifecycle.permit.release()
+            }
+        }
+    }
+
+    private class CredentialAccess(val owner: Job? = null) {
+        @Volatile
+        var active = true
+    }
+    private class CredentialLifecycle : CoroutineContext.Key<PublicationContext> {
+        val permit = Semaphore(1)
+        val access = ThreadLocal<CredentialAccess?>()
+        val synchronousAccess = CredentialAccess()
+    }
+
+    /** A copied context on a foreign writer Job has no snapshot/cleanup access to this owner. */
+    private class PublicationContext(private val lifecycle: CredentialLifecycle, private val access: CredentialAccess) :
+        ThreadContextElement<CredentialAccess?>, AbstractCoroutineContextElement(lifecycle) {
+        @OptIn(ExperimentalCoroutinesApi::class)
+        override fun updateThreadContext(context: CoroutineContext): CredentialAccess? {
+            val previous = lifecycle.access.get()
+            var job = context[Job]
+            while (job != null && job !== access.owner) job = job.parent
+            lifecycle.access.set(access.takeIf { it.active && job === it.owner })
+            return previous
+        }
+        override fun restoreThreadContext(context: CoroutineContext, oldState: CredentialAccess?) {
+            lifecycle.access.set(oldState)
+        }
+    }
 
     init {
         require(directory.isDirectory || directory.mkdirs()) { "Credential storage is unavailable" }
@@ -41,12 +109,11 @@ class SourceCredentialStore(
      * credential-bound caches. [renewCachePartition] mints a fresh id when the credential identity
      * itself changed, which keeps partitions isolated across logins.
      */
-    @Synchronized
     fun put(
         partition: SourceCredentialPartition,
         plaintext: ByteArray,
         renewCachePartition: Boolean = false,
-    ) {
+    ): Unit = withExclusiveAccess {
         require(plaintext.size <= MAX_PLAINTEXT_BYTES) { "Credential payload exceeds storage limit" }
         val reused = if (renewCachePartition) null else existingCachePartitionId(partition)
         val cachePartitionId = reused ?: ByteArray(CREDENTIAL_CACHE_PARTITION_BYTES).also(random::nextBytes)
@@ -82,15 +149,10 @@ class SourceCredentialStore(
     }
 
     /** Returns the decrypted value together with an opaque revision for credential-bound caches. */
-    @Synchronized
-    fun getSnapshot(partition: SourceCredentialPartition): SourceCredentialSnapshot? {
+    fun getSnapshot(partition: SourceCredentialPartition): SourceCredentialSnapshot? = withSnapshotAccess {
         val source = fileFor(partition)
-        if (!source.exists()) return null
-        val encoded = try {
-            source.readBytes()
-        } catch (_: IOException) {
-            throw CredentialStorageException(CredentialStorageError.UNAVAILABLE)
-        }
+        if (!source.exists()) return@withSnapshotAccess null
+        val encoded = readRecord(source)
         val record = try {
             CredentialRecord.decode(encoded)
         } catch (_: IOException) {
@@ -108,18 +170,37 @@ class SourceCredentialStore(
             }
             throw failure
         }
-        return SourceCredentialSnapshot(
+        val revision = sha256(encoded)
+        SourceCredentialSnapshot(
             plaintext = plaintext,
-            cachePartitionId = record.cachePartitionId?.toHex() ?: sha256(encoded),
+            cachePartitionId = record.cachePartitionId?.toHex() ?: revision,
+            storageRevision = revision,
         )
+    }
+
+    /** Live change detection only: this fingerprint does not decode or authenticate the record. */
+    fun recordRevision(partition: SourceCredentialPartition): String? = withSnapshotAccess {
+        val source = fileFor(partition)
+        if (!source.exists()) return@withSnapshotAccess null
+        sha256(readRecord(source))
+    }
+
+    private fun readRecord(source: File): ByteArray = try {
+        source.readBytes()
+    } catch (_: IOException) {
+        throw CredentialStorageException(CredentialStorageError.UNAVAILABLE)
     }
 
     /** Returns null only for a missing partition. Confirmed corrupt records are cleared in-place. */
     fun get(partition: SourceCredentialPartition): ByteArray? = getSnapshot(partition)?.plaintext
 
     /** Deletes exactly one source/origin partition and leaves every other record untouched. */
-    @Synchronized
-    fun delete(partition: SourceCredentialPartition): Boolean {
+    fun delete(partition: SourceCredentialPartition): Boolean = withExclusiveAccess { deleteLocked(partition) }
+
+    internal fun discardCorruptSnapshot(partition: SourceCredentialPartition): Boolean =
+        withSnapshotAccess { deleteLocked(partition) }
+
+    private fun deleteLocked(partition: SourceCredentialPartition): Boolean {
         val target = fileFor(partition)
         if (!target.exists()) return false
         if (!target.delete()) throw CredentialStorageException(CredentialStorageError.DELETE_FAILED)
@@ -218,6 +299,7 @@ class SourceCredentialStore(
     }
 
     private companion object {
+        val lifecycles = ConcurrentHashMap<String, CredentialLifecycle>()
         const val DIRECTORY_NAME = "source-credentials"
         const val RECORD_MAGIC = 0x54534352 // TSCR
         const val RECORD_HEADER_BYTES = 4 + 2 + 2 + 1 + 4
@@ -230,13 +312,14 @@ class SourceCredentialStore(
 }
 
 /**
- * Decrypted source credentials plus a non-secret revision for credential-bound caches. The revision
- * is carried inside the encrypted record, so it stays stable while credentials are only refreshed
- * and changes when a write explicitly renews the partition or the partition is deleted.
+ * Decrypted credentials. [cachePartitionId] remains stable across refreshes; [storageRevision] is
+ * the opaque SHA-256 fingerprint of the complete authenticated encrypted record. It is only a
+ * memoization invalidator, never a credential authority or cache partition; callers must not parse it.
  */
 class SourceCredentialSnapshot internal constructor(
     val plaintext: ByteArray,
     val cachePartitionId: String,
+    val storageRevision: String,
 )
 
 internal fun SourceCredentialPartition.aad(

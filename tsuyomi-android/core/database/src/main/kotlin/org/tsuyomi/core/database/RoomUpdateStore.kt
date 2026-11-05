@@ -13,6 +13,8 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -35,6 +37,7 @@ import org.tsuyomi.shared.librarydomain.UpdateCadence
 import org.tsuyomi.shared.librarydomain.UpdateCandidate
 import org.tsuyomi.shared.librarydomain.UpdatePolicy
 import org.tsuyomi.shared.librarydomain.UpdateProbeResult
+import org.tsuyomi.shared.librarydomain.UpdatePublicationLease
 import org.tsuyomi.shared.librarydomain.UnresolvedUpdate
 import org.tsuyomi.shared.librarydomain.UpdateSessionItemSummary
 import org.tsuyomi.shared.librarydomain.UpdateSessionLease
@@ -225,7 +228,7 @@ class RoomUpdateStore(
             lease.id,
             candidate.identity.sourceId,
             candidate.identity.remoteBookId,
-            ITEM_SKIPPED,
+            if (outcome == PROTECTED_MIRROR_UNAVAILABLE) SourceUpdateOutcome.UNAVAILABLE.name else ITEM_SKIPPED,
             outcome,
             null,
         ) == 1
@@ -238,21 +241,36 @@ class RoomUpdateStore(
         candidate: UpdateCandidate,
         result: SourceUpdateProbeResult,
         now: Long,
-    ): Boolean = database.withTransaction {
-        if (!isActive(lease, now) || !isPending(lease, candidate)) return@withTransaction false
+        publication: UpdatePublicationLease,
+    ): Boolean = publication.publish { try { database.withTransaction {
+        val capturedSession = dao.session(lease.id) ?: return@withTransaction false
+        if (!isActive(capturedSession, lease, maxOf(now, clock())) || !isPending(lease, candidate)) return@withTransaction false
+        suspend fun admitPublication() {
+            currentCoroutineContext().ensureActive()
+            if (capturedSession.leaseExpiresAt?.let { it > maxOf(now, clock()) } != true) throw UpdatePublicationRetiredException()
+            if (publication.identity != candidate.identity || publication.sourceVersion != result.sourceVersion ||
+                publication.packageSha256 != result.packageSha256) throw UpdatePublicationRetiredException()
+            val availability = database.libraryDao().sourceAvailability(candidate.identity.sourceId)
+            val policy = database.libraryDao().sourceRemotePolicy(candidate.identity.sourceId)
+            if (availability?.available != true || availability.verifiedVersion != publication.sourceVersion ||
+                availability.generation != publication.sourceGeneration || policy?.capabilitySetFingerprint != publication.capabilitySetFingerprint ||
+                !publication.isCurrent()) throw UpdatePublicationRetiredException()
+            currentCoroutineContext().ensureActive()
+        }
         val rejection = ineligibilityReason(candidate)
         if (rejection != null) {
             val changed = dao.finishPendingItem(
                 lease.id,
                 candidate.identity.sourceId,
                 candidate.identity.remoteBookId,
-                ITEM_SKIPPED,
+                if (rejection == PROTECTED_MIRROR_UNAVAILABLE) SourceUpdateOutcome.UNAVAILABLE.name else ITEM_SKIPPED,
                 rejection,
                 null,
             ) == 1
             if (changed) refreshSession(lease, now)
             return@withTransaction false
         }
+        admitPublication()
         val baseline = dao.baseline(candidate.identity.sourceId, candidate.identity.remoteBookId)
         if (!isAdmissible(result, candidate.identity, baseline?.anchor)) {
             dao.finishPendingItem(
@@ -267,6 +285,7 @@ class RoomUpdateStore(
             return@withTransaction false
         }
 
+        admitPublication()
         when (result.outcome) {
             SourceUpdateOutcome.UNCHANGED -> dao.upsertBaseline(result.toBaseline(now))
             SourceUpdateOutcome.UPDATED -> {
@@ -320,8 +339,11 @@ class RoomUpdateStore(
             result.anchor,
         )
         refreshSession(lease, now)
+        admitPublication()
         true
-    }
+    } } catch (_: UpdatePublicationRetiredException) { false } }
+
+    private class UpdatePublicationRetiredException : RuntimeException()
 
     override suspend fun recordUnavailable(
         lease: UpdateSessionLease,
@@ -336,7 +358,7 @@ class RoomUpdateStore(
                 lease.id,
                 candidate.identity.sourceId,
                 candidate.identity.remoteBookId,
-                ITEM_SKIPPED,
+                if (rejection == PROTECTED_MIRROR_UNAVAILABLE) SourceUpdateOutcome.UNAVAILABLE.name else ITEM_SKIPPED,
                 rejection,
                 null,
             ) == 1
@@ -504,13 +526,12 @@ class RoomUpdateStore(
         ) == 1
     }
 
-    private suspend fun isActive(lease: UpdateSessionLease, now: Long): Boolean {
-        val session = dao.session(lease.id) ?: return false
-        return session.state == UpdateSessionStates.RUNNING &&
-            !session.cancellationRequested &&
-            session.leaseOwnerToken == lease.ownerToken &&
-            session.leaseExpiresAt?.let { it > now } == true
-    }
+    private suspend fun isActive(lease: UpdateSessionLease, now: Long): Boolean =
+        dao.session(lease.id)?.let { isActive(it, lease, now) } ?: false
+
+    private fun isActive(session: UpdateSessionEntity, lease: UpdateSessionLease, now: Long): Boolean =
+        session.state == UpdateSessionStates.RUNNING && !session.cancellationRequested &&
+            session.leaseOwnerToken == lease.ownerToken && session.leaseExpiresAt?.let { it > now } == true
 
     private suspend fun isPending(lease: UpdateSessionLease, candidate: UpdateCandidate): Boolean =
         dao.pendingItemCount(lease.id, candidate.identity.sourceId, candidate.identity.remoteBookId) == 1
@@ -522,7 +543,8 @@ class RoomUpdateStore(
     private suspend fun ineligibilityReason(candidate: UpdateCandidate): String? = when {
         !candidate.eligible -> candidate.reason ?: ITEM_INELIGIBLE_REASON
         isExcluded(candidate.identity) -> ITEM_EXCLUDED_REASON
-        !dao.isBookInUpdateScope(candidate.identity.sourceId, candidate.identity.remoteBookId) -> ITEM_INELIGIBLE_REASON
+        !dao.isBookInUpdateScope(candidate.identity.sourceId, candidate.identity.remoteBookId) ->
+            if (dao.hasProtectedMirror(candidate.identity.sourceId)) PROTECTED_MIRROR_UNAVAILABLE else ITEM_INELIGIBLE_REASON
         else -> null
     }
 
@@ -663,6 +685,7 @@ class RoomUpdateStore(
         const val ITEM_SKIPPED = "SKIPPED"
         const val ITEM_EXCLUDED_REASON = "excluded"
         const val ITEM_INELIGIBLE_REASON = "ineligible"
+        const val PROTECTED_MIRROR_UNAVAILABLE = "protected-mirror-proof-unavailable"
         const val INVALID_PROBE_RESULT = "invalid-probe-result"
         const val PROBE_FAILED = "probe-failed"
         const val INITIAL_ITEM_PAGE_SIZE = 100

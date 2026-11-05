@@ -109,6 +109,7 @@ private fun BrowsePreview(profile: DisplayProfile, state: BrowseUiState = Browse
         TsuyomiTheme(environment) {
             Surface(Modifier.fillMaxSize()) {
                 BrowseScreen(
+                    managementRevision = 0L,
                     state = state,
                     installedSources = emptyList(),
                     catalog = BrowseCatalogState(),

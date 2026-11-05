@@ -13,5 +13,6 @@ dependencies {
     implementation(project(":core:network"))
     implementation(project(":core:security"))
     implementation(project(":shared:source-contract"))
+    implementation(libs.androidx.webkit)
     implementation(libs.kotlinx.coroutines.android)
 }

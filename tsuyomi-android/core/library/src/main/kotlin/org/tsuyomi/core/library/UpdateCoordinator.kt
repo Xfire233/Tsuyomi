@@ -111,13 +111,13 @@ class UpdateCoordinator(
                                 store.recordUnavailable(lease, candidate, probeResult, beforeCommit)
                             }
                             is UpdateProbeResult.Checked -> {
-                                if (!isStillValid(lease, candidate)) continue
                                 val beforeCommit = clock()
                                 if (!store.renewLease(lease, beforeCommit, beforeCommit + leaseDurationMillis)) {
                                     return UpdateRunOutcome.RELINQUISHED
                                 }
-                                if (!isStillValid(lease, candidate)) continue
-                                store.recordProbe(lease, candidate, probeResult.evidence, beforeCommit)
+                                if (!store.recordProbe(lease, candidate, probeResult.evidence, beforeCommit, probeResult.publication)) {
+                                    store.recordFailure(lease, candidate, STALE_SOURCE_LEASE, clock())
+                                }
                             }
                         }
                     }
@@ -201,20 +201,6 @@ class UpdateCoordinator(
         store.excludeSource(sourceId, excluded)
     }
 
-    private suspend fun isStillValid(lease: UpdateSessionLease, candidate: UpdateCandidate): Boolean =
-        try {
-            if (probe.isStillValid(candidate)) {
-                true
-            } else {
-                store.recordFailure(lease, candidate, STALE_SOURCE_LEASE, clock())
-                false
-            }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Throwable) {
-            store.recordFailure(lease, candidate, STALE_SOURCE_LEASE, clock())
-            false
-        }
 
     private suspend fun captureCandidates(): List<UpdateCandidate> {
         val unique = LinkedHashMap<BookIdentity, UpdateCandidate>()

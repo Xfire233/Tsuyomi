@@ -6,6 +6,9 @@
 package org.tsuyomi.core.database
 
 import androidx.room.withTransaction
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import java.time.Instant
 import kotlinx.coroutines.flow.Flow
 import org.tsuyomi.shared.librarydomain.LocalPublicationFormat
@@ -37,7 +40,14 @@ class RoomLibraryRepository(private val database: TsuyomiDatabase) {
     private val bookmarks = RoomReaderBookmarkStore(database, dao)
     private val readerHistory = RoomReaderHistoryStore(database, dao)
 
-    suspend fun saveBook(book: LibraryBook) = catalog.saveBook(book)
+    suspend fun saveBook(book: LibraryBook, admission: (suspend () -> Unit)? = null) {
+        if (admission == null) catalog.saveBook(book)
+        else database.withTransaction {
+            admission()
+            catalog.saveBook(book)
+            admission()
+        }
+    }
     suspend fun ensureRetainedLibraryEntry(book: LibraryBook): Boolean = catalog.ensureRetainedLibraryEntry(book)
     suspend fun book(identity: BookIdentity): LibraryBook? = catalog.book(identity)
     /** All local publication metadata records, including unpinned and original-missing books. */
@@ -74,6 +84,22 @@ class RoomLibraryRepository(private val database: TsuyomiDatabase) {
     suspend fun markMissingSourcesUnavailable(installedSourceIds: List<String>): Int =
         remote.markMissingSourcesUnavailable(installedSourceIds)
     suspend fun sourceRemotePolicy(sourceId: String): SourceRemotePolicy? = remote.sourceRemotePolicy(sourceId)
+    /**
+     * Serializes a tiny atomic publication with source-option writes. Stage/decode/network work
+     * belongs outside this transaction; the action may switch to Main only for the final commit.
+     */
+    suspend fun <T> withSourceEnabledRevision(sourceId: String, expectedRevision: Long, action: suspend () -> T): T =
+        database.withTransaction {
+            val policy = dao.sourceRemotePolicy(sourceId)
+            if (policy?.sourceEnabled == false || (policy?.sourceEnabledRevision ?: 0L) != expectedRevision)
+                throw CancellationException("source-disabled")
+            action()
+        }
+
+    suspend fun setSourceEnabled(sourceId: String, enabled: Boolean): SourceRemotePolicy? =
+        remote.setSourceEnabled(sourceId, enabled)
+    suspend fun setFavoritesPullEnabled(sourceId: String, enabled: Boolean): SourceRemotePolicy? =
+        remote.setFavoritesPullEnabled(sourceId, enabled)
     suspend fun mergeRemoteLibrary(request: RemoteLibraryMergeRequest): Int = remote.merge(request)
     suspend fun dismissFirstRemoteImportPrompt(sourceId: String, capabilityFingerprint: String): Boolean =
         remote.dismissFirstRemoteImportPrompt(sourceId, capabilityFingerprint)
@@ -84,6 +110,29 @@ class RoomLibraryRepository(private val database: TsuyomiDatabase) {
     suspend fun setMoveWritebackEnabled(sourceId: String, capabilityFingerprint: String, enabled: Boolean): Boolean =
         remote.setMoveWritebackEnabled(sourceId, capabilityFingerprint, enabled)
     suspend fun saveSourceRemotePolicy(policy: SourceRemotePolicy) = remote.saveSourceRemotePolicy(policy)
+    suspend fun synchronizeSourceRemotePolicy(
+        sourceId: String,
+        trustedPublisherFingerprint: String,
+        capabilitySetFingerprint: String,
+        approvedOrigin: String,
+        preserveWriteback: Boolean,
+    ): SourceRemotePolicy = remote.synchronizeSourceRemotePolicy(
+        sourceId, trustedPublisherFingerprint, capabilitySetFingerprint, approvedOrigin, preserveWriteback,
+    )
+    suspend fun authorizeNativeFavoriteWrite(
+        sourceId: String,
+        publisherFingerprint: String,
+        grant: String,
+        present: Boolean,
+        admission: suspend () -> Unit,
+    ): Boolean = database.withTransaction {
+        admission()
+        val policy = remote.sourceRemotePolicy(sourceId) ?: return@withTransaction false
+        if (policy.trustedPublisherFingerprint != publisherFingerprint || policy.capabilitySetFingerprint != grant) return@withTransaction false
+        val saved = if (present) remote.setAddWritebackEnabled(sourceId, grant, true) else remote.setRemoveWritebackEnabled(sourceId, grant, true)
+        admission()
+        saved
+    }
     suspend fun beginRemoteAdd(request: RemoteAddRequest, retryingUnresolvedAddId: String? = null): String =
         remote.beginRemoteAdd(request, retryingUnresolvedAddId)
     suspend fun beginRemoteMutation(request: RemoteMutationRequest, retryingUnresolvedId: String? = null): String =
@@ -94,7 +143,8 @@ class RoomLibraryRepository(private val database: TsuyomiDatabase) {
         next: RemoteReconciliationState,
         now: Instant,
         diagnosticId: String? = null,
-    ): Boolean = remote.transitionRemoteAdd(id, expected, next, now, diagnosticId)
+        expectedSourceEnabledRevision: Long? = null,
+    ): Boolean = remote.transitionRemoteAdd(id, expected, next, now, diagnosticId, expectedSourceEnabledRevision)
     suspend fun confirmRemoteAdd(
         id: String,
         identity: BookIdentity.Remote,
@@ -109,6 +159,38 @@ class RoomLibraryRepository(private val database: TsuyomiDatabase) {
         now: Instant,
     ): Boolean = remote.confirmRemoteMutation(id, identity, operation, resolvesPriorUnresolved, now)
 
+    /** Native result confirmation rolls back if its captured owner retires before commit. */
+    suspend fun confirmNativeFavoriteMutation(
+        id: String,
+        identity: BookIdentity.Remote,
+        operation: String,
+        accepted: Boolean,
+        now: Instant,
+        admission: suspend () -> Unit,
+    ): Boolean = database.withTransaction {
+        admission()
+        if (!accepted && !remote.transitionRemoteMutation(id, RemoteReconciliationState.PENDING_USER_ACTION, RemoteReconciliationState.IN_FLIGHT, now))
+            return@withTransaction false
+        val confirmed = remote.confirmRemoteMutation(id, identity, operation, false, now)
+        admission()
+        confirmed
+    }
+
+    suspend fun transitionNativeFavoriteMutation(
+        id: String,
+        expected: RemoteReconciliationState,
+        next: RemoteReconciliationState,
+        now: Instant,
+        expectedSourceEnabledRevision: Long? = null,
+        admission: suspend () -> Unit,
+    ): Boolean = database.withTransaction {
+        admission()
+        val changed = remote.transitionRemoteMutation(id, expected, next, now,
+            expectedSourceEnabledRevision = expectedSourceEnabledRevision)
+        admission()
+        changed
+    }
+
     suspend fun cancelUnresolvedMutations(identity: BookIdentity.Remote, operation: String, now: Instant): Boolean =
         remote.cancelUnresolvedMutations(identity, operation, now)
     suspend fun transitionRemoteMutation(
@@ -117,7 +199,8 @@ class RoomLibraryRepository(private val database: TsuyomiDatabase) {
         next: RemoteReconciliationState,
         now: Instant,
         diagnosticId: String? = null,
-    ): Boolean = remote.transitionRemoteMutation(id, expected, next, now, diagnosticId)
+        expectedSourceEnabledRevision: Long? = null,
+    ): Boolean = remote.transitionRemoteMutation(id, expected, next, now, diagnosticId, expectedSourceEnabledRevision)
     suspend fun unresolvedReconciliations(): List<RemoteReconciliationRecord> = remote.unresolvedReconciliations()
     suspend fun unresolvedReconciliationsForSource(sourceId: String): List<RemoteReconciliationRecord> = remote.unresolvedReconciliationsForSource(sourceId)
     suspend fun bookReconciliation(sourceId: String, remoteBookId: String): RemoteReconciliationRecord? = remote.bookReconciliation(sourceId, remoteBookId)
@@ -129,12 +212,195 @@ class RoomLibraryRepository(private val database: TsuyomiDatabase) {
         expectedVersion: String,
         expectedGeneration: Long,
         expectedCapabilityFingerprint: String,
+        expectedSourceEnabledRevision: Long? = null,
+        expectedFavoritesPullRevision: Long? = null,
     ): Boolean = remote.saveRemoteMirrorSnapshotIfSourceCurrent(
         request,
         expectedVersion,
         expectedGeneration,
         expectedCapabilityFingerprint,
+        expectedSourceEnabledRevision,
+        expectedFavoritesPullRevision,
     )
+
+    /** Complete flat membership and its native owner commit or roll back together. */
+    suspend fun publishProtectedMirror(
+        request: RemoteMirrorReplaceRequest,
+        authority: ProtectedSourceAuthority,
+        observation: ProtectedSourceObservation? = null,
+        expectedSourceEnabledRevision: Long? = null,
+        expectedFavoritesPullRevision: Long? = null,
+        admission: suspend () -> Unit,
+    ) = database.withTransaction {
+        require(request.sourceId == authority.sourceId && request.targets.isEmpty())
+        require(request.books.all { it.targetId == null })
+        require(observation == null || observation.observedAtEpochMilli == request.updatedAt.toEpochMilli())
+        require(observation == null || observation.normalizedJson.toByteArray(Charsets.UTF_8).size <= 4 * 1024 * 1024)
+        admission()
+        if (expectedSourceEnabledRevision != null || expectedFavoritesPullRevision != null) {
+            val policy = checkNotNull(remote.sourceRemotePolicy(authority.sourceId))
+            check(expectedSourceEnabledRevision == null ||
+                (policy.sourceEnabled && policy.sourceEnabledRevision == expectedSourceEnabledRevision))
+            check(expectedFavoritesPullRevision == null ||
+                (policy.favoritesPullEnabled && policy.favoritesPullRevision == expectedFavoritesPullRevision))
+        }
+        remote.saveRemoteMirrorSnapshot(request)
+        dao.upsertProtectedObservation(authority.observation("favorites", observation?.normalizedJson.orEmpty(), request.updatedAt.toEpochMilli()))
+        admission()
+    }
+
+    suspend fun protectedMirrorSnapshot(authority: ProtectedSourceAuthority, admission: suspend () -> Unit): RemoteMirrorSnapshot? =
+        database.withTransaction {
+            admission()
+            val result = remote.remoteMirrorSnapshot(authority.sourceId, authority)
+            admission()
+            result
+        }
+
+    /** Favorite metadata revisions/marks share the complete mirror's exact publication owner. */
+    suspend fun protectedFavoritesSnapshot(authority: ProtectedSourceAuthority, admission: suspend () -> Unit): Pair<RemoteMirrorSnapshot, ProtectedSourceObservation>? =
+        database.withTransaction {
+            admission()
+            val row = dao.protectedObservation(authority.sourceId, "favorites")?.takeIf { it.ownedBy(authority) }
+            val snapshot = row?.let { remote.remoteMirrorSnapshot(authority.sourceId, authority) }
+            admission()
+            if (row == null || snapshot == null) null
+            else snapshot to ProtectedSourceObservation(row.normalizedJson, row.observedAtEpochMilli)
+        }
+
+    /** Revision baseline of the last complete mirror published under the same site credential. */
+    suspend fun protectedFavoritesBaseline(authority: ProtectedSourceAuthority, admission: suspend () -> Unit): String? =
+        database.withTransaction {
+            admission()
+            val row = dao.protectedObservation(authority.sourceId, "favorites")?.takeIf { it.sameCredential(authority) }
+            admission()
+            row?.normalizedJson
+        }
+
+    /** Read-only retained content; matching custody never adopts the stored account or live owner. */
+    suspend fun retainedProtectedFavoritesSnapshot(
+        expected: ProtectedSourceAuthority,
+        admission: suspend () -> Unit,
+    ): Triple<ProtectedSourceAuthority, RemoteMirrorSnapshot, ProtectedSourceObservation>? = database.withTransaction {
+        require(expected.accountId == null)
+        admission()
+        val row = dao.protectedObservation(expected.sourceId, "favorites")?.takeIf { it.sameCredentialCustody(expected) }
+        val storedAuthority = row?.let { expected.copy(ownerGeneration = it.ownerGeneration, accountId = it.accountId) }
+        val snapshot = storedAuthority?.let { remote.remoteMirrorSnapshot(expected.sourceId, it) }
+        admission()
+        if (row == null || storedAuthority == null || snapshot == null) null
+        else Triple(storedAuthority, snapshot, ProtectedSourceObservation(row.normalizedJson, row.observedAtEpochMilli))
+    }
+
+    /** Rewrites only the owned favorites observation (marks); membership and observation time are unchanged. */
+    suspend fun replaceProtectedFavoritesObservation(
+        authority: ProtectedSourceAuthority,
+        normalizedJson: String,
+        admission: suspend () -> Unit,
+    ): Boolean = database.withTransaction {
+        require(normalizedJson.toByteArray(Charsets.UTF_8).size <= 4 * 1024 * 1024)
+        admission()
+        val row = dao.protectedObservation(authority.sourceId, "favorites")?.takeIf { it.ownedBy(authority) }
+            ?: return@withTransaction false
+        dao.upsertProtectedObservation(row.copy(normalizedJson = normalizedJson))
+        admission()
+        true
+    }
+
+    /** Replaces only existing mirrored books' metadata; never membership, targets or the protected observation. */
+    suspend fun updateProtectedMirrorBooks(
+        authority: ProtectedSourceAuthority,
+        books: List<LibraryBook>,
+        expectedSourceEnabledRevision: Long? = null,
+        admission: suspend () -> Unit,
+    ): Int = database.withTransaction {
+        admission()
+        if (expectedSourceEnabledRevision != null) {
+            val policy = checkNotNull(remote.sourceRemotePolicy(authority.sourceId))
+            check(policy.sourceEnabled && policy.sourceEnabledRevision == expectedSourceEnabledRevision)
+        }
+        check(dao.protectedObservation(authority.sourceId, "favorites")?.ownedBy(authority) == true)
+        val mirrored = remote.remoteMirrorSnapshot(authority.sourceId, authority)?.books.orEmpty()
+            .mapTo(hashSetOf()) { it.book.identity }
+        var updated = 0
+        books.forEach { book ->
+            require((book.identity as? BookIdentity.Remote)?.sourceId == authority.sourceId)
+            if (book.identity in mirrored) { catalog.saveBook(book); updated++ }
+        }
+        admission()
+        updated
+    }
+
+    suspend fun publishProtectedHistory(
+        authority: ProtectedSourceAuthority,
+        observation: ProtectedSourceObservation,
+        expectedSourceEnabledRevision: Long? = null,
+        admission: suspend () -> Unit,
+    ) = database.withTransaction {
+        require(observation.normalizedJson.toByteArray(Charsets.UTF_8).size <= 4 * 1024 * 1024)
+        admission()
+        if (expectedSourceEnabledRevision != null) {
+            val policy = checkNotNull(remote.sourceRemotePolicy(authority.sourceId))
+            check(policy.sourceEnabled && policy.sourceEnabledRevision == expectedSourceEnabledRevision)
+        }
+        dao.upsertProtectedObservation(authority.observation("history", observation.normalizedJson, observation.observedAtEpochMilli))
+        admission()
+    }
+
+    suspend fun protectedHistory(authority: ProtectedSourceAuthority, admission: suspend () -> Unit): ProtectedSourceObservation? =
+        database.withTransaction {
+            admission()
+            val row = dao.protectedObservation(authority.sourceId, "history")?.takeIf { it.ownedBy(authority) }
+            admission()
+            row?.let { ProtectedSourceObservation(it.normalizedJson, it.observedAtEpochMilli) }
+        }
+
+    /** Missing-only by default; explicit adoption preserves a same-chapter local locator. */
+    suspend fun importProtectedHistory(
+        authority: ProtectedSourceAuthority,
+        imports: List<ProtectedHistoryImport>,
+        admission: suspend () -> Unit,
+    ): ProtectedHistoryImportResult = database.withTransaction {
+        admission()
+        check(dao.protectedObservation(authority.sourceId, "history")?.ownedBy(authority) == true)
+        val outcomes = linkedMapOf<BookIdentity.Remote, ProtectedHistoryImportOutcome>()
+        var changed = false
+        imports.forEach { item ->
+            val identity = item.book.identity
+            require(identity is BookIdentity.Remote && identity.sourceId == authority.sourceId)
+            require(item.locator.document.book == identity)
+            val local = progress.progress(identity)
+            var outcome = ProtectedHistoryImportOutcome.PRESERVED
+            if (item.adopt || local == null && catalog.readerHistoryEntry(identity) == null) {
+                catalog.saveBook(item.book)
+                changed = true
+                val locator = local?.locator?.takeIf { it.document.namesSameDocumentAs(item.locator.document) }
+                    ?.copy(capturedAt = item.locator.capturedAt) ?: item.locator
+                if (progress.saveProgress(ReadingProgress(identity, locator)) == ProgressWriteResult.APPLIED)
+                    outcome = ProtectedHistoryImportOutcome.IMPORTED
+            }
+            outcomes[identity] = outcome
+        }
+        admission()
+        currentCoroutineContext().ensureActive()
+        ProtectedHistoryImportResult(outcomes, changed)
+    }
+
+    suspend fun copyProtectedMirror(
+        authority: ProtectedSourceAuthority,
+        identities: Set<BookIdentity.Remote>,
+        admission: suspend () -> Unit,
+    ): Int = database.withTransaction {
+        admission()
+        val snapshot = remote.remoteMirrorSnapshot(authority.sourceId, authority)
+            ?: error("Protected mirror owner retired")
+        var added = 0
+        snapshot.books.filter { it.book.identity in identities }.forEach {
+            if (catalog.addToLibrary(it.book)) added++
+        }
+        admission()
+        added
+    }
     suspend fun remoteMirrorBindings(): List<RemoteMirrorBinding> = remote.remoteMirrorBindings()
     suspend fun remoteMirrorSnapshot(sourceId: String): RemoteMirrorSnapshot? = remote.remoteMirrorSnapshot(sourceId)
     suspend fun updateRemoteMirrorBookTarget(identity: BookIdentity.Remote, targetId: String?, now: Instant = Instant.now()): Boolean =
@@ -181,9 +447,37 @@ class RoomLibraryRepository(private val database: TsuyomiDatabase) {
     suspend fun reorderManualMemberships(collectionId: String, identities: List<BookIdentity>) =
         collections.reorderManualMemberships(collectionId, identities)
 
-    suspend fun saveProgress(incoming: ReadingProgress): ProgressWriteResult = progress.saveProgress(incoming)
-    suspend fun recordReaderVisit(identity: BookIdentity, visitedAt: Instant = Instant.now()) =
-        readerHistory.recordReaderVisit(identity, visitedAt)
+    suspend fun saveProgress(incoming: ReadingProgress, admission: (() -> Unit)? = null): ProgressWriteResult =
+        progress.saveProgress(incoming, admission)
+    suspend fun recordReaderVisit(identity: BookIdentity, visitedAt: Instant = Instant.now(), admission: (() -> Unit)? = null) =
+        readerHistory.recordReaderVisit(identity, visitedAt, admission)
+
+    /** Commits mounted metadata, progress and visit atomically; forum callers may retain exact body precision. */
+    suspend fun saveMountedReaderProgress(
+        incoming: ReadingProgress,
+        visitedAt: Instant?,
+        preserveExact: Boolean = false,
+        bookMetadata: ((LibraryBook?) -> LibraryBook)? = null,
+        admission: () -> Unit,
+    ): ProgressWriteResult = database.withTransaction {
+        currentCoroutineContext().ensureActive()
+        admission()
+        if (bookMetadata != null) {
+            val existing = catalog.book(incoming.identity)
+            currentCoroutineContext().ensureActive()
+            admission()
+            val merged = bookMetadata(existing)
+            require(merged.identity == incoming.identity) { "Mounted metadata must name the observed book" }
+            catalog.saveBook(merged)
+            currentCoroutineContext().ensureActive()
+            admission()
+        }
+        val result = progress.saveProgress(incoming, admission, preserveExact)
+        if (visitedAt != null) readerHistory.recordReaderVisit(incoming.identity, visitedAt, admission)
+        currentCoroutineContext().ensureActive()
+        admission()
+        result
+    }
     suspend fun progress(identity: BookIdentity): ReadingProgress? = progress.progress(identity)
     suspend fun markChapterCompleted(
         identity: BookIdentity,

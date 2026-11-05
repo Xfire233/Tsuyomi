@@ -442,6 +442,7 @@ internal fun LocalBookReaderRoute(
             is ReaderLinkTarget.ExternalHttps -> external = target.url
         } },
         onNavigateUp = { navController.navigateUp() }, imageStates = flow.imageStates,
+        imageVisibilityGeneration = imageEpoch,
         onImageVisible = { flow.loadImage(it, expectedGeneration = imageEpoch, owner = owner) },
         onImageHidden = { flow.releaseImage(it, imageEpoch) },
         onRetryImage = { flow.loadImage(it, retry = true, expectedGeneration = imageEpoch, owner = owner) },

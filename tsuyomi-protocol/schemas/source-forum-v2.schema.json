@@ -1,0 +1,298 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tsuyomi.org/schemas/source-forum-v2.schema.json",
+  "title": "Tsuyomi forum physical-page source envelope v2",
+  "description": "Negotiated Host API 1.4 page-only V2. Request, resolution and boundary remain immutable V1. Semantic/native same-response admission: docs/source-projections-v1.md.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/page"
+    },
+    {
+      "$ref": "https://tsuyomi.org/schemas/source-common-v1.schema.json#/$defs/failure"
+    }
+  ],
+  "$defs": {
+    "page": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "sourceId",
+        "requestId",
+        "remoteBookId",
+        "threadId",
+        "physicalPage",
+        "ownerId",
+        "pageComplete",
+        "nextPhysicalPage",
+        "threadEnd",
+        "document",
+        "navigation",
+        "postPresentation",
+        "candidates",
+        "candidatesComplete",
+        "catalogueSource",
+        "coverEvidence"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 2
+        },
+        "sourceId": {
+          "$ref": "https://tsuyomi.org/schemas/source-common-v1.schema.json#/$defs/sourceId"
+        },
+        "requestId": {
+          "$ref": "https://tsuyomi.org/schemas/source-common-v1.schema.json#/$defs/requestId"
+        },
+        "remoteBookId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "threadId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "physicalPage": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000000
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "pageComplete": {
+          "type": "boolean"
+        },
+        "nextPhysicalPage": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000000000
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "threadEnd": {
+          "type": "boolean"
+        },
+        "document": {
+          "$ref": "https://protocol.tsuyomi.dev/schema/reader-document-v2.schema.json"
+        },
+        "navigation": {
+          "allOf": [
+            {
+              "$ref": "https://protocol.tsuyomi.dev/schema/forum-navigation-v1.schema.json"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "ownerCatalogue": false
+              }
+            }
+          ]
+        },
+        "postPresentation": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 2000,
+          "items": {
+            "$ref": "https://tsuyomi.org/schemas/source-forum-v1.schema.json#/$defs/postPresentation"
+          }
+        },
+        "candidates": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 256,
+          "items": {
+            "$ref": "https://tsuyomi.org/schemas/source-forum-v1.schema.json#/$defs/candidate"
+          }
+        },
+        "candidatesComplete": {
+          "type": "boolean"
+        },
+        "coverEvidence": {
+          "$ref": "https://tsuyomi.org/schemas/source-forum-v1.schema.json#/$defs/coverEvidence"
+        },
+        "catalogueSource": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/catalogueSource"
+            }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "threadEnd": {
+                "const": true
+              }
+            },
+            "required": [
+              "threadEnd"
+            ]
+          },
+          "then": {
+            "properties": {
+              "pageComplete": {
+                "const": true
+              },
+              "nextPhysicalPage": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "candidates": {
+                "type": "array",
+                "maxItems": 0
+              }
+            },
+            "required": [
+              "candidates"
+            ]
+          },
+          "then": {
+            "properties": {
+              "catalogueSource": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "physicalPage": {
+                "const": 1
+              },
+              "catalogueSource": {
+                "$ref": "#/$defs/catalogueSource"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "catalogueSource": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "postId",
+        "authorId",
+        "listedIndex",
+        "floor"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "first",
+            "listedSecond",
+            "declaredFloorTwo"
+          ]
+        },
+        "postId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "authorId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "listedIndex": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1999
+        },
+        "floor": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000000000
+            }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "first"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "listedIndex": {
+                "const": 0
+              },
+              "floor": {
+                "enum": [
+                  null,
+                  1
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "listedSecond"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "listedIndex": {
+                "const": 1
+              },
+              "floor": {
+                "not": {
+                  "const": 2
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "declaredFloorTwo"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "floor": {
+                "const": 2
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

@@ -16,6 +16,12 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withTimeoutOrNull
+import org.tsuyomi.core.security.SourceCredentialPartition
+import org.tsuyomi.core.security.VerifiedBrowserSession
+import org.tsuyomi.core.security.VerifiedBrowserSessionStore
+import org.tsuyomi.shared.sourcecontract.HttpsOrigin
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -35,6 +41,10 @@ import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.sourcecontract.SourceUpdateChapter
 import org.tsuyomi.shared.sourcecontract.SourceUpdateOutcome
 import org.tsuyomi.shared.sourcecontract.SourceUpdateProbeResult
+import org.tsuyomi.shared.librarydomain.UpdatePublicationLease
+import org.tsuyomi.shared.librarydomain.SourceRemotePolicy
+import org.tsuyomi.shared.librarydomain.UpdateStore
+import org.tsuyomi.shared.librarydomain.UpdateSessionLease
 
 /** Real Room/coordinator lifecycle tests; signed transport and visible routes have separate owners. */
 @RunWith(AndroidJUnit4::class)
@@ -50,9 +60,8 @@ class UpdateCoordinatorInstrumentedTest {
             val coordinator = UpdateCoordinator(store, object : UpdateProbe {
                 override suspend fun check(candidate: UpdateCandidate, previousAnchor: String?): UpdateProbeResult {
                     checks++
-                    return baseline(candidate.identity, previousAnchor)
+                    return baseline(candidate.identity, previousAnchor) { false }
                 }
-                override suspend fun isStillValid(candidate: UpdateCandidate) = false
             }, { listOf(candidate, candidate) })
 
             withTimeout(10_000) { coordinator.run() }
@@ -66,6 +75,72 @@ class UpdateCoordinatorInstrumentedTest {
             assertTrue(snapshot.updates.isEmpty())
         } finally {
             database.close()
+        }
+    }
+
+    @Test
+    fun retirement_after_probe_return_is_fenced_at_room_publication_without_reprobe() = runBlocking {
+        for (retirement in listOf("package", "credentials", "generation", "grant")) {
+            val database = database()
+            try {
+                val store = RoomUpdateStore(database)
+                val candidate = candidate("publication-$retirement")
+                addLibraryBooks(database, candidate)
+                val old = baseline(candidate.identity, null) as UpdateProbeResult.Checked
+                val now = System.currentTimeMillis()
+                val seed = requireNotNull(store.startSession("seed-$retirement", "manual", listOf(candidate), now, now + 60_000))
+                assertTrue(store.recordProbe(seed, candidate, old.evidence, now, old.publication))
+                val enteredPublication = CompletableDeferred<Unit>()
+                val allowPublication = CompletableDeferred<Unit>()
+                var current = true
+                var checks = 0
+                var commitAdmissions = 0
+                val gated = object : UpdateStore by store {
+                    override suspend fun recordProbe(lease: UpdateSessionLease, candidate: UpdateCandidate,
+                        result: SourceUpdateProbeResult, now: Long, publication: UpdatePublicationLease): Boolean {
+                        enteredPublication.complete(Unit)
+                        allowPublication.await()
+                        return store.recordProbe(lease, candidate, result, now, publication)
+                    }
+                }
+                val coordinator = UpdateCoordinator(gated, object : UpdateProbe {
+                    override suspend fun check(candidate: UpdateCandidate, previousAnchor: String?): UpdateProbeResult {
+                        checks++
+                        assertEquals(old.evidence.anchor, previousAnchor)
+                        val checked = baseline(candidate.identity, previousAnchor) {
+                            assertTrue(database.inTransaction())
+                            commitAdmissions++
+                            current
+                        } as UpdateProbeResult.Checked
+                        return checked.copy(evidence = checked.evidence.copy(
+                            outcome = SourceUpdateOutcome.UPDATED,
+                            anchor = "update-check-v2.2." + "b".repeat(64),
+                            chapters = checked.evidence.chapters + SourceUpdateChapter("chapter-2", "第二章"),
+                            newChapterIds = listOf("chapter-2"),
+                        ))
+                    }
+                }, { listOf(candidate) })
+                val run = async { coordinator.run() }
+                withTimeout(10_000) { enteredPublication.await() }
+                val repository = RoomLibraryRepository(database)
+                when (retirement) {
+                    "generation" -> repository.setSourceAvailability(candidate.identity.sourceId, "1.0.0", true, 2L)
+                    "grant" -> repository.saveSourceRemotePolicy(SourceRemotePolicy(candidate.identity.sourceId,
+                        "fixture-publisher", "retired-grant", "https://source.example", false, false))
+                    else -> current = false
+                }
+                allowPublication.complete(Unit)
+                withTimeout(10_000) { run.await() }
+                assertEquals(1, checks)
+                assertEquals(if (retirement in listOf("package", "credentials")) 1 else 0, commitAdmissions)
+                assertEquals(old.evidence.anchor, store.previousAnchor(candidate.identity))
+                val snapshot = store.snapshots.first()
+                assertTrue(snapshot.updates.isEmpty())
+                assertEquals(UpdateSessionStates.FAILED, snapshot.session?.state)
+                assertEquals("stale-source-lease", snapshot.sessionItems.single().reason)
+            } finally {
+                database.close()
+            }
         }
     }
 
@@ -232,6 +307,64 @@ class UpdateCoordinatorInstrumentedTest {
         }
     }
 
+    @Test
+    fun real_browser_replacement_and_deletion_are_ordered_after_the_actual_room_commit() = runBlocking {
+        for (mutation in listOf("replace", "delete")) {
+            val database = database()
+            val context = InstrumentationRegistry.getInstrumentation().targetContext
+            val candidate = candidate("real-credential-$mutation")
+            val partition = SourceCredentialPartition(candidate.identity.sourceId, HttpsOrigin("https://source.example"))
+            val browser = VerifiedBrowserSessionStore(context)
+            val finalAdmission = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            var work: kotlinx.coroutines.Deferred<Boolean>? = null
+            var writer: kotlinx.coroutines.Deferred<Unit>? = null
+            try {
+                addLibraryBooks(database, candidate)
+                browser.put(partition, VerifiedBrowserSession("session=old", "fixture-agent"))
+                val capturedRevision = requireNotNull(browser.getSnapshot(partition)).storageRevision
+                val runtime = UpdateSourceRuntime(context, RoomLibraryRepository(database))
+                val store = RoomUpdateStore(database)
+                val now = System.currentTimeMillis()
+                val session = requireNotNull(store.startSession("credential-$mutation", "manual", listOf(candidate), now, now + 60_000))
+                var admissions = 0
+                val publication = UpdatePublicationLease(candidate.identity, "1.0.0", "a".repeat(64), 1L, "fixture-grant",
+                    runtime::publishUpdate) {
+                    val current = browser.getSnapshot(partition)?.storageRevision == capturedRevision
+                    if (++admissions == 3) { finalAdmission.complete(Unit); release.await() }
+                    current
+                }
+                val evidence = (baseline(candidate.identity, null) as UpdateProbeResult.Checked).evidence
+                work = async(Dispatchers.IO) {
+                    store.recordProbe(session, candidate, evidence, now, publication)
+                }
+                withTimeout(5_000) { finalAdmission.await() }
+                val mutationEntered = CompletableDeferred<Unit>()
+                writer = async(Dispatchers.IO) {
+                    mutationEntered.complete(Unit)
+                    val otherBrowser = VerifiedBrowserSessionStore(context)
+                    if (mutation == "replace") otherBrowser.put(partition, VerifiedBrowserSession("session=new", "fixture-agent"))
+                    else otherBrowser.delete(partition)
+                    Unit
+                }
+                mutationEntered.await()
+                assertNull(withTimeoutOrNull(150) { requireNotNull(writer).await() })
+                release.complete(Unit)
+                assertTrue(withTimeout(5_000) { requireNotNull(work).await() })
+                withTimeout(5_000) { requireNotNull(writer).await() }
+                assertEquals(evidence.anchor, store.previousAnchor(candidate.identity))
+                assertEquals(UpdateSessionStates.COMPLETED, store.snapshots.first().session?.state)
+                assertTrue(browser.getSnapshot(partition)?.storageRevision != capturedRevision)
+            } finally {
+                release.complete(Unit)
+                work?.cancelAndJoin()
+                writer?.cancelAndJoin()
+                browser.delete(partition)
+                database.close()
+            }
+        }
+    }
+
     private suspend fun addLibraryBooks(database: TsuyomiDatabase, vararg candidates: UpdateCandidate) {
         val repository = RoomLibraryRepository(database)
         for (candidate in candidates) {
@@ -241,6 +374,9 @@ class UpdateCoordinatorInstrumentedTest {
                 addedAt = Instant.EPOCH,
                 metadataUpdatedAt = Instant.EPOCH,
             ))
+            repository.setSourceAvailability(candidate.identity.sourceId, "1.0.0", true, 1L)
+            repository.saveSourceRemotePolicy(SourceRemotePolicy(candidate.identity.sourceId, "fixture-publisher",
+                "fixture-grant", "https://source.example", false, false))
         }
     }
 
@@ -251,7 +387,7 @@ class UpdateCoordinatorInstrumentedTest {
 
     private fun candidate(id: String) = UpdateCandidate(BookIdentity.Remote("fixture.update.coordinator", id), id)
 
-    private fun baseline(identity: BookIdentity.Remote, previousAnchor: String?): UpdateProbeResult =
+    private fun baseline(identity: BookIdentity.Remote, previousAnchor: String?, admission: suspend () -> Boolean = { true }): UpdateProbeResult =
         UpdateProbeResult.Checked(
             SourceUpdateProbeResult(
                 identity = identity,
@@ -266,5 +402,6 @@ class UpdateCoordinatorInstrumentedTest {
                 lastUpdatedDate = null,
                 reason = null,
             ),
+            UpdatePublicationLease(identity, "1.0.0", "a".repeat(64), 1L, "fixture-grant", { commit -> commit() }, admission),
         )
 }

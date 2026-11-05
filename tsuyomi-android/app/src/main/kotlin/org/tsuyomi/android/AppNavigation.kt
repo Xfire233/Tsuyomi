@@ -47,6 +47,8 @@ internal object Routes {
     const val About = "more/about"
     const val Search = "source/search"
     const val SourceHome = "source/home"
+    const val SourceAccount = "source/account"
+    const val SourceHistory = "source/history"
     const val Detail = "source/detail"
     const val Reader = "source/reader"
     const val Verification = "source/verification"
@@ -92,6 +94,8 @@ internal fun rootRouteFor(route: String): String = when (route) {
     -> Routes.Library
     Routes.Display, Routes.ReaderSettings, Routes.Help, Routes.About, Routes.Transfer -> Routes.More
     Routes.SourceHome,
+    Routes.SourceAccount,
+    Routes.SourceHistory,
     Routes.Search,
     Routes.Detail,
     Routes.Reader,
@@ -129,10 +133,9 @@ internal fun NavHostController.navigateToBookRoute(route: String) {
 internal fun routeOwnsSourceFlow(route: String): Boolean = route == Routes.Browse || rootRouteFor(route) == Routes.Browse
 
 internal fun restorationTargetForRoute(route: String): SourceRestorationTarget? = when (route) {
-    Routes.Search -> SourceRestorationTarget.SEARCH
     Routes.Detail -> SourceRestorationTarget.DETAIL
     Routes.Reader -> SourceRestorationTarget.READER
-    Routes.RemoteLibrary, Routes.LibraryMirror, Routes.LibraryMirrorFolder -> SourceRestorationTarget.SEARCH
+    Routes.RemoteLibrary, Routes.LibraryMirror, Routes.LibraryMirrorFolder -> SourceRestorationTarget.SESSION
     else -> null
 }
 
@@ -206,6 +209,8 @@ internal fun NavHostController.selectRoot(route: String) {
 }
 
 internal fun destinationOwnsAppBar(route: String): Boolean = when (route) {
+    Routes.SourceAccount,
+    Routes.SourceHistory,
     Routes.Detail,
     Routes.Reader,
     Routes.RemoteLibrary,

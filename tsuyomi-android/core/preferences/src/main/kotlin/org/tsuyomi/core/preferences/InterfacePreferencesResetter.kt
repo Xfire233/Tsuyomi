@@ -36,6 +36,7 @@ class InterfacePreferencesResetter(
             stringPreferencesKey("library_website_grouping"),
             stringPreferencesKey("library_root_nodes_v1"),
             stringPreferencesKey("library_tab_presentations_v1"),
+            stringPreferencesKey("source_home_layouts_v1"),
             stringPreferencesKey("reader_flow"),
             stringPreferencesKey("reader_theme"),
             stringPreferencesKey("reader_font_family"),

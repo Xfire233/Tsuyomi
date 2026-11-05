@@ -24,15 +24,15 @@ Raw prompts, full private transcripts, credentials, source content and local aut
  - Domain, security, protocol, persistence and migration invariants: ADR and architecture documents.
  - Repository process and release evidence: `docs/process`.
 
-A newer user correction supersedes conflicting repository text only after the owning authority is updated. Historical provenance remains history; mark it superseded where needed so one active interpretation remains.
+The latest explicit user correction wins immediately over conflicting repository text; the old text does not remain binding while awaiting an edit. Persist the correction in its owning authority before or together with dependent implementation. Historical provenance remains history; mark affected superseded text where needed so one active interpretation remains.
 
 ## Design-intake transaction
 
 Treat every explicit requirement, correction, rejection, approval or supersession as one transaction:
 
 1. **Capture** — normalize surface, state, trigger, visible result, forbidden alternative, rationale and superseded decision.
-2. **Reconcile** — search the active authority and affected history for conflicts. Do not implement parallel interpretations.
-3. **Persist authority** — update the owning versioned contract in the same work session, before or with implementation.
+2. **Reconcile** — check the current owning authority and affected supersession evidence for conflicts; consult history only when needed to resolve a material disagreement. Do not implement parallel interpretations or recursively reload historical campaigns.
+3. **Persist authority** — update the owning versioned contract before or together with implementation that depends on the decision; do not defer the correction until session end.
 4. **Make executable** — update the affected repository review obligation and highest observable regression seam. Gesture and state-machine requirements require behavior tests; visual geometry requires device/layout evidence.
 5. **Optional continuity** — when available and useful, update private memory or a local handoff; neither is required to complete a contribution.
 6. **Package when appropriate** — use `to-spec` for coherent future work according to the optional trigger policy below.
@@ -59,7 +59,7 @@ Track issue state precisely when an issue is used: **proposed** (decided package
 
 ## Repository-first recovery
 
-For a new task, establish the requested scope and owning repository contract from the current checkout. Read relevant Phase/ADR/process rules and affected code, tests or review policy as needed. Root agent instructions and specialist skills apply only when supplied/available in the contributor's environment; they are not prerequisites to ordinary repository work. Optional memory/router tools may help locate context but cannot override repository authority.
+For a new task, material scope change or context recovery, establish the requested scope, current branch/base and dirty scope, and owning repository contract from the current checkout. Read only missing or changed relevant Phase/ADR/process rules and affected code, tests or review policy; known owners and unchanged context do not trigger a full bootstrap. Root agent instructions and specialist skills apply only when supplied/available in the contributor's environment; they are not prerequisites to ordinary repository work. Optional memory/router tools may locate context but cannot override authority or expand the router's bounded role.
 
 When sources disagree, use:
 
@@ -73,15 +73,17 @@ current explicit user direction
 > local handoff
 ```
 
-An issue, private memory or handoff is not product authority. Verify claims about current branches, worktrees, receipts and runtime handles against observable state before relying on them. A fresh clone recovers versioned rules but cannot recreate private artifacts, credentials, devices, receipts or dirty worktree state; report those facts as unavailable rather than reconstructing them.
+An issue, private memory or handoff is not product authority. On recovery or material supersession, check the current owner and applicable immutable receipt against observable branch, worktree and runtime facts; history is a targeted provenance lookup, not a recursive instruction chain. A fresh clone recovers versioned rules but cannot recreate private artifacts, credentials, devices, receipts or dirty worktree state; report those facts as unavailable rather than reconstructing them.
 
 Missing evidence blocks only actions that depend on it. Local read/analyze/draft work needs no private APK, receipt, memory service or publication credential. Editing requires the owning source/contract, applicable project review, authorization and safe preservation of user work. Verifying or accepting an exact prior artifact requires artifact-linked evidence and separate approval where applicable. Publishing a spec requires credentials and repository policy; otherwise defer publication without claiming it occurred.
 
-Recovery must preserve completed external effects and receipts. Do not rerun installation, publication, approval, signing, device or other completed effects merely to recover context. Reconcile any binding decision into its owning active contract and required regression protection; update optional lower-authority notes only when useful.
+Recovery must preserve completed external effects and immutable receipts. Do not rerun installation, publication, approval, signing, device or other completed effects merely to recover context. A current continuous user grant and a historical one-shot permission are different; execution scope, corrected in-scope attempts, dependent-failure stops and additional-effect boundaries belong to [`QUALITY_GATES.md` G5](QUALITY_GATES.md#assistant-local-execution-authorization), not a handoff or archive. Reconcile binding decisions into their active owner and applicable regression protection; update advisory continuity only when useful.
 
 ## Optional local handoff
 
-Contributors who use a private work handoff may keep a concise, replace-in-place snapshot outside version control. It can note goal/status, branch and dirty scope, authority pointers, scoped evidence, known environmental limits, pending synchronization and next action. Do not commit private snapshots, prompts, credentials, local automation state or sensitive receipts. If archived locally, preserve history without rewriting or autoloading it; this is a local convenience, never a shared prerequisite.
+Contributors who use a private work handoff may keep **one compact, replace-in-place live snapshot** outside version control. It contains only the current goal/status; branch and immutable base plus dirty scope; active authorized scope and stopping endpoint; applicable evidence/receipt pointers with observed results and limits; real pending work or blocker; and the next concrete action. Device/evidence ownership belongs here only when relevant, under [`QUALITY_GATES.md` G5](QUALITY_GATES.md#assistant-local-execution-authorization). Completed work is evidence, not a pending instruction.
+
+Move historical campaign summaries, permission/current-state paragraphs and superseded frontiers outside the live entry into an optional local archive; do not keep several competing "current" paragraphs. Preserve receipts immutably. Archives are provenance, not autoloaded instructions, renewed permissions or a reason to replay completed effects. Refresh the snapshot after material supersession or recovery from the current owner/receipt and observed state, not by replaying the archive. Do not commit private snapshots, prompts, credentials, local automation state or sensitive receipts; this local convenience is never a shared prerequisite.
 
 ## Optional integration failure handling
 
@@ -89,4 +91,4 @@ Contributors who use a private work handoff may keep a concise, replace-in-place
 - Handoff missing/stale: recover from the observed worktree and owning authority; do not reconstruct private state.
 - `to-spec` unavailable or unauthenticated: defer publication or retain a local draft only if useful; never claim publication or duplicate an existing issue.
 - Contract conflict: pause only implementation or claims that depend on the disputed rule; reconcile one active rule and its regression evidence before that work resumes.
-- Current user correction conflicts with memory: user direction wins; update repository authority and regression protection in the same work session. Updating private memory is optional.
+- Current user correction conflicts with memory or repository text: user direction wins immediately; persist one active owning rule before or together with dependent implementation and update applicable regression protection. Updating private memory is optional.

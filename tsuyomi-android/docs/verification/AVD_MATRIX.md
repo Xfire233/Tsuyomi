@@ -12,7 +12,7 @@
 - locale：`zh-CN`
 - navigation：three-button 与 keyboard/DPAD 场景均验证
 - Disposable CI AVD 与迁移证据可 wipe/cold boot 并 clean-install；不得依赖 snapshot 应用状态。此清理规则绝不适用于持久候选或 canonical 实机/覆盖安装验收：这些受保护状态必须保留同一 APK 签名身份、应用数据与获准 session，禁止 `-wipe-data`、clean-install 或清凭据 fixture setup/instrumentation。
-- `tools/avd/Start-CanonicalAvd.ps1` 是 Windows PowerShell 专用的可选启动器，要求已安装 Android SDK Emulator 且设置 `ANDROID_SDK_ROOT` 或 `ANDROID_HOME`。只有在受控 declared-origin WebView 验证且已观察到主机代理/TUN 导致模拟器 DNS 故障时，才使用该启动器配置的 `-dns-server 8.8.8.8,1.1.1.1 -netdelay none -netspeed full`；DNS 修复只需重启模拟器进程，不必 cold boot。常规 Android 贡献不依赖 canonical AVD、私人网络设置或此启动器。
+- `tools/avd/Start-CanonicalAvd.ps1` 是 Windows PowerShell 专用的可选启动器，要求已安装 Android SDK Emulator 且设置 `ANDROID_SDK_ROOT` 或 `ANDROID_HOME`。来源验证沿用用户已配置的网络路径（含系统代理、TUN 与 Fake-IP），不要求切换公网 DNS、停用代理或另行信任映射；本矩阵不授权修改主机／设备 VPN、代理或 DNS。常规 Android 贡献不依赖 canonical AVD、私人网络设置或此启动器。
 
 SDK package 和 emulator 的实际 revision 必须记录在 `docs/phases/PHASE_N.md`；升级 revision 会使受影响运行期证据失效。需要重跑的必需证据保持 `PENDING`，升级／失效本身不授予 assistant 额外执行权限。
 

@@ -27,6 +27,9 @@ import org.tsuyomi.shared.sourcecontract.ReaderBlock
 import org.tsuyomi.shared.sourcecontract.ReaderInlineKind
 import org.tsuyomi.shared.sourcecontract.ReaderSpan
 import org.tsuyomi.shared.sourcecontract.canonicalAnchorText
+import org.tsuyomi.shared.sourcecontract.ForumPostPresentation
+import org.tsuyomi.shared.sourcecontract.ReaderResourceRef
+import org.tsuyomi.shared.sourcecontract.forumDecorationImageId
 
 internal class ReaderRichText private constructor(
     val displayText: AnnotatedString,
@@ -211,7 +214,7 @@ internal class ReaderRichText private constructor(
 }
 
 /** Native caret rounding may point just past a glyph; keep the hit inside its actual bounds. */
-private fun readerTextHitOffset(layout: TextLayoutResult, position: Offset): Int? {
+internal fun readerTextHitOffset(layout: TextLayoutResult, position: Offset): Int? {
     val text = layout.layoutInput.text.text
     if (text.isEmpty() || position.x < 0f || position.y < 0f ||
         position.x >= layout.size.width || position.y >= layout.size.height) return null
@@ -531,6 +534,8 @@ internal data class ReaderLayoutItem(
     val tableColumnCount: Int = 0,
     val tableCells: List<ReaderRichText>? = null,
     val continuation: Boolean = false,
+    val canonical: Boolean = true,
+    val avatar: Boolean = false,
 )
 
 internal fun readerListMarkerWidthPx(item: ReaderLayoutItem, style: TextStyle, measurer: TextMeasurer, density: Density): Int {
@@ -579,10 +584,21 @@ internal fun prepareReaderRubyItems(items: List<ReaderLayoutItem>, bodyStyle: Te
     }
 }
 
-internal fun readerLayoutItems(blocks: List<ReaderBlock>): List<ReaderLayoutItem> =
-    ReaderLayoutItemBuilder().build(blocks)
+internal fun readerLayoutItems(
+    blocks: List<ReaderBlock>,
+    showPostHeaders: Boolean = true,
+    postPresentation: List<ForumPostPresentation> = emptyList(),
+    avatarLabel: String = "",
+    signatureLabel: String = "",
+): List<ReaderLayoutItem> = ReaderLayoutItemBuilder(showPostHeaders, postPresentation, avatarLabel, signatureLabel).build(blocks)
 
-private class ReaderLayoutItemBuilder {
+private class ReaderLayoutItemBuilder(
+    private val showPostHeaders: Boolean,
+    postPresentation: List<ForumPostPresentation>,
+    private val avatarLabel: String,
+    private val signatureLabel: String,
+) {
+    private val presentation = postPresentation.associateBy { it.postId }
     private val items = ArrayList<ReaderLayoutItem>()
 
     fun build(blocks: List<ReaderBlock>): List<ReaderLayoutItem> {
@@ -634,22 +650,49 @@ private class ReaderLayoutItemBuilder {
                 addNestedBlocks(block.blocks, rootBlockIndex, rootCodePointStart, listDepth)
             }
             is ReaderBlock.Post -> {
-                val metadata = buildList {
-                    add("#${block.postId}")
-                    block.floor?.let { add("$it 楼") }
-                    (block.authorName ?: block.authorId)?.let(::add)
-                    block.createdAt?.let(::add)
-                    block.replyToPostId?.let { add("回复 $it") }
-                }.joinToString(" · ")
-                items += ReaderLayoutItem(
-                    key = "${block.blockId}:post-header",
-                    rootBlockIndex = rootBlockIndex,
-                    block = block,
-                    rootCodePointStart = rootCodePointStart,
-                    kind = ReaderLayoutItemKind.POST_HEADER,
-                    richText = ReaderRichText.create(metadata, emptyList()),
-                )
+                if (showPostHeaders) {
+                    val metadata = buildList {
+                        add("#${block.postId}")
+                        block.floor?.let { add("$it 楼") }
+                        (block.authorName ?: block.authorId)?.let(::add)
+                        block.createdAt?.let(::add)
+                        block.replyToPostId?.let { add("回复 $it") }
+                    }.joinToString(" · ")
+                    items += ReaderLayoutItem(
+                        key = "${block.blockId}:post-header",
+                        rootBlockIndex = rootBlockIndex,
+                        block = block,
+                        rootCodePointStart = rootCodePointStart,
+                        kind = ReaderLayoutItemKind.POST_HEADER,
+                        richText = ReaderRichText.create(metadata, emptyList()),
+                        canonical = false,
+                    )
+                }
+                val decoration = presentation[block.postId]
+                val avatarUrl = decoration?.avatarUrl
+                if (showPostHeaders && avatarUrl != null) {
+                    val image = ReaderBlock.Image(forumDecorationImageId(block.postId),
+                        ReaderResourceRef.RemoteHttps(avatarUrl),
+                        altText = "$avatarLabel · ${block.authorName ?: block.authorId ?: block.postId}")
+                    items += ReaderLayoutItem("${block.blockId}:avatar", rootBlockIndex, image, rootCodePointStart,
+                        ReaderLayoutItemKind.CONTENT, null, canonical = false, avatar = true)
+                }
                 addNestedBlocks(block.blocks, rootBlockIndex, rootCodePointStart, listDepth)
+                if (showPostHeaders && !decoration?.signature.isNullOrEmpty()) {
+                    val text = block.canonicalAnchorText()
+                    val end = rootCodePointStart + text.codePointCount(0, text.length)
+                    items += ReaderLayoutItem("${block.blockId}:signature-header", rootBlockIndex, block, end,
+                        ReaderLayoutItemKind.POST_HEADER, ReaderRichText.create(signatureLabel, emptyList()), canonical = false)
+                    val first = items.size
+                    addNestedBlocks(requireNotNull(decoration?.signature), rootBlockIndex, end, listDepth)
+                    for (index in first until items.size) {
+                        val item = items[index]
+                        val image = item.block as? ReaderBlock.Image
+                        items[index] = item.copy(key = "${block.blockId}:signature:${item.key}",
+                            block = image?.copy(blockId = forumDecorationImageId(block.postId, image.blockId)) ?: item.block,
+                            rootCodePointStart = end, canonical = false)
+                    }
+                }
             }
             is ReaderBlock.Table -> {
                 val columnCount = block.rows.maxOf { it.cells.size }

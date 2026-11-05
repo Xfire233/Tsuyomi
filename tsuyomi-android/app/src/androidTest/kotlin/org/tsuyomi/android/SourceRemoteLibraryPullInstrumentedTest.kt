@@ -4,20 +4,410 @@
  */
 package org.tsuyomi.android
 
+import android.graphics.Bitmap
+import android.net.Uri
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.remember
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.junit4.StateRestorationTester
+import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.lifecycle.SavedStateHandle
+import androidx.lifecycle.ViewModelStore
+import androidx.navigation.NavHostController
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.rememberNavController
+import androidx.test.platform.app.InstrumentationRegistry
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.security.MessageDigest
+import java.time.Instant
+import java.util.Base64
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.Rule
+import org.junit.Assume.assumeTrue
 import org.junit.runner.RunWith
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import org.json.JSONArray
+import org.tsuyomi.core.network.HostHttpRequest
+import org.tsuyomi.core.network.HostHttpResponse
+import org.tsuyomi.core.network.HostHttpTransport
+import org.tsuyomi.core.network.HostNativeSingleHandoffTransport
+import org.tsuyomi.core.network.HostResponseHeaders
+import org.tsuyomi.core.security.SourceCredentialPartition
+import org.tsuyomi.core.display.DisplayEnvironment
+import org.tsuyomi.core.display.DisplayEnvironmentProvider
+import org.tsuyomi.core.display.DisplayProfile
+import org.tsuyomi.core.display.DisplayDecisionReason
+import org.tsuyomi.core.display.MotionPolicy
+import org.tsuyomi.core.preferences.DisplayPreference
+import org.tsuyomi.core.preferences.DisplayPreferences
+import org.tsuyomi.core.ui.layout.TsuyomiWindowSize
+import org.tsuyomi.core.ui.theme.TsuyomiTheme
+import org.tsuyomi.feature.book.SourceBookState
+import org.tsuyomi.shared.backup.PortableReaderPreferences
+import org.tsuyomi.core.security.VerifiedBrowserSession
+import org.tsuyomi.core.security.VerifiedBrowserSessionStore
+import org.tsuyomi.feature.browse.BrowseUiState
+import org.tsuyomi.shared.librarydomain.LibraryBook
+import org.tsuyomi.shared.librarydomain.ReadingProgress
+import org.tsuyomi.shared.locator.DocumentIdentity
+import org.tsuyomi.shared.locator.LocatorPrecision
+import org.tsuyomi.shared.locator.ReaderLocator
+import org.tsuyomi.shared.model.BookIdentity
+import org.tsuyomi.shared.sourcecontract.HttpsOrigin
+import org.tsuyomi.shared.sourcecontract.NetworkMethod
 import org.tsuyomi.shared.librarydomain.RemoteReconciliationState
 import org.tsuyomi.shared.sourcecontract.RemoteLibraryPage
+import org.tsuyomi.shared.sourcecontract.ReaderBlock
+import org.tsuyomi.shared.sourcecontract.ReaderDocument
+import org.tsuyomi.shared.sourcecontract.ReaderResourceRef
+import org.tsuyomi.shared.sourcecontract.SourceErrorCode
+import org.tsuyomi.shared.sourcecontract.SourceException
+import org.tsuyomi.source.extensionmanager.PublisherTrust
+import org.tsuyomi.source.extensionmanager.SourceFailureCodeV1
+import org.tsuyomi.source.extensionmanager.SourceProjectionException
+import org.tsuyomi.source.extensionmanager.SourceExtensionClient
 
 @RunWith(AndroidJUnit4::class)
 internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedTestFixture() {
+    @get:Rule
+    val composeRule = createComposeRule()
+
+    @Test
+    fun originalOptionEpochRetiresOrdinaryHomeAndLegacyPullBeforeSharedLaneDispatch() = runBlocking {
+        val packageInfo = installSignedSwitchOverlay(fixtureInstaller, "source-switch-home")
+        val sourceId = packageInfo.manifest.sourceId.value
+        putCredential(sourceId)
+        for (operation in listOf("home", "favorites-source", "favorites-pull")) {
+            val holderEntered = CompletableDeferred<Unit>()
+            val releaseHolder = CompletableDeferred<Unit>()
+            val childEntered = CompletableDeferred<Unit>()
+            val holderRequests = CopyOnWriteArrayList<HostHttpRequest>()
+            val childRequests = CopyOnWriteArrayList<HostHttpRequest>()
+            fun response(request: HostHttpRequest) = HostHttpResponse(200, request.url,
+                HostResponseHeaders.of("Content-Type" to "text/html; charset=utf-8"),
+                "<html><body>Controlled lane response</body></html>".toByteArray())
+            val holderWire = HostHttpTransport { request ->
+                holderRequests += request
+                holderEntered.complete(Unit)
+                releaseHolder.await()
+                response(request)
+            }
+            val childWire = HostHttpTransport { request -> childRequests += request; response(request) }
+            val occupying = SourceExtensionClient.open(packageInfo, SourceGatewayFactory.create(context, packageInfo, holderWire, directActionTokens))
+            val flow = controller { pkg ->
+                val delegate = ExtensionSourceFlowSession(
+                    SourceExtensionClient.open(pkg, SourceGatewayFactory.create(context, pkg, childWire, directActionTokens)),
+                    { error("Retired read must not open verification") },
+                    SourceGatewayFactory.searchCredentialAuthority(context, pkg),
+                    SourceGatewayFactory.credentialStorageRevision(context, pkg),
+                )
+                object : SourceFlowSession by delegate {
+                    override suspend fun home(selectedFilters: Map<String, String>, cursor: String?, offlineOnly: Boolean, admission: (suspend () -> Unit)?): org.tsuyomi.shared.sourcecontract.SourceHomePage {
+                        childEntered.complete(Unit)
+                        return delegate.home(selectedFilters, cursor, offlineOnly, admission)
+                    }
+                    override suspend fun listRemoteLibrary(cursor: String?, admission: (suspend () -> Unit)?): RemoteLibraryPage {
+                        childEntered.complete(Unit)
+                        return delegate.listRemoteLibrary(cursor, admission)
+                    }
+                }
+            }
+            try {
+                flow.openHome(packageInfo)
+                val retained = flow.remoteMirrorSnapshot(packageInfo)
+                val holder = async { runCatching { occupying.home() } }
+                withTimeout(5_000) { holderEntered.await() }
+                val pending = async {
+                    if (operation == "home") flow.loadHome(emptyMap(), useNormalizedCache = false)
+                    else flow.refreshRemoteLibrarySnapshot(packageInfo)
+                }
+                withTimeout(5_000) { childEntered.await() }
+                assertFalse(pending.isCompleted)
+                if (operation == "favorites-pull") {
+                    library.setFavoritesPullEnabled(sourceId, false)
+                    library.setFavoritesPullEnabled(sourceId, true)
+                    flow.sourceOptionsChanged(sourceId, sourceEnabledChanged = false, favoritesPullChanged = true)
+                } else {
+                    library.setSourceEnabled(sourceId, false)
+                    library.setSourceEnabled(sourceId, true)
+                    flow.sourceOptionsChanged(sourceId, sourceEnabledChanged = true, favoritesPullChanged = false)
+                }
+                releaseHolder.complete(Unit)
+                withTimeout(5_000) { holder.await(); pending.await() }
+                assertEquals("$operation must retire before child transport, not only reject its response", 0, childRequests.size)
+                assertEquals(1, holderRequests.size)
+                assertEquals(retained, flow.remoteMirrorSnapshot(packageInfo))
+            } finally {
+                releaseHolder.complete(Unit)
+                occupying.close()
+                flow.close()
+            }
+        }
+    }
+
+    @Test
+    fun queuedRefreshCannotAdoptNewPullEpochAfterOffOn() = runBlocking {
+        val packageInfo = installFixture()
+        val sourceId = packageInfo.manifest.sourceId.value
+        val retainedBook = summary(sourceId, "retained-before-queue", "Retained mirror")
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val capturedEpoch = CompletableDeferred<Unit>()
+        val initialPolicySeen = AtomicBoolean()
+        var hold = false
+        var reads = 0
+        val flow = controller {
+            FakeSession(listRemote = {
+                reads++
+                if (hold) {
+                    started.complete(Unit)
+                    release.await()
+                }
+                RemoteLibraryPage(listOf(retainedBook), null, true)
+            })
+        }
+        try {
+            flow.open(packageInfo)
+            assertTrue(flow.refreshRemoteLibrarySnapshot(packageInfo) is RemoteLibrarySnapshotRefreshResult.Success)
+            val retained = requireNotNull(flow.remoteMirrorSnapshot(packageInfo))
+            hold = true
+            val running = async { flow.refreshRemoteLibrarySnapshot(packageInfo) }
+            withTimeout(5_000) { started.await() }
+            queryObserver = { sql ->
+                if (sql.startsWith("SELECT", ignoreCase = true)) {
+                    if (sql.contains("FROM source_remote_policy", ignoreCase = true)) initialPolicySeen.set(true)
+                    if (sql.contains("FROM source_availability", ignoreCase = true) && initialPolicySeen.get()) capturedEpoch.complete(Unit)
+                }
+            }
+            val queued = async { flow.refreshRemoteLibrarySnapshot(packageInfo) }
+            withTimeout(5_000) { capturedEpoch.await() }
+            assertFalse(queued.isCompleted)
+            library.setFavoritesPullEnabled(sourceId, false)
+            library.setFavoritesPullEnabled(sourceId, true)
+            flow.sourceOptionsChanged(sourceId, sourceEnabledChanged = false, favoritesPullChanged = true)
+            release.complete(Unit)
+            assertEquals(RemoteLibrarySnapshotRefreshResult.Failure("source-changed"), withTimeout(5_000) { running.await() })
+            assertEquals(RemoteLibrarySnapshotRefreshResult.Failure("source-changed"), withTimeout(5_000) { queued.await() })
+            assertEquals(2, reads)
+            assertEquals(retained, flow.remoteMirrorSnapshot(packageInfo))
+        } finally {
+            queryObserver = null
+            release.complete(Unit)
+            flow.close()
+        }
+    }
+
+    @Test
+    fun disablingOneSourceDoesNotRetireSiblingMirrorPublicationOrLocalData() = runBlocking {
+        val disabledPackage = installFixture()
+        val disabledId = disabledPackage.manifest.sourceId.value
+        val sibling = installSignedSwitchOverlay(fixtureInstaller, "source-switch-home")
+        val siblingId = sibling.manifest.sourceId.value
+        val retained = summary(disabledId, "local-retained", "Retained local data")
+        val siblingBook = summary(siblingId, "sibling", "Independent mirror")
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        var reads = 0
+        val flow = controller {
+            FakeSession(
+                listRemote = {
+                    reads++
+                    started.complete(Unit)
+                    release.await()
+                    RemoteLibraryPage(listOf(siblingBook), null, true)
+                },
+                targetsResult = { org.tsuyomi.shared.sourcecontract.RemoteLibraryTargetsResult(siblingId, emptyList()) },
+            )
+        }
+        try {
+            flow.copyRemoteLibraryToLocal(disabledPackage, listOf(retained))
+            val siblingPolicy = requireNotNull(library.sourceRemotePolicy(siblingId))
+            flow.open(sibling)
+            val refresh = async { flow.refreshRemoteLibrarySnapshot(sibling) }
+            withTimeout(5_000) { started.await() }
+            library.setSourceEnabled(disabledId, false)
+            library.setFavoritesPullEnabled(disabledId, false)
+            flow.sourceOptionsChanged(disabledId, sourceEnabledChanged = true, favoritesPullChanged = true)
+            release.complete(Unit)
+            assertTrue(refresh.await() is RemoteLibrarySnapshotRefreshResult.Success)
+            assertEquals(listOf(siblingBook.identity), requireNotNull(flow.remoteMirrorSnapshot(sibling)).books.map { it.book.identity })
+            assertEquals(siblingPolicy, library.sourceRemotePolicy(siblingId))
+            assertTrue(library.libraryEntry(retained.identity)?.localMembership == true)
+            assertEquals(1, reads)
+        } finally {
+            release.complete(Unit)
+            flow.close()
+        }
+    }
+
+    @Test
+    fun disabledPullAndRetryMakeZeroTransportAndKeepLocalCopyUsable() = runBlocking {
+        val packageInfo = installFixture()
+        val sourceId = packageInfo.manifest.sourceId.value
+        putCredential(sourceId)
+        val requests = CopyOnWriteArrayList<HostHttpRequest>()
+        val wire = object : HostHttpTransport {
+            override suspend fun execute(request: HostHttpRequest): HostHttpResponse {
+                requests += request
+                error("Disabled mirror pull must not reach transport")
+            }
+        }
+        val flow = controller { pkg ->
+            ExtensionSourceFlowSession(
+                SourceExtensionClient.open(pkg, SourceGatewayFactory.create(context, pkg, wire, directActionTokens)),
+                { error("Disabled pull must not open verification") },
+                SourceGatewayFactory.searchCredentialAuthority(context, pkg),
+                SourceGatewayFactory.credentialStorageRevision(context, pkg),
+            )
+        }
+        try {
+            flow.open(packageInfo)
+            val retained = requireNotNull(flow.remoteMirrorSnapshot(packageInfo))
+            library.setFavoritesPullEnabled(sourceId, false)
+            flow.sourceOptionsChanged(sourceId, sourceEnabledChanged = false, favoritesPullChanged = true)
+            repeat(2) {
+                assertEquals(RemoteLibrarySnapshotRefreshResult.Failure("favorites-pull-disabled"), flow.refreshRemoteLibrarySnapshot(packageInfo))
+                assertEquals(RemoteLibraryPullResult.Failure("favorites-pull-disabled"), flow.pullRemoteLibrary(packageInfo))
+            }
+            library.setSourceEnabled(sourceId, false)
+            flow.sourceOptionsChanged(sourceId, sourceEnabledChanged = true, favoritesPullChanged = false)
+            assertEquals(RemoteLibrarySnapshotRefreshResult.Failure("source-disabled"), flow.refreshRemoteLibrarySnapshot(packageInfo))
+            assertEquals(retained, flow.remoteMirrorSnapshot(packageInfo))
+            val selected = summary(sourceId, "local-disabled", "Retained local COPY")
+            assertEquals(RemoteLibraryCopyResult(1, 1), flow.copyRemoteLibraryToLocal(packageInfo, listOf(selected)))
+            assertTrue(library.libraryEntry(selected.identity)?.localMembership == true)
+            library.setSourceEnabled(sourceId, true)
+            library.setFavoritesPullEnabled(sourceId, true)
+            flow.sourceOptionsChanged(sourceId, sourceEnabledChanged = true, favoritesPullChanged = true)
+            assertTrue("Changing either option never starts a request", requests.isEmpty())
+            assertTrue(library.libraryEntry(selected.identity)?.localMembership == true)
+        } finally { flow.close() }
+    }
+
+    @Test
+    fun optionOffOnDuringFinalTargetReadCannotReplaceRetainedMirror() = runBlocking {
+        val packageInfo = installFixture()
+        val sourceId = packageInfo.manifest.sourceId.value
+        val retainedBook = summary(sourceId, "retained", "Retained mirror")
+        val lateBook = summary(sourceId, "late", "Retired response")
+        var late = false
+        var targetStarted = CompletableDeferred<Unit>()
+        var releaseTarget = CompletableDeferred<Unit>()
+        var reads = 0
+        val flow = controller {
+            FakeSession(
+                listRemote = {
+                    reads++
+                    RemoteLibraryPage(listOf(if (late) lateBook else retainedBook), null, true)
+                },
+                targetsResult = {
+                    if (late) {
+                        targetStarted.complete(Unit)
+                        releaseTarget.await()
+                    }
+                    org.tsuyomi.shared.sourcecontract.RemoteLibraryTargetsResult(sourceId, emptyList())
+                },
+            )
+        }
+        try {
+            flow.open(packageInfo)
+            assertTrue(flow.refreshRemoteLibrarySnapshot(packageInfo) is RemoteLibrarySnapshotRefreshResult.Success)
+            val retained = requireNotNull(flow.remoteMirrorSnapshot(packageInfo))
+            late = true
+            for (sourceOption in listOf(false, true)) {
+                targetStarted = CompletableDeferred()
+                releaseTarget = CompletableDeferred()
+                val refresh = async { flow.refreshRemoteLibrarySnapshot(packageInfo) }
+                withTimeout(5_000) { targetStarted.await() }
+                if (sourceOption) {
+                    library.setSourceEnabled(sourceId, false)
+                    library.setSourceEnabled(sourceId, true)
+                } else {
+                    library.setFavoritesPullEnabled(sourceId, false)
+                    library.setFavoritesPullEnabled(sourceId, true)
+                }
+                flow.sourceOptionsChanged(sourceId, sourceEnabledChanged = sourceOption, favoritesPullChanged = !sourceOption)
+                releaseTarget.complete(Unit)
+                assertEquals(RemoteLibrarySnapshotRefreshResult.Failure("source-changed"), refresh.await())
+                assertEquals(retained, flow.remoteMirrorSnapshot(packageInfo))
+                assertNull(library.book(lateBook.identity))
+            }
+            assertEquals(3, reads)
+        } finally {
+            releaseTarget.complete(Unit)
+            flow.close()
+        }
+    }
+
+    @Test
+    fun optionOffOnBetweenPagesStopsContinuationWithoutRetiringSameValuePull() = runBlocking {
+        val packageInfo = installFixture()
+        val sourceId = packageInfo.manifest.sourceId.value
+        var firstPageStarted = CompletableDeferred<Unit>()
+        var releaseFirstPage = CompletableDeferred<Unit>()
+        var reads = 0
+        val flow = controller {
+            FakeSession(listRemote = { cursor ->
+                reads++
+                if (cursor == null) {
+                    firstPageStarted.complete(Unit)
+                    releaseFirstPage.await()
+                    RemoteLibraryPage(listOf(summary(sourceId, "first", "First")), "second", false)
+                } else RemoteLibraryPage(listOf(summary(sourceId, "second", "Second")), null, true)
+            })
+        }
+        try {
+            flow.open(packageInfo)
+            for (sourceOption in listOf(false, true)) {
+                firstPageStarted = CompletableDeferred()
+                releaseFirstPage = CompletableDeferred()
+                val pull = async { flow.pullRemoteLibrary(packageInfo) }
+                withTimeout(5_000) { firstPageStarted.await() }
+                if (sourceOption) {
+                    library.setSourceEnabled(sourceId, false)
+                    library.setSourceEnabled(sourceId, true)
+                } else {
+                    library.setFavoritesPullEnabled(sourceId, false)
+                    library.setFavoritesPullEnabled(sourceId, true)
+                }
+                releaseFirstPage.complete(Unit)
+                assertEquals(RemoteLibraryPullResult.Failure("source-changed"), pull.await())
+            }
+            assertEquals(2, reads)
+            firstPageStarted = CompletableDeferred()
+            releaseFirstPage = CompletableDeferred()
+            val unchanged = async { flow.pullRemoteLibrary(packageInfo) }
+            withTimeout(5_000) { firstPageStarted.await() }
+            library.setSourceEnabled(sourceId, true)
+            library.setFavoritesPullEnabled(sourceId, true)
+            releaseFirstPage.complete(Unit)
+            assertTrue(unchanged.await() is RemoteLibraryPullResult.Success)
+            assertEquals(4, reads)
+            assertTrue(library.libraryEntries().isEmpty())
+        } finally {
+            releaseFirstPage.complete(Unit)
+            flow.close()
+        }
+    }
+
     @Test
     fun signedFixturePullCopiesLocallyOnlyAfterExplicitCommand() = runBlocking {
         val packageInfo = installFixture()
@@ -28,7 +418,7 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
             val pull = controller.pullRemoteLibrary(packageInfo) as RemoteLibraryPullResult.Success
             assertEquals(setOf("1234", "5678"), pull.books.map { it.identity.remoteBookId }.toSet())
             assertTrue(library.libraryEntries().isEmpty())
-            assertEquals(RemoteLibraryCopyResult(total = 2, added = 2), controller.copyRemoteLibraryToLocal(pull.books))
+            assertEquals(RemoteLibraryCopyResult(total = 2, added = 2), controller.copyRemoteLibraryToLocal(packageInfo, pull.books))
             assertEquals(setOf("1234", "5678"), library.libraryEntries().map { (it.book.identity as org.tsuyomi.shared.model.BookIdentity.Remote).remoteBookId }.toSet())
 
             val policy = requireNotNull(library.sourceRemotePolicy(sourceId))
@@ -280,6 +670,1050 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
             assertTrue(library.libraryEntries().isEmpty())
         } finally {
             controller.close()
+        }
+    }
+
+    /** Original maintained ESJ module/policy, synthetic website HTML, real SDK/controller/Room. */
+    @Test
+    fun protectedHistoryImportPreservesLocalResumeAndExplicitlyAdoptsOnlySelectedWebsiteChapter() = runBlocking {
+        val installed = installCredentialBoundEsjFixture()
+        withContext(Dispatchers.Main.immediate) {
+            val sourceId = "org.tsuyomi.esjzone"
+            assertEquals(sourceId, installed.manifest.sourceId.value)
+            assertTrue("Use the signed maintained producer, not an unsigned or JavaScript replacement fixture",
+                installed.publisherFingerprint != null)
+            assertTrue("Fixture must exercise native history custody, not the legacy fake session",
+                installed.sourcePolicy?.history != null && installed.sourcePolicy?.favorites?.writeIdentity?.mode == "credential-bound")
+            // Installation exposes the eligible mirror root; history must not populate or mutate it.
+            val installedBindings = library.remoteMirrorBindings()
+            assertEquals(listOf(sourceId), installedBindings.map { it.sourceId })
+            val installedMirror = requireNotNull(library.remoteMirrorSnapshot(sourceId))
+            assertTrue(installedMirror.books.isEmpty() && installedMirror.targets.isEmpty())
+            VerifiedBrowserSessionStore(context).put(
+                SourceCredentialPartition(sourceId, HttpsOrigin("https://www.esjzone.one")),
+                VerifiedBrowserSession("fixture_session=history-account", "fixture-webview-agent/1",
+                    cookieInfo = listOf("fixture_session=history-account; Domain=www.esjzone.one; Path=/; Secure; HttpOnly")),
+            )
+            val matching = BookIdentity.Remote(sourceId, "24680")
+            val changed = BookIdentity.Remote(sourceId, "13579")
+            val missing = BookIdentity.Remote(sourceId, "97531")
+            val historyOnly = BookIdentity.Remote(sourceId, "11223")
+            val notListed = BookIdentity.Remote(sourceId, "88442")
+            val websiteChapters = linkedMapOf(matching to "91", changed to "7", historyOnly to "6", missing to "4", notListed to "5")
+            val advertisedChapterUrl = "https://www.esjzone.one/forum/86420/4.html"
+            val publishedChapterUrl = "https://www.esjzone.one/forum/75310/4.html"
+            // Keep the relative image outside the reserved chapter destination family, without hiding its parent.
+            val illustrationUrl = "https://www.esjzone.one/forum/75310/images/illustration.png"
+            val chapterPage = """<!doctype html><html><head><link rel="canonical" href="$publishedChapterUrl"></head><body><div class="col-xl-9"><h2>Chapter 4</h2><div class="forum-content"><p>Original controlled chapter body.</p><img src="images/illustration.png" alt="Controlled illustration" width="2" height="3"></div></div></body></html>"""
+            var chapterResponse = 200 to chapterPage
+            val illustrationBytes = ByteArrayOutputStream().use { output ->
+                val bitmap = Bitmap.createBitmap(2, 3, Bitmap.Config.ARGB_8888)
+                try {
+                    bitmap.eraseColor(android.graphics.Color.rgb(20, 40, 60))
+                    check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output))
+                    output.toByteArray()
+                } finally { bitmap.recycle() }
+            }
+            val exact = ReaderLocator(DocumentIdentity(matching, "91"), "paragraph-3", "e".repeat(64), 12,
+                chapterProgress = 0.42, bookProgress = 0.31, capturedAt = SOURCE_FLOW_TEST_TIME)
+            val otherChapter = exact.copy(document = DocumentIdentity(changed, "8"), capturedAt = SOURCE_FLOW_TEST_TIME.plusSeconds(60))
+            listOf(matching to exact, changed to otherChapter).forEach { (book, locator) ->
+                library.saveBook(LibraryBook(book, "Existing ${book.remoteBookId}", SOURCE_FLOW_TEST_TIME, SOURCE_FLOW_TEST_TIME))
+                library.saveProgress(ReadingProgress(book, locator))
+            }
+            library.saveBook(LibraryBook(historyOnly, "Previously visited", SOURCE_FLOW_TEST_TIME, SOURCE_FLOW_TEST_TIME))
+            library.recordReaderVisit(historyOnly, SOURCE_FLOW_TEST_TIME)
+            val historyOnlyBefore = requireNotNull(library.readerHistoryEntry(historyOnly))
+            assertNull(historyOnlyBefore.progress)
+            var lastDirectoryStatus = 503
+            var allHistoryChaptersAbsent = false
+            var onAccountRead: (() -> Unit)? = null
+            var rotateDirectoryCookie = true
+            var anonymous = false
+            val expectedHistoryCookie = AtomicReference("fixture_session=history-account")
+            var directoryCookieRevision = 0
+            val requests = CopyOnWriteArrayList<HostHttpRequest>()
+            class HeldHistoryDirectory(val path: String) {
+                val entered = CompletableDeferred<Unit>()
+                val release = CompletableDeferred<Unit>()
+                val returned = CompletableDeferred<Unit>()
+            }
+            val heldHistoryDirectory = AtomicReference<HeldHistoryDirectory?>(null)
+            suspend fun respond(request: HostHttpRequest): HostHttpResponse {
+                requests += request
+                require(request.method == NetworkMethod.GET && request.url.host == "www.esjzone.one" && request.url.rawQuery == null)
+                assertEquals(expectedHistoryCookie.get(), request.headers["cookie"])
+                val path = request.url.path
+                if (request.url.toString() == illustrationUrl) {
+                    assertEquals(publishedChapterUrl, request.referrer.toString())
+                    return HostHttpResponse(200, request.url, HostResponseHeaders.of("Content-Type" to "image/png"), illustrationBytes)
+                }
+                val html = if (path == "/my/view") {
+                    onAccountRead?.invoke()
+                    val account = if (anonymous) """<nav class="navbar"><a href="/my/login">登入</a></nav>"""
+                        else """<nav class="navbar"><a class="dropdown-toggle" href="/my/view">ControlledHistory<span>3104 EXP</span></a></nav>"""
+                    val rows = websiteChapters.entries.joinToString("") { (book, chapter) ->
+                        val url = if (book == missing) advertisedChapterUrl else "https://www.esjzone.one/forum/${book.remoteBookId}/$chapter.html"
+                        """<tr><td class="product-title"><a href="/detail/${book.remoteBookId}.html">Controlled ${book.remoteBookId}</a></td><td class="book-ep"><a href="$url">Chapter $chapter</a></td></tr>"""
+                    }
+                    """<!doctype html><html><head><link rel="canonical" href="https://www.esjzone.one/my/view"></head><body>$account<div class="table-responsive"><table><tbody>$rows</tbody></table></div></body></html>"""
+                } else if (request.url.toString() == publishedChapterUrl) {
+                    assertEquals("https://www.esjzone.one/detail/${missing.remoteBookId}.html", request.referrer.toString())
+                    chapterResponse.second
+                } else {
+                    val book = websiteChapters.keys.single { path == "/detail/${it.remoteBookId}.html" }
+                    val chapter = if (book == notListed || allHistoryChaptersAbsent) "99" else websiteChapters.getValue(book)
+                    // History and independently fetched original-book Directory advertise different parents.
+                    // Neither transport parent becomes an imported book alias or caller-parent URL.
+                    val transportParent = if (book == missing) "75310" else book.remoteBookId
+                    """<!doctype html><html><head><link rel="canonical" href="https://www.esjzone.one$path"></head><body><div id="chapterList"><a href="/forum/$transportParent/$chapter.html#content">Chapter $chapter</a></div></body></html>"""
+                }
+                val headers = if (path == "/my/view" || request.url.toString() == publishedChapterUrl || !rotateDirectoryCookie ||
+                    path == "/detail/${notListed.remoteBookId}.html" && lastDirectoryStatus != 200) HostResponseHeaders.of("Content-Type" to "text/html; charset=utf-8") else {
+                    // Every dependent Directory evolves the same import custody, not foreign lineage.
+                    val cookie = "fixture_session=history-directory-${++directoryCookieRevision}"
+                    expectedHistoryCookie.set(cookie)
+                    HostResponseHeaders.of("Content-Type" to "text/html; charset=utf-8",
+                        "Set-Cookie" to "$cookie; Path=/; Secure; HttpOnly")
+                }
+                val status = when {
+                    request.url.toString() == publishedChapterUrl -> chapterResponse.first
+                    path == "/detail/${notListed.remoteBookId}.html" -> lastDirectoryStatus
+                    else -> 200
+                }
+                val response = HostHttpResponse(status, request.url, headers, html.toByteArray(Charsets.UTF_8))
+                val held = heldHistoryDirectory.get()?.takeIf { it.path == path }
+                return if (held == null) response else withContext(NonCancellable) {
+                    held.entered.complete(Unit)
+                    held.release.await()
+                    held.returned.complete(Unit)
+                    response
+                }
+            }
+            val wire = object : HostHttpTransport, HostNativeSingleHandoffTransport {
+                override suspend fun execute(request: HostHttpRequest) = respond(request)
+                override suspend fun executeSingleHandoff(request: HostHttpRequest): HostHttpResponse {
+                    requireNotNull(request.nativeAcceptance).invoke()
+                    return respond(request)
+                }
+            }
+            lateinit var flow: SourceFlowController
+            lateinit var client: SourceExtensionClient
+            flow = controller { pkg ->
+                client = SourceExtensionClient.open(pkg, SourceGatewayFactory.create(context, pkg, wire, directActionTokens),
+                    nativeReadLease = { operation, book, chapter -> flow.modern.nativeReadLease(pkg, operation, book, chapter) })
+                ExtensionSourceFlowSession(client, { throw AssertionError("History import must not open browser verification") },
+                    SourceGatewayFactory.searchCredentialAuthority(context, pkg), SourceGatewayFactory.credentialStorageRevision(context, pkg))
+            }
+            fun savedObservation(): Pair<String, Long> = database.openHelper.readableDatabase.query(
+                "SELECT normalized_json, observed_at_epoch_milli FROM protected_source_observations WHERE source_id = ? AND kind = 'history'",
+                arrayOf(sourceId),
+            ).use { cursor ->
+                check(cursor.moveToFirst())
+                cursor.getString(0) to cursor.getLong(1)
+            }
+            val allDirectoryPaths = websiteChapters.keys.map { "/detail/${it.remoteBookId}.html" }
+            try {
+                assertTrue(flow.open(installed) in setOf(SourceSessionOpenResult.OPENED, SourceSessionOpenResult.ALREADY_OPEN, SourceSessionOpenResult.PACKAGE_CHANGED))
+                val modern = flow.modern
+                modern.pullHistory()
+                assertNull(modern.failure)
+                assertTrue(modern.authenticated)
+                assertEquals(websiteChapters.keys.toList(), modern.history.map { it.summary.identity })
+                assertEquals(advertisedChapterUrl, modern.history.single { it.summary.identity == missing }.chapter.canonicalUrl)
+                var mountedHistory = modern.history.toList()
+                var mountedObservedAt = modern.historyObservedAt
+                assertEquals(listOf("/my/view", "/my/view"), requests.map { it.url.path })
+                assertNull(library.progress(missing)) // Merely reviewing website history never imports it.
+                var observation = savedObservation()
+                assertEquals(requireNotNull(modern.historyObservedAt).toEpochMilli(), observation.second)
+                val persistedItems = JSONArray(observation.first)
+                assertEquals(websiteChapters.size, persistedItems.length())
+                repeat(persistedItems.length()) { index ->
+                    val item = persistedItems.getJSONObject(index)
+                    assertTrue("Observation time is not a remote reading time", item.has("remoteReadAt") && item.isNull("remoteReadAt"))
+                    if (item.getJSONObject("summary").getJSONObject("identity").getString("remoteBookId") == missing.remoteBookId)
+                        assertEquals(advertisedChapterUrl, item.getString("chapterUrl"))
+                }
+                val generation = modern.localPublicationGeneration
+                var localChangeNotifications = 0
+                val onCommittedLocalChange: suspend () -> Unit = { localChangeNotifications++ }
+                var beforeRequests = requests.size
+                suspend fun verifyUncommittedHistoryAttempts() {
+                    // A hard final-directory response cannot commit the already gathered missing candidate.
+                    assertEquals(0, modern.importHistory(onCommittedLocalChange = onCommittedLocalChange))
+                    assertEquals(SourceFailureCodeV1.SERVER_UNAVAILABLE.wireValue, modern.failure)
+                    assertNull(modern.historyImportResult)
+                    assertEquals(0, localChangeNotifications)
+                    assertEquals(listOf("/my/view") + allDirectoryPaths, requests.drop(beforeRequests).map { it.url.path })
+                    assertEquals(exact, library.progress(matching)?.locator)
+                    assertEquals(otherChapter, library.progress(changed)?.locator)
+                    assertNull(library.progress(missing))
+                    assertNull(library.book(missing))
+                    assertEquals(generation, modern.localPublicationGeneration)
+                    assertEquals(historyOnlyBefore, library.readerHistoryEntry(historyOnly))
+                    assertNull(library.progress(historyOnly))
+                    assertNull(library.progress(notListed))
+                    assertNull(library.book(notListed))
+                    assertEquals(mountedHistory, modern.history)
+                    assertEquals(mountedObservedAt, modern.historyObservedAt)
+                    assertEquals(observation, savedObservation())
+
+                    lastDirectoryStatus = 200
+                    rotateDirectoryCookie = false
+                    val cancellationBooks = websiteChapters.keys.associateWith { library.book(it) }
+                    val cancellationProgress = websiteChapters.keys.associateWith { library.progress(it) }
+                    val cancelledRead = HeldHistoryDirectory("/detail/${notListed.remoteBookId}.html")
+                    heldHistoryDirectory.set(cancelledRead)
+                    beforeRequests = requests.size
+                    val cancelledImport = async { modern.importHistory(onCommittedLocalChange = onCommittedLocalChange) }
+                    try {
+                        withTimeout(5_000) { cancelledRead.entered.await() }
+                        assertNull("The missing candidate is still uncommitted while the last directory is held", library.book(missing))
+                        assertNull(library.progress(missing))
+                        assertNull(modern.historyImportResult)
+                        assertEquals(generation, modern.localPublicationGeneration)
+                        cancelledImport.cancel()
+                        cancelledRead.release.complete(Unit)
+                        withTimeout(5_000) { cancelledRead.returned.await(); cancelledImport.join() }
+                        assertTrue(cancelledImport.isCancelled)
+                        assertNull("A transport completion after cancellation cannot publish row outcomes", modern.historyImportResult)
+                        assertEquals(generation, modern.localPublicationGeneration)
+                        assertEquals("An uncommitted cancelled import cannot invalidate Library", 0, localChangeNotifications)
+                        cancellationBooks.forEach { (book, previous) -> assertEquals(previous, library.book(book)) }
+                        cancellationProgress.forEach { (book, previous) -> assertEquals(previous, library.progress(book)) }
+                        assertEquals(historyOnlyBefore, library.readerHistoryEntry(historyOnly))
+                        assertEquals(mountedHistory, modern.history)
+                        assertEquals(mountedObservedAt, modern.historyObservedAt)
+                        assertEquals(observation, savedObservation())
+                        assertEquals(listOf("/my/view") + allDirectoryPaths, requests.drop(beforeRequests).map { it.url.path })
+                    } finally {
+                        cancelledRead.release.complete(Unit)
+                        cancelledImport.cancel()
+                        heldHistoryDirectory.compareAndSet(cancelledRead, null)
+                    }
+
+                    val retiredRead = HeldHistoryDirectory("/detail/${matching.remoteBookId}.html")
+                    heldHistoryDirectory.set(retiredRead)
+                    beforeRequests = requests.size
+                    val retiredAdoption = async { modern.importHistory(matching, onCommittedLocalChange = onCommittedLocalChange) }
+                    try {
+                        withTimeout(5_000) { retiredRead.entered.await() }
+                        assertEquals(exact, library.progress(matching)?.locator)
+                        assertNull(modern.historyImportResult)
+                        flow.sourceBecameUnavailable()
+                        assertTrue(modern.history.isEmpty())
+                        assertNull(modern.historyImportResult)
+                        assertEquals(generation, modern.localPublicationGeneration)
+                        retiredRead.release.complete(Unit)
+                        withTimeout(5_000) { retiredRead.returned.await(); retiredAdoption.join() }
+                        assertTrue(retiredAdoption.isCancelled)
+                        assertNull("A retired adoption cannot publish when its held directory eventually returns", modern.historyImportResult)
+                        assertTrue(modern.history.isEmpty())
+                        assertEquals(generation, modern.localPublicationGeneration)
+                        assertEquals("An uncommitted retired adoption cannot invalidate Library", 0, localChangeNotifications)
+                        cancellationBooks.forEach { (book, previous) -> assertEquals(previous, library.book(book)) }
+                        cancellationProgress.forEach { (book, previous) -> assertEquals(previous, library.progress(book)) }
+                        assertEquals(historyOnlyBefore, library.readerHistoryEntry(historyOnly))
+                        assertEquals(observation, savedObservation())
+                        assertEquals(listOf("/my/view", "/detail/${matching.remoteBookId}.html"), requests.drop(beforeRequests).map { it.url.path })
+                    } finally {
+                        retiredRead.release.complete(Unit)
+                        retiredAdoption.cancel()
+                        heldHistoryDirectory.compareAndSet(retiredRead, null)
+                    }
+                    assertEquals(SourceSessionOpenResult.OPENED, flow.open(installed))
+                    modern.pullHistory()
+                    assertNull(modern.failure)
+                    assertNull(modern.historyImportResult)
+                    assertEquals(mountedHistory, modern.history)
+                    assertEquals(observation.first, savedObservation().first)
+                    mountedHistory = modern.history.toList()
+                    mountedObservedAt = modern.historyObservedAt
+                    observation = savedObservation()
+                    rotateDirectoryCookie = true
+                }
+                verifyUncommittedHistoryAttempts()
+                suspend fun verifyMixedRepeatedAndAbsentImports(): ReaderLocator {
+                    beforeRequests = requests.size
+                    val importStarted = Instant.now()
+                    assertEquals(1, modern.importHistory(onCommittedLocalChange = onCommittedLocalChange)) // The UI's missing-only command.
+                    val importFinished = Instant.now()
+                    assertNull(modern.failure)
+                    assertEquals(1, localChangeNotifications)
+                    val mixedOutcomes = linkedMapOf(
+                        matching to HistoryImportOutcome.PRESERVED,
+                        changed to HistoryImportOutcome.PRESERVED,
+                        historyOnly to HistoryImportOutcome.PRESERVED,
+                        missing to HistoryImportOutcome.IMPORTED,
+                        notListed to HistoryImportOutcome.NOT_LISTED,
+                    )
+                    val mixedResult = requireNotNull(modern.historyImportResult)
+                    assertEquals(HistoryImportResult(mixedOutcomes, null, true), mixedResult)
+                    assertEquals(1, mixedResult.importedCount)
+                    assertEquals(3, mixedResult.preservedCount)
+                    assertEquals(1, mixedResult.notListedCount)
+                    assertNull("History status belongs to its bound result, not the generic receipt", modern.receipt)
+                    assertEquals(listOf("/my/view") + allDirectoryPaths, requests.drop(beforeRequests).map { it.url.path })
+                    assertEquals(exact, library.progress(matching)?.locator)
+                    assertEquals(otherChapter, library.progress(changed)?.locator)
+                    assertEquals(historyOnlyBefore, library.readerHistoryEntry(historyOnly))
+                    assertNull(library.progress(historyOnly))
+                    assertNull(library.book(notListed))
+                    assertNull(library.progress(notListed))
+                    assertEquals(mountedHistory, modern.history)
+                    assertEquals(mountedObservedAt, modern.historyObservedAt)
+                    assertEquals(observation, savedObservation())
+                    val imported = requireNotNull(library.progress(missing)).locator
+                    assertEquals(DocumentIdentity(missing, "4"), imported.document)
+                    assertNull(library.book(BookIdentity.Remote(sourceId, "86420")))
+                    assertNull(library.book(BookIdentity.Remote(sourceId, "75310")))
+                    assertEquals(LocatorPrecision.DEGRADED, imported.precision)
+                    assertEquals(0.0, requireNotNull(imported.chapterProgress), 0.0)
+                    assertNull(imported.blockId)
+                    assertNull(imported.textAnchorDigest)
+                    assertNull(imported.characterOffset)
+                    assertNull(imported.bookProgress)
+                    assertFalse(imported.capturedAt.isBefore(importStarted) || imported.capturedAt.isAfter(importFinished))
+                    assertEquals(generation + 1, modern.localPublicationGeneration)
+                    onAccountRead = { assertNull("A new relevant attempt must hide old row outcomes before account transport", modern.historyImportResult) }
+
+                    beforeRequests = requests.size
+                    assertEquals(0, modern.importHistory(onCommittedLocalChange = onCommittedLocalChange))
+                    assertNull(modern.failure)
+                    assertEquals(listOf("/my/view") + allDirectoryPaths, requests.drop(beforeRequests).map { it.url.path })
+                    assertEquals(imported, library.progress(missing)?.locator)
+                    assertEquals(generation + 1, modern.localPublicationGeneration)
+                    assertEquals(HistoryImportResult(mixedOutcomes + (missing to HistoryImportOutcome.PRESERVED), null, false), modern.historyImportResult)
+                    assertEquals(historyOnlyBefore, library.readerHistoryEntry(historyOnly))
+                    assertEquals(mountedHistory, modern.history)
+                    assertEquals(observation, savedObservation())
+
+                    // Even an entirely unmatched complete observation is retained, with no synthetic adoption/import.
+                    allHistoryChaptersAbsent = true
+                    beforeRequests = requests.size
+                    assertEquals(0, modern.importHistory(onCommittedLocalChange = onCommittedLocalChange))
+                    assertNull(modern.failure)
+                    val allAbsent = HistoryImportResult(websiteChapters.keys.associateWith { HistoryImportOutcome.NOT_LISTED }, null, false)
+                    assertEquals(allAbsent, modern.historyImportResult)
+                    assertEquals(0, allAbsent.importedCount)
+                    assertEquals(0, allAbsent.preservedCount)
+                    assertEquals(websiteChapters.size, allAbsent.notListedCount)
+                    assertEquals(listOf("/my/view") + allDirectoryPaths, requests.drop(beforeRequests).map { it.url.path })
+                    assertEquals(mountedHistory, modern.history)
+                    assertEquals(mountedObservedAt, modern.historyObservedAt)
+                    assertEquals(observation, savedObservation())
+                    assertEquals(exact, library.progress(matching)?.locator)
+                    assertEquals(otherChapter, library.progress(changed)?.locator)
+                    assertEquals(imported, library.progress(missing)?.locator)
+                    assertEquals(historyOnlyBefore, library.readerHistoryEntry(historyOnly))
+                    assertNull(library.progress(historyOnly))
+                    assertNull(library.book(notListed))
+                    assertNull(library.progress(notListed))
+                    assertEquals(generation + 1, modern.localPublicationGeneration)
+                    beforeRequests = requests.size
+                    assertEquals(0, modern.importHistory(onCommittedLocalChange = onCommittedLocalChange))
+                    assertNull(modern.failure)
+                    assertEquals(allAbsent, modern.historyImportResult)
+                    assertEquals(listOf("/my/view") + allDirectoryPaths, requests.drop(beforeRequests).map { it.url.path })
+                    assertEquals(generation + 1, modern.localPublicationGeneration)
+
+                    beforeRequests = requests.size
+                    assertEquals(0, modern.importHistory(notListed, onCommittedLocalChange = onCommittedLocalChange))
+                    assertNull(modern.failure)
+                    assertEquals(HistoryImportResult(mapOf(notListed to HistoryImportOutcome.NOT_LISTED), notListed, false), modern.historyImportResult)
+                    assertEquals(listOf("/my/view", "/detail/${notListed.remoteBookId}.html"), requests.drop(beforeRequests).map { it.url.path })
+                    assertNull("Confirming adoption cannot invent an absent website chapter", library.progress(notListed))
+                    assertNull(library.book(notListed))
+                    assertEquals(generation + 1, modern.localPublicationGeneration)
+
+                    // A subsequent hard directory failure must clear the previous successful absence outcome.
+                    allHistoryChaptersAbsent = false
+                    lastDirectoryStatus = 503
+                    beforeRequests = requests.size
+                    assertEquals(0, modern.importHistory(notListed, onCommittedLocalChange = onCommittedLocalChange))
+                    assertEquals(SourceFailureCodeV1.SERVER_UNAVAILABLE.wireValue, modern.failure)
+                    assertNull(modern.historyImportResult)
+                    assertEquals(listOf("/my/view", "/detail/${notListed.remoteBookId}.html"), requests.drop(beforeRequests).map { it.url.path })
+                    assertEquals(mountedHistory, modern.history)
+                    assertEquals(observation, savedObservation())
+                    assertEquals(generation + 1, modern.localPublicationGeneration)
+                    lastDirectoryStatus = 200
+                    return imported
+                }
+                val imported = verifyMixedRepeatedAndAbsentImports()
+
+                suspend fun verifySelectedHistoryAdoption(): Pair<ReaderLocator, ReaderLocator> {
+                    beforeRequests = requests.size
+                    val adoptionStarted = Instant.now()
+                    assertEquals(1, modern.importHistory(matching, onCommittedLocalChange = onCommittedLocalChange)) // The UI's confirmed per-book adoption.
+                    val adoptionFinished = Instant.now()
+                    assertNull(modern.failure)
+                    assertEquals(HistoryImportResult(mapOf(matching to HistoryImportOutcome.IMPORTED), matching, true), modern.historyImportResult)
+                    assertNull(modern.receipt)
+                    assertEquals(listOf("/my/view", "/detail/24680.html"), requests.drop(beforeRequests).map { it.url.path })
+                    var retained = requireNotNull(library.progress(matching)).locator
+                    assertEquals(exact.copy(capturedAt = retained.capturedAt), retained)
+                    assertEquals(LocatorPrecision.EXACT, retained.precision)
+                    assertFalse(retained.capturedAt.isBefore(adoptionStarted) || retained.capturedAt.isAfter(adoptionFinished))
+                    assertEquals(otherChapter, library.progress(changed)?.locator)
+                    assertEquals(imported, library.progress(missing)?.locator)
+                    assertEquals(historyOnlyBefore, library.readerHistoryEntry(historyOnly))
+                    assertNull(library.progress(notListed))
+                    assertEquals(mountedHistory, modern.history)
+                    assertEquals(observation, savedObservation())
+
+                    beforeRequests = requests.size
+                    assertEquals(1, modern.importHistory(changed, onCommittedLocalChange = onCommittedLocalChange))
+                    assertNull(modern.failure)
+                    assertEquals(HistoryImportResult(mapOf(changed to HistoryImportOutcome.IMPORTED), changed, true), modern.historyImportResult)
+                    assertEquals(listOf("/my/view", "/detail/13579.html"), requests.drop(beforeRequests).map { it.url.path })
+                    var degraded = requireNotNull(library.progress(changed)).locator
+                    assertEquals(DocumentIdentity(changed, "7"), degraded.document)
+                    assertEquals(LocatorPrecision.DEGRADED, degraded.precision)
+                    assertEquals(0.0, requireNotNull(degraded.chapterProgress), 0.0)
+                    assertNull(degraded.blockId)
+                    assertNull(degraded.textAnchorDigest)
+                    assertNull(degraded.characterOffset)
+                    assertNull(degraded.bookProgress)
+                    assertEquals(retained, library.progress(matching)?.locator)
+                    assertEquals(imported, library.progress(missing)?.locator)
+                    assertEquals(generation + 3, modern.localPublicationGeneration)
+
+                    // A concurrent newer local locator makes explicit adoption PRESERVED, not a false success.
+                    // Its admitted metadata write still requires Library invalidation even with zero imports.
+                    degraded = degraded.copy(capturedAt = Instant.now().plusSeconds(3_600))
+                    library.saveProgress(ReadingProgress(changed, degraded))
+                    library.saveBook(requireNotNull(library.book(changed)).copy(title = "Retained local metadata"))
+                    beforeRequests = requests.size
+                    assertEquals(0, modern.importHistory(changed, onCommittedLocalChange = onCommittedLocalChange))
+                    assertNull(modern.failure)
+                    assertEquals(HistoryImportResult(mapOf(changed to HistoryImportOutcome.PRESERVED), changed, true), modern.historyImportResult)
+                    assertEquals(listOf("/my/view", "/detail/${changed.remoteBookId}.html"), requests.drop(beforeRequests).map { it.url.path })
+                    assertEquals(degraded, library.progress(changed)?.locator)
+                    assertEquals("Controlled ${changed.remoteBookId}", library.book(changed)?.title)
+                    assertEquals(retained, library.progress(matching)?.locator)
+                    assertEquals(imported, library.progress(missing)?.locator)
+                    assertEquals(historyOnlyBefore, library.readerHistoryEntry(historyOnly))
+                    assertNull(library.progress(notListed))
+                    assertEquals(mountedHistory, modern.history)
+                    assertEquals(mountedObservedAt, modern.historyObservedAt)
+                    assertEquals(observation, savedObservation())
+                    assertEquals(generation + 4, modern.localPublicationGeneration)
+                    assertEquals("Metadata-only PRESERVED still notifies Library exactly once", 4, localChangeNotifications)
+                    return retained to degraded
+                }
+                val adoptedLocators = verifySelectedHistoryAdoption()
+                var retained = adoptedLocators.first
+                val degraded = adoptedLocators.second
+
+                suspend fun verifyHistoryResultRetirementAndCommittedCancellation() {
+                    // A successful complete refresh replaces the mounted snapshot and retires its published import result.
+                    assertTrue(modern.historyImportResult != null)
+                    beforeRequests = requests.size
+                    modern.pullHistory()
+                    assertNull(modern.failure)
+                    assertNull("Previously published outcomes do not belong to the refreshed History snapshot", modern.historyImportResult)
+                    assertEquals(listOf("/my/view", "/my/view"), requests.drop(beforeRequests).map { it.url.path })
+                    assertEquals(mountedHistory, modern.history)
+                    assertEquals(observation.first, savedObservation().first)
+                    assertEquals(retained, library.progress(matching)?.locator)
+                    assertEquals(degraded, library.progress(changed)?.locator)
+                    assertEquals(imported, library.progress(missing)?.locator)
+                    assertEquals(historyOnlyBefore, library.readerHistoryEntry(historyOnly))
+                    assertNull(library.progress(notListed))
+                    assertEquals(generation + 4, modern.localPublicationGeneration)
+                    mountedHistory = modern.history.toList()
+                    mountedObservedAt = modern.historyObservedAt
+                    observation = savedObservation()
+
+                    // Hold the real committed-change callback after Room has committed but before transient UI publication.
+                    // Cancelling the original operation here must not lose or duplicate Library invalidation.
+                    val committedCompletionEntered = CompletableDeferred<Unit>()
+                    val releaseCommittedCompletion = CompletableDeferred<Unit>()
+                    val notificationsBeforeCommittedCancellation = localChangeNotifications
+                    val locatorBeforeCommittedCancellation = retained
+                    beforeRequests = requests.size
+                    val committedAdoption = async {
+                        modern.importHistory(matching, onCommittedLocalChange = {
+                            onCommittedLocalChange()
+                            committedCompletionEntered.complete(Unit)
+                            releaseCommittedCompletion.await()
+                        })
+                    }
+                    try {
+                        withTimeout(5_000) { committedCompletionEntered.await() }
+                        val committedLocator = requireNotNull(library.progress(matching)).locator
+                        assertTrue("The held completion follows an actual committed progress write",
+                            committedLocator.capturedAt.isAfter(locatorBeforeCommittedCancellation.capturedAt))
+                        assertEquals(locatorBeforeCommittedCancellation.copy(capturedAt = committedLocator.capturedAt), committedLocator)
+                        assertEquals(generation + 5, modern.localPublicationGeneration)
+                        assertEquals(notificationsBeforeCommittedCancellation + 1, localChangeNotifications)
+                        assertNull("Committed data is not yet a publishable transient History result", modern.historyImportResult)
+                        committedAdoption.cancel()
+                        releaseCommittedCompletion.complete(Unit)
+                        withTimeout(5_000) { committedAdoption.join() }
+                        assertTrue(committedAdoption.isCancelled)
+                        assertEquals("Cancellation after commit must retain exactly one delivered Library invalidation",
+                            notificationsBeforeCommittedCancellation + 1, localChangeNotifications)
+                        assertEquals(committedLocator, library.progress(matching)?.locator)
+                        assertEquals(generation + 5, modern.localPublicationGeneration)
+                        assertNull("The cancelled owner cannot publish a stale adoption result", modern.historyImportResult)
+                        assertNull(modern.receipt)
+                        assertEquals(degraded, library.progress(changed)?.locator)
+                        assertEquals(imported, library.progress(missing)?.locator)
+                        assertEquals(historyOnlyBefore, library.readerHistoryEntry(historyOnly))
+                        assertNull(library.progress(notListed))
+                        assertEquals(mountedHistory, modern.history)
+                        assertEquals(mountedObservedAt, modern.historyObservedAt)
+                        assertEquals(observation, savedObservation())
+                        assertEquals(listOf("/my/view", "/detail/${matching.remoteBookId}.html"), requests.drop(beforeRequests).map { it.url.path })
+                        retained = committedLocator
+                    } finally {
+                        releaseCommittedCompletion.complete(Unit)
+                        committedAdoption.cancel()
+                    }
+                }
+                verifyHistoryResultRetirementAndCommittedCancellation()
+
+                suspend fun verifyNativeChapterAndHistoryIsolation() {
+                    // Actual signed producer/JNI client: directory authority, exact transport classifier,
+                    // fifth parser argument and relative illustration/referrer handoff stay one path.
+                    // Import directories above evolve their own captured history custody. This independent
+                    // chapter/media directory has no import custody, so keep its synthetic session stable.
+                    rotateDirectoryCookie = false
+                    beforeRequests = requests.size
+                    val directory = withContext(Dispatchers.IO) { client.directory(missing.remoteBookId) }
+                    assertEquals(missing, directory.bookIdentity)
+                    modern.recordNativeDirectory(directory)
+                    val chapter = directory.chapters.single { it.chapterId == "4" }
+                    assertEquals(publishedChapterUrl, chapter.url)
+                    assertTrue(client.matchesHistoryChapter(missing.remoteBookId,
+                        modern.history.single { it.summary.identity == missing }.chapter, chapter))
+                    assertEquals(listOf("/detail/${missing.remoteBookId}.html"), requests.drop(beforeRequests).map { it.url.path })
+
+                    chapterResponse = 403 to """<!doctype html><html><body><div class="cf-chl-widget">Controlled verification challenge</div></body></html>"""
+                    beforeRequests = requests.size
+                    var returnedDocument: ReaderDocument? = null
+                    val challenge = runCatching {
+                        returnedDocument = withContext(Dispatchers.IO) { client.chapter(chapter, missing.remoteBookId) }
+                    }.exceptionOrNull() as? SourceProjectionException
+                    assertEquals(SourceFailureCodeV1.VERIFICATION_REQUIRED, challenge?.code)
+                    assertNull("A complete 403 challenge must not publish a document", returnedDocument)
+                    val verification = requireNotNull(challenge?.readVerification)
+                    assertEquals(publishedChapterUrl, verification.requestUrl(sourceId, installed.packageSha256, installed.effectiveGrantFingerprint))
+                    assertFalse("History's advertised parent cannot replace the exact failed target",
+                        withContext(Dispatchers.IO) { client.classifyReadVerification(verification, chapterPage, advertisedChapterUrl) })
+                    assertTrue(withContext(Dispatchers.IO) { client.classifyReadVerification(verification, chapterPage, publishedChapterUrl) })
+                    assertEquals("Challenge classification cannot retry transport", listOf(publishedChapterUrl),
+                        requests.drop(beforeRequests).map { it.url.toString() })
+                    assertEquals(imported, library.progress(missing)?.locator)
+
+                    chapterResponse = 200 to chapterPage
+                    beforeRequests = requests.size
+                    val document = withContext(Dispatchers.IO) { client.chapter(chapter, missing.remoteBookId) }
+                    assertEquals(DocumentIdentity(missing, "4"), document.identity)
+                    assertEquals("Chapter 4", document.title)
+                    assertEquals("Original controlled chapter body.", document.blocks.filterIsInstance<ReaderBlock.Paragraph>().single().text)
+                    val image = document.blocks.filterIsInstance<ReaderBlock.Image>().single()
+                    assertEquals(illustrationUrl, (image.resource as ReaderResourceRef.RemoteHttps).url)
+                    val mediaOwner = client.mediaOwner(modern.sourceReadLease(installed))
+                    val illustration = withContext(Dispatchers.IO) {
+                        mediaOwner.fetch(missing, chapter, (image.resource as ReaderResourceRef.RemoteHttps).url, chapter.url) {}
+                    }
+                    assertEquals("image/png", illustration.contentType)
+                    assertTrue(illustrationBytes.contentEquals(illustration.bytes))
+                    assertEquals(listOf(publishedChapterUrl, illustrationUrl), requests.drop(beforeRequests).map { it.url.toString() })
+                    assertNull(library.book(BookIdentity.Remote(sourceId, "86420")))
+                    assertNull(library.book(BookIdentity.Remote(sourceId, "75310")))
+
+                    for ((status, body, expected) in listOf(
+                        Triple(401, """<!doctype html><html><body><form id="login"><input name="email"><input name="password"></form></body></html>""", SourceErrorCode.SESSION_REQUIRED),
+                        Triple(429, """<!doctype html><html><body>Too many requests</body></html>""", SourceErrorCode.RATE_LIMITED),
+                    )) {
+                        chapterResponse = status to body
+                        beforeRequests = requests.size
+                        returnedDocument = null
+                        val failure = runCatching {
+                            returnedDocument = withContext(Dispatchers.IO) { client.chapter(chapter, missing.remoteBookId) }
+                        }.exceptionOrNull()
+                        assertEquals("HTTP $status must retain the producer's typed failure", expected, (failure as? SourceException)?.code)
+                        assertNull("HTTP $status cannot publish a document", returnedDocument)
+                        assertEquals(listOf(publishedChapterUrl), requests.drop(beforeRequests).map { it.url.toString() })
+                        assertEquals(imported, library.progress(missing)?.locator)
+                    }
+                    // The real producer recognizes this as content; non2xx admission must still stop parse/publication.
+                    for ((status, expected) in listOf(503 to SourceFailureCodeV1.SERVER_UNAVAILABLE, 403 to SourceFailureCodeV1.ACCESS_DENIED)) {
+                        chapterResponse = status to chapterPage
+                        beforeRequests = requests.size
+                        returnedDocument = null
+                        val failure = runCatching {
+                            returnedDocument = withContext(Dispatchers.IO) { client.chapter(chapter, missing.remoteBookId) }
+                        }.exceptionOrNull() as? SourceProjectionException
+                        assertEquals(expected, failure?.code)
+                        assertNull("Misclassified HTTP $status cannot publish a document", returnedDocument)
+                        assertNull(failure?.readVerification)
+                        assertEquals(listOf(publishedChapterUrl), requests.drop(beforeRequests).map { it.url.toString() })
+                        assertEquals(imported, library.progress(missing)?.locator)
+                    }
+                    assertEquals(retained, library.progress(matching)?.locator)
+                    assertEquals(degraded, library.progress(changed)?.locator)
+                    assertEquals(generation + 5, modern.localPublicationGeneration)
+
+                    anonymous = true
+                    beforeRequests = requests.size
+                    assertEquals(0, modern.importHistory(changed, onCommittedLocalChange = onCommittedLocalChange))
+                    assertEquals("login-required", modern.failure)
+                    assertNull("Fresh account rejection must hide previously admitted row outcomes", modern.historyImportResult)
+                    assertEquals("A saved observation cannot replace fresh account admission", listOf("/my/view"), requests.drop(beforeRequests).map { it.url.path })
+                    assertEquals(degraded, library.progress(changed)?.locator)
+                    assertEquals(generation + 5, modern.localPublicationGeneration)
+                    assertEquals(5, localChangeNotifications)
+                    assertEquals("Import and adoption never rewrite undated website observations", observation, savedObservation())
+                    val continueReading = library.readerHistoryEntries()
+                    assertEquals(websiteChapters.keys - notListed, continueReading.map { it.book.identity }.toSet())
+                    assertTrue(continueReading.none { it.localMembership || it.readLater })
+                    assertEquals(imported, continueReading.single { it.book.identity == missing }.progress?.locator)
+                    assertEquals(historyOnlyBefore, library.readerHistoryEntry(historyOnly))
+                    assertNull(library.progress(historyOnly))
+                    assertNull(library.book(notListed))
+                    assertNull(library.progress(notListed))
+                    assertTrue(library.libraryEntries().isEmpty())
+                    assertTrue(library.readLaterEntries().isEmpty())
+                    assertTrue(library.collections().isEmpty())
+                    assertEquals("History cannot change installation-owned mirror roots", installedBindings, library.remoteMirrorBindings())
+                    assertEquals("History cannot populate the empty installed mirror", installedMirror, library.remoteMirrorSnapshot(sourceId))
+                    database.openHelper.readableDatabase.query(
+                        "SELECT COUNT(*) FROM protected_source_observations WHERE source_id = ? AND kind = 'favorites'",
+                        arrayOf(sourceId),
+                    ).use { cursor ->
+                        check(cursor.moveToFirst())
+                        assertEquals("History cannot publish a website favorites snapshot", 0L, cursor.getLong(0))
+                    }
+                    assertTrue(requests.all { it.method == NetworkMethod.GET && (it.url.path == "/my/view" ||
+                        it.url.path in allDirectoryPaths || it.url.toString() in setOf(publishedChapterUrl, illustrationUrl)) })
+                }
+                verifyNativeChapterAndHistoryIsolation()
+            } finally { flow.close() }
+        }
+    }
+
+    @Test
+    fun productionDetailFavoriteRecoveryKeepsUnknownMembershipAndDropsAbandonedProcessState() {
+        fun main(block: suspend () -> Unit) = runBlocking { withContext(Dispatchers.Main.immediate) { block() } }
+        val environment = DisplayEnvironment(
+            preferences = DisplayPreferences(displayPreference = DisplayPreference.STANDARD),
+            effectiveProfile = DisplayProfile.STANDARD, decisionReason = DisplayDecisionReason.MANUAL_STANDARD,
+            detectedDeviceLabel = null, dynamicColorEligible = false, dynamicColorEffective = false,
+            effectiveDarkTheme = false, motionPolicy = MotionPolicy.STANDARD, redrawEpoch = 0L,
+        )
+        val sourceId = "org.tsuyomi.esjzone"
+        val book = summary(sourceId, "24680", "Controlled favorite").copy(canonicalUrl = "https://www.esjzone.one/detail/24680.html")
+        val initialCookie = "fixture_session=detail-account"
+        val expectedCookie = AtomicReference(initialCookie)
+        val retireOnDetail = AtomicBoolean(false)
+        val challengeFavorites = AtomicBoolean(false)
+        val anonymousAccount = AtomicBoolean(false)
+        val anonymousAccountRequests = java.util.concurrent.atomic.AtomicInteger()
+        val holdPublication = AtomicBoolean(false)
+        val publicationEntered = CompletableDeferred<Unit>()
+        val publicationRelease = CompletableDeferred<Unit>()
+        val holdReplacementFavorites = AtomicBoolean(false)
+        val replacementFavoriteEntered = CompletableDeferred<Unit>()
+        val replacementFavoriteRelease = CompletableDeferred<Unit>()
+        val holdFavorites = AtomicBoolean(false)
+        val heldFavoriteEntered = CompletableDeferred<Unit>()
+        val heldFavoriteRelease = CompletableDeferred<Unit>()
+        val requests = CopyOnWriteArrayList<HostHttpRequest>()
+        suspend fun respond(request: HostHttpRequest): HostHttpResponse {
+            requests += request
+            require(request.method == NetworkMethod.GET && request.url.host == "www.esjzone.one" && request.url.rawQuery == null)
+            assertEquals(expectedCookie.get(), request.headers["cookie"])
+            val path = request.url.path
+            val account = """<nav class="navbar"><a class="dropdown-toggle" href="/my/view">ControlledDetail<span>3104 EXP</span></a></nav>"""
+            val content = when (path) {
+                "/my/view" -> if (anonymousAccount.get()) {
+                    assertEquals("Settled favorites login failure cannot trigger another account request", 1, anonymousAccountRequests.incrementAndGet())
+                    """<nav class="navbar"><a href="/login">登入</a></nav><form action="/login" method="post"><input name="email" type="email"><input name="password" type="password"></form>"""
+                } else account
+                "/my/favorite/udate/1" -> {
+                    if (holdReplacementFavorites.compareAndSet(true, false)) {
+                        replacementFavoriteEntered.complete(Unit)
+                        replacementFavoriteRelease.await()
+                    }
+                    if (holdFavorites.compareAndSet(true, false)) {
+                        heldFavoriteEntered.complete(Unit)
+                        heldFavoriteRelease.await()
+                    }
+                    // Page 1 alone is not exhaustion proof; match the producer's explicit disabled-next terminal case.
+                    if (challengeFavorites.compareAndSet(true, false)) "<div>安全驗證</div>" else
+                        """$account<div class="table-responsive"><table><tbody><tr><td><div class="product-info"><div class="product-title"><a href="/detail/24680.html">Controlled favorite</a></div></div></td></tr></tbody></table></div><ul class="pagination"><li class="active"><a href="/my/favorite/udate/1">1</a></li><li class="disabled"><span>下一頁</span></li></ul>"""
+                }
+                "/detail/24680.html" -> """<div class="container"><h2>Controlled favorite</h2><ul class="book-detail"><li><label>狀態：</label>連載</li></ul><div class="description"><p>Controlled description</p></div><div id="chapterList"><a href="/forum/24680/91.html">Chapter 91</a></div></div>"""
+                else -> error("Unexpected controlled Detail recovery request")
+            }
+            val headers = if (path == "/detail/24680.html" && retireOnDetail.compareAndSet(true, false)) {
+                val cookie = expectedCookie.get() + "-rotated"
+                expectedCookie.set(cookie)
+                HostResponseHeaders.of("Content-Type" to "text/html; charset=utf-8", "Set-Cookie" to "$cookie; Path=/; Secure; HttpOnly")
+            } else HostResponseHeaders.of("Content-Type" to "text/html; charset=utf-8")
+            val html = """<!doctype html><html><head><link rel="canonical" href="https://www.esjzone.one$path"></head><body>$content</body></html>"""
+            return HostHttpResponse(200, request.url, headers, html.toByteArray(Charsets.UTF_8))
+        }
+        val wire = object : HostHttpTransport, HostNativeSingleHandoffTransport {
+            override suspend fun execute(request: HostHttpRequest) = respond(request)
+            override suspend fun executeSingleHandoff(request: HostHttpRequest): HostHttpResponse {
+                requireNotNull(request.nativeAcceptance).invoke()
+                return respond(request)
+            }
+        }
+        fun newFlow(): SourceFlowController {
+            lateinit var current: SourceFlowController
+            current = controller { pkg ->
+                val client = SourceExtensionClient.open(pkg, SourceGatewayFactory.create(context, pkg, wire, directActionTokens),
+                    nativeReadLease = { operation, identity, chapter -> current.modern.nativeReadLease(pkg, operation, identity, chapter) })
+                ExtensionSourceFlowSession(client, { throw AssertionError("Native recovery must not invoke the legacy browser loader") },
+                    SourceGatewayFactory.searchCredentialAuthority(context, pkg), SourceGatewayFactory.credentialStorageRevision(context, pkg))
+            }
+            return current
+        }
+        val application = context.applicationContext as TsuyomiApplication
+        val models = ViewModelStore()
+        var navigationModels = ViewModelStore()
+        val covers = SourceCoverCache(context)
+        val navReference = AtomicReference<NavHostController>()
+        val routeReference = AtomicReference<SourceRouteOwner>()
+        val detailReference = AtomicReference<SourceDetailRouteOwner>()
+        val mounted = androidx.compose.runtime.mutableStateOf(true)
+        val restoration = StateRestorationTester(composeRule)
+        lateinit var installed: org.tsuyomi.source.extensionmanager.VerifiedHxpPackage
+        var flow = newFlow()
+        var abandonedFlow: SourceFlowController? = null
+        lateinit var libraryFlow: LibraryFlowController
+        lateinit var localBook: LocalBookFlow
+        lateinit var imports: PublicationImportCoordinator
+        lateinit var retiredOwner: () -> Boolean
+        fun waitForRecoveryGate(label: String, gate: CompletableDeferred<Unit>) {
+            try {
+                // UI-owned continuations need Compose's scheduler, not a blocking instrumentation-thread await.
+                composeRule.waitUntil(5_000) { gate.isCompleted }
+            } catch (timeout: androidx.compose.ui.test.ComposeTimeoutException) {
+                throw AssertionError(
+                    "Timed out waiting for $label; publicationEntered=${publicationEntered.isCompleted}, " +
+                        "replacementFavoriteEntered=${replacementFavoriteEntered.isCompleted}, heldFavoriteEntered=${heldFavoriteEntered.isCompleted}, " +
+                        "publicationArmed=${holdPublication.get()}, working=${flow.modern.working}, hasFailure=${flow.modern.failure != null}, " +
+                        "pending=${navReference.get()?.currentBackStackEntry?.savedStateHandle?.get<Boolean>(DetailFavoriteReadPendingKey) == true}, " +
+                        "accountRequests=${requests.count { it.url.path == "/my/view" }}, " +
+                        "favoriteRequests=${requests.count { it.url.path == "/my/favorite/udate/1" }}",
+                    timeout,
+                )
+            }
+        }
+        try {
+            main {
+                installed = installCredentialBoundEsjFixture()
+                fixtureInstaller.restoreInstalled()
+                assertEquals("credential-bound", installed.sourcePolicy?.favorites?.writeIdentity?.mode)
+                VerifiedBrowserSessionStore(context).put(SourceCredentialPartition(sourceId, HttpsOrigin("https://www.esjzone.one")),
+                    VerifiedBrowserSession(initialCookie, "fixture-webview-agent/1",
+                        cookieInfo = listOf("$initialCookie; Domain=www.esjzone.one; Path=/; Secure; HttpOnly")))
+                assertNull(flow.selectedBook)
+                flow.open(installed)
+                flow.prepareBook(book)
+                assertNull(flow.modern.favoritePresence(installed, book.identity))
+                flow.modern.pullFavorites()
+                assertNull(flow.modern.failure)
+                assertEquals(listOf(book.identity), requireNotNull(flow.remoteMirrorSnapshot(installed)).books.map { it.book.identity })
+                assertEquals(true, flow.modern.favoritePresence(installed, book.identity))
+                assertEquals(false, flow.modern.favoritePresence(installed, BookIdentity.Remote(sourceId, "24681")))
+                retiredOwner = flow.modern.favoriteSnapshotOwner()
+                assertTrue(retiredOwner())
+                libraryFlow = LibraryFlowController(library, application.libraryPreferencesRepository)
+                localBook = LocalBookFlow(application, SavedStateHandle()).also { models.put("favorite-recovery-local", it) }
+                imports = PublicationImportCoordinator(application, SavedStateHandle()).also { models.put("favorite-recovery-imports", it) }
+                retireOnDetail.set(true)
+            }
+            restoration.setContent {
+                if (mounted.value) DisplayEnvironmentProvider(environment) { TsuyomiTheme(environment) {
+                    val current = flow
+                    val nav = rememberNavController()
+                    navReference.set(nav)
+                    val routes = remember(nav, current) { SourceRouteOwner(fixtureInstaller, current, covers, nav, {}, library, {
+                        if (holdPublication.compareAndSet(true, false)) {
+                            publicationEntered.complete(Unit)
+                            publicationRelease.await()
+                        }
+                    }) }
+                    routeReference.set(routes)
+                    val navigationModelOwner = remember(navigationModels) {
+                        object : androidx.lifecycle.ViewModelStoreOwner { override val viewModelStore = navigationModels }
+                    }
+                    CompositionLocalProvider(
+                        androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner provides navigationModelOwner,
+                        LocalDestinationScaffold provides DestinationScaffold(
+                            TsuyomiWindowSize(400, 800), instantNavigation = true, topBar = { _, _ -> }, navigation = { _, _, _ -> },
+                        ),
+                    ) {
+                        NavHost(nav, startDestination = Routes.Detail,
+                            enterTransition = { androidx.compose.animation.EnterTransition.None }, exitTransition = { androidx.compose.animation.ExitTransition.None },
+                            popEnterTransition = { androidx.compose.animation.EnterTransition.None }, popExitTransition = { androidx.compose.animation.ExitTransition.None }) {
+                            detailRoute(nav, routes, libraryFlow, { detail, _, _ -> detailReference.set(detail) }, {}, localBook, imports)
+                            // Observe the production navigation boundary without creating a real-network WebView.
+                            // Browser rendering/saving and signed-source write readiness remain separate parent proofs.
+                            composable(Routes.Verification) { }
+                        }
+                    }
+                } }
+            }
+            composeRule.waitUntil(10_000) {
+                detailReference.get()?.state is SourceBookState.Content && detailReference.get()?.directoryState is SourceBookState.Content
+            }
+            composeRule.onNodeWithText(context.getString(R.string.modern_source_detail_favorites_unknown)).assertIsDisplayed()
+            main {
+                assertTrue(flow.modern.authenticated)
+                assertTrue(flow.modern.canPublishSourceResult(sourceId))
+                assertNull(flow.remoteMirrorSnapshot(installed))
+                assertNull(flow.modern.favoritePresence(installed, book.identity))
+                assertNull(navReference.get().currentBackStackEntry!!.savedStateHandle.get<Boolean>(RemoteBookMembershipKey))
+                assertFalse(retiredOwner())
+                assertEquals("Public metadata must not implicitly read private favorites", 1, requests.count { it.url.path == "/my/favorite/udate/1" })
+            }
+            val metadataReads = requests.count { it.url.path == "/detail/24680.html" }
+            composeRule.onNodeWithText(context.getString(R.string.modern_source_detail_favorites_refresh)).performClick()
+            // Settle this recovery's notification tail before arming the next callback suspension.
+            composeRule.waitUntil(10_000) { !flow.modern.working &&
+                navReference.get().currentBackStackEntry?.savedStateHandle?.get<Boolean>(RemoteBookMembershipKey) == true &&
+                navReference.get().currentBackStackEntry?.savedStateHandle?.get<Boolean>(DetailFavoriteReadPendingKey) != true }
+            composeRule.onNodeWithText(context.getString(R.string.modern_source_detail_favorites_unknown)).assertDoesNotExist()
+            main {
+                assertEquals(true, navReference.get().currentBackStackEntry!!.savedStateHandle.get<Boolean>(RemoteBookMembershipKey))
+                assertEquals(listOf(book.identity), requireNotNull(flow.remoteMirrorSnapshot(installed)).books.map { it.book.identity })
+                assertFalse("Fresh recovery cannot revive the retired owner", retiredOwner())
+                assertEquals(metadataReads, requests.count { it.url.path == "/detail/24680.html" })
+                retireOnDetail.set(true)
+                detailReference.get().execute(SourceDetailRouteOwner.Command.REFRESH_DETAIL.name)
+                holdPublication.set(true)
+            }
+            composeRule.onNodeWithText(context.getString(R.string.modern_source_detail_favorites_refresh)).performClick()
+            waitForRecoveryGate("older post-read publication callback", publicationEntered)
+            main {
+                publicationEntered.await()
+                assertFalse("The older explicit recovery is suspended after its protected read", flow.modern.working)
+                assertEquals(true, navReference.get().currentBackStackEntry!!.savedStateHandle.get<Boolean>(DetailFavoriteReadPendingKey))
+                retireOnDetail.set(true)
+                detailReference.get().execute(SourceDetailRouteOwner.Command.REFRESH_DETAIL.name)
+                holdReplacementFavorites.set(true)
+            }
+            val metadataBeforeReplacement = requests.count { it.url.path == "/detail/24680.html" }
+            composeRule.onNodeWithText(context.getString(R.string.modern_source_detail_favorites_refresh)).performClick()
+            waitForRecoveryGate("replacement favorites physical endpoint", replacementFavoriteEntered)
+            main {
+                replacementFavoriteEntered.await()
+                assertTrue(flow.modern.working)
+                assertTrue(detailReference.get().favoriteReadRecoveryIsCurrent(installed, navReference.get().currentBackStackEntry!!.id, false))
+            }
+            // Complete the older real post-read notification while the replacement private read is still suspended.
+            composeRule.runOnIdle { publicationRelease.complete(Unit) }
+            composeRule.waitForIdle()
+            main {
+                assertTrue("Older cleanup must not settle the newer recovery", flow.modern.working)
+                assertTrue(detailReference.get().favoriteReadRecoveryIsCurrent(installed, navReference.get().currentBackStackEntry!!.id, false))
+                assertEquals(true, navReference.get().currentBackStackEntry!!.savedStateHandle.get<Boolean>(DetailFavoriteReadPendingKey))
+                assertEquals("Older settlement cannot replay public metadata", metadataBeforeReplacement,
+                    requests.count { it.url.path == "/detail/24680.html" })
+                replacementFavoriteRelease.complete(Unit)
+            }
+            composeRule.waitUntil(10_000) { !flow.modern.working &&
+                navReference.get().currentBackStackEntry?.savedStateHandle?.get<Boolean>(RemoteBookMembershipKey) == true &&
+                navReference.get().currentBackStackEntry?.savedStateHandle?.get<Boolean>(DetailFavoriteReadPendingKey) != true }
+            main {
+                assertEquals("Replacement recovery must finish without replaying metadata", metadataBeforeReplacement,
+                    requests.count { it.url.path == "/detail/24680.html" })
+                retireOnDetail.set(true)
+                detailReference.get().execute(SourceDetailRouteOwner.Command.REFRESH_DETAIL.name)
+                challengeFavorites.set(true)
+            }
+            composeRule.onNodeWithText(context.getString(R.string.modern_source_detail_favorites_refresh)).performClick()
+            composeRule.waitUntil(10_000) { navReference.get().currentDestination?.route == Routes.Verification &&
+                navReference.get().currentBackStackEntry?.lifecycle?.currentState == androidx.lifecycle.Lifecycle.State.RESUMED }
+            val metadataBeforeRenewal = requests.count { it.url.path == "/detail/24680.html" }
+            main {
+                val nav = navReference.get()
+                val routes = routeReference.get()
+                val verification = nav.currentBackStackEntry!!
+                assertEquals("https://www.esjzone.one/my/favorite/udate/1", routes.nativeReadVerificationUrl(verification.id))
+                assertTrue(routes.nativeReadVerification(verification.id)!!.automaticRenewal)
+                assertEquals(true, nav.previousBackStackEntry!!.savedStateHandle.get<Boolean>(DetailFavoriteReadPendingKey))
+                // Exercise the real completion/handoff consumer; browser save/classification is not simulated evidence.
+                expectedCookie.set(initialCookie)
+                routes.completeVerification()
+            }
+            composeRule.waitUntil(10_000) {
+                navReference.get().currentDestination?.route == Routes.Detail && !flow.modern.working &&
+                    navReference.get().currentBackStackEntry?.savedStateHandle?.get<Boolean>(RemoteBookMembershipKey) == true
+            }
+            composeRule.onNodeWithText(context.getString(R.string.modern_source_detail_favorites_unknown)).assertDoesNotExist()
+            main {
+                assertEquals(true, navReference.get().currentBackStackEntry!!.savedStateHandle.get<Boolean>(RemoteBookMembershipKey))
+                assertEquals("Valid favorites verification return must not replay metadata", metadataBeforeRenewal,
+                    requests.count { it.url.path == "/detail/24680.html" })
+                assertNull(navReference.get().currentBackStackEntry!!.savedStateHandle.get<Boolean>(DetailFavoriteReadPendingKey))
+                retireOnDetail.set(true)
+                detailReference.get().execute(SourceDetailRouteOwner.Command.REFRESH_DETAIL.name)
+                challengeFavorites.set(true)
+            }
+            composeRule.onNodeWithText(context.getString(R.string.modern_source_detail_favorites_refresh)).performClick()
+            // The source's automatic-renewal cooldown leaves the second recovery explicitly user-controlled.
+            composeRule.waitUntil(10_000) { !flow.modern.working && flow.modern.readVerification("favorites", navReference.get().currentBackStackEntry!!.id) != null }
+            composeRule.onNodeWithText(context.getString(R.string.title_verification)).performClick()
+            composeRule.waitUntil(10_000) { navReference.get().currentDestination?.route == Routes.Verification &&
+                navReference.get().currentBackStackEntry?.lifecycle?.currentState == androidx.lifecycle.Lifecycle.State.RESUMED }
+            val metadataBeforeCancel = requests.count { it.url.path == "/detail/24680.html" }
+            main {
+                val nav = navReference.get()
+                val routes = routeReference.get()
+                assertEquals("https://www.esjzone.one/my/favorite/udate/1", routes.nativeReadVerificationUrl(nav.currentBackStackEntry!!.id))
+                routes.clearNativeReadVerification(nav.currentBackStackEntry!!.id)
+                assertTrue(nav.popBackStack())
+            }
+            composeRule.waitUntil(10_000) { navReference.get().currentDestination?.route == Routes.Detail &&
+                navReference.get().currentBackStackEntry?.savedStateHandle?.get<Boolean>(DetailFavoriteReadPendingKey) != true }
+            composeRule.onNodeWithText(context.getString(R.string.modern_source_detail_favorites_refresh)).assertIsDisplayed()
+            main {
+                assertNull(navReference.get().currentBackStackEntry!!.savedStateHandle.get<Boolean>(DetailFavoriteReadPendingKey))
+                assertEquals("Cancelling verification cannot replay public metadata", metadataBeforeCancel,
+                    requests.count { it.url.path == "/detail/24680.html" })
+                holdFavorites.set(true)
+            }
+            composeRule.onNodeWithText(context.getString(R.string.modern_source_detail_favorites_refresh)).performClick()
+            waitForRecoveryGate("process-recreation favorites physical endpoint", heldFavoriteEntered)
+            main {
+                heldFavoriteEntered.await()
+                val origin = navReference.get().currentBackStackEntry!!
+                assertEquals(true, origin.savedStateHandle.get<Boolean>(DetailFavoriteReadPendingKey))
+                assertNull(origin.savedStateHandle.get<String>(NativeReadSessionOnlyKey))
+                origin.savedStateHandle[NativeReadRenewalRetryKey] = 7L // Saved token without recreated admission.
+            }
+            val favoritesBeforeRecreation = requests.count { it.url.path == "/my/favorite/udate/1" }
+            val metadataBeforeRecreation = requests.count { it.url.path == "/detail/24680.html" }
+            val abandonedNavigationModels = navigationModels
+            val abandonedNavController = navReference.get()
+            val abandonedDetailOwner = detailReference.get()
+            main {
+                abandonedFlow = flow
+                flow = newFlow()
+                assertNull(flow.selectedBook)
+                navigationModels = ViewModelStore()
+                expectedCookie.set(initialCookie)
+            }
+            // Save/restore the real NavHost while replacing ephemeral flow and entry ViewModels, as process loss does.
+            restoration.emulateSavedInstanceStateRestore()
+            main { abandonedNavigationModels.clear(); abandonedFlow?.close(); abandonedFlow = null }
+            composeRule.waitUntil(10_000) {
+                val restoredNavController = navReference.get()
+                val restoredDetailOwner = detailReference.get()
+                restoredNavController !== abandonedNavController && restoredDetailOwner !== abandonedDetailOwner &&
+                    restoredNavController.currentDestination?.route == Routes.Detail && flow.selectedBook?.identity == book.identity &&
+                    restoredDetailOwner.selectedBook?.identity == book.identity && restoredDetailOwner.state is SourceBookState.Content &&
+                    restoredDetailOwner.directoryState is SourceBookState.Content && !flow.modern.working
+            }
+            composeRule.onNodeWithText(context.getString(R.string.modern_source_detail_favorites_unknown)).assertIsDisplayed()
+            composeRule.onNodeWithText(context.getString(R.string.modern_source_detail_favorites_refresh)).assertIsDisplayed()
+            main {
+                assertEquals(book.identity, flow.selectedBook?.identity)
+                assertNull(navReference.get().currentBackStackEntry!!.savedStateHandle.get<Boolean>(DetailFavoriteReadPendingKey))
+                assertNull(navReference.get().currentBackStackEntry!!.savedStateHandle.get<Boolean>(RemoteBookMembershipKey))
+                assertNull("Retained local mirror membership is not a live Detail favorite proof", flow.modern.favoritePresence(installed, book.identity))
+                assertTrue("Read-only retained mirror remains available without minting live membership", flow.remoteMirrorSnapshot(installed) != null)
+                assertEquals("Recreation must never replay abandoned private favorites", favoritesBeforeRecreation,
+                    requests.count { it.url.path == "/my/favorite/udate/1" })
+                assertTrue("Ordinary Detail restoration must load metadata", requests.count { it.url.path == "/detail/24680.html" } > metadataBeforeRecreation)
+                assertTrue(library.libraryEntries().isEmpty() && library.readLaterEntries().isEmpty())
+                assertNull(library.progress(book.identity))
+                assertTrue(requests.all { it.method == NetworkMethod.GET })
+            }
+            composeRule.waitUntil(10_000) { !flow.modern.working }
+            val accountReadsBeforeAnonymous = requests.count { it.url.path == "/my/view" }
+            val favoritesBeforeAnonymous = requests.count { it.url.path == "/my/favorite/udate/1" }
+            main { anonymousAccount.set(true) }
+            composeRule.onNodeWithText(context.getString(R.string.modern_source_detail_favorites_refresh)).performClick()
+            composeRule.waitUntil(10_000) { !flow.modern.working && flow.modern.failure == "login-required" &&
+                navReference.get().currentBackStackEntry?.savedStateHandle?.get<Boolean>(DetailFavoriteReadPendingKey) != true }
+            composeRule.waitForIdle()
+            composeRule.onNodeWithText(context.getString(R.string.modern_source_detail_favorites_unknown)).assertIsDisplayed()
+            composeRule.onNodeWithText(context.getString(R.string.title_verification)).assertIsDisplayed()
+            main {
+                assertEquals("login-required", flow.modern.failure)
+                assertTrue("Terminal login failure must remain owned by current Detail favorites",
+                    flow.modern.ownsReadFailure("favorites", navReference.get().currentBackStackEntry!!.id))
+                assertFalse(flow.modern.authenticated)
+                assertNull(navReference.get().currentBackStackEntry!!.savedStateHandle.get<Boolean>(RemoteBookMembershipKey))
+                assertEquals(1, anonymousAccountRequests.get())
+                assertEquals("Only the explicit favorites preflight may request account state", accountReadsBeforeAnonymous + 1,
+                    requests.count { it.url.path == "/my/view" })
+                assertEquals("Anonymous preflight must not proceed to favorites", favoritesBeforeAnonymous,
+                    requests.count { it.url.path == "/my/favorite/udate/1" })
+            }
+        } finally {
+            publicationRelease.complete(Unit)
+            replacementFavoriteRelease.complete(Unit)
+            heldFavoriteRelease.complete(Unit)
+            composeRule.runOnIdle { mounted.value = false }
+            composeRule.waitForIdle()
+            main { navigationModels.clear(); models.clear(); abandonedFlow?.close(); flow.close(); covers.clear() }
+        }
+    }
+
+    private suspend fun installCredentialBoundEsjFixture(): org.tsuyomi.source.extensionmanager.VerifiedHxpPackage {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue("Requires sourceHistoryArchive and sourceHistoryArchiveSha256",
+            args.keySet().any { it.startsWith("sourceHistory") })
+        val input = File(requireNotNull(args.getString("sourceHistoryArchive")))
+        val digest = requireNotNull(args.getString("sourceHistoryArchiveSha256"))
+        require(digest.matches(Regex("[a-f0-9]{64}")) && input.isFile && input.length() in 1..2_097_152)
+        val archiveBytes = input.readBytes()
+        assertEquals("Use the frozen producer archive unchanged", digest,
+            MessageDigest.getInstance("SHA-256").digest(archiveBytes).joinToString("") { "%02x".format(it.toInt() and 0xff) })
+        val publisherPublicKey = args.getString("sourceHistoryPublisherPublicKeyBase64")
+        val expectedPublisherFingerprint = publisherPublicKey?.let { encoded ->
+            require(encoded.matches(Regex("[A-Za-z0-9+/]{43}="))) { "Publisher input must be a canonical raw Ed25519 public key" }
+            val decoded = Base64.getDecoder().decode(encoded)
+            require(decoded.size == 32 && Base64.getEncoder().encodeToString(decoded) == encoded)
+            MessageDigest.getInstance("SHA-256").digest(decoded).joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        }
+        return withContext(Dispatchers.Main.immediate) {
+            val archive = File(context.cacheDir, "external-protected-provider-test.hxp")
+            try {
+                archive.writeBytes(archiveBytes)
+                fixtureInstaller.prepare(Uri.fromFile(archive), context.contentResolver)
+                val suppliedPublisherKeyId = publisherPublicKey?.let { encoded ->
+                    val required = fixtureInstaller.state as? BrowseUiState.PublisherKeyRequired
+                    check(required != null) { "Public-key input must exercise production PublisherKeyRequired: ${fixtureInstaller.state}" }
+                    assertNull(fixtureInstaller.activePackage)
+                    fixtureInstaller.providePublisherKey(encoded)
+                    required.keyId
+                }
+                val approval = fixtureInstaller.state as? BrowseUiState.Approval
+                check(approval != null) { fixtureInstaller.state.toString() }
+                assertEquals(digest, approval.packageSha256)
+                if (expectedPublisherFingerprint != null) {
+                    assertEquals(expectedPublisherFingerprint, approval.publisherFingerprint)
+                    assertTrue("User-added signed publisher requires explicit non-official execution consent", approval.requiresNonOfficialConsent)
+                    assertNull(fixtureInstaller.activePackage)
+                }
+                fixtureInstaller.approve(allowUnsignedRisk = publisherPublicKey == null, allowDowngrade = false,
+                    allowNonOfficial = publisherPublicKey != null, expectedPackageSha256 = digest)
+                check(fixtureInstaller.state is BrowseUiState.Installed) { fixtureInstaller.state.toString() }
+                requireNotNull(fixtureInstaller.activePackage).also { installed ->
+                    assertEquals(digest, installed.packageSha256)
+                    if (expectedPublisherFingerprint != null) {
+                        assertEquals(expectedPublisherFingerprint, installed.publisherFingerprint)
+                        assertEquals(suppliedPublisherKeyId, installed.manifest.publisherKeyId)
+                        assertEquals(PublisherTrust.USER_ADDED, installed.publisherTrust)
+                        assertTrue((context.applicationContext as TsuyomiApplication).packageTrust.isApproved(installed))
+                    }
+                }
+            } finally { archive.delete() }
         }
     }
 

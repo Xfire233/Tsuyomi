@@ -33,7 +33,11 @@ data class LibraryPresentationPreferences(
     val tabPresentations: Map<String, LibraryTabPresentationPreferences> = emptyMap(),
     val websiteGroupingBySource: Map<String, Boolean> = emptyMap(),
     val showUpdatesOnly: Boolean = false,
-)
+    val sourceHomeListByContext: Map<String, Boolean> = emptyMap(),
+) {
+    fun sourceHomeList(sourceId: String, profile: String): Boolean =
+        sourceHomeListByContext["$profile\u0000$sourceId"] == true
+}
 
 class LibraryPreferencesRepository(private val dataStore: DataStore<Preferences>) {
     val preferences: Flow<LibraryPresentationPreferences> = dataStore.data
@@ -44,6 +48,7 @@ class LibraryPreferencesRepository(private val dataStore: DataStore<Preferences>
                 tabPresentations = decodeTabPresentations(values[TabPresentations].orEmpty()),
                 websiteGroupingBySource = decodeWebsiteGrouping(values[WebsiteGrouping].orEmpty()),
                 showUpdatesOnly = values[ShowUpdatesOnly] ?: false,
+                sourceHomeListByContext = decodeWebsiteGrouping(values[SourceHomeLayouts].orEmpty()),
             )
         }
 
@@ -120,6 +125,17 @@ class LibraryPreferencesRepository(private val dataStore: DataStore<Preferences>
         }
     }
 
+    suspend fun updateSourceHomeList(sourceId: String, profile: String, list: Boolean) {
+        val key = "$profile\u0000$sourceId"
+        require(sourceId.isNotEmpty() && profile.isNotEmpty() && key.length <= MaxEncodedItemLength - 1)
+        dataStore.edit { values ->
+            val updated = decodeWebsiteGrouping(values[SourceHomeLayouts].orEmpty()).toMutableMap()
+            if (list) updated[key] = true else updated.remove(key)
+            require(updated.size <= MaxStructuralNodeCount)
+            values[SourceHomeLayouts] = encodeWebsiteGrouping(updated)
+        }
+    }
+
     private companion object {
         const val MaxStructuralNodeCount = 256
         const val MaxEncodedItemLength = 2304
@@ -132,6 +148,7 @@ class LibraryPreferencesRepository(private val dataStore: DataStore<Preferences>
         val RootMigrationComplete = booleanPreferencesKey("library_root_v1_migrated")
         val WebsiteGrouping = stringPreferencesKey("library_website_grouping")
         val ShowUpdatesOnly = booleanPreferencesKey("library_show_updates_only")
+        val SourceHomeLayouts = stringPreferencesKey("source_home_layouts_v1")
     }
 }
 

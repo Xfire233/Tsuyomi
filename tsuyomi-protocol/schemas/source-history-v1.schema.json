@@ -1,0 +1,158 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tsuyomi.org/schemas/source-history-v1.schema.json",
+  "title": "Tsuyomi undated source history v1",
+  "description": "Closed Host API 1.4 contract; semantic admission in docs/source-projections-v1.md and docs/source-policy-v1.md.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/request"
+    },
+    {
+      "$ref": "#/$defs/page"
+    },
+    {
+      "$ref": "#/$defs/failure"
+    }
+  ],
+  "$defs": {
+    "request": {
+      "$ref": "https://tsuyomi.org/schemas/source-common-v1.schema.json#/$defs/pagingRequest"
+    },
+    "item": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "summary",
+        "chapter",
+        "precision",
+        "remoteReadAt"
+      ],
+      "properties": {
+        "summary": {
+          "$ref": "https://tsuyomi.org/schemas/source-search-v1.schema.json#/$defs/summary"
+        },
+        "chapter": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "chapterId",
+            "title",
+            "canonicalUrl"
+          ],
+          "properties": {
+            "chapterId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            "title": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512
+            },
+            "canonicalUrl": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096,
+              "pattern": "^https://",
+              "format": "uri"
+            }
+          }
+        },
+        "precision": {
+          "const": "chapter"
+        },
+        "remoteReadAt": {
+          "type": "null"
+        }
+      }
+    },
+    "page": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "sourceId",
+        "requestId",
+        "accountId",
+        "items",
+        "nextCursor",
+        "complete"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "sourceId": {
+          "$ref": "https://tsuyomi.org/schemas/source-common-v1.schema.json#/$defs/sourceId"
+        },
+        "requestId": {
+          "$ref": "https://tsuyomi.org/schemas/source-common-v1.schema.json#/$defs/requestId"
+        },
+        "accountId": {
+          "description": "Real stable site account ID if present in this observation, otherwise null; host separately binds a fresh account-status proof to exact credential authority and installed owner lease for read-only use.",
+          "anyOf": [
+            { "type": "string", "minLength": 1, "maxLength": 1024 },
+            { "type": "null" }
+          ]
+        },
+        "items": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 100,
+          "items": {
+            "$ref": "#/$defs/item"
+          }
+        },
+        "nextCursor": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "complete": {
+          "type": "boolean"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "complete": {
+                "const": true
+              }
+            },
+            "required": [
+              "complete"
+            ]
+          },
+          "then": {
+            "properties": {
+              "nextCursor": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "nextCursor": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024
+              }
+            }
+          }
+        }
+      ]
+    },
+    "failure": {
+      "$ref": "https://tsuyomi.org/schemas/source-common-v1.schema.json#/$defs/failure"
+    }
+  }
+}

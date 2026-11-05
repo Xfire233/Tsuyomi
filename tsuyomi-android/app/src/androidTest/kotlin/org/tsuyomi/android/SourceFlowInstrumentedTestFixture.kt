@@ -53,10 +53,11 @@ internal abstract class SourceFlowInstrumentedTestFixture {
     protected val context = InstrumentationRegistry.getInstrumentation().targetContext
     protected lateinit var database: TsuyomiDatabase
     protected lateinit var library: RoomLibraryRepository
+    protected lateinit var fixtureInstaller: SourceInstallController
     protected lateinit var directActionTokens: DirectActionTokenRegistry
 
     @Volatile
-    private var queryObserver: ((String) -> Unit)? = null
+    protected var queryObserver: ((String) -> Unit)? = null
 
     // Run on Room's query thread so cancellation happens inside the chosen lookup,
     // not after an independently scheduled observer has raced the transport.
@@ -81,6 +82,8 @@ internal abstract class SourceFlowInstrumentedTestFixture {
 
     @Before
     fun setUpSourceFlowFixture() {
+        // Startup constructs the same credential directory; finish its synchronized lazy before cleanup.
+        (context.applicationContext as TsuyomiApplication).updateScheduler
         cleanFixtureState()
         queryObserver = null
         database = Room.inMemoryDatabaseBuilder(context, TsuyomiDatabase::class.java)
@@ -88,6 +91,7 @@ internal abstract class SourceFlowInstrumentedTestFixture {
             .setQueryCallback({ sql, _ -> queryObserver?.invoke(sql) }, Executor { it.run() })
             .build()
         library = RoomLibraryRepository(database)
+        fixtureInstaller = SourceInstallController(context, library)
         directActionTokens = DirectActionTokenRegistry()
     }
 
@@ -107,6 +111,7 @@ internal abstract class SourceFlowInstrumentedTestFixture {
                 context = context,
                 library = library,
                 snapshotStore = snapshotStore,
+                remoteCapabilitySetFingerprint = fixtureInstaller::remoteCapabilitySetFingerprint,
                 directActionTokens = directActionTokens,
             )
         } else {
@@ -114,6 +119,7 @@ internal abstract class SourceFlowInstrumentedTestFixture {
                 context = context,
                 library = library,
                 snapshotStore = snapshotStore,
+                remoteCapabilitySetFingerprint = fixtureInstaller::remoteCapabilitySetFingerprint,
                 directActionTokens = directActionTokens,
                 openSession = openSession,
             )
@@ -125,7 +131,7 @@ internal abstract class SourceFlowInstrumentedTestFixture {
         context.assets.open("wenku8-fixture.hxp").use { input ->
             fixture.outputStream().use(input::copyTo)
         }
-        val install = SourceInstallController(context, library)
+        val install = fixtureInstaller
         install.prepare(Uri.fromFile(fixture), context.contentResolver)
         check(install.state is BrowseUiState.Approval) { "Unexpected fixture preparation state: ${install.state}" }
         install.approve(allowDowngrade = false)
@@ -290,19 +296,6 @@ internal abstract class SourceFlowInstrumentedTestFixture {
     }
 
     protected class FakeSession(
-        private val searchResult: suspend (String, Boolean) -> List<SourceBookSummary> = { _, _ -> error("Unexpected search") },
-        private val authorSearchResult: suspend (String, Boolean) -> List<SourceBookSummary> = { _, _ ->
-            throw SourceException(
-                code = SourceErrorCode.EXTENSION_RUNTIME_FAILURE,
-                diagnostic = SourceDiagnostic(
-                    correlationId = "author-search-unavailable",
-                    stage = "author-search",
-                    safeCode = "author-search-unavailable",
-                ),
-            )
-        },
-        private val authorSearchRequestUrl: suspend (String) -> String = { error("Unexpected author search URL") },
-        private val authorSearchVerifiedPage: suspend (String, CapturedVerifiedPage) -> List<SourceBookSummary> = { _, _ -> error("Unexpected author verified-page search") },
         private val homeResult: suspend (Map<String, String>, String?, Boolean) -> SourceHomePage = { _, _, _ ->
             error("Unexpected source Home")
         },
@@ -318,27 +311,14 @@ internal abstract class SourceFlowInstrumentedTestFixture {
         private val moveRemote: suspend (String, String, String) -> RemoteLibraryMoveResult = { _, _, _ -> error("Unexpected remote move") },
         private val targetsResult: suspend () -> RemoteLibraryTargetsResult = { RemoteLibraryTargetsResult(SOURCE_FLOW_TEST_SOURCE_ID, emptyList()) },
     ) : SourceFlowSession {
-        override suspend fun search(query: String, page: Int, offlineOnly: Boolean): List<SourceBookSummary> =
-            searchResult(query, offlineOnly)
-
-        override suspend fun authorSearch(author: String, page: Int, offlineOnly: Boolean): List<SourceBookSummary> =
-            authorSearchResult(author, offlineOnly)
-
-        override suspend fun authorSearchRequestUrl(author: String, page: Int): String = authorSearchRequestUrl.invoke(author)
-
-        override suspend fun authorSearchVerifiedPage(
-            author: String,
-            snapshot: CapturedVerifiedPage,
-            page: Int,
-        ): List<SourceBookSummary> = authorSearchVerifiedPage.invoke(author, snapshot)
-
         override suspend fun home(
             selectedFilters: Map<String, String>,
             cursor: String?,
             offlineOnly: Boolean,
-        ): SourceHomePage = homeResult(selectedFilters, cursor, offlineOnly)
+            admission: (suspend () -> Unit)?,
+        ): SourceHomePage = read(admission, offlineOnly) { homeResult(selectedFilters, cursor, offlineOnly) }
 
-        override suspend fun detail(remoteBookId: String, offlineOnly: Boolean): SourceBookDetail = detail(
+        override suspend fun detail(remoteBookId: String, offlineOnly: Boolean, admission: (suspend () -> Unit)?): SourceBookDetail = read(admission, offlineOnly) { detail(
             SourceBookSummary(
                 identity = BookIdentity.Remote(SOURCE_FLOW_TEST_SOURCE_ID, remoteBookId),
                 title = "详情",
@@ -346,24 +326,26 @@ internal abstract class SourceFlowInstrumentedTestFixture {
                 coverUrl = null,
                 canonicalUrl = "https://www.wenku8.net/book/$remoteBookId.htm",
             ),
-        )
+        ) }
 
-        override suspend fun directory(remoteBookId: String, offlineOnly: Boolean): SourceDirectory =
-            directoryResult(remoteBookId)
+        override suspend fun directory(remoteBookId: String, offlineOnly: Boolean, admission: (suspend () -> Unit)?): SourceDirectory =
+            read(admission, offlineOnly) { directoryResult(remoteBookId) }
 
         override suspend fun chapter(
             chapter: SourceChapter,
             remoteBookId: String,
             offlineOnly: Boolean,
-        ): ReaderDocument = chapterResult(chapter, remoteBookId)
+            admission: (suspend () -> Unit)?,
+        ): ReaderDocument = read(admission, offlineOnly) { chapterResult(chapter, remoteBookId) }
 
         override suspend fun chapterVerifiedPage(
             chapter: SourceChapter,
             remoteBookId: String,
             snapshot: CapturedVerifiedPage,
-        ): ReaderDocument = chapterVerifiedResult(chapter, remoteBookId, snapshot)
+            admission: (suspend () -> Unit)?,
+        ): ReaderDocument = read(admission) { chapterVerifiedResult(chapter, remoteBookId, snapshot) }
 
-        override suspend fun listRemoteLibrary(cursor: String?): RemoteLibraryPage = listRemote(cursor)
+        override suspend fun listRemoteLibrary(cursor: String?, admission: (suspend () -> Unit)?): RemoteLibraryPage = read(admission) { listRemote(cursor) }
 
         override suspend fun addRemoteLibrary(remoteBookId: String, directActionToken: String): RemoteLibraryAddResult =
             addRemote(remoteBookId, directActionToken)
@@ -374,9 +356,14 @@ internal abstract class SourceFlowInstrumentedTestFixture {
         override suspend fun moveRemoteLibrary(remoteBookId: String, targetId: String, directActionToken: String): RemoteLibraryMoveResult =
             moveRemote(remoteBookId, targetId, directActionToken)
 
-        override suspend fun listRemoteTargets(): RemoteLibraryTargetsResult = targetsResult()
+        override suspend fun listRemoteTargets(admission: (suspend () -> Unit)?): RemoteLibraryTargetsResult = read(admission) { targetsResult() }
 
         override fun close() = Unit
+
+        private suspend inline fun <T> read(noinline admission: (suspend () -> Unit)?, offlineOnly: Boolean = false, block: () -> T): T {
+            if (!offlineOnly) admission?.invoke()
+            return block().also { if (!offlineOnly) admission?.invoke() }
+        }
     }
 
     private fun cleanFixtureState() {
@@ -384,6 +371,8 @@ internal abstract class SourceFlowInstrumentedTestFixture {
         File(context.cacheDir, "hxp-staging").deleteRecursively()
         File(context.cacheDir, "source-network-cache").deleteRecursively()
         File(context.noBackupFilesDir, "normalized-source-content").deleteRecursively()
+        File(context.cacheDir, "normalized-aggregate-search").deleteRecursively()
+        File(context.noBackupFilesDir, "aggregate-search-history").deleteRecursively()
         File(context.noBackupFilesDir, "source-credentials").deleteRecursively()
         val application = context.applicationContext as TsuyomiApplication
         File(context.noBackupFilesDir, "package-trust").resetDirectory()

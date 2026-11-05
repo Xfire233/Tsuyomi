@@ -15,11 +15,13 @@ import java.util.concurrent.atomic.AtomicReference
 import org.tsuyomi.core.network.HostResponseHeaders
 import org.tsuyomi.core.network.HostHttpResponse
 import org.tsuyomi.core.network.HostHttpTransport
+import org.tsuyomi.core.network.HostHttpRequest
+import org.tsuyomi.core.network.HostNativeSingleHandoffTransport
 import org.tsuyomi.core.network.DirectActionTokenRegistry
 import org.tsuyomi.core.network.HostNetworkGateway
 import org.tsuyomi.core.network.HostNetworkError
 import org.tsuyomi.core.network.HostNetworkException
-import org.tsuyomi.core.network.UrlConnectionHostHttpTransport
+import org.tsuyomi.core.network.OkHttpHostHttpTransport
 import org.tsuyomi.shared.sourcecontract.NetworkMethod
 import org.tsuyomi.core.webview.CapturedVerifiedPage
 import org.tsuyomi.source.extensionmanager.VerifiedHxpPackage
@@ -130,7 +132,7 @@ internal object Phase2SourceGateway {
         packageInfo: VerifiedHxpPackage,
         directActionTokens: DirectActionTokenRegistry,
     ): HostNetworkGateway {
-        val liveTransport = UrlConnectionHostHttpTransport()
+        val liveTransport = OkHttpHostHttpTransport()
         val transport = HostHttpTransport { request ->
             sourceRequests.incrementAndGet()
             if (request.url.path == "/modules/article/search.php") searchRequests.incrementAndGet()
@@ -159,7 +161,8 @@ internal object Phase2SourceGateway {
             }
             if (liveTransportMarker(context).isFile) {
                 liveTransportRequests.incrementAndGet()
-                return@HostHttpTransport liveTransport.execute(request)
+                return@HostHttpTransport if (request.nativeAcceptance != null) liveTransport.executeSingleHandoff(request)
+                    else liveTransport.execute(request)
             }
             val coverBytes = credentialCoverFixture.get()
             if (coverBytes != null && request.url.path == "/files/article/image/12/1234/1234s.jpg") {
@@ -220,6 +223,9 @@ internal object Phase2SourceGateway {
                     request.url.rawQuery.orEmpty().contains("cursor=page-2") ->
                     "remote-library-page-2.html"
                 request.url.path == "/modules/article/bookcase.php" -> "remote-library-page-1.html"
+                request.method == NetworkMethod.GET && request.url.path == "/modules/article/search.php" &&
+                    request.url.rawQuery.orEmpty().split('&').contains("searchkey=fixture-login-session") ->
+                    if (request.headers["cookie"].orEmpty().contains("fixture_session=accepted")) "search.html" else "login.html"
                 request.url.rawQuery.orEmpty().contains("searchkey=login") -> "login.html"
                 request.url.rawQuery.orEmpty().contains("searchkey=challenge") &&
                     (request.headers["cookie"].isNullOrBlank() ||
@@ -246,7 +252,14 @@ internal object Phase2SourceGateway {
             }
             fixtureResponse(context, request.url, fixture)
         }
-        return SourceGatewayFactory.create(context, packageInfo, transport, directActionTokens)
+        val sessionTransport = object : HostHttpTransport, HostNativeSingleHandoffTransport {
+            override suspend fun execute(request: HostHttpRequest): HostHttpResponse = transport.execute(request)
+            override suspend fun executeSingleHandoff(request: HostHttpRequest): HostHttpResponse {
+                if (!liveTransportMarker(context).isFile) requireNotNull(request.nativeAcceptance).invoke()
+                return transport.execute(request)
+            }
+        }
+        return SourceGatewayFactory.create(context, packageInfo, sessionTransport, directActionTokens)
     }
 
     fun createSession(

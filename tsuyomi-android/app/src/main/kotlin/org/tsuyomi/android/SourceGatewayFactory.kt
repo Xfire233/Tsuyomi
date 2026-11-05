@@ -5,6 +5,12 @@
 package org.tsuyomi.android
 
 import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import java.security.KeyStore
+import javax.crypto.KeyGenerator
+import javax.crypto.Mac
+import javax.crypto.SecretKey
 import java.net.URI
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
@@ -24,6 +30,8 @@ import org.tsuyomi.core.network.FileHostNetworkCache
 import org.tsuyomi.core.network.HostHttpResponse
 import org.tsuyomi.core.network.HostResponseHeaders
 import org.tsuyomi.core.network.HostHttpTransport
+import org.tsuyomi.core.network.HostHttpRequest
+import org.tsuyomi.core.network.HostNativeSingleHandoffTransport
 import org.tsuyomi.core.network.HostNetworkCache
 import org.tsuyomi.core.network.HostNetworkError
 import org.tsuyomi.core.network.HostNetworkException
@@ -40,8 +48,60 @@ import org.tsuyomi.source.extensionmanager.HxpRemoteOperationPolicy
 import org.tsuyomi.source.extensionmanager.HxpRemoteParameter
 import org.tsuyomi.source.extensionmanager.HxpUpdateCheckPolicy
 import org.tsuyomi.source.extensionmanager.RemoteOperation
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.job
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 internal object SourceGatewayFactory {
+    private class PublicationScope(val application: TsuyomiApplication, val owner: Job) :
+        AbstractCoroutineContextElement(Key) {
+        companion object Key : CoroutineContext.Key<PublicationScope>
+        @Volatile var active = true
+
+        @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+        fun owns(job: Job?): Boolean {
+            var candidate = job
+            while (candidate != null && candidate !== owner) candidate = candidate.parent
+            return active && candidate === owner
+        }
+    }
+
+    /** Serialize source-owned Room/cache operations with package mutation and background publication. */
+    suspend fun <T> withSourcePublication(context: Context, action: suspend () -> T): T {
+        val application = context.applicationContext as TsuyomiApplication
+        val coroutine = currentCoroutineContext()
+        val inherited = coroutine[PublicationScope]
+        if (inherited != null && inherited.application === application && inherited.owns(coroutine[Job])) return action()
+        return application.extensionMutationMutex.withLock {
+            val scope = PublicationScope(application, currentCoroutineContext().job)
+            try { withContext(scope) { action() } }
+            finally { scope.active = false }
+        }
+    }
+
+    /** Only the already-on-Main final check and atomic move/put may run in this non-suspending scope. */
+    fun <T> withSourceCredentialPublication(context: Context, action: () -> T): T {
+        check(android.os.Looper.myLooper() === android.os.Looper.getMainLooper())
+        return (context.applicationContext as TsuyomiApplication).sourceCredentials.withExclusiveAccess(action)
+    }
+
+    private data class SearchAuthority(val storageVersions: List<Pair<String, String?>>, val credentialAuthority: String)
+    private val searchAuthorities = java.util.concurrent.ConcurrentHashMap<String, SearchAuthority>()
+    private val searchAuthorityKey: SecretKey by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        val alias = "tsuyomi-search-credential-authority-v1"
+        val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (keyStore.getKey(alias, null) as? SecretKey) ?: KeyGenerator.getInstance(
+            KeyProperties.KEY_ALGORITHM_HMAC_SHA256, "AndroidKeyStore",
+        ).run {
+            init(KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_VERIFY)
+                .setKeySize(256).setDigests(KeyProperties.DIGEST_SHA256).setUserAuthenticationRequired(false).build())
+            generateKey()
+        }
+    }
     fun create(
         context: Context,
         packageInfo: VerifiedHxpPackage,
@@ -60,13 +120,14 @@ internal object SourceGatewayFactory {
             origin.canonical to snapshot.session.userAgent
         }
         val sourceUserAgent = verifiedUserAgents.values.distinct().singleOrNull()
-        val sessionTransport = HostHttpTransport { request ->
+        fun withCapturedUserAgent(request: HostHttpRequest): HostHttpRequest {
             val userAgent = verifiedUserAgents[request.url.httpsOrigin()] ?: sourceUserAgent
-            transport.execute(
-                if (userAgent == null) request else request.copy(
-                    headers = request.headers + ("User-Agent" to userAgent),
-                ),
-            )
+            if (userAgent == null) return request
+            return request.copy(headers = request.headers + ("User-Agent" to userAgent))
+        }
+        val sessionTransport = HostHttpTransport { request -> transport.execute(withCapturedUserAgent(request)) }
+        val singleHandoff = (transport as? HostNativeSingleHandoffTransport)?.let { native ->
+            HostNativeSingleHandoffTransport { request -> native.executeSingleHandoff(withCapturedUserAgent(request)) }
         }
         val cachePartition = if (credentialSnapshots.isEmpty()) {
             "anonymous"
@@ -94,12 +155,15 @@ internal object SourceGatewayFactory {
                 partition = cachePartition,
             ),
             directActionTokens = directActionTokens,
+            nativeSingleHandoff = singleHandoff,
+            nativeCookieAuthorityKey = if (packageInfo.sourcePolicy?.favorites?.writeIdentity != null) searchAuthorityKey else null,
         )
         credentialSnapshots.forEach { (origin, snapshot) ->
             gateway.importSourceCookies(
                 grant,
                 origin,
                 snapshot.session.requestCookies,
+                snapshot.session.cookieInfo,
             )
         }
         return gateway
@@ -139,6 +203,8 @@ internal object SourceGatewayFactory {
             remoteRemovePolicy = manifest.capabilities.remoteLibrary.policies[RemoteOperation.REMOVE]?.toNetworkPolicy(),
             remoteMovePolicy = manifest.capabilities.remoteLibrary.policies[RemoteOperation.MOVE]?.toNetworkPolicy(),
             updateCheckPolicy = manifest.capabilities.updateCheck?.policy?.toNetworkPolicy(),
+            protectedSurfaces = org.tsuyomi.source.extensionmanager.sourcePolicyProtectedSurfaces(packageInfo.sourcePolicy),
+            protectedReadRootReferrers = org.tsuyomi.source.extensionmanager.sourcePolicyProtectedRootReferrers(packageInfo.sourcePolicy),
         )
     }
 
@@ -173,6 +239,8 @@ internal object SourceGatewayFactory {
 
     /** Stable opaque revision for display caches; source session bytes never leave this factory. */
     fun mediaCredentialRevision(context: Context, packageInfo: VerifiedHxpPackage): String {
+        if (packageInfo.sourcePolicy != null) return SourceSearchStore.digest(
+            "${searchCredentialAuthority(context, packageInfo)}\u0000${credentialStorageRevision(context, packageInfo)}")
         val manifest = packageInfo.manifest
         val snapshots = manifest.capabilities.cookies.origins.mapNotNull { origin ->
             VerifiedBrowserSessionStore(context).getSnapshot(SourceCredentialPartition(manifest.sourceId.value, origin))
@@ -183,6 +251,50 @@ internal object SourceGatewayFactory {
             snapshots.sortedBy { it.first }.joinToString(separator = "\n") { (origin, partition) -> "$origin\u0000$partition" }
                 .encodeToByteArray(),
         )
+    }
+
+    /** Live opaque change detection, not credential authentication; no cookie values or UA. */
+    fun credentialStorageRevision(context: Context, packageInfo: VerifiedHxpPackage): String {
+        val sessions = VerifiedBrowserSessionStore(context)
+        return packageInfo.manifest.capabilities.cookies.origins.sortedBy { it.canonical }.joinToString("|") { origin ->
+            origin.canonical + ":" + (sessions.recordRevision(SourceCredentialPartition(packageInfo.manifest.sourceId.value, origin)) ?: "missing")
+        }.ifEmpty { "missing" }
+    }
+
+    /** Search authority binds actual stored session values; it is not the legacy cookie-name partition. */
+    fun searchCredentialAuthority(context: Context, packageInfo: VerifiedHxpPackage): String {
+        val sourceId = packageInfo.manifest.sourceId.value
+        val sessions = VerifiedBrowserSessionStore(context)
+        val origins = packageInfo.manifest.capabilities.cookies.origins.sortedBy { it.canonical }
+        val currentVersions = origins.map { origin ->
+            origin.canonical to sessions.recordRevision(SourceCredentialPartition(sourceId, origin))
+        }
+        searchAuthorities[sourceId]?.takeIf { it.storageVersions == currentVersions }?.let { return it.credentialAuthority }
+        val snapshots = origins.map { origin ->
+            origin.canonical to sessions.getSnapshot(SourceCredentialPartition(sourceId, origin))
+        }
+        if (snapshots.all { it.second == null }) {
+            searchAuthorities.remove(sourceId)
+            return "anonymous"
+        }
+        // A writer may replace a record after the probe. Key only by the bytes actually authenticated.
+        val versions = snapshots.map { (origin, snapshot) -> origin to snapshot?.storageRevision }
+        val mac = Mac.getInstance("HmacSHA256").apply { init(searchAuthorityKey) }
+        fun field(value: String) {
+            val bytes = value.encodeToByteArray()
+            for (shift in 24 downTo 0 step 8) mac.update((bytes.size ushr shift).toByte())
+            mac.update(bytes)
+        }
+        field("tsuyomi-search-credential-authority-v1")
+        field(sourceId)
+        snapshots.forEach { (origin, snapshot) ->
+            if (snapshot != null) {
+                field(origin); field(snapshot.session.requestCookies); field(snapshot.session.userAgent)
+            }
+        }
+        val authority = mac.doFinal().joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        searchAuthorities[sourceId] = SearchAuthority(versions, authority)
+        return authority
     }
 
     fun createVerifiedPage(

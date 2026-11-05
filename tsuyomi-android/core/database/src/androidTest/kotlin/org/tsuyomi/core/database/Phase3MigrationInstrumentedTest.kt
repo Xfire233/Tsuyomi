@@ -9,6 +9,10 @@ import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.time.Instant
+import kotlinx.coroutines.runBlocking
+import org.tsuyomi.shared.librarydomain.LibraryBook
+import org.tsuyomi.shared.librarydomain.RemoteMirrorBookSnapshot
+import org.junit.Assert.assertNull
 import org.tsuyomi.shared.locator.DocumentIdentity
 import org.tsuyomi.shared.locator.LocatorPrecision
 import org.tsuyomi.shared.locator.ReaderLocator
@@ -582,6 +586,108 @@ class Phase3MigrationInstrumentedTest {
                 assertEquals(bookmark.bookmarkPositionKey(), cursor.getString(0))
             }
             db.query("SELECT title FROM books WHERE identity_key=?", arrayOf(other.storageKey)).use { cursor -> assertTrue(cursor.moveToFirst()); assertEquals("旧书名", cursor.getString(0)) }
+            db.query("PRAGMA foreign_key_check").use { assertEquals(0, it.count) }
+        }
+    }
+
+    @Test
+    fun migration_14_to_15_keeps_legacy_mirror_but_cannot_adopt_it_into_new_credential_authority() = runBlocking {
+        val databaseName = "protected-mirror-room14-migration"
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val legacy = BookIdentity.Remote("fixture.protected", "account-a-book")
+        helper.createDatabase(databaseName, 14).use { db ->
+            db.execSQL("INSERT INTO books(identity_key,origin,source_id,remote_book_id,title,added_at_epoch_second,added_at_nano,metadata_updated_at_epoch_second,metadata_updated_at_nano) VALUES (?,'remote',?,?,'Account A',10,0,20,0)",
+                arrayOf(legacy.storageKey, legacy.sourceId, legacy.remoteBookId))
+            db.execSQL("INSERT INTO remote_mirror_bindings VALUES (?,'Legacy source',0,30)", arrayOf(legacy.sourceId))
+            db.execSQL("INSERT INTO remote_mirror_items VALUES (?,?,NULL,30)", arrayOf(legacy.sourceId, legacy.remoteBookId))
+        }
+        helper.runMigrationsAndValidate(databaseName, 15, true, MIGRATION_14_15).use { db ->
+            db.query("SELECT COUNT(*) FROM protected_source_observations").use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals(0, cursor.getInt(0))
+            }
+        }
+        val database = androidx.room.Room.databaseBuilder(context, TsuyomiDatabase::class.java, databaseName)
+            .addMigrations(MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17).allowMainThreadQueries().build()
+        try {
+            val repository = RoomLibraryRepository(database)
+            val accountB = ProtectedSourceAuthority(legacy.sourceId, "a".repeat(64), "grant", "b".repeat(64), "revision-b", 4)
+            assertEquals(listOf(legacy), repository.remoteMirrorSnapshot(legacy.sourceId)?.books?.map { it.book.identity })
+            assertNull(repository.protectedMirrorSnapshot(accountB) {})
+            assertTrue(runCatching { repository.copyProtectedMirror(accountB, setOf(legacy)) {} }.isFailure)
+            assertNull(repository.libraryEntry(legacy))
+            assertEquals(listOf(legacy), repository.remoteMirrorSnapshot(legacy.sourceId)?.books?.map { it.book.identity })
+            val fresh = LibraryBook(BookIdentity.Remote(legacy.sourceId, "account-b-book"), "Account B", Instant.EPOCH, Instant.EPOCH)
+            repository.publishProtectedMirror(RemoteMirrorReplaceRequest(legacy.sourceId, "Modern source",
+                listOf(RemoteMirrorBookSnapshot(fresh, null)), emptyList(), Instant.ofEpochSecond(40)), accountB) {}
+            assertEquals(listOf(fresh.identity), repository.protectedMirrorSnapshot(accountB) {}?.books?.map { it.book.identity })
+            assertEquals(1, repository.copyProtectedMirror(accountB, setOf(fresh.identity as BookIdentity.Remote)) {})
+            assertTrue(repository.libraryEntry(fresh.identity)!!.localMembership)
+            assertNull(repository.libraryEntry(legacy))
+            assertNull(repository.remoteMirrorSnapshot(legacy.sourceId))
+        } finally { database.close() }
+    }
+
+    @Test
+    fun migration_15_to_16_preserves_legacy_mutation_and_leaves_native_identity_unclaimed() {
+        val databaseName = "native-favorite-room15-migration"
+        helper.createDatabase(databaseName, 15).use { db ->
+            db.execSQL("INSERT INTO remote_library_reconciliation(id,source_id,remote_book_id,package_digest,package_version,capability_set_fingerprint,registry_generation,state,created_at_epoch_second,updated_at_epoch_second,diagnostic_id,operation,target_id,target_name) VALUES ('accepted','fixture.native','42','package','1','grant',4,'IN_FLIGHT',10,20,NULL,'ADD',NULL,NULL)")
+        }
+        helper.runMigrationsAndValidate(databaseName, 16, true, MIGRATION_15_16).use { db ->
+            db.query("SELECT state,package_digest,capability_set_fingerprint,credential_authority,credential_storage_revision,account_id,write_identity_mode,captured_owner_generation FROM remote_library_reconciliation WHERE id='accepted'").use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals("IN_FLIGHT", cursor.getString(0))
+                assertEquals("package", cursor.getString(1))
+                assertEquals("grant", cursor.getString(2))
+                (3 until cursor.columnCount).forEach { assertTrue(cursor.isNull(it)) }
+            }
+        }
+    }
+
+    @Test
+    fun migration_16_to_17_defaults_options_on_and_preserves_policies_and_local_state() {
+        val databaseName = "source-options-room16-migration"
+        val remote = BookIdentity.Remote("fixture.options", "retained")
+        val local = BookIdentity.Local("00000000-0000-4000-8000-000000000017")
+        val retainedTables = listOf("books", "library_entries", "reading_progress", "source_availability",
+            "remote_mirror_bindings", "remote_mirror_items", "protected_source_observations", "remote_library_reconciliation")
+        val before = helper.createDatabase(databaseName, 16).use { db ->
+            db.execSQL("INSERT INTO source_remote_policy VALUES ('fixture.options','publisher','grant','https://example.invalid',1,1,0,1)")
+            db.execSQL("INSERT INTO source_remote_policy VALUES ('fixture.other','other-publisher','other-grant','https://other.invalid',0,0,1,0)")
+            db.execSQL("INSERT INTO source_availability VALUES ('fixture.options','1',1,4)")
+            db.execSQL("INSERT INTO books(identity_key,origin,source_id,remote_book_id,title,added_at_epoch_second,added_at_nano,metadata_updated_at_epoch_second,metadata_updated_at_nano) VALUES (?,'remote',?,?,'Retained remote',10,0,20,0)",
+                arrayOf(remote.storageKey, remote.sourceId, remote.remoteBookId))
+            db.execSQL("INSERT INTO books(identity_key,origin,publication_id,title,added_at_epoch_second,added_at_nano,metadata_updated_at_epoch_second,metadata_updated_at_nano,local_format,local_original_sha256,local_original_size_bytes,local_original_available) VALUES (?,'local',?,'Retained local',10,0,20,0,'TXT','digest',42,1)",
+                arrayOf(local.storageKey, local.publicationId))
+            db.execSQL("INSERT INTO library_entries(identity_key,source_id,remote_book_id,added_at_epoch_second,added_at_nano) VALUES (?,?,?,10,0)",
+                arrayOf(remote.storageKey, remote.sourceId, remote.remoteBookId))
+            db.execSQL("INSERT INTO library_entries(identity_key,added_at_epoch_second,added_at_nano) VALUES (?,10,0)", arrayOf(local.storageKey))
+            db.execSQL("INSERT INTO reading_progress(identity_key,source_id,remote_book_id,content_id,character_offset,book_progress,updated_at_epoch_second,updated_at_nano) VALUES (?,?,?,'chapter',7,0.5,30,0)",
+                arrayOf(remote.storageKey, remote.sourceId, remote.remoteBookId))
+            db.execSQL("INSERT INTO remote_mirror_bindings VALUES ('fixture.options','Retained mirror',0,30)")
+            db.execSQL("INSERT INTO remote_mirror_items VALUES ('fixture.options','retained',NULL,30)")
+            db.execSQL("INSERT INTO protected_source_observations VALUES ('fixture.options','favorites','package','grant','authority','revision',4,NULL,'[]',30000)")
+            db.execSQL("INSERT INTO remote_library_reconciliation(id,source_id,remote_book_id,package_digest,package_version,capability_set_fingerprint,registry_generation,state,created_at_epoch_second,updated_at_epoch_second,operation) VALUES ('accepted','fixture.options','retained','package','1','grant',4,'IN_FLIGHT',10,20,'ADD')")
+            (retainedTables + "source_remote_policy").associateWith { migrationRows(db, it, "*") }
+        }
+        helper.runMigrationsAndValidate(databaseName, 17, true, MIGRATION_16_17).use { db ->
+            retainedTables.forEach { table -> assertEquals(table, before.getValue(table), migrationRows(db, table, "*")) }
+            db.query("SELECT source_id,trusted_publisher_fingerprint,capability_set_fingerprint,approved_origin,add_writeback_enabled,first_import_prompt_dismissed,remove_writeback_enabled,move_writeback_enabled FROM source_remote_policy ORDER BY rowid").use { cursor ->
+                val after = buildList {
+                    while (cursor.moveToNext()) add((0 until cursor.columnCount).map { cursor.getString(it) })
+                }
+                assertEquals(before.getValue("source_remote_policy"), after)
+            }
+            db.query("SELECT source_enabled,favorites_pull_enabled,source_enabled_revision,favorites_pull_revision FROM source_remote_policy").use { cursor ->
+                assertEquals(2, cursor.count)
+                while (cursor.moveToNext()) {
+                    assertEquals(1, cursor.getInt(0))
+                    assertEquals(1, cursor.getInt(1))
+                    assertEquals(0L, cursor.getLong(2))
+                    assertEquals(0L, cursor.getLong(3))
+                }
+            }
             db.query("PRAGMA foreign_key_check").use { assertEquals(0, it.count) }
         }
     }

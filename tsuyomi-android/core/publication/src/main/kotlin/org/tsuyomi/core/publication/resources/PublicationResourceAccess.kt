@@ -5,8 +5,6 @@
 package org.tsuyomi.core.publication.resources
 
 import android.content.Context
-import android.os.CancellationSignal
-import android.net.DnsResolver
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
@@ -18,7 +16,6 @@ import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
-import java.util.concurrent.Executor
 import java.util.zip.CRC32
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.CancellationException
@@ -32,7 +29,6 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withContext
@@ -84,7 +80,6 @@ enum class PublicationResourceRejection {
     GRANT_MISMATCH,
     INVALID_URL,
     ORIGIN_NOT_GRANTED,
-    DNS_UNRESOLVED,
     NON_PUBLIC_ADDRESS,
     NETWORK_FAILURE,
     TIMEOUT,
@@ -99,12 +94,8 @@ enum class PublicationResourceRejection {
     STORAGE_FAILURE,
 }
 
-internal fun interface PublicationResourceAddressResolver {
-    suspend fun resolve(hostname: String): List<InetAddress>
-}
-
 internal fun interface PublicationPinnedTransport {
-    suspend fun execute(request: HostHttpRequest, vettedAddresses: List<InetAddress>): HostHttpResponse
+    suspend fun execute(request: HostHttpRequest): HostHttpResponse
 }
 
 internal interface PublicationGrantPersistence {
@@ -148,7 +139,6 @@ internal data class PublicationResourceBudgets(
  */
 class PublicationResourceAccess internal constructor(
     private val grantPersistence: PublicationGrantPersistence,
-    private val addressResolver: PublicationResourceAddressResolver,
     private val transport: PublicationPinnedTransport,
     private val cache: PublicationResourceCache,
     private val budgets: PublicationResourceBudgets = PublicationResourceBudgets(),
@@ -161,7 +151,6 @@ class PublicationResourceAccess internal constructor(
 
     private constructor(dependencies: ResourceAccessDependencies) : this(
         grantPersistence = dependencies.grantPersistence,
-        addressResolver = dependencies.addressResolver,
         transport = dependencies.transport,
         cache = dependencies.cache,
         budgets = PublicationResourceBudgets(),
@@ -371,11 +360,6 @@ class PublicationResourceAccess internal constructor(
         while (true) {
             currentCoroutineContext().ensureActive()
             if (prepared.active.invalidated.isCompleted) return DownloadResult.Denied(PublicationResourceRejection.REVOKED)
-            val resolution = resolvePublicAddresses(current)
-            if (resolution is AddressResolution.Denied) return DownloadResult.Denied(resolution.status)
-            val addresses = (resolution as AddressResolution.Allowed).addresses
-            if (prepared.active.invalidated.isCompleted) return DownloadResult.Denied(PublicationResourceRejection.REVOKED)
-            currentCoroutineContext().ensureActive()
             val request = HostHttpRequest(
                 url = current.uri,
                 method = NetworkMethod.GET,
@@ -387,7 +371,7 @@ class PublicationResourceAccess internal constructor(
                 maxResponseBytes = requestBudget,
             )
             val response = try {
-                transport.execute(request, addresses)
+                transport.execute(request)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: HostNetworkException) {
@@ -468,27 +452,6 @@ class PublicationResourceAccess internal constructor(
         }
     }
 
-
-    private suspend fun resolvePublicAddresses(target: HttpsTarget): AddressResolution {
-        val addresses = if (target.literalAddress != null) {
-            listOf(target.literalAddress)
-        } else {
-            try {
-                addressResolver.resolve(target.host)
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                return AddressResolution.Denied(PublicationResourceRejection.DNS_UNRESOLVED)
-            }
-        }
-        if (addresses.isEmpty()) return AddressResolution.Denied(PublicationResourceRejection.DNS_UNRESOLVED)
-        val unique = addresses.distinct()
-        if (unique.any { !PublicInternetAddressPolicy.isPublicGlobalUnicast(it) }) {
-            return AddressResolution.Denied(PublicationResourceRejection.NON_PUBLIC_ADDRESS)
-        }
-        return AddressResolution.Allowed(unique)
-    }
-
     private fun invalidatePublication(publicationId: String) {
         activeFetches.remove(publicationId)?.forEach { it.invalidated.complete(Unit) }
     }
@@ -522,10 +485,6 @@ class PublicationResourceAccess internal constructor(
         data class Ready(val value: PreparedFetch) : Preparation
     }
 
-    private sealed interface AddressResolution {
-        data class Denied(val status: PublicationResourceRejection) : AddressResolution
-        data class Allowed(val addresses: List<InetAddress>) : AddressResolution
-    }
     private sealed interface DownloadResult {
         data class Denied(val status: PublicationResourceRejection) : DownloadResult
         data class Value(val resource: CachedPublicationResource) : DownloadResult
@@ -572,7 +531,6 @@ class PublicationResourceAccess internal constructor(
 
 private data class ResourceAccessDependencies(
     val grantPersistence: PublicationGrantPersistence,
-    val addressResolver: PublicationResourceAddressResolver,
     val transport: PublicationPinnedTransport,
     val cache: PublicationResourceCache,
 )
@@ -589,8 +547,7 @@ private fun defaultDependencies(context: Context): ResourceAccessDependencies {
                 quota = StorageQuota(maxBytes = MAX_GRANT_STORE_BYTES, maxEntries = 1),
             ),
         ),
-        addressResolver = AndroidPublicationResourceAddressResolver(),
-        transport = PublicationPinnedTransport(pinnedTransport::execute),
+        transport = PublicationPinnedTransport(pinnedTransport::executePublicResource),
         cache = QuotaPublicationResourceCache(
             QuotaFileStore(
                 roots = roots,
@@ -604,7 +561,6 @@ private fun defaultDependencies(context: Context): ResourceAccessDependencies {
 
 private data class HttpsTarget(
     val uri: URI,
-    val host: String,
     val origin: String,
     val literalAddress: InetAddress?,
 )
@@ -625,7 +581,7 @@ private fun parseHttpsUrl(value: String): HttpsTarget? {
     val origin = "https://$originHost"
     val ascii = runCatching { URI(parsed.toASCIIString().substringBefore('#')) }.getOrNull() ?: return null
     if (ascii.rawPath?.any { it == '\r' || it == '\n' } == true || ascii.rawQuery?.any { it == '\r' || it == '\n' } == true) return null
-    return HttpsTarget(ascii, host, origin, literal)
+    return HttpsTarget(ascii, origin, literal)
 }
 
 private fun parseGrantOrigin(value: String): String? {
@@ -816,43 +772,6 @@ private class QuotaPublicationResourceCache(private val files: QuotaFileStore) :
 
     override fun delete(relativePath: String): Boolean = files.delete(relativePath)
 }
-
-private class AndroidPublicationResourceAddressResolver : PublicationResourceAddressResolver {
-    override suspend fun resolve(hostname: String): List<InetAddress> = suspendCancellableCoroutine { continuation ->
-        val signal = CancellationSignal()
-        continuation.invokeOnCancellation { signal.cancel() }
-        try {
-            DnsResolver.getInstance().query(
-                null,
-                hostname,
-                DnsResolver.FLAG_NO_CACHE_LOOKUP,
-                DIRECT_EXECUTOR,
-                signal,
-                object : DnsResolver.Callback<List<InetAddress>> {
-                    override fun onAnswer(answer: List<InetAddress>, rcode: Int) {
-                        if (!continuation.isActive) return
-                        if (rcode != 0) {
-                            continuation.resumeWith(Result.failure(IllegalStateException("DNS response failed")))
-                        } else {
-                            continuation.resumeWith(Result.success(answer.toList()))
-                        }
-                    }
-
-                    override fun onError(error: DnsResolver.DnsException) {
-                        if (continuation.isActive) continuation.resumeWith(Result.failure(error))
-                    }
-                },
-            )
-        } catch (error: Exception) {
-            if (continuation.isActive) continuation.resumeWith(Result.failure(error))
-        }
-    }
-
-    private companion object {
-        val DIRECT_EXECUTOR = Executor { it.run() }
-    }
-}
-
 
 private fun cachePath(grant: StoredPublicationResourceGrant, uri: URI): String =
     "${grant.publicationId}/${grant.originalSha256}/${grant.generation}/${sha256Hex(uri.toASCIIString())}.bin"

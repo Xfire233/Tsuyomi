@@ -699,6 +699,32 @@ class RemoteLibraryScreenInstrumentedTest {
         }
     }
 
+    @Test
+    fun modernFlatMirrorKeepsLocalCopyWithoutWebsiteWritesOrFolders() {
+        var copied = false
+        val book = books.first().copy(identity = BookIdentity.Remote("org.tsuyomi.source.yamibo", "1"),
+            canonicalUrl = "https://bbs.yamibo.com/thread-1-1-1.html")
+        composeRule.setContent {
+            DisplayEnvironmentProvider(environment) {
+                TsuyomiTheme(environment) {
+                    RemoteLibraryScreen(sourceId = book.identity.sourceId, sourceName = "Yamibo", books = listOf(book),
+                        selectedIds = setOf(remoteLibrarySelectionId(book)), state = RemoteLibraryViewState.CONTENT,
+                        message = null, copyConfirmationVisible = false, onNavigateUp = {}, onRefresh = {},
+                        onToggleSelection = {}, onClearSelection = {}, onRequestCopy = { copied = true },
+                        onDismissCopy = {}, onConfirmCopy = {}, onOpenVerification = {}, onOpenBook = {},
+                        groupingEnabled = false, websiteRemovalAvailable = false,
+                        onRequestMoveBook = { error("Read-only mirror cannot move website books") },
+                        onRequestRemoveBook = { error("Read-only mirror cannot remove website books") })
+                }
+            }
+        }
+        composeRule.onNodeWithContentDescription("移至网站分类").assertDoesNotExist()
+        composeRule.onNodeWithContentDescription("从网站收藏移除").assertDoesNotExist()
+        composeRule.onNodeWithContentDescription("复制所选到本地书架").assertIsDisplayed().performClick()
+        assertTrue(copied)
+        composeRule.onNodeWithTag("remote-library-folder-favorites").assertDoesNotExist()
+    }
+
     private fun remoteBookTestTag(remoteBookId: String): String =
         libraryBookTestTag(BookIdentity.Remote(SourceId, remoteBookId))
 

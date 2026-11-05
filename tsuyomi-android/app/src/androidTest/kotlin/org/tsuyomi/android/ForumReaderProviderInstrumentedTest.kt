@@ -1,0 +1,4530 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Tsuyomi Contributors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package org.tsuyomi.android
+
+import android.graphics.Bitmap
+import android.net.Uri
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.unit.DpSize
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
+import androidx.lifecycle.SavedStateHandle
+import androidx.lifecycle.ViewModelStore
+import androidx.navigation.NavHostController
+import androidx.navigation.compose.ComposeNavigator
+import androidx.navigation.compose.composable
+import androidx.navigation.createGraph
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.rememberNavController
+import androidx.test.espresso.Espresso.pressBack
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.net.URI
+import java.security.MessageDigest
+import java.time.Instant
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicReference
+import java.util.zip.ZipInputStream
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.tsuyomi.core.media.api.*
+import org.tsuyomi.core.database.RoomUpdateStore
+import org.tsuyomi.core.network.*
+import org.tsuyomi.core.display.*
+import org.tsuyomi.core.preferences.DisplayPreference
+import org.tsuyomi.core.preferences.DisplayPreferences
+import org.tsuyomi.core.security.SourceCredentialStore
+import org.tsuyomi.core.ui.components.TsuyomiButton
+import org.tsuyomi.core.ui.components.TsuyomiTopBar
+import org.tsuyomi.core.ui.components.TsuyomiNavigation
+import org.tsuyomi.core.ui.layout.TsuyomiWindowSize
+import org.tsuyomi.core.ui.theme.TsuyomiTheme
+import org.tsuyomi.core.webview.ControlledWebLoginSession
+import org.tsuyomi.feature.reader.ForumReaderAction
+import org.tsuyomi.feature.reader.ForumReaderBinding
+import org.tsuyomi.feature.reader.ReaderScreen
+import org.tsuyomi.feature.settings.ReaderDefaultsScreen
+import org.tsuyomi.feature.reader.navigationTargets
+import org.tsuyomi.feature.reader.select
+import org.tsuyomi.reader.engine.*
+import org.tsuyomi.shared.backup.PortableReaderPreferences
+import org.tsuyomi.shared.locator.DocumentIdentity
+import org.tsuyomi.shared.locator.LocatorPrecision
+import org.tsuyomi.shared.locator.ReaderLocator
+import org.tsuyomi.shared.locator.bookmarkPositionKey
+import org.tsuyomi.shared.librarydomain.UpdateCadence
+import org.tsuyomi.shared.librarydomain.UpdatePolicy
+import org.tsuyomi.shared.model.BookIdentity
+import org.tsuyomi.shared.sourcecontract.*
+import org.tsuyomi.source.extensionmanager.*
+import kotlin.coroutines.resume
+
+/** Requires frozen external provider inputs. The Android repository contains NO copied extension JS/policy/data. */
+@RunWith(AndroidJUnit4::class)
+internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestFixture() {
+    @get:Rule
+    val composeRule = createComposeRule()
+
+    @Test
+    fun visibleGalleryAdoptsForumPreloadFailureAcrossSameDocumentLocatorMovement() = runBlocking {
+        val input = externalProvider()
+        withContext(Dispatchers.Main.immediate) {
+            val installed = install(input)
+            val requests = CopyOnWriteArrayList<HostHttpRequest>()
+            lateinit var flow: SourceFlowController
+            flow = controller { pkg ->
+                val gateway = SourceGatewayFactory.create(context, pkg, transport(input, requests) {}, directActionTokens)
+                val sdk = SourceExtensionClient.open(pkg, gateway, nativeReadLease = { operation, identity, chapter ->
+                    flow.modern.nativeReadLease(pkg, operation, identity, chapter)
+                })
+                ExtensionSourceFlowSession(sdk, { throw AssertionError("Media visibility cannot open verification") },
+                    SourceGatewayFactory.searchCredentialAuthority(context, pkg), SourceGatewayFactory.credentialStorageRevision(context, pkg))
+            }
+            val models = ViewModelStore()
+            val lifecycle = object : LifecycleOwner {
+                override val lifecycle = LifecycleRegistry(this).apply { currentState = Lifecycle.State.RESUMED }
+            }
+            val nav = NavHostController(context).apply {
+                setLifecycleOwner(lifecycle); setViewModelStore(models)
+                navigatorProvider.addNavigator(ComposeNavigator())
+                graph = createGraph(startDestination = Routes.Detail) { composable(Routes.Detail) {}; composable(Routes.Reader) {} }
+            }
+            val book = BookIdentity.Remote("org.tsuyomi.yamibo", "86420")
+            val summary = SourceBookSummary(book, "Gallery media lifetime", null, null,
+                "https://bbs.yamibo.com/forum.php?mod=viewthread&tid=86420")
+            val entered = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val mediaRequests = mutableListOf<CoverRequest>()
+            val repository = object : CoverRepository {
+                override fun cached(request: CoverRequest): CoverUiState.Ready? = null
+                override suspend fun cacheForOffline(request: CoverRequest, commit: suspend (suspend () -> Unit) -> Unit) =
+                    throw AssertionError("Visibility cannot download a chapter")
+                override suspend fun readOffline(request: CoverRequest, admission: () -> Unit): CoverUiState.Ready? =
+                    throw AssertionError("Online visibility cannot read another media path")
+                override fun observe(request: CoverRequest): kotlinx.coroutines.flow.Flow<CoverUiState> = kotlinx.coroutines.flow.flow {
+                    mediaRequests += request
+                    emit(CoverUiState.Loading(request.fallback))
+                    entered.complete(Unit)
+                    release.await()
+                    (request.sourceReference as SourceMediaReference.Forum).admission()
+                    emit(CoverUiState.Failed(CoverFailureReason.NETWORK, request.fallback))
+                }
+            }
+            try {
+                flow.open(installed); flow.prepareBook(summary)
+                openForumReader(nav, flow, installed, summary)
+                val reader = forumReaderRouteOwner(requireNotNull(nav.currentBackStackEntry), flow)
+                val media = SourceCoverCacheState(repository, book.sourceId, installed.packageSha256, reader.credentialPartition)
+                reader.bindMedia(media); reader.start(installed)
+                val state = requireNotNull(reader.state)
+                val document = requireNotNull(state.document)
+                val image = document.blocks.asSequence().flatMap { it.nestedBlocks().asSequence() }
+                    .filterIsInstance<ReaderBlock.Image>().first()
+                val locator = ReaderDocumentSession(document, state.locator, ReaderPresentation.SCROLL).apply {
+                    navigateToBlock(document.blocks.indexOfFirst { image in it.nestedBlocks() })
+                }.capture(SOURCE_FLOW_TEST_TIME)
+                assertEquals(LocatorPrecision.EXACT, locator.precision)
+                val imageUrl = (image.resource as ReaderResourceRef.RemoteHttps).url
+                reader.dispatch(this, ForumReaderAction.ObservedLocator(state.documentGeneration, document, locator, LocatorPrecision.EXACT))
+                reader.preloadAdjacent(this, true, media)
+                withTimeout(5_000) { entered.await() }
+                val imageGeneration = reader.imageGeneration
+                reader.loadImage(image, media, this)
+                // Cancels background preloading, but the now-visible selected image must survive.
+                reader.selectLocator(this, locator)
+                withTimeout(5_000) {
+                    while (reader.state?.documentGeneration == state.documentGeneration || reader.state?.loading == true) {
+                        assertNull(reader.state?.failure)
+                        kotlinx.coroutines.yield()
+                    }
+                }
+                assertNull(reader.state?.failure)
+                assertEquals(document, reader.state?.document)
+                assertEquals(imageGeneration, reader.imageGeneration)
+                assertTrue(reader.imageStates[image.blockId] is CoverUiState.Loading)
+                release.complete(Unit)
+                withTimeout(5_000) {
+                    while (reader.imageStates[image.blockId] !is CoverUiState.Failed) kotlinx.coroutines.yield()
+                }
+                assertEquals(1, mediaRequests.count { it.transportUrl == imageUrl })
+                reader.loadImage(image, media, this, retry = true)
+                withTimeout(5_000) {
+                    while (mediaRequests.count { it.transportUrl == imageUrl } < 2) kotlinx.coroutines.yield()
+                }
+                assertEquals(2, mediaRequests.count { it.transportUrl == imageUrl })
+                reader.hideImage(image, imageGeneration)
+                assertFalse(reader.imageStates.containsKey(image.blockId))
+                assertNull(library.progress(book))
+                assertTrue(library.readerHistoryEntries().isEmpty())
+            } finally {
+                release.complete(Unit); models.clear(); flow.close(); repository.close()
+            }
+        }
+    }
+
+    @Test
+    fun installedProviderReachesSharedReaderCatalogueAdoptionPrivateDownloadAndOfflineResume() = runBlocking {
+        val input = externalProvider()
+        withContext(Dispatchers.Main.immediate) {
+            val installed = install(input)
+            val requests = CopyOnWriteArrayList<HostHttpRequest>()
+            var networkAllowed = true
+            var pauseInitialBoundary = true
+            val boundaryEntered = CompletableDeferred<Unit>()
+            val boundaryRelease = CompletableDeferred<Unit>()
+            val transport = transport(input, requests) {
+                check(networkAllowed) { "Offline Reader performed an HTTP GET" }
+                if (pauseInitialBoundary && query(requests.last().url)["authorid"] != null) {
+                    pauseInitialBoundary = false
+                    boundaryEntered.complete(Unit)
+                    boundaryRelease.await()
+                }
+            }
+            lateinit var flow: SourceFlowController
+            flow = controller { pkg ->
+                val gateway = SourceGatewayFactory.create(context, pkg, transport, directActionTokens)
+                val client = SourceExtensionClient.open(pkg, gateway, nativeReadLease = { operation, book, chapter ->
+                    flow.modern.nativeReadLease(pkg, operation, book, chapter)
+                })
+                ExtensionSourceFlowSession(client, { throw AssertionError("Browser verification is not Reader progress") },
+                    SourceGatewayFactory.searchCredentialAuthority(context, pkg),
+                    SourceGatewayFactory.credentialStorageRevision(context, pkg))
+            }
+            val models = ViewModelStore()
+            val lifecycle = object : LifecycleOwner {
+                override val lifecycle = LifecycleRegistry(this).apply { currentState = Lifecycle.State.RESUMED }
+            }
+            val nav = NavHostController(context).apply {
+                setLifecycleOwner(lifecycle)
+                setViewModelStore(models)
+                navigatorProvider.addNavigator(ComposeNavigator())
+                graph = createGraph(startDestination = Routes.Detail) {
+                    composable(Routes.Detail) {}
+                    composable(Routes.Reader) {}
+                }
+            }
+            val book = BookIdentity.Remote("org.tsuyomi.yamibo", "86420")
+            val summary = SourceBookSummary(book, "Controlled physical thread", author = null, coverUrl = null,
+                canonicalUrl = "https://bbs.yamibo.com/forum.php?mod=viewthread&tid=86420")
+            var repository: CoverRepository? = null
+            try {
+                val openResult = flow.open(installed)
+                assertTrue("Installed source open result=$openResult; activePackage=${flow.operationPackage?.packageSha256}; modernFailure=${flow.modern.failure}",
+                    openResult in setOf(SourceSessionOpenResult.OPENED, SourceSessionOpenResult.ALREADY_OPEN, SourceSessionOpenResult.PACKAGE_CHANGED))
+                val remotePolicyBefore = requireNotNull(library.sourceRemotePolicy(book.sourceId))
+                assertNotNull(installed.sourcePolicy)
+                assertFalse(flow.authorizeWriteback(book.sourceId, "add", true))
+                assertEquals(remotePolicyBefore, library.sourceRemotePolicy(book.sourceId))
+                flow.prepareBook(summary)
+                openForumReader(nav, flow, installed, summary)
+                assertEquals(Routes.Reader, nav.currentBackStackEntry?.destination?.route)
+                val reader = forumReaderRouteOwner(requireNotNull(nav.currentBackStackEntry), flow)
+                val credential = reader.credentialPartition
+                assertEquals(SourceSearchStore.digest("${SourceGatewayFactory.searchCredentialAuthority(context, installed)}\u0000${SourceGatewayFactory.credentialStorageRevision(context, installed)}"), credential)
+                assertEquals("Native media and Reader must share the persisted private credential partition",
+                    credential, SourceGatewayFactory.mediaCredentialRevision(context, installed))
+                val composedCache = SourceCoverCache(context, isPackageTrusted = { it.packageSha256 == installed.packageSha256 })
+                try {
+                    assertEquals(credential, composedCache.resolve(installed).credentialRevision)
+                    assertEquals(credential, composedCache.resolve(installed, credential).credentialRevision)
+                } finally { composedCache.clear() }
+                val imageBytes = ByteArrayOutputStream().use { bytes ->
+                    val bitmap = Bitmap.createBitmap(4, 6, Bitmap.Config.ARGB_8888)
+                    try { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, bytes)) } finally { bitmap.recycle() }
+                    bytes.toByteArray()
+                }
+                var mediaReads = 0
+                repository = CoverRepositoryFactory.create(context, installed.manifest.capabilities.network.origins,
+                    installed.manifest.capabilities.network.maxResponseBytes, book.sourceId, installed.packageSha256, credential,
+                    CoverMediaFetcher { _, _ -> check(networkAllowed); mediaReads++; CoverMediaPayload(imageBytes, "image/png") })
+                val media = SourceCoverCacheState(repository, book.sourceId, installed.packageSha256, credential)
+                reader.bindMedia(media)
+                val starting = async { reader.start(installed) }
+                boundaryEntered.await()
+                assertNull(reader.state?.document)
+                assertEquals(0, mediaReads)
+                assertNull(library.progress(book))
+                assertTrue(library.readerHistoryEntries().isEmpty())
+                boundaryRelease.complete(Unit)
+                starting.await()
+                val initial = requireNotNull(reader.state)
+                assertNull(reader.mountedFailure)
+                val initialBodyReads = requests.filter { query(it.url)["module"] == "viewthread" && query(it.url)["authorid"] == null }
+                assertEquals(listOf("1"), initialBodyReads.map { query(it.url)["page"] })
+                assertTrue(initial.unit is ForumReadingUnit.Physical)
+                assertFalse(initial.repliesEnabled)
+                assertEquals(listOf("9001", "9003"), initial.document!!.blocks.filterIsInstance<ReaderBlock.Post>().map { it.postId })
+                assertTrue(initial.postPresentation.any { !it.signature.isNullOrEmpty() })
+                assertEquals(initial.document!!.identity.contentId, initial.navigation!!.canonical(1)!!.contentId)
+                assertEquals("9006", initial.storyBoundary?.endPid)
+                assertEquals(2, initial.storyBoundary?.physicalPage)
+                assertEquals(1, ForumReaderBinding(initial) {}.navigationTargets().count {
+                    it.contentId == forumRepliesContentId(book.remoteBookId)
+                })
+                val canonicalFirst = initial.navigation!!.canonical(1)!!
+                assertEquals(ForumReaderAction.SelectPhysical(canonicalFirst.entryId),
+                    forumEntrySelection(initial, canonicalFirst.contentId))
+                val unknownEntry = runCatching { forumEntrySelection(initial, "unadmitted-content") }.exceptionOrNull()
+                assertTrue(unknownEntry is SourceException)
+                assertEquals("entry-target-unknown", (unknownEntry as SourceException).diagnostic.safeCode)
+                val aliasOnly = initial.copy(navigation = initial.navigation!!.copy(catalogueEntries =
+                    initial.navigation!!.catalogueEntries.map { it.copy(selectionRole = ForumSelectionRole.ALIAS) }))
+                val ambiguousEntry = runCatching { forumEntrySelection(aliasOnly, canonicalFirst.contentId) }.exceptionOrNull()
+                assertTrue(ambiguousEntry is SourceException)
+                assertEquals("entry-target-ambiguous", (ambiguousEntry as SourceException).diagnostic.safeCode)
+                assertNull(library.progress(book))
+                assertTrue(library.readerHistoryEntries().isEmpty())
+
+                exerciseForumNavigationAdoptionAndReplies(reader, flow, nav, installed, summary, media, requests, initial,
+                    mediaReadCount = { mediaReads }, setNetworkAllowed = { networkAllowed = it })
+            } finally {
+                models.clear()
+                repository?.close()
+                flow.close()
+            }
+        }
+    }
+
+    @Test
+    fun disabled_offline_reader_rejects_credential_replacement_during_final_bookmark_publication() = runBlocking {
+        val input = externalProvider()
+        val installed = withContext(Dispatchers.Main.immediate) { install(input) }
+        assertNotNull("This regression needs the installed protected-source credential partition", installed.sourcePolicy)
+        val sourceId = installed.manifest.sourceId.value
+        val browser = org.tsuyomi.core.security.VerifiedBrowserSessionStore(context)
+        val partition = org.tsuyomi.core.security.SourceCredentialPartition(sourceId, HttpsOrigin("https://bbs.yamibo.com"))
+        browser.put(partition, org.tsuyomi.core.security.VerifiedBrowserSession(
+            "fixture_session=offline-original", "fixture-webview-agent/1",
+            cookieInfo = listOf("fixture_session=offline-original; Domain=bbs.yamibo.com; Path=/; Secure; HttpOnly")))
+        val originalRevision = requireNotNull(browser.getSnapshot(partition)).storageRevision
+        val identity = BookIdentity.Remote(sourceId, "86420")
+        val summary = SourceBookSummary(identity, "Credential-partitioned offline Reader", null, null,
+            "https://bbs.yamibo.com/forum.php?mod=viewthread&tid=86420")
+        val chapters = listOf(
+            SourceChapter("offline-owner-1", "Retained first chapter", summary.canonicalUrl),
+            SourceChapter("offline-owner-2", "Retained bookmarked chapter", summary.canonicalUrl),
+        )
+        val documents = chapters.map { chapter -> ReaderDocument(DocumentIdentity(identity, chapter.chapterId), chapter.title,
+            listOf(ReaderBlock.Paragraph("p-${chapter.chapterId}", "Retained credential-partitioned chapter text"))) }
+        val requests = CopyOnWriteArrayList<HostHttpRequest>()
+        var openedSessions = 0
+        val flow = withContext(Dispatchers.Main.immediate) {
+            controller { pkg ->
+                openedSessions++
+                val client = SourceExtensionClient.open(pkg, SourceGatewayFactory.create(context, pkg, FixtureTransport { request ->
+                    requests += request
+                    throw AssertionError("Disabled offline Reader must not issue a source request")
+                }, directActionTokens))
+                ExtensionSourceFlowSession(client, { throw AssertionError("Offline Reader must not open verification") },
+                    SourceGatewayFactory.searchCredentialAuthority(context, pkg), SourceGatewayFactory.credentialStorageRevision(context, pkg))
+            }.also { it.open(installed); it.prepareBook(summary); it.prepareChapter(chapters.first()) }
+        }
+        val mainHeld = java.util.concurrent.CountDownLatch(1)
+        val releaseMain = java.util.concurrent.CountDownLatch(1)
+        val bookmarkEntered = CompletableDeferred<Unit>()
+        val paused = java.util.concurrent.atomic.AtomicBoolean()
+        var owner: SourceReaderRouteOwner? = null
+        val readerState = SavedStateHandle()
+        try {
+            val authority = withContext(Dispatchers.Main.immediate) {
+                requireNotNull(flow.modern.normalizedAuthority(ActiveSourceSession(installed, flow.mediaOwnerGeneration)))
+            }
+            withContext(Dispatchers.IO) {
+                val store = NormalizedSourceStore(context)
+                store.writeDirectory(SourceDirectory(identity, chapters), authority)
+                documents.forEach { store.writeDocument(identity, it, authority) }
+                library.setSourceEnabled(sourceId, false)
+            }
+            val bookmark = withContext(Dispatchers.Main.immediate) {
+                flow.sourceOptionsChanged(sourceId, sourceEnabledChanged = true, favoritesPullChanged = false)
+                val reader = SourceReaderRouteOwner(flow, readerState).also { owner = it }
+                reader.load(offlineOnly = true)
+                assertEquals("A disabled source must still read its matching local credential partition", documents.first(), reader.document)
+                ReaderLocator(documents.last().identity, chapterProgress = 0.0, capturedAt = SOURCE_FLOW_TEST_TIME)
+                    .also { assertTrue(flow.toggleBookmark(it)) }
+            }
+            queryObserver = { sql ->
+                if (sql.startsWith("SELECT", ignoreCase = true) && sql.contains("FROM reader_bookmarks", ignoreCase = true) &&
+                    paused.compareAndSet(false, true)) {
+                    // The cached chapter has passed its real offline partition admission. Let the
+                    // bookmark transaction finish while holding only its final Main continuation.
+                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        mainHeld.countDown()
+                        check(releaseMain.await(30, java.util.concurrent.TimeUnit.SECONDS))
+                    }
+                    check(mainHeld.await(30, java.util.concurrent.TimeUnit.SECONDS))
+                    bookmarkEntered.complete(Unit)
+                }
+            }
+            coroutineScope {
+                val selecting = async(Dispatchers.Main.immediate) {
+                    runCatching { requireNotNull(owner).selectBookmark(bookmark) }
+                }
+                try {
+                    withTimeout(30_000) { bookmarkEntered.await() }
+                    withContext(Dispatchers.IO) {
+                        browser.put(partition, org.tsuyomi.core.security.VerifiedBrowserSession(
+                            "fixture_session=offline-replacement", "fixture-webview-agent/1",
+                            cookieInfo = listOf("fixture_session=offline-replacement; Domain=bbs.yamibo.com; Path=/; Secure; HttpOnly")))
+                        assertNotEquals(originalRevision, requireNotNull(browser.getSnapshot(partition)).storageRevision)
+                    }
+                    releaseMain.countDown()
+                    withTimeout(30_000) { selecting.await() }
+                    withContext(Dispatchers.Main.immediate) {
+                        val reader = requireNotNull(owner)
+                        assertEquals("Credential persistence must not reopen the captured session", 1, openedSessions)
+                        assertNull("A pending offline load from the previous credential partition must not mount after bookmark IO", reader.document)
+                        assertNull(reader.restoredLocator)
+                        assertFalse(reader.loading)
+                        assertEquals("Retired offline publication must preserve the user's pending bookmark", bookmark.bookmarkPositionKey(),
+                            readerState.get<String>("reader-pending-bookmark-position"))
+                        assertNotNull("A still-current rejected offline read must expose Retry/cache recovery", reader.failure)
+                    }
+                    assertFalse(requireNotNull(library.sourceRemotePolicy(sourceId)).sourceEnabled)
+                    assertTrue(requests.isEmpty())
+                    assertNull(library.progress(identity))
+                    assertTrue(library.readerHistoryEntries().isEmpty())
+                    assertEquals(listOf(bookmark), library.bookmarks(identity))
+                } finally {
+                    releaseMain.countDown()
+                    selecting.cancel()
+                    selecting.join()
+                }
+            }
+        } finally {
+            releaseMain.countDown()
+            queryObserver = null
+            withContext(kotlinx.coroutines.NonCancellable + Dispatchers.Main.immediate) { owner?.dispose(); flow.close() }
+        }
+    }
+
+    private suspend fun exerciseForumNavigationAdoptionAndReplies(
+        reader: ForumReaderRouteOwner,
+        flow: SourceFlowController,
+        nav: NavHostController,
+        installed: VerifiedHxpPackage,
+        summary: SourceBookSummary,
+        media: SourceCoverCacheState,
+        requests: CopyOnWriteArrayList<HostHttpRequest>,
+        initial: ForumReaderState,
+        mediaReadCount: () -> Int,
+        setNetworkAllowed: (Boolean) -> Unit,
+    ) {
+        val book = summary.identity
+        suspend fun action(value: ForumReaderAction) = coroutineScope { reader.dispatch(this, value) }
+        suspend fun observe(postId: String, at: Instant): ReaderLocator {
+            val state = requireNotNull(reader.state)
+            val document = requireNotNull(state.document)
+            val index = document.blocks.indexOfFirst { (it as? ReaderBlock.Post)?.postId == postId }
+            assertTrue(index >= 0)
+            val session = ReaderDocumentSession(document, state.locator, ReaderPresentation.SCROLL)
+            session.navigateToBlock(index)
+            val locator = session.capture(at)
+            assertEquals(postId, locator.blockId)
+            assertEquals("post-$postId", document.blocks[index].blockId)
+            action(ForumReaderAction.ObservedLocator(state.documentGeneration, document, locator, LocatorPrecision.EXACT))
+            return locator
+        }
+        val origin = observe("9001", Instant.parse("2026-10-12T00:00:00Z"))
+        assertTrue(reader.saveProgress(origin, LocatorPrecision.EXACT, initial.documentGeneration))
+        val progressBeforeJump = library.progress(book)
+        val decoration = origin.copy(textAnchorDigest = null, characterOffset = null,
+            capturedAt = origin.capturedAt.plusMillis(100))
+        action(ForumReaderAction.ObservedLocator(initial.documentGeneration, initial.document!!, decoration, LocatorPrecision.DEGRADED))
+        assertFalse(reader.saveProgress(decoration, LocatorPrecision.DEGRADED, initial.documentGeneration))
+        assertEquals(progressBeforeJump, library.progress(book))
+        val alias = initial.navigation!!.catalogueEntries.single { it.postId == "9001" }
+        val jumpStart = requests.size
+        action(ForumReaderAction.SelectPhysical(alias.entryId))
+        assertNull(reader.state?.failure)
+        assertEquals(alias.entryId, (reader.state!!.unit as ForumReadingUnit.Physical).selectedEntryId)
+        assertEquals("9001", reader.state?.locator?.blockId)
+        assertEquals(jumpStart, requests.size)
+        assertEquals(progressBeforeJump, library.progress(book))
+        val nextPageStart = requests.size
+        action(ForumReaderAction.Adjacent(forward = true))
+        assertNull(reader.state?.failure)
+        val secondPage = requireNotNull(reader.state)
+        assertEquals(2, (secondPage.unit as ForumReadingUnit.Physical).page)
+        assertEquals(listOf("9004", "9006"), secondPage.document!!.blocks.filterIsInstance<ReaderBlock.Post>().map { it.postId })
+        assertEquals(initial.navigation!!.revision, secondPage.navigation!!.revision)
+        assertEquals(1, requests.size - nextPageStart)
+        assertEquals("2", query(requests[nextPageStart].url)["page"])
+        val secondPageLocator = observe("9004", Instant.parse("2026-10-12T00:00:00.250Z"))
+        assertEquals("9004", secondPageLocator.blockId)
+        assertEquals(progressBeforeJump, library.progress(book))
+        action(ForumReaderAction.Adjacent(forward = false))
+        assertNull(reader.state?.failure)
+        assertEquals(1, (reader.state!!.unit as ForumReadingUnit.Physical).page)
+        assertEquals(initial.navigation!!.revision, reader.state!!.navigation!!.revision)
+        observe("9001", Instant.parse("2026-10-12T00:00:00.500Z"))
+        val generationBeforeCatalogue = reader.state!!.documentGeneration
+        val progressBeforeCatalogue = library.progress(book)
+        val historyBeforeCatalogue = library.readerHistoryEntries()
+        action(ForumReaderAction.RebuildCatalogue)
+        val accepted = requireNotNull(reader.state?.acceptedCatalogue) { reader.state?.failure.toString() }
+        assertEquals(listOf("9001", "9004"), accepted.entries.map { it.candidate.startPid })
+        assertEquals(generationBeforeCatalogue, reader.state!!.documentGeneration)
+        assertEquals(progressBeforeCatalogue, library.progress(book))
+        assertEquals(historyBeforeCatalogue, library.readerHistoryEntries())
+
+        val physicalDirectoryState = requireNotNull(reader.state)
+        assertTrue(physicalDirectoryState.unit is ForumReadingUnit.Physical)
+        val ownerEntry = accepted.entries.first().candidate.entryId
+        val ownerRow = ForumReaderBinding(physicalDirectoryState) {}.navigationTargets()
+            .single { it.contentId == forumOwnerContentId(ownerEntry) }
+        val directoryActions = mutableListOf<ForumReaderAction>()
+        coroutineScope {
+            ForumReaderBinding(physicalDirectoryState) { selected ->
+                directoryActions += selected
+                reader.dispatch(this, selected)
+            }.select(ownerRow)
+        }
+        assertEquals(listOf(ForumReaderAction.SelectOwner(ownerEntry)), directoryActions)
+        assertNull(reader.state?.failure)
+        val explicitOwnerState = requireNotNull(reader.state)
+        assertEquals(ownerEntry, (explicitOwnerState.unit as ForumReadingUnit.OwnerChapter).entryId)
+        assertNull(explicitOwnerState.adoptionOffer)
+        assertEquals(progressBeforeCatalogue, library.progress(book))
+        assertEquals(historyBeforeCatalogue, library.readerHistoryEntries())
+        val physicalEntry = requireNotNull(physicalDirectoryState.navigation!!.canonical(1)).entryId
+        val physicalRow = ForumReaderBinding(explicitOwnerState) {}.navigationTargets()
+            .single { it.contentId == physicalEntry }
+        directoryActions.clear()
+        coroutineScope {
+            ForumReaderBinding(explicitOwnerState) { selected ->
+                directoryActions += selected
+                reader.dispatch(this, selected)
+            }.select(physicalRow)
+        }
+        assertEquals(listOf(ForumReaderAction.SelectPhysical(physicalEntry)), directoryActions)
+        assertNull(reader.state?.failure)
+        assertEquals(1, (reader.state!!.unit as ForumReadingUnit.Physical).page)
+        assertNull(reader.state!!.adoptionOffer)
+        assertEquals(progressBeforeCatalogue, library.progress(book))
+        assertEquals(historyBeforeCatalogue, library.readerHistoryEntries())
+        observe("9001", Instant.parse("2026-10-12T00:00:00.750Z"))
+
+        action(ForumReaderAction.OfferAdoption)
+        val offer = requireNotNull(reader.state?.adoptionOffer) { reader.state?.failure.toString() }
+        action(ForumReaderAction.ConfirmAdoption(offer))
+        val adopted = requireNotNull(reader.state)
+        val ownerUnit = adopted.unit as ForumReadingUnit.OwnerChapter
+        assertTrue(adopted.documentGeneration > initial.documentGeneration)
+        assertEquals(listOf("9001", "9003"), ownerUnit.span.orderedOwnerPids)
+        assertEquals(progressBeforeCatalogue, library.progress(book))
+        val adoptedLocator = observe("9001", Instant.parse("2026-10-12T00:00:01Z"))
+        assertTrue(reader.saveProgress(adoptedLocator, LocatorPrecision.EXACT, adopted.documentGeneration))
+        val progressBeforeDownload = library.progress(book)
+        action(ForumReaderAction.CacheOwnerChapter(ownerUnit.entryId))
+        assertNull(reader.state?.failure)
+        assertTrue(ownerUnit.entryId in reader.state!!.cachedOwnerEntries)
+        assertTrue(mediaReadCount() > 0)
+        assertEquals(adopted.documentGeneration, reader.state!!.documentGeneration)
+        assertEquals(progressBeforeDownload, library.progress(book))
+
+        action(ForumReaderAction.RepliesEnabled(true))
+        assertNull(reader.state?.failure)
+        assertEquals("9001", reader.state!!.locator?.blockId)
+        assertEquals(listOf("9001", "9002", "9003"), reader.state!!.document!!.blocks.filterIsInstance<ReaderBlock.Post>().map { it.postId })
+        assertNull(reader.state?.adoptionOffer)
+        action(ForumReaderAction.OfferAdoption)
+        val replyPosition = observe("9002", Instant.parse("2026-10-12T00:00:01.500Z"))
+        assertTrue(reader.saveProgress(replyPosition, LocatorPrecision.EXACT, reader.state!!.documentGeneration))
+        val replyProgress = library.progress(book)
+        openForumReader(nav, flow, installed, summary)
+        val replyContinue = forumReaderRouteOwner(requireNotNull(nav.currentBackStackEntry), flow)
+        replyContinue.bindMedia(media)
+        replyContinue.start(installed)
+        assertNull(replyContinue.mountedFailure)
+        assertNull(replyContinue.state?.failure)
+        assertTrue(replyContinue.state!!.repliesEnabled)
+        assertEquals("9002", replyContinue.state!!.locator?.blockId)
+        assertEquals(replyPosition.characterOffset, replyContinue.state!!.locator?.characterOffset)
+        assertEquals(replyProgress, library.progress(book))
+        replyContinue.release()
+        assertTrue(nav.popBackStack())
+        observe("9001", Instant.parse("2026-10-12T00:00:01.600Z"))
+        assertNull(reader.state?.adoptionOffer)
+        action(ForumReaderAction.RepliesEnabled(false))
+        assertNull(reader.state?.failure)
+        assertEquals("9001", reader.state!!.locator?.blockId)
+        action(ForumReaderAction.SelectOwner(ownerUnit.entryId))
+        val finalPosition = observe("9003", Instant.parse("2026-10-12T00:00:02Z"))
+        assertTrue(reader.saveProgress(finalPosition, LocatorPrecision.EXACT, reader.state!!.documentGeneration))
+        coroutineScope { reader.retry(this, installed, offline = true) }
+        assertNull(reader.state?.failure)
+        exerciseForumOfflineResumeAndRetirement(reader, flow, nav, installed, summary, media, requests, initial,
+            origin, secondPage, secondPageLocator, finalPosition, mediaReadCount, setNetworkAllowed)
+    }
+
+    private suspend fun exerciseForumOfflineResumeAndRetirement(
+        reader: ForumReaderRouteOwner,
+        flow: SourceFlowController,
+        nav: NavHostController,
+        installed: VerifiedHxpPackage,
+        summary: SourceBookSummary,
+        media: SourceCoverCacheState,
+        requests: CopyOnWriteArrayList<HostHttpRequest>,
+        initial: ForumReaderState,
+        origin: ReaderLocator,
+        secondPage: ForumReaderState,
+        secondPageLocator: ReaderLocator,
+        finalPosition: ReaderLocator,
+        mediaReadCount: () -> Int,
+        setNetworkAllowed: (Boolean) -> Unit,
+    ) {
+        val book = summary.identity
+        val savedState = nav.currentBackStackEntry!!.savedStateHandle
+        val savedProgress = library.progress(book)
+        val getCount = requests.size
+        val mediaCount = mediaReadCount()
+        reader.release()
+        setNetworkAllowed(false)
+        library.setSourceEnabled(book.sourceId, false)
+        flow.sourceOptionsChanged(book.sourceId, sourceEnabledChanged = true, favoritesPullChanged = false)
+        var restored = ForumReaderRouteOwner(flow, savedState)
+        restored.bindMedia(media)
+        restored.start(installed) // Restores the user's persisted offline-only mode, not a test bypass.
+        assertNull(restored.mountedFailure)
+        assertNull(restored.state?.failure)
+        assertTrue(restored.state?.unit is ForumReadingUnit.OwnerChapter)
+        assertEquals(finalPosition.blockId, restored.state?.locator?.blockId)
+        assertEquals(getCount, requests.size)
+        assertEquals(mediaCount, mediaReadCount())
+        assertEquals(savedProgress, library.progress(book))
+        val image = restored.state!!.document!!.blocks.asSequence().flatMap { it.nestedBlocks() }
+            .filterIsInstance<ReaderBlock.Image>().first()
+        coroutineScope { restored.loadImage(image, media, this) }
+        assertTrue(restored.imageStates[image.blockId] is CoverUiState.Ready)
+        assertFalse(requireNotNull(library.sourceRemotePolicy(book.sourceId)).sourceEnabled)
+        assertEquals(getCount, requests.size)
+        library.setSourceEnabled(book.sourceId, true)
+        flow.sourceOptionsChanged(book.sourceId, sourceEnabledChanged = true, favoritesPullChanged = false)
+        assertEquals("Re-enabling a retained offline forum owner must not issue a request", getCount, requests.size)
+        assertEquals(mediaCount, mediaReadCount())
+        restored.release()
+        val historyBeforeEntry = library.readerHistoryEntries()
+        openForumReader(nav, flow, installed, summary, "unadmitted-content")
+        val rejectedEntry = forumReaderRouteOwner(requireNotNull(nav.currentBackStackEntry), flow)
+        rejectedEntry.bindMedia(media)
+        rejectedEntry.start(installed, offline = true)
+        assertEquals("entry-target-unknown", rejectedEntry.mountedFailure?.diagnostic?.safeCode)
+        assertNull(rejectedEntry.state?.document)
+        assertFalse(rejectedEntry.saveProgress(finalPosition, LocatorPrecision.EXACT, 0L))
+        assertEquals(savedProgress, library.progress(book))
+        assertEquals(historyBeforeEntry, library.readerHistoryEntries())
+        assertEquals(getCount, requests.size)
+        rejectedEntry.release()
+        assertTrue(nav.popBackStack())
+        val requestedPhysical = secondPage.navigation!!.canonical(2)!!
+        openForumReader(nav, flow, installed, summary, requestedPhysical.contentId)
+        val selectedEntry = requireNotNull(nav.currentBackStackEntry)
+        val explicitlySelected = forumReaderRouteOwner(selectedEntry, flow)
+        explicitlySelected.bindMedia(media)
+        explicitlySelected.start(installed, offline = true)
+        assertNull(explicitlySelected.mountedFailure)
+        assertEquals(ForumReadingUnit.Physical(2, requestedPhysical.entryId), explicitlySelected.state?.unit)
+        assertEquals(book, explicitlySelected.state?.document?.identity?.book)
+        assertEquals(savedProgress, library.progress(book))
+        assertEquals(getCount, requests.size)
+        coroutineScope { explicitlySelected.dispatch(this, ForumReaderAction.Adjacent(forward = false)) }
+        assertEquals(1, (explicitlySelected.state!!.unit as ForumReadingUnit.Physical).page)
+        explicitlySelected.release()
+        // The explicit target is one-shot: re-entry uses the actual saved owner/PID progress.
+        restored = ForumReaderRouteOwner(flow, selectedEntry.savedStateHandle)
+        restored.bindMedia(media)
+        restored.start(installed)
+        assertNull(restored.mountedFailure)
+        assertTrue(restored.state?.unit is ForumReadingUnit.OwnerChapter)
+        assertEquals(finalPosition.blockId, restored.state?.locator?.blockId)
+        assertEquals(savedProgress, library.progress(book))
+        assertEquals(getCount, requests.size)
+        val resumeLease = requireNotNull(restored.state).lease
+        restored.release()
+        val physicalIntent = secondPageLocator.copy(capturedAt = finalPosition.capturedAt.plusSeconds(1))
+        assertEquals(org.tsuyomi.shared.librarydomain.ProgressWriteResult.APPLIED,
+            library.saveProgress(org.tsuyomi.shared.librarydomain.ReadingProgress(book, physicalIntent)))
+        flow.prepareBook(summary)
+        val physicalProgress = library.progress(book)
+        val historyBeforeMissingResume = library.readerHistoryEntries()
+        val pageKey = SourceSearchStore.digest("${ForumCacheCodec.lease(resumeLease)}\u0000page:2")
+        assertTrue(File(context.noBackupFilesDir, "normalized-source-content/forum/$pageKey.json").delete())
+        openForumReader(nav, flow, installed, summary)
+        restored = forumReaderRouteOwner(requireNotNull(nav.currentBackStackEntry), flow)
+        restored.bindMedia(media)
+        restored.start(installed, offline = true)
+        assertEquals(ForumFailureKind.OFFLINE_MISSING, restored.state?.failure?.kind)
+        assertNull(restored.state?.document)
+        coroutineScope { restored.dispatch(this, ForumReaderAction.ObservedLocator(initial.documentGeneration, initial.document!!, origin, LocatorPrecision.EXACT)) }
+        assertFalse(restored.saveProgress(origin, LocatorPrecision.EXACT, initial.documentGeneration))
+        assertEquals(physicalProgress, library.progress(book))
+        assertEquals(historyBeforeMissingResume, library.readerHistoryEntries())
+        assertEquals(getCount, requests.size)
+        setNetworkAllowed(true)
+        val retryStart = requests.size
+        coroutineScope { restored.retry(this, installed, offline = false) }
+        assertNull(restored.mountedFailure)
+        assertNull(restored.state?.failure)
+        assertEquals(2, (restored.state!!.unit as ForumReadingUnit.Physical).page)
+        assertEquals(physicalIntent.blockId, restored.state!!.locator?.blockId)
+        assertEquals(physicalIntent.characterOffset, restored.state!!.locator?.characterOffset)
+        assertEquals(listOf("2"), requests.drop(retryStart).filter {
+            query(it.url)["module"] == "viewthread" && query(it.url)["authorid"] == null
+        }.map { query(it.url)["page"] })
+        assertEquals(physicalProgress, library.progress(book))
+        assertEquals(historyBeforeMissingResume, library.readerHistoryEntries())
+        restored.release()
+        // Even a stale saved logical-tail intent must remain unmounted and cancellable before confirmation.
+        val tailIntent = physicalIntent.copy(document = physicalIntent.document.copy(contentId = forumRepliesContentId(book.remoteBookId)),
+            capturedAt = physicalIntent.capturedAt.plusSeconds(1))
+        assertEquals(org.tsuyomi.shared.librarydomain.ProgressWriteResult.APPLIED,
+            library.saveProgress(org.tsuyomi.shared.librarydomain.ReadingProgress(book, tailIntent)))
+        flow.prepareBook(summary)
+        val tailProgress = library.progress(book)
+        val historyBeforeTailEntry = library.readerHistoryEntries()
+        val beforeTailEntry = requests.size
+        openForumReader(nav, flow, installed, summary)
+        val pendingTail = forumReaderRouteOwner(requireNotNull(nav.currentBackStackEntry), flow)
+        pendingTail.bindMedia(media)
+        pendingTail.start(installed, offline = true)
+        assertTrue(pendingTail.state?.tailResumePending == true)
+        assertNotNull(pendingTail.state?.repliesOffer)
+        assertNull(pendingTail.state?.document)
+        coroutineScope { pendingTail.dispatch(this, ForumReaderAction.DismissTrailingReplies) }
+        assertTrue(pendingTail.entryAborted)
+        assertTrue(pendingTail.isRetired)
+        assertEquals(beforeTailEntry, requests.size)
+        assertEquals(tailProgress, library.progress(book))
+        assertEquals(historyBeforeTailEntry, library.readerHistoryEntries())
+        assertTrue(nav.popBackStack())
+        // Restore the admitted physical intent for the existing source-retirement assertion.
+        val admittedPhysical = physicalIntent.copy(capturedAt = tailIntent.capturedAt.plusSeconds(1))
+        library.saveProgress(org.tsuyomi.shared.librarydomain.ReadingProgress(book, admittedPhysical))
+        flow.prepareBook(summary)
+        restored = forumReaderRouteOwner(requireNotNull(nav.currentBackStackEntry), flow)
+        restored.bindMedia(media)
+        restored.start(installed, offline = true)
+        val pendingGeneration = restored.state!!.documentGeneration
+        flow.prepareBook(summary.copy(identity = BookIdentity.Remote(book.sourceId, "86421")))
+        restored.invalidateIfRetired(installed)
+        assertNull(restored.state)
+        assertTrue(restored.isRetired)
+        assertFalse(restored.saveProgress(finalPosition, LocatorPrecision.EXACT, pendingGeneration))
+        restored.release()
+
+    }
+
+    /** Injects SDK failures at real boundary handoff admission, not general authority or byte counters. */
+    @Test
+    fun installedBoundarySdkFailuresStayTypedAndRetryFreshDiscovery() = runBlocking {
+        val input = externalProvider()
+        withContext(Dispatchers.Main.immediate) {
+            val installed = install(input)
+            val book = BookIdentity.Remote("org.tsuyomi.yamibo", "86420")
+            val summary = SourceBookSummary(book, "Boundary retry thread", null, null,
+                "https://bbs.yamibo.com/forum.php?mod=viewthread&tid=86420")
+                val requests = CopyOnWriteArrayList<HostHttpRequest>()
+                val nextBoundaryFailure = AtomicReference<SourceFailureCodeV1?>()
+                val nextAdmissionFailure = AtomicReference<SourceFailureCodeV1?>()
+                val boundaryFaultAttempts = java.util.concurrent.atomic.AtomicInteger()
+                val physical = transport(input, requests) {}
+                val boundaryTransport = object : HostHttpTransport by physical, HostNativeSingleHandoffTransport {
+                    override suspend fun executeSingleHandoff(request: HostHttpRequest): HostHttpResponse {
+                        if (query(request.url)["authorid"] != null) {
+                            nextBoundaryFailure.getAndSet(null)?.let { code ->
+                                // The delegate invokes the genuine prepared request's admission before accepting it.
+                                nextAdmissionFailure.set(code)
+                                boundaryFaultAttempts.incrementAndGet()
+                            }
+                        }
+                        return physical.executeSingleHandoff(request)
+                    }
+                }
+                lateinit var flow: SourceFlowController
+                lateinit var sdk: SourceExtensionClient
+                flow = controller { pkg ->
+                    val gateway = SourceGatewayFactory.create(context, pkg, boundaryTransport, directActionTokens,
+                        cache = InMemoryHostNetworkCache())
+                    sdk = SourceExtensionClient.open(pkg, gateway, nativeReadLease = { operation, identity, chapter ->
+                        flow.modern.nativeReadLease(pkg, operation, identity, chapter)
+                    })
+                    ExtensionSourceFlowSession(sdk, { throw AssertionError("Boundary reading cannot open verification") },
+                        SourceGatewayFactory.searchCredentialAuthority(context, pkg), SourceGatewayFactory.credentialStorageRevision(context, pkg))
+                }
+                var captured: InstalledForumReaderSource? = null
+                var adapter: InstalledForumReaderSource? = null
+                var engine: ForumReaderController? = null
+                try {
+                    flow.open(installed)
+                    flow.prepareBook(summary)
+                    val guard = flow.captureForumSource(installed, book).also { captured = it }
+                    val initialOperation = guard.captureOperation()
+                    val initial = guard.load(ForumPageTarget.PhysicalPage(1), false, guard.limits.deadlineMillis, initialOperation)
+                    val lease = guard.lease(initial)
+                    val readLease = flow.modern.sourceReadLease(installed) {
+                        nextAdmissionFailure.getAndSet(null)?.let { throw SourceProjectionException(it) }
+                    }
+                    val source = InstalledForumReaderSource(installed, book, sdk, readLease, guard.credentialPartition,
+                        current = guard::isCurrent,
+                        atomicCommit = { action ->
+                            initialOperation.publish(action)
+                            true
+                        },
+                        captureReadAuthority = { ForumReadAuthority(readLease, initialOperation::commit) }).also { adapter = it }
+                    val media = SourceCoverCacheState(null, book.sourceId, installed.packageSha256, guard.credentialPartition)
+                    val store = flow.forumStore(guard, media, summary.canonicalUrl)
+                    val published = mutableListOf<ForumReaderState>()
+                    val reader = ForumReaderController(lease, source, store, published::add).also { engine = it }
+                    for (code in listOf(SourceFailureCodeV1.CAPPED, SourceFailureCodeV1.INCOMPLETE)) {
+                        val attemptsBefore = boundaryFaultAttempts.get()
+                        nextBoundaryFailure.set(code)
+                        reader.loadInitial(initial, source.captureOperation())
+                        assertEquals("The bounded boundary handoff must reach the fault exactly once", attemptsBefore + 1, boundaryFaultAttempts.get())
+                        assertNull(nextBoundaryFailure.get())
+                        assertNull(nextAdmissionFailure.get())
+                        val expected = if (code == SourceFailureCodeV1.CAPPED) ForumFailureKind.CAPPED else ForumFailureKind.INCOMPLETE
+                        assertEquals(expected, reader.state.failure?.kind)
+                        assertNull(reader.state.document)
+                        assertNull(reader.state.storyBoundary)
+                        assertTrue(published.all { it.document == null })
+                        assertTrue(requests.none { query(it.url)["authorid"] != null })
+                        assertNull(library.progress(book))
+                        assertTrue(library.readerHistoryEntries().isEmpty())
+                    }
+                    val beforeRetry = requests.size
+                    reader.loadPhysical(physicalPage = 2)
+                    assertNull(reader.state.failure)
+                    assertNotNull(reader.state.storyBoundary)
+                    assertEquals(2, (reader.state.unit as ForumReadingUnit.Physical).page)
+                    assertEquals(book, reader.state.document?.identity?.book)
+                    assertTrue(requests.drop(beforeRetry).any { query(it.url)["authorid"] != null })
+                    assertEquals(listOf("2"), requests.drop(beforeRetry).filter {
+                        query(it.url)["module"] == "viewthread" && query(it.url)["authorid"] == null
+                    }.map { query(it.url)["page"] })
+                    assertNull(library.progress(book))
+                    assertTrue(library.readerHistoryEntries().isEmpty())
+                } finally {
+                    engine?.close()
+                    adapter?.close()
+                    captured?.close()
+                    flow.close()
+                }
+        }
+    }
+
+    @Test
+    fun v2VerifierMigrationRejectsSavedAndInitialLegacyCachesBeforeOfflineOrOnlineStartup() = runBlocking {
+        val input = externalProvider()
+        withContext(Dispatchers.Main.immediate) {
+            val installed = install(input)
+            assertEquals(2, requireNotNull(installed.sourcePolicy?.forum).pageVersion)
+            val requests = CopyOnWriteArrayList<HostHttpRequest>()
+            lateinit var flow: SourceFlowController
+            flow = controller { pkg ->
+                val sdk = SourceExtensionClient.open(pkg,
+                    SourceGatewayFactory.create(context, pkg, transport(input, requests) {}, directActionTokens),
+                    nativeReadLease = { operation, identity, chapter -> flow.modern.nativeReadLease(pkg, operation, identity, chapter) })
+                ExtensionSourceFlowSession(sdk, { throw AssertionError("Cache migration cannot open verification") },
+                    SourceGatewayFactory.searchCredentialAuthority(context, pkg), SourceGatewayFactory.credentialStorageRevision(context, pkg))
+            }
+            val book = BookIdentity.Remote(installed.manifest.sourceId.value, "86420")
+            val summary = SourceBookSummary(book, "Verifier migration thread", null, null,
+                "https://bbs.yamibo.com/forum.php?mod=viewthread&tid=86420")
+            var captured: InstalledForumReaderSource? = null
+            var route: ForumReaderRouteOwner? = null
+            try {
+                flow.open(installed); flow.prepareBook(summary)
+                val source = flow.captureForumSource(installed, book).also { captured = it }
+                val initial = source.load(ForumPageTarget.PhysicalPage(1), false, source.limits.deadlineMillis, source.captureOperation())
+                val current = source.lease(initial)
+                val obsolete = current.copy(verifierVersion = 1)
+                assertEquals(2, current.verifierVersion)
+                assertTrue(source.isCurrent(current))
+                assertFalse("The same package/grant/credentials cannot upgrade historical V2 evidence", source.isCurrent(obsolete))
+                val media = SourceCoverCacheState(null, book.sourceId, installed.packageSha256, source.credentialPartition)
+                val store = flow.forumStore(source, media, summary.canonicalUrl)
+                val marker = "obsolete complete-page cache body"
+                val original = initial.document.blocks.filterIsInstance<ReaderBlock.Post>().first()
+                val obsoletePage = initial.copy(document = initial.document.copy(anchors = emptyMap(), blocks = listOf(
+                    original.copy(blocks = listOf(ReaderBlock.Paragraph("obsolete-body", marker))))), postPresentation = emptyList())
+                val oldLeaseJson = ForumCacheCodec.lease(obsolete).toString()
+                val pointerKey = SourceSearchStore.digest("forum-initial\u0000${book.storageKey}\u0000${source.fingerprint}")
+                val oldPageKey = SourceSearchStore.digest("$oldLeaseJson\u0000page:1")
+                // Historical records predate the stronger native verifier; stage their exact old lease,
+                // never bypass the current writer's commit fence to claim freshly verified evidence.
+                withContext(Dispatchers.IO) {
+                    File(context.noBackupFilesDir, "normalized-source-content/forum/$oldPageKey.json").apply {
+                        parentFile!!.mkdirs(); writeText(ForumCacheCodec.page(obsolete, obsoletePage).toString())
+                    }
+                }
+                for (savedLease in listOf(oldLeaseJson, null, oldLeaseJson.replace("\"verifier\":1", "\"verifier\":3"))) {
+                    withContext(Dispatchers.IO) {
+                        File(context.noBackupFilesDir, "normalized-source-content/forum/$pointerKey.json").writeText(oldLeaseJson)
+                    }
+                    assertNull("An obsolete initial pointer is a cache miss", store.readInitialLease())
+                    try { store.readPage(obsolete, 1); fail("An obsolete lease reached a physical cache read") }
+                    catch (_: CancellationException) { }
+                    val saved = SavedStateHandle(mapOf(
+                        ForumReaderSummaryKey to SourceValueCodec.encodeSummary(summary).toString(),
+                        "source.reader.forum.package" to installed.packageSha256,
+                        "source.reader.forum.grant" to requireNotNull(installed.effectiveGrantFingerprint),
+                        "source.reader.forum.credential" to source.credentialPartition,
+                        "source.reader.forum.owner-generation" to source.ownerGeneration,
+                    )).apply { if (savedLease != null) set("source.reader.forum.lease", savedLease) }
+                    val restoring = ForumReaderRouteOwner(flow, saved).also { route = it }
+                    restoring.bind(flow.captureForumSource(installed, book)); restoring.bindMedia(media)
+                    val beforeOffline = requests.size
+                    restoring.start(installed, offline = true)
+                    assertEquals(beforeOffline, requests.size)
+                    assertEquals(SourceErrorCode.NETWORK_OFFLINE, restoring.mountedFailure?.code)
+                    assertNull(restoring.state?.document)
+                    assertFalse(restoring.isRetired)
+                    val beforeOnline = requests.size
+                    restoring.start(installed, offline = false)
+                    assertNull(restoring.mountedFailure)
+                    assertEquals(2, restoring.state?.lease?.verifierVersion)
+                    assertNotNull(restoring.state?.document)
+                    assertFalse(restoring.state!!.document!!.blocks.flatMap { it.nestedBlocks() }.any { it.canonicalAnchorText()?.contains(marker) == true })
+                    assertEquals("Online recovery must re-enter the native verifier, not relabel old page 1", 1,
+                        requests.drop(beforeOnline).count { query(it.url)["module"] == "viewthread" && query(it.url)["authorid"] == null && query(it.url)["page"] == "1" })
+                    assertEquals(current, store.readInitialLease())
+                    assertNull(library.progress(book))
+                    assertTrue(library.readerHistoryEntries().isEmpty())
+                    restoring.release(); route = null
+                }
+            } finally { route?.release(); captured?.close(); flow.close() }
+        }
+    }
+
+    @Test
+    fun restoredStartWithoutProgressKeepsPresentationReadProvisionalAndRetainsFailedIntentForRetry() = runBlocking {
+        val input = externalProvider()
+        withContext(Dispatchers.Main.immediate) {
+            val installed = install(input)
+            val requests = CopyOnWriteArrayList<HostHttpRequest>()
+            lateinit var flow: SourceFlowController
+            lateinit var sdk: SourceExtensionClient
+            flow = controller { pkg ->
+                sdk = SourceExtensionClient.open(pkg,
+                    SourceGatewayFactory.create(context, pkg, transport(input, requests) {}, directActionTokens),
+                    nativeReadLease = { operation, identity, chapter -> flow.modern.nativeReadLease(pkg, operation, identity, chapter) })
+                ExtensionSourceFlowSession(sdk, { throw AssertionError("Presentation restoration cannot open verification") },
+                    SourceGatewayFactory.searchCredentialAuthority(context, pkg), SourceGatewayFactory.credentialStorageRevision(context, pkg))
+            }
+            val models = ViewModelStore()
+            val lifecycle = object : LifecycleOwner {
+                override val lifecycle = LifecycleRegistry(this).apply { currentState = Lifecycle.State.RESUMED }
+            }
+            val nav = NavHostController(context).apply {
+                setLifecycleOwner(lifecycle)
+                setViewModelStore(models)
+                navigatorProvider.addNavigator(ComposeNavigator())
+                graph = createGraph(startDestination = Routes.Detail) { composable(Routes.Detail) {}; composable(Routes.Reader) {} }
+            }
+            val book = BookIdentity.Remote("org.tsuyomi.yamibo", "86420")
+            val summary = SourceBookSummary(book, "Presentation restore thread", null, null,
+                "https://bbs.yamibo.com/forum.php?mod=viewthread&tid=86420")
+            var captured: InstalledForumReaderSource? = null
+            var repository: CoverRepository? = null
+            try {
+                flow.open(installed)
+                flow.prepareBook(summary)
+                val guard = flow.captureForumSource(installed, book).also { captured = it }
+                repository = CoverRepositoryFactory.create(context, installed.manifest.capabilities.network.origins,
+                    installed.manifest.capabilities.network.maxResponseBytes, book.sourceId, installed.packageSha256, guard.credentialPartition,
+                    CoverMediaFetcher { _, _ -> error("Offline presentation restoration cannot fetch media") })
+                val media = SourceCoverCacheState(repository, book.sourceId, installed.packageSha256, guard.credentialPartition)
+                openForumReader(nav, flow, installed, summary)
+                val entry = requireNotNull(nav.currentBackStackEntry)
+                val original = forumReaderRouteOwner(entry, flow)
+                original.bindMedia(media)
+                original.start(installed)
+                coroutineScope {
+                    original.dispatch(this, ForumReaderAction.RepliesEnabled(true))
+                    original.dispatch(this, ForumReaderAction.OwnerHeaderVisible(true))
+                }
+                assertTrue(original.state!!.repliesEnabled)
+                assertTrue(original.state!!.ownerHeaderVisible)
+                assertNull(library.progress(book))
+                val image = original.state!!.document!!.blocks.asSequence().flatMap { it.nestedBlocks() }.filterIsInstance<ReaderBlock.Image>().first()
+                original.release()
+                val saved = entry.savedStateHandle
+                for (failRead in listOf(false, true)) {
+                    val entered = CompletableDeferred<Unit>()
+                    val release = java.util.concurrent.CountDownLatch(1)
+                    val paused = java.util.concurrent.atomic.AtomicBoolean()
+                    lateinit var restoring: ForumReaderRouteOwner
+                    val readLease = flow.modern.sourceReadLease(installed)
+                    val source = InstalledForumReaderSource(installed, book, sdk, readLease, guard.credentialPartition,
+                        current = {
+                            val current = guard.isCurrent()
+                            // Initial admission has a document generation; pending mode restoration remains headless.
+                            if (current && android.os.Looper.myLooper() != android.os.Looper.getMainLooper() &&
+                                (restoring.state?.documentGeneration ?: 0) > 0 && restoring.state?.loading == true &&
+                                paused.compareAndSet(false, true)) {
+                                entered.complete(Unit)
+                                release.await()
+                                if (failRead) throw java.io.IOException("Presentation dependency read failed")
+                            }
+                            current
+                        }, atomicCommit = { action ->
+                            val snapshot = requireNotNull(restoring.state)
+                            guard.commit(ForumCacheWriteFence(snapshot.lease, snapshot.generation, snapshot.documentGeneration,
+                                networkAdmission = { readLease.admit() }, commit = { it() }) {
+                                !restoring.isRetired && restoring.state?.let { state ->
+                                    !state.retired && state.lease == snapshot.lease && state.generation == snapshot.generation &&
+                                        state.documentGeneration == snapshot.documentGeneration
+                                } == true
+                            }, action)
+                            true
+                        }, captureReadAuthority = {
+                            val operation = guard.captureOperation()
+                            ForumReadAuthority(readLease) { action ->
+                                operation.admitNetwork()
+                                operation.commit(action)
+                            }
+                        })
+                    restoring = ForumReaderRouteOwner(flow, saved)
+                    restoring.bind(source)
+                    restoring.bindMedia(media)
+                    val pending = async { restoring.start(installed, offline = true) }
+                    try {
+                        withTimeout(10_000) { entered.await() }
+                        assertNull(restoring.state?.document)
+                        coroutineScope { restoring.loadImage(image, media, this) }
+                        assertTrue(restoring.imageStates.isEmpty())
+                        assertEquals(true, saved.get<Boolean>("source.reader.forum.replies"))
+                        assertEquals(true, saved.get<Boolean>("source.reader.forum.header"))
+                        assertNull(library.progress(book))
+                        assertTrue(library.readerHistoryEntries().isEmpty())
+                        release.countDown()
+                        pending.await()
+                        if (failRead) {
+                            assertNotNull(restoring.mountedFailure)
+                            assertNull(restoring.state?.document)
+                            assertEquals(true, saved.get<Boolean>("source.reader.forum.replies"))
+                            assertEquals(true, saved.get<Boolean>("source.reader.forum.header"))
+                            coroutineScope { restoring.retry(this, installed, offline = true) }
+                        }
+                        assertNull(restoring.mountedFailure)
+                        assertNotNull(restoring.state?.document)
+                        assertTrue(restoring.state!!.repliesEnabled)
+                        assertTrue(restoring.state!!.ownerHeaderVisible)
+                        assertNull(library.progress(book))
+                        assertTrue(library.readerHistoryEntries().isEmpty())
+                    } finally {
+                        release.countDown()
+                        pending.cancel()
+                        pending.join()
+                        restoring.release()
+                    }
+                }
+            } finally {
+                models.clear()
+                repository?.close()
+                captured?.close()
+                flow.close()
+            }
+        }
+    }
+
+    /** Production Reader/settings in a Compose navigation host; transport alone is controlled. */
+    @Test
+    @OptIn(ExperimentalTestApi::class)
+    fun mountedProviderReplySliderAndExternalFlowReopenPreserveCanonicalBodyPosition() {
+        val external = externalProvider()
+        val page = JSONObject(external.page1.toString(Charsets.UTF_8))
+        val posts = page.getJSONObject("Variables").getJSONArray("postlist")
+        // Host-authored wire prose/images, normalized by the unchanged installed producer.
+        // Keep the source identity, origins, policy, physical page and canonical PIDs intact.
+        for (index in 0 until posts.length()) {
+            val post = posts.getJSONObject(index)
+            val pid = post.getString("pid")
+            val label = if (pid == "9002") "Reply $pid" else "Owner $pid"
+            post.put("message", "<p>$label opening.</p>" +
+                "<img src='https://bbs.yamibo.com/data/attachment/forum/provider-ui-$pid.png' " +
+                "alt='$label illustration' width='100' height='180'>" +
+                "<p>" + "$label canonical body 😀. ".repeat(240) + "</p>")
+        }
+        val input = external.copy(page1 = page.toString().toByteArray(Charsets.UTF_8))
+        val application = context.applicationContext as TsuyomiApplication
+        val preferencesRepository = application.readerPreferencesRepository
+        val originalPreferences = runBlocking { preferencesRepository.preferences.first() }
+        val originalRequestedFlow = runBlocking { preferencesRepository.requestedFlow(BookIdentity.Remote("org.tsuyomi.yamibo", "86420"), originalPreferences).first() }
+        val book = BookIdentity.Remote("org.tsuyomi.yamibo", "86420")
+        val summary = SourceBookSummary(book, "Controlled mounted provider thread", null, null,
+            "https://bbs.yamibo.com/forum.php?mod=viewthread&tid=86420")
+        val requests = CopyOnWriteArrayList<HostHttpRequest>()
+        val observations = CopyOnWriteArrayList<ReaderLocator>()
+        val commits = CopyOnWriteArrayList<ReaderLocator>()
+        val captured = AtomicReference<ReaderLocator>()
+        val mountedReader = AtomicReference<ForumReaderRouteOwner>()
+        val mountedStartup = AtomicReference<Pair<ForumReaderRouteOwner, CompletableDeferred<Unit>>>()
+        val replyImageEntered = CompletableDeferred<Unit>()
+        val replyImageRelease = CompletableDeferred<Unit>()
+        val visible = androidx.compose.runtime.mutableStateOf(true)
+        val environment = DisplayEnvironment(
+            preferences = DisplayPreferences(displayPreference = DisplayPreference.STANDARD),
+            effectiveProfile = DisplayProfile.STANDARD, decisionReason = DisplayDecisionReason.MANUAL_STANDARD,
+            detectedDeviceLabel = null, dynamicColorEligible = false, dynamicColorEffective = false,
+            effectiveDarkTheme = false, motionPolicy = MotionPolicy.STANDARD, redrawEpoch = 0L,
+        )
+        lateinit var flow: SourceFlowController
+        var flowCreated = false
+        lateinit var installed: VerifiedHxpPackage
+        lateinit var media: SourceCoverCacheState
+        var repository: CoverRepository? = null
+        fun main(block: suspend () -> Unit) = runBlocking { withContext(Dispatchers.Main.immediate) { block() } }
+        fun progress() = runBlocking { library.progress(book) }
+        fun captureMounted(): ReaderLocator {
+            captured.set(null)
+            // Slider preview may still own pointer 0; use the real accessible bookmark action without another DOWN.
+            composeRule.onNodeWithContentDescription("添加书签").performSemanticsAction(SemanticsActions.OnClick) { assertTrue(it()) }
+            return requireNotNull(captured.get()) { "Mounted Reader did not capture its canonical body" }
+        }
+        fun sameBody(expected: ReaderLocator, actual: ReaderLocator) {
+            assertEquals(LocatorPrecision.EXACT, actual.precision)
+            assertEquals(expected.document, actual.document)
+            assertEquals(expected.blockId, actual.blockId)
+            assertEquals(expected.textAnchorDigest, actual.textAnchorDigest)
+            assertEquals(expected.characterOffset, actual.characterOffset)
+        }
+        // A restored measured page may contain only an illustration; its native alternative text is body semantics too.
+        fun mountedText(): String {
+            val surfaceBounds = composeRule.onNodeWithTag("reader-content-surface").fetchSemanticsNode().boundsInRoot
+            val nodes = composeRule.onAllNodes(
+                hasAnyAncestor(hasTestTag("reader-content-surface")), useUnmergedTree = true,
+            )
+            return nodes.fetchSemanticsNodes().filterIndexed { index, node ->
+                nodes[index].isDisplayed() && node.boundsInRoot.overlaps(surfaceBounds)
+            }.flatMap { node ->
+                node.config.getOrElse(SemanticsProperties.Text) { emptyList() }.map { it.text } +
+                    node.config.getOrElse(SemanticsProperties.ContentDescription) { emptyList() }
+            }.joinToString("\n")
+        }
+        fun selectCompleteReplies(previousOwner: ForumReaderRouteOwner? = null) {
+            composeRule.waitUntil {
+                mountedStartup.get()?.let { (reader, _) -> reader !== previousOwner && reader === mountedReader.get() } == true
+            }
+            val startup = requireNotNull(mountedStartup.get()).second
+            // Compose's test scheduler owns LaunchedEffect continuations; pump it while the real native startup settles.
+            composeRule.waitUntil(timeoutMillis = 10_000) { startup.isCompleted }
+            composeRule.waitUntil {
+                mountedReader.get()?.let { reader ->
+                    reader !== previousOwner && !reader.initialLoading &&
+                        (reader.state?.document != null && reader.state?.loading == false ||
+                            reader.state?.failure != null || reader.mountedFailure != null)
+                } == true
+            }
+            val reader = requireNotNull(mountedReader.get())
+            fun assertHealthy() {
+                val failure = reader.mountedFailure
+                val engineFailure = reader.state?.failure
+                assertTrue("Mounted forum failed: code=${failure?.code}; stage=${failure?.diagnostic?.stage}; safeCode=${failure?.diagnostic?.safeCode}; kind=${engineFailure?.kind}; reason=${engineFailure?.reason}",
+                    failure == null && engineFailure == null)
+            }
+            assertHealthy()
+            assertNotNull(reader.state?.document)
+            // Normal entry is owner-only; choose the actual Reader mode control after initial mounting.
+            if (reader.state?.repliesEnabled != true) {
+                assertTrue(reader.state?.capabilities?.let { it.ownerMode && it.repliesMode && it.ownerCatalogue } == true)
+                composeRule.onNodeWithText("目录").performClick()
+                composeRule.onNodeWithText("帖子阅读").performClick()
+                for (label in listOf("启用楼主目录", "显示完整回复", "显示楼主信息")) {
+                    composeRule.onNode(hasText(label) and isToggleable() and hasClickAction())
+                        .performScrollTo().assertIsDisplayed().assertIsEnabled()
+                }
+                composeRule.onNodeWithText("完成").assertIsDisplayed().assertIsEnabled()
+                composeRule.onNode(hasText("显示完整回复") and isToggleable() and hasClickAction())
+                    .assertIsEnabled().assertIsOff().performScrollTo().assertIsDisplayed()
+                    .performSemanticsAction(SemanticsActions.OnClick) { assertTrue(it()) }
+                // The production mode action launches a separate native page/projection operation, not a preview gesture.
+                composeRule.waitUntil(timeoutMillis = 10_000) {
+                    reader.state?.let { it.repliesEnabled && !it.loading || it.failure != null } == true || reader.mountedFailure != null
+                }
+                assertHealthy()
+                assertTrue(reader.state?.repliesEnabled == true && reader.state?.loading == false)
+                composeRule.onNodeWithText("完成").assertIsDisplayed().assertIsEnabled().performClick()
+            }
+        }
+        try {
+            main {
+                preferencesRepository.setFlowOverride(book, null)
+                preferencesRepository.update(PortableReaderPreferences(flow = "scroll", fontScale = 1.0,
+                    lineHeight = 1.5, theme = "paper", immersive = false, lockPortrait = false))
+                installed = install(input)
+                val wire = transport(input, requests) {}
+                flow = controller { pkg ->
+                    val client = SourceExtensionClient.open(pkg, SourceGatewayFactory.create(context, pkg, wire, directActionTokens),
+                        nativeReadLease = { operation, identity, chapter -> flow.modern.nativeReadLease(pkg, operation, identity, chapter) })
+                    ExtensionSourceFlowSession(client, { throw AssertionError("Mounted Reader must not use browser verification") },
+                        SourceGatewayFactory.searchCredentialAuthority(context, pkg), SourceGatewayFactory.credentialStorageRevision(context, pkg))
+                }
+                flowCreated = true
+                val openResult = flow.open(installed)
+                assertTrue("Installed source open result=$openResult; activePackage=${flow.operationPackage?.packageSha256}; modernFailure=${flow.modern.failure}",
+                    openResult in setOf(SourceSessionOpenResult.OPENED, SourceSessionOpenResult.ALREADY_OPEN, SourceSessionOpenResult.PACKAGE_CHANGED))
+                flow.prepareBook(summary)
+                val credential = SourceSearchStore.digest("${SourceGatewayFactory.searchCredentialAuthority(context, installed)}\u0000${SourceGatewayFactory.credentialStorageRevision(context, installed)}")
+                val imageBytes = ByteArrayOutputStream().use { bytes ->
+                    val bitmap = Bitmap.createBitmap(100, 180, Bitmap.Config.ARGB_8888)
+                    try { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, bytes)) } finally { bitmap.recycle() }
+                    bytes.toByteArray()
+                }
+                repository = CoverRepositoryFactory.create(context, installed.manifest.capabilities.network.origins,
+                    installed.manifest.capabilities.network.maxResponseBytes, book.sourceId, installed.packageSha256, credential,
+                    CoverMediaFetcher { url, _ ->
+                        if (url.contains("provider-ui-9002.png")) { replyImageEntered.complete(Unit); replyImageRelease.await() }
+                        CoverMediaPayload(imageBytes, "image/png")
+                    })
+                media = SourceCoverCacheState(repository, book.sourceId, installed.packageSha256, credential)
+            }
+            composeRule.setContent {
+                if (visible.value) DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(840.dp, 760.dp))) {
+                    DisplayEnvironmentProvider(environment) { TsuyomiTheme(environment) {
+                        val nav = rememberNavController()
+                        val scope = rememberCoroutineScope()
+                        val preferences by preferencesRepository.preferences.collectAsState(originalPreferences)
+                        // Only the entry/re-entry launch card is test hosting; both exercised screens are production.
+                        NavHost(nav, startDestination = Routes.Detail, enterTransition = { androidx.compose.animation.EnterTransition.None },
+                            exitTransition = { androidx.compose.animation.ExitTransition.None },
+                            popEnterTransition = { androidx.compose.animation.EnterTransition.None },
+                            popExitTransition = { androidx.compose.animation.ExitTransition.None }) {
+                            composable(Routes.Detail) {
+                                Column {
+                                    TsuyomiButton(summary.title, onClick = { scope.launch { openForumReader(nav, flow, installed, summary) } })
+                                    TsuyomiButton("阅读默认值", onClick = { nav.navigate(Routes.ReaderSettings) })
+                                }
+                            }
+                            composable(Routes.ReaderSettings) {
+                                Column(Modifier.fillMaxSize()) {
+                                    TsuyomiTopBar(title = "阅读默认值", onNavigateUp = { nav.navigateUp() })
+                                    ReaderDefaultsScreen(preferences, environment,
+                                        onPreferencesChanged = { value -> scope.launch { preferencesRepository.update(value) } },
+                                        modifier = Modifier.weight(1f))
+                                }
+                            }
+                            composable(Routes.Reader) { entry ->
+                                val reader = remember(entry) { forumReaderRouteOwner(entry, flow).also(mountedReader::set) }
+                                val startup = remember(reader) { CompletableDeferred<Unit>().also { mountedStartup.set(reader to it) } }
+                                reader.bindMedia(media)
+                                DisposableEffect(reader) { onDispose(reader::release) }
+                                LaunchedEffect(reader) {
+                                    reader.start(installed)
+                                    startup.complete(Unit)
+                                }
+                                val state = reader.state
+                                val imageGeneration = reader.imageGeneration
+                                val requested by preferencesRepository.requestedFlow(book, preferences).collectAsState(null)
+                                ReaderScreen(
+                                    bookIdentity = book, document = state?.document,
+                                    loading = reader.initialLoading || state?.loading != false || requested == null,
+                                    failure = reader.mountedFailure, restoredLocator = state?.locator,
+                                    restorationGeneration = state?.documentGeneration ?: 0L,
+                                    navigationTargets = emptyList(), currentContentId = state?.document?.identity?.contentId.orEmpty(),
+                                    bookmarks = emptyList(), onToggleBookmark = captured::set,
+                                    onRemoveBookmark = { scope.launch { flow.removeBookmark(it) } },
+                                    onSelectBookmark = { reader.selectLocator(scope, it) }, onReturnToOrigin = { reader.selectLocator(scope, it) },
+                                    requestedFlow = requested?.flow ?: "scroll", hasFlowOverride = requested?.overridden == true,
+                                    onFlowOverrideChanged = { value -> scope.launch { preferencesRepository.setFlowOverride(book, value) } },
+                                    onSelectContent = { target -> state?.let { ForumReaderBinding(it) { action -> reader.dispatch(scope, action) }.select(target) } },
+                                    onNavigateLink = { target -> if (target is ReaderLinkTarget.Internal) reader.navigateLink(scope, target) },
+                                    onNavigateUp = { nav.navigateUp() }, imageStates = reader.imageStates,
+                                    imageVisibilityGeneration = imageGeneration,
+                                    onImageVisible = { reader.loadImage(it, media, scope) },
+                                    onRetryImage = { reader.loadImage(it, media, scope, retry = true) },
+                                    onImageHidden = { reader.hideImage(it, imageGeneration) },
+                                    onLocatorChanged = { locator, precision ->
+                                        observations += locator
+                                        val generation = state?.documentGeneration ?: 0L
+                                        scope.launch { if (reader.saveProgress(locator, precision, generation)) commits += locator }
+                                    },
+                                    preferences = preferences, onPreferencesChanged = { value -> scope.launch { preferencesRepository.update(value) } },
+                                    onRetry = { reader.retry(scope, installed, offline = false) },
+                                    onUseOfflineCache = { reader.retry(scope, installed, offline = true) },
+                                    onOpenVerification = { throw AssertionError("Unexpected verification") },
+                                    onDismissFailure = reader::dismissFailure,
+                                    forum = state?.let { ForumReaderBinding(it) { action -> reader.dispatch(scope, action) } },
+                                )
+                            }
+                        }
+                    } }
+                }
+            }
+            composeRule.onNodeWithText(summary.title).performClick()
+            selectCompleteReplies()
+            composeRule.onNodeWithTag("reader-document-scroll").assertIsDisplayed()
+            assertTrue(mountedText().contains("Owner 9001"))
+            composeRule.waitUntil {
+                val ownerImages = mountedReader.get().state!!.document!!.blocks.filterIsInstance<ReaderBlock.Post>()
+                    .single { it.postId == "9001" }.blocks.filterIsInstance<ReaderBlock.Image>()
+                ownerImages.isNotEmpty() && ownerImages.all { mountedReader.get().imageStates[it.blockId] is CoverUiState.Ready }
+            }
+            val slider = composeRule.onNodeWithTag("reader-chapter-progress-slider")
+            slider.performTouchInput { down(Offset(width * 0.05f, centerY)); up() }
+            composeRule.waitUntil { commits.isNotEmpty() }
+            val origin = captureMounted()
+            val originProgress = progress()
+            val originText = mountedText()
+            val requestCount = requests.size
+            val writeCount = commits.size
+            val observationCount = observations.size
+            repeat(2) { attempt ->
+                slider.performTouchInput { down(Offset(width * 0.2f, centerY)); moveTo(Offset(width * 0.5f, centerY)) }
+                composeRule.onNodeWithText("Reply 9002 opening.", substring = true).assertIsDisplayed()
+                val bodyId = composeRule.onNodeWithText("Reply 9002 opening.", substring = true).fetchSemanticsNode().id
+                val heldTarget = slider.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo].current
+                if (attempt == 0) {
+                    composeRule.waitUntil { replyImageEntered.isCompleted }
+                    replyImageRelease.complete(Unit)
+                    composeRule.waitUntil { mountedReader.get().imageStates.values.any { it is CoverUiState.Ready } &&
+                        mountedReader.get().state!!.document!!.blocks.filterIsInstance<ReaderBlock.Post>().single { it.postId == "9002" }
+                            .blocks.filterIsInstance<ReaderBlock.Image>().all { mountedReader.get().imageStates[it.blockId] is CoverUiState.Ready } }
+                }
+                assertEquals(bodyId, composeRule.onNodeWithText("Reply 9002 opening.", substring = true).assertIsDisplayed().fetchSemanticsNode().id)
+                assertEquals(heldTarget, slider.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo].current, 0f)
+                sameBody(origin, captureMounted()) // Bookmark capture while held is the committed origin, not the preview.
+                pressBack()
+                slider.performTouchInput { up() }
+                sameBody(origin, captureMounted())
+                assertEquals(originText, mountedText())
+                assertEquals(originProgress, progress())
+                assertEquals(writeCount, commits.size)
+                assertEquals(observationCount, observations.size)
+                assertEquals(requestCount, requests.size)
+            }
+            slider.performTouchInput { down(Offset(width * 0.2f, centerY)); moveTo(Offset(width * 0.5f, centerY)) }
+            val previewText = mountedText()
+            assertTrue(previewText.contains("Reply 9002"))
+            slider.performTouchInput { up() }
+            composeRule.waitUntil { commits.size == writeCount + 1 }
+            val released = captureMounted()
+            assertEquals("9002", released.blockId)
+            sameBody(released, commits.last())
+            assertEquals(previewText, mountedText())
+            assertEquals(observationCount + 1, observations.size)
+            assertEquals(requestCount, requests.size) // A loaded Slider target must not reparse provider pages.
+            // Obtain an actual nonzero owner-body position from touch input, not a generated locator.
+            slider.performTouchInput { down(Offset(width * 0.02f, centerY)); up() }
+            // Slider release is asynchronous; wait for the mounted owner before starting another native gesture.
+            composeRule.waitUntil { observations.lastOrNull()?.blockId == "9001" }
+            composeRule.waitForIdle()
+            val scroller = composeRule.onNodeWithTag("reader-document-scroll")
+            val bodyBounds = scroller.fetchSemanticsNode().boundsInRoot
+            val topChrome = composeRule.onNodeWithTag("reader-top-chrome").fetchSemanticsNode().boundsInRoot
+            val bottomChrome = composeRule.onNodeWithTag("reader-bottom-chrome").fetchSemanticsNode().boundsInRoot
+            val exposedTop = (topChrome.bottom - bodyBounds.top).coerceIn(0f, bodyBounds.height)
+            val exposedBottom = (bottomChrome.top - bodyBounds.top).coerceIn(exposedTop, bodyBounds.height)
+            assertTrue("Reader chrome leaves no exposed body for a native swipe", exposedBottom > exposedTop)
+            // The LazyColumn extends behind chrome; native input must start and end inside the exposed body.
+            scroller.performTouchInput {
+                swipeUp(startY = exposedTop + (exposedBottom - exposedTop) * 0.85f,
+                    endY = exposedTop + (exposedBottom - exposedTop) * 0.15f)
+            }
+            composeRule.waitForIdle()
+            // Scroll publication excludes an active fling; capture only after a real nonzero body position is observed.
+            composeRule.waitUntil {
+                observations.lastOrNull()?.let {
+                    it.blockId == "9001" && it.precision == LocatorPrecision.EXACT && (it.characterOffset ?: 0) > 0
+                } == true
+            }
+            composeRule.waitForIdle()
+            val saved = captureMounted()
+            assertEquals("9001", saved.blockId)
+            assertEquals(LocatorPrecision.EXACT, saved.precision)
+            assertTrue(requireNotNull(saved.characterOffset) > 0)
+            composeRule.waitUntil { progress()?.locator?.let { it.blockId == saved.blockId && it.characterOffset == saved.characterOffset } == true }
+            val durable = progress()
+            for ((requestedFlow, label) in listOf("paged" to "分页", "dual" to "双页", "scroll" to "连续滚动")) {
+                val previousOwner = mountedReader.get()
+                composeRule.onNodeWithContentDescription("返回").performClick()
+                composeRule.onNodeWithText("阅读默认值").performClick()
+                composeRule.onNodeWithText(label).performScrollTo().performClick()
+                composeRule.waitUntil { runBlocking { preferencesRepository.preferences.first().flow == requestedFlow } }
+                composeRule.onNodeWithContentDescription("返回").performClick()
+                assertEquals(durable, progress())
+                composeRule.onNodeWithText(summary.title).performClick()
+                selectCompleteReplies(previousOwner)
+                assertTrue(previousOwner.isRetired)
+                when (requestedFlow) {
+                    "scroll" -> composeRule.onNodeWithTag("reader-document-scroll").assertIsDisplayed()
+                    "paged" -> composeRule.onNodeWithTag("reader-page-column-0").assertIsDisplayed()
+                    "dual" -> composeRule.onNodeWithTag("reader-page-column-1").assertIsDisplayed()
+                }
+                sameBody(saved, requireNotNull(mountedReader.get().state?.locator))
+                // Native image readiness is independent of route startup and measured page-column mounting.
+                composeRule.waitUntil { mountedText().contains("Owner 9001") }
+                assertTrue(mountedText().contains("Owner 9001"))
+                sameBody(saved, captureMounted())
+                assertEquals(durable, progress())
+            }
+        } finally {
+            replyImageRelease.complete(Unit)
+            composeRule.runOnIdle { visible.value = false }
+            main { if (flowCreated) flow.close(); repository?.close() }
+            runBlocking {
+                preferencesRepository.setFlowOverride(book, originalRequestedFlow.flow.takeIf { originalRequestedFlow.overridden })
+                preferencesRepository.update(originalPreferences)
+            }
+        }
+    }
+
+    @Test
+    @OptIn(ExperimentalTestApi::class)
+    fun productionForumRouteMountsEveryFlowBeforeInputAndStartsOnlyEligibleAdjacentPreload() {
+        val external = externalProvider()
+        fun proseOnly(bytes: ByteArray): ByteArray {
+            val page = JSONObject(bytes.toString(Charsets.UTF_8))
+            val posts = page.getJSONObject("Variables").getJSONArray("postlist")
+            for (index in 0 until posts.length()) {
+                val post = posts.getJSONObject(index)
+                val original = post.getString("message").replace(Regex("<img\\b[^>]*>", RegexOption.IGNORE_CASE), "")
+                post.put("message", "<p>Mounted ${post.getString("pid")} canonical body. " + "Measured reader prose. ".repeat(80) + "</p>" + original)
+            }
+            return page.toString().toByteArray(Charsets.UTF_8)
+        }
+        val input = external.copy(page1 = proseOnly(external.page1), page2 = proseOnly(external.page2))
+        val preferencesRepository = (context.applicationContext as TsuyomiApplication).readerPreferencesRepository
+        val originalPreferences = runBlocking { preferencesRepository.preferences.first() }
+        val book = BookIdentity.Remote("org.tsuyomi.yamibo", "86420")
+        val originalFlow = runBlocking { preferencesRepository.requestedFlow(book, originalPreferences).first() }
+        val summary = SourceBookSummary(book, "Production mounted forum", null, null,
+            "https://bbs.yamibo.com/forum.php?mod=viewthread&tid=86420")
+        val requests = CopyOnWriteArrayList<HostHttpRequest>()
+        val publications = java.util.concurrent.atomic.AtomicInteger()
+        val mountedReader = AtomicReference<ForumReaderRouteOwner>()
+        val firstContent = AtomicReference<String>()
+        val boundaryEntered = CompletableDeferred<Unit>()
+        val boundaryRelease = CompletableDeferred<Unit>()
+        val preloadEntered = AtomicReference(CompletableDeferred<Unit>())
+        val preloadRelease = AtomicReference(CompletableDeferred<Unit>())
+        val visible = androidx.compose.runtime.mutableStateOf(true)
+        val environment = DisplayEnvironment(
+            preferences = DisplayPreferences(displayPreference = DisplayPreference.STANDARD),
+            effectiveProfile = DisplayProfile.STANDARD, decisionReason = DisplayDecisionReason.MANUAL_STANDARD,
+            detectedDeviceLabel = null, dynamicColorEligible = false, dynamicColorEffective = false,
+            effectiveDarkTheme = false, motionPolicy = MotionPolicy.STANDARD, redrawEpoch = 0L,
+        )
+        lateinit var flow: SourceFlowController
+        lateinit var installed: VerifiedHxpPackage
+        lateinit var installer: SourceInstallController
+        val coverCache = SourceCoverCache(context)
+        var flowCreated = false
+        fun main(block: suspend () -> Unit) = runBlocking { withContext(Dispatchers.Main.immediate) { block() } }
+        fun progress() = runBlocking { library.progress(book) }
+        fun bodyRequests(page: String) = requests.count { request ->
+            val values = query(request.url)
+            values["module"] == "viewthread" && values["authorid"] == null && values["page"] == page
+        }
+        fun awaitMounted(reader: ForumReaderRouteOwner, minimumGeneration: Long, physicalPage: Int) {
+            composeRule.waitUntil(timeoutMillis = 10_000) {
+                val state = reader.state
+                state != null && state.documentGeneration >= minimumGeneration && !reader.initialLoading && !state.loading &&
+                    reader.mountedDocumentGeneration == state.documentGeneration &&
+                    (state.unit as? ForumReadingUnit.Physical)?.page == physicalPage &&
+                    state.locator != null && progress()?.locator == state.locator
+            }
+            assertNull(reader.mountedFailure)
+            assertNull(reader.state!!.failure)
+            assertEquals(LocatorPrecision.EXACT, reader.state!!.locationPrecision)
+        }
+        try {
+            main {
+                preferencesRepository.setFlowOverride(book, null)
+                preferencesRepository.update(PortableReaderPreferences(flow = "scroll", fontScale = 1.0,
+                    lineHeight = 1.5, theme = "paper", immersive = false, lockPortrait = false))
+                installed = install(input)
+                installer = SourceInstallController(context, library)
+                assertNotNull(installer.activateInstalledSource(book.sourceId))
+                val wire = transport(input, requests) {
+                    val values = query(requests.last().url)
+                    if (values["authorid"] != null && !boundaryEntered.isCompleted) {
+                        boundaryEntered.complete(Unit)
+                        boundaryRelease.await()
+                    }
+                    if (values["module"] == "viewthread" && values["authorid"] == null && values["page"] == "2") {
+                        preloadEntered.get().complete(Unit)
+                        preloadRelease.get().await()
+                    }
+                }
+                flow = controller { pkg ->
+                    val client = SourceExtensionClient.open(pkg, SourceGatewayFactory.create(context, pkg, wire, directActionTokens),
+                        nativeReadLease = { operation, identity, chapter -> flow.modern.nativeReadLease(pkg, operation, identity, chapter) })
+                    ExtensionSourceFlowSession(client, { throw AssertionError("Mount/preload must not open verification") },
+                        SourceGatewayFactory.searchCredentialAuthority(context, pkg), SourceGatewayFactory.credentialStorageRevision(context, pkg))
+                }
+                flowCreated = true
+                assertTrue(flow.open(installed) in setOf(SourceSessionOpenResult.OPENED, SourceSessionOpenResult.ALREADY_OPEN, SourceSessionOpenResult.PACKAGE_CHANGED))
+                flow.prepareBook(summary)
+            }
+            composeRule.setContent {
+                if (visible.value) DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(840.dp, 760.dp))) {
+                    DisplayEnvironmentProvider(environment) { TsuyomiTheme(environment) {
+                        val nav = rememberNavController()
+                        val scope = rememberCoroutineScope()
+                        val preferences by preferencesRepository.preferences.collectAsState(originalPreferences)
+                        val routes = remember(nav) { SourceRouteOwner(installer, flow, coverCache, nav, {}, library,
+                            { publications.incrementAndGet(); Unit }) }
+                        NavHost(nav, startDestination = Routes.Detail,
+                            enterTransition = { androidx.compose.animation.EnterTransition.None }, exitTransition = { androidx.compose.animation.ExitTransition.None },
+                            popEnterTransition = { androidx.compose.animation.EnterTransition.None }, popExitTransition = { androidx.compose.animation.ExitTransition.None }) {
+                            composable(Routes.Detail) {
+                                TsuyomiButton(summary.title, { scope.launch { openForumReader(nav, flow, installed, summary, firstContent.get()) } })
+                            }
+                            composable(Routes.Reader) { entry ->
+                                val reader = remember(entry) { forumReaderRouteOwner(entry, flow) }
+                                androidx.compose.runtime.SideEffect { mountedReader.set(reader) }
+                                ForumReaderRoute(entry, routes, nav, preferences,
+                                    { value -> scope.launch { preferencesRepository.update(value) } })
+                            }
+                        }
+                    } }
+                }
+            }
+            for ((index, requestedFlow) in listOf("scroll", "paged", "dual").withIndex()) {
+                main { preferencesRepository.update(PortableReaderPreferences(flow = requestedFlow, fontScale = 1.0,
+                    lineHeight = 1.5, theme = "paper", immersive = false, lockPortrait = false)) }
+                val beforePreload = bodyRequests("2")
+                val beforePublications = publications.get()
+                preloadEntered.set(CompletableDeferred())
+                preloadRelease.set(CompletableDeferred())
+                val previous = mountedReader.get()
+                composeRule.onNodeWithText(summary.title).performClick()
+                composeRule.waitUntil { mountedReader.get()?.let { it !== previous } == true }
+                val reader = mountedReader.get()
+                if (index == 0) {
+                    composeRule.waitUntil(timeoutMillis = 10_000) { boundaryEntered.isCompleted }
+                    composeRule.onNodeWithTag("reader-content-surface").assertDoesNotExist()
+                    assertNull(reader.mountedDocumentGeneration)
+                    assertNull(progress())
+                    assertEquals(beforePreload, bodyRequests("2"))
+                    boundaryRelease.complete(Unit)
+                }
+                awaitMounted(reader, 1L, 1)
+                firstContent.set(reader.state!!.navigation!!.canonical(1)!!.contentId)
+                when (requestedFlow) {
+                    "scroll" -> composeRule.onNodeWithTag("reader-document-scroll").assertIsDisplayed()
+                    "paged" -> composeRule.onNodeWithTag("reader-page-column-0").assertIsDisplayed()
+                    "dual" -> composeRule.onNodeWithTag("reader-page-column-1").assertIsDisplayed()
+                }
+                // No Reader viewport action has occurred; this is the production settled-preload effect.
+                composeRule.waitUntil(timeoutMillis = 10_000) { preloadEntered.get().isCompleted }
+                assertEquals(beforePreload + 1, bodyRequests("2"))
+                assertEquals(1, (reader.state!!.unit as ForumReadingUnit.Physical).page)
+                assertEquals(beforePublications + 1, publications.get())
+                assertEquals(listOf(book), runBlocking { library.readerHistoryEntries() }.map { it.book.identity })
+                val firstGeneration = reader.state!!.documentGeneration
+                preloadRelease.get().complete(Unit)
+                // Foreground loading may race the completed prefetch; this assertion claims mounting, not reuse.
+                composeRule.onNodeWithTag("reader-bottom-action-下一章").performClick()
+                awaitMounted(reader, firstGeneration + 1, 2)
+                composeRule.waitUntil { publications.get() == beforePublications + 2 }
+                val previousGeneration = reader.state!!.documentGeneration
+                val previousDocument = requireNotNull(reader.state!!.document)
+                val previousLocator = requireNotNull(progress()).locator
+                main { coroutineScope { reader.retry(this, installed, offline = false) } }
+                awaitMounted(reader, previousGeneration + 1, 2)
+                composeRule.waitUntil { publications.get() == beforePublications + 3 }
+                assertEquals(previousDocument, reader.state!!.document)
+                val reboundGeneration = reader.state!!.documentGeneration
+                main { coroutineScope { reader.dispatch(this, ForumReaderAction.ObservedLocator(previousGeneration,
+                    previousDocument, previousLocator, LocatorPrecision.EXACT)) } }
+                assertEquals(reboundGeneration, reader.mountedDocumentGeneration)
+                assertTrue(requests.none { query(it.url)["page"]?.toIntOrNull()?.let { page -> page > 2 } == true })
+                composeRule.onNodeWithContentDescription("返回").performClick()
+            }
+        } finally {
+            boundaryRelease.complete(Unit)
+            preloadRelease.get().complete(Unit)
+            composeRule.runOnIdle { visible.value = false }
+            main { if (flowCreated) flow.close(); coverCache.clear() }
+            runBlocking {
+                preferencesRepository.setFlowOverride(book, originalFlow.flow.takeIf { originalFlow.overridden })
+                preferencesRepository.update(originalPreferences)
+            }
+        }
+    }
+
+    @Test
+    fun modernStandardHomeCachedPrimaryRoundTripPreservesTopicAtRowSpacingBoundary() {
+        val external = externalProvider(needHome = true)
+        val homeWire = JSONObject(requireNotNull(external.home).toString(Charsets.UTF_8))
+        val variables = homeWire.getJSONObject("board49").getJSONObject("Variables")
+        val template = variables.getJSONArray("forum_threadlist").getJSONObject(0).toString()
+        variables.put("tpp", "24")
+        variables.getJSONObject("forum").put("threads", "48")
+        variables.put("forum_threadlist", JSONArray().apply {
+            repeat(24) { index ->
+                put(JSONObject(template).put("tid", (87400 + index).toString())
+                    .put("subject", "Anchor catalogue ${index.toString().padStart(2, '0')}"))
+            }
+        })
+        val input = external.copy(home = homeWire.toString().toByteArray(Charsets.UTF_8))
+        val requests = CopyOnWriteArrayList<HostHttpRequest>()
+        val preferences = context.getSharedPreferences("source-home-v2", android.content.Context.MODE_PRIVATE)
+        val sourceId = "org.tsuyomi.yamibo"
+        val original = preferences.getString(sourceId, null)
+        val mounted = androidx.compose.runtime.mutableStateOf(true)
+        val environment = DisplayEnvironment(
+            preferences = DisplayPreferences(displayPreference = DisplayPreference.STANDARD),
+            effectiveProfile = DisplayProfile.STANDARD, decisionReason = DisplayDecisionReason.MANUAL_STANDARD,
+            detectedDeviceLabel = null, dynamicColorEligible = false, dynamicColorEffective = false,
+            effectiveDarkTheme = false, motionPolicy = MotionPolicy.INSTANT, redrawEpoch = 0L,
+        )
+        lateinit var flow: SourceFlowController
+        lateinit var installed: VerifiedHxpPackage
+        lateinit var installer: SourceInstallController
+        val coverCache = SourceCoverCache(context)
+        var flowCreated = false
+        fun <T> main(block: suspend () -> T): T = runBlocking { withContext(Dispatchers.Main.immediate) { block() } }
+        try {
+            main {
+                preferences.edit().remove(sourceId).commit()
+                installed = install(input)
+                installer = SourceInstallController(context, library)
+                assertNotNull(installer.activateInstalledSource(sourceId))
+                flow = homeFlow(input, requests) {}
+                flowCreated = true
+                flow.open(installed)
+                flow.modern.loadHome()
+                assertNull(flow.modern.failure)
+            }
+            val initial = requireNotNull(flow.modern.home)
+            val initialPrimary = requireNotNull(flow.modern.homePrimary)
+            val otherPrimary = initial.filters.first().options.first { it.value != initialPrimary }.value
+            val authority = main { flow.modern.sourceReadLease(installed) }
+            val session = main { requireNotNull(flow.sourceMediaSession(installed)) }
+            composeRule.setContent {
+                if (mounted.value) DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(360.dp, 800.dp))) {
+                    DisplayEnvironmentProvider(environment) { TsuyomiTheme(environment) {
+                        val nav = rememberNavController()
+                        val routes = remember(nav) { SourceRouteOwner(installer, flow, coverCache, nav, {}, library, {}) }
+                        NavHost(nav, startDestination = Routes.SourceHome,
+                            enterTransition = { androidx.compose.animation.EnterTransition.None }, exitTransition = { androidx.compose.animation.ExitTransition.None }) {
+                            composable(Routes.SourceHome) { entry -> ModernSourceHome(routes, nav, installed, entry, list = false) }
+                        }
+                    } }
+                }
+            }
+            fun selectPrimary(value: String) {
+                val label = requireNotNull(flow.modern.homeNavigation).filters.first().options.single { it.value == value }.label
+                composeRule.onNode(hasText(label) and hasAnyAncestor(hasTestTag("source-home-primary-tabs")))
+                    .performScrollTo().assertIsDisplayed().assertIsEnabled().performClick()
+                composeRule.waitUntil(conditionDescription = "Primary $value must mount its admitted catalogue", timeoutMillis = 10_000) {
+                    !flow.modern.working && flow.modern.homePrimary == value && flow.modern.home != null
+                }
+                composeRule.waitForIdle()
+                assertNull(flow.modern.failure)
+            }
+            // Warm the other board through the real visible control, then measure only cached returns.
+            selectPrimary(otherPrimary)
+            val other = requireNotNull(flow.modern.home)
+            selectPrimary(initialPrimary)
+            assertSame(initial, flow.modern.home)
+            val before = requests.size
+            assertEquals(2, before)
+            val grid = composeRule.onNodeWithTag("source-home-v2")
+            fun revealMenus() {
+                val expand = SemanticsMatcher.keyIsDefined(SemanticsActions.Expand)
+                if (composeRule.onAllNodes(expand).fetchSemanticsNodes().isNotEmpty()) {
+                    composeRule.onNode(expand).performSemanticsAction(SemanticsActions.Expand)
+                }
+                composeRule.waitForIdle()
+                composeRule.onNodeWithTag("source-home-primary-tabs").assertIsDisplayed()
+                composeRule.onNodeWithTag("source-home-v2-filter-type").assertIsDisplayed()
+            }
+            revealMenus()
+            // One section heading precedes the three-column catalogue. Start with its third book row.
+            grid.performScrollToIndex(1 + 6)
+            composeRule.waitForIdle()
+            val rowAbove = composeRule.onNodeWithTag("source-home-book-87406").getUnclippedBoundsInRoot()
+            val nextRow = composeRule.onNodeWithTag("source-home-book-87409").getUnclippedBoundsInRoot()
+            val gap = nextRow.top - rowAbove.bottom
+            // Align the retained topic first, then move backwards only within the measured gap.
+            // A short reverse scroll avoids inferring a full-card animation's final geometry.
+            grid.performScrollToIndex(1 + 9)
+            composeRule.waitForIdle()
+            revealMenus()
+            val viewport = grid.getUnclippedBoundsInRoot()
+            val alignedTopic = composeRule.onNodeWithTag("source-home-book-87409").getUnclippedBoundsInRoot()
+            val leadingPadding = alignedTopic.top - viewport.top
+            assertTrue("The aligned row must reveal the grid's leading content padding: viewport=$viewport, topic=$alignedTopic",
+                leadingPadding >= 0.dp)
+            assertTrue("The real row gap must leave room beyond content padding: gap=$gap, padding=$leadingPadding",
+                gap > leadingPadding)
+            // Its final leading offset is (gap + padding) / 2, requiring a NEGATIVE saved scroll offset.
+            val boundaryInset = (gap - leadingPadding) / 2f
+            val density = grid.fetchSemanticsNode().layoutInfo.density
+            val scroll = with(density) { -boundaryInset.toPx() }
+            val expectedLeading = with(density) { (leadingPadding + boundaryInset).toPx() }
+            grid.performSemanticsAction(SemanticsActions.ScrollBy) { assertTrue(it(0f, scroll)) }
+            revealMenus()
+            var observedGeometry = "No post-scroll layout observed"
+            try {
+                composeRule.waitUntil(conditionDescription = "The short reverse scroll must reach the measured row-gap boundary", timeoutMillis = 10_000) {
+                    val actualViewport = grid.getUnclippedBoundsInRoot()
+                    val actualTopic = composeRule.onNodeWithTag("source-home-book-87409").getUnclippedBoundsInRoot()
+                    val actualLeading = with(density) { (actualTopic.top - actualViewport.top).toPx() }
+                    observedGeometry = "viewport=$actualViewport, topic=$actualTopic, leadingPx=$actualLeading, expectedLeadingPx=$expectedLeading, scrollPx=$scroll, gap=$gap, padding=$leadingPadding"
+                    kotlin.math.abs(actualLeading - expectedLeading) <= 1f
+                }
+            } catch (failure: Throwable) {
+                failure.addSuppressed(AssertionError(observedGeometry))
+                throw failure
+            }
+            fun visibleTopics(): List<String> {
+                val bounds = grid.getUnclippedBoundsInRoot()
+                return composeRule.onAllNodes(SemanticsMatcher("Source catalogue book identity") { node ->
+                    node.config.getOrNull(SemanticsProperties.TestTag)?.startsWith("source-home-book-") == true
+                } and hasAnyAncestor(hasTestTag("source-home-v2"))).fetchSemanticsNodes()
+                    .map { node ->
+                        val tag = node.config[SemanticsProperties.TestTag]
+                        tag to composeRule.onNodeWithTag(tag).getUnclippedBoundsInRoot()
+                    }
+                    .filter { (_, item) ->
+                        item.right > item.left && item.bottom > item.top && item.top < bounds.bottom && item.bottom > bounds.top
+                    }
+                    .sortedWith(compareBy({ it.second.top }, { it.second.left }))
+                    .map { it.first }
+            }
+            val originalTopics = visibleTopics()
+            assertEquals("The preceding row must be outside the viewport, not merely scrolled within its cards: $observedGeometry; topics=$originalTopics",
+                "source-home-book-87409", originalTopics.first())
+            val topic = composeRule.onNodeWithTag(originalTopics.first()).assertIsDisplayed()
+            val openingViewport = grid.getUnclippedBoundsInRoot()
+            val openingTopic = topic.getUnclippedBoundsInRoot()
+            val openingOffset = with(density) { (openingTopic.top - openingViewport.top).toPx() }
+            assertTrue("The next semantic row must start beyond leading padding but inside the measured gap",
+                openingTopic.top > openingViewport.top + leadingPadding && openingTopic.top < openingViewport.top + gap)
+            composeRule.waitForIdle()
+            assertEquals("Capture two settled semantic viewports before leaving the board", originalTopics, visibleTopics())
+
+            selectPrimary(otherPrimary)
+            assertSame(other, flow.modern.home)
+            selectPrimary(initialPrimary)
+            assertSame(initial, flow.modern.home)
+            assertEquals("Both measured primary transitions must be cache-only", before, requests.size)
+            assertEquals(initial.selectedFilters, requireNotNull(flow.modern.home).selectedFilters)
+            assertEquals("A cached primary return must not advance to the next three-column row",
+                originalTopics.first(), visibleTopics().first())
+            val restoredTopic = composeRule.onNodeWithTag(originalTopics.first()).assertIsDisplayed().getUnclippedBoundsInRoot()
+            val restoredViewport = grid.getUnclippedBoundsInRoot()
+            assertEquals("Restore the chosen topic's viewport position, including a leading gap", openingOffset,
+                with(density) { (restoredTopic.top - restoredViewport.top).toPx() }, 1f)
+            main { authority.admit(); assertSame(session, flow.sourceMediaSession(installed)) }
+        } finally {
+            composeRule.runOnIdle { mounted.value = false }
+            composeRule.waitForIdle()
+            main { try { if (flowCreated) flow.close() } finally { coverCache.clear() } }
+            preferences.edit().apply { if (original == null) remove(sourceId) else putString(sourceId, original) }.commit()
+        }
+    }
+
+    @Test
+    fun modernStandardHomeNearEndAppendsOnceAndRetriesExactCursorWithoutRestoreReads() {
+        val external = externalProvider(needHome = true)
+        val wire = JSONObject(requireNotNull(external.home).toString(Charsets.UTF_8))
+        val variables = wire.getJSONObject("board49").getJSONObject("Variables")
+        val template = variables.getJSONArray("forum_threadlist").getJSONObject(0).toString()
+        variables.put("tpp", "24")
+        variables.getJSONObject("forum").put("threads", "47")
+        variables.put("forum_threadlist", JSONArray().apply {
+            repeat(24) { index -> put(JSONObject(template).put("tid", (87400 + index).toString())
+                .put("subject", "Automatic catalogue ${index.toString().padStart(2, '0')}")) }
+        })
+        val input = external.copy(home = wire.toString().toByteArray(Charsets.UTF_8))
+        val requests = CopyOnWriteArrayList<HostHttpRequest>()
+        val preferences = context.getSharedPreferences("source-home-v2", android.content.Context.MODE_PRIVATE)
+        val sourceId = "org.tsuyomi.yamibo"
+        val original = preferences.getString(sourceId, null)
+        val mounted = androidx.compose.runtime.mutableStateOf(true)
+        val listMode = androidx.compose.runtime.mutableStateOf(true)
+        val rejectAppend = java.util.concurrent.atomic.AtomicBoolean(true)
+        val environment = DisplayEnvironment(
+            preferences = DisplayPreferences(displayPreference = DisplayPreference.STANDARD),
+            effectiveProfile = DisplayProfile.STANDARD, decisionReason = DisplayDecisionReason.MANUAL_STANDARD,
+            detectedDeviceLabel = null, dynamicColorEligible = false, dynamicColorEffective = false,
+            effectiveDarkTheme = false, motionPolicy = MotionPolicy.INSTANT, redrawEpoch = 0L,
+        )
+        lateinit var flow: SourceFlowController
+        lateinit var installed: VerifiedHxpPackage
+        lateinit var installer: SourceInstallController
+        val coverCache = SourceCoverCache(context)
+        var flowCreated = false
+        fun <T> main(block: suspend () -> T): T = runBlocking { withContext(Dispatchers.Main.immediate) { block() } }
+        fun revealMenus() {
+            val expand = SemanticsMatcher.keyIsDefined(SemanticsActions.Expand)
+            if (composeRule.onAllNodes(expand).fetchSemanticsNodes().isNotEmpty())
+                composeRule.onNode(expand).performSemanticsAction(SemanticsActions.Expand)
+            composeRule.waitForIdle()
+        }
+        fun selectPrimary(value: String) {
+            revealMenus()
+            val label = requireNotNull(flow.modern.homeNavigation).filters.first().options.single { it.value == value }.label
+            composeRule.onNode(hasText(label) and hasAnyAncestor(hasTestTag("source-home-primary-tabs")))
+                .performScrollTo().performClick()
+            composeRule.waitUntil(timeoutMillis = 10_000) { !flow.modern.working && flow.modern.homePrimary == value && flow.modern.home != null }
+            composeRule.waitForIdle()
+        }
+        fun visibleTopic(): Pair<String, androidx.compose.ui.unit.Dp> {
+            val viewport = composeRule.onNodeWithTag("source-home-v2").getUnclippedBoundsInRoot()
+            return composeRule.onAllNodes(SemanticsMatcher("Source catalogue book identity") { node ->
+                node.config.getOrNull(SemanticsProperties.TestTag)?.startsWith("source-home-book-") == true
+            } and hasAnyAncestor(hasTestTag("source-home-v2"))).fetchSemanticsNodes().map { node ->
+                val tag = node.config[SemanticsProperties.TestTag]
+                tag to composeRule.onNodeWithTag(tag).getUnclippedBoundsInRoot()
+            }.filter { (_, bounds) -> bounds.bottom > viewport.top && bounds.top < viewport.bottom }
+                .minBy { it.second.top }.let { (tag, bounds) -> tag to (bounds.top - viewport.top) }
+        }
+        try {
+            main {
+                preferences.edit().remove(sourceId).commit()
+                installed = install(input)
+                installer = SourceInstallController(context, library)
+                assertNotNull(installer.activateInstalledSource(sourceId))
+                flow = homeFlow(input, requests) {
+                    if (query(requests.last().url)["page"] == "2" && rejectAppend.compareAndSet(true, false))
+                        throw java.io.IOException("Controlled append failure")
+                }
+                flowCreated = true
+                flow.open(installed)
+                flow.modern.loadHome(selected = mapOf("board" to "49", "type" to "119"))
+                assertNull(flow.modern.failure)
+            }
+            val initial = requireNotNull(flow.modern.home)
+            val before = requests.size
+            composeRule.setContent {
+                if (mounted.value) DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(360.dp, 640.dp))) {
+                    DisplayEnvironmentProvider(environment) { TsuyomiTheme(environment) {
+                        val nav = rememberNavController()
+                        val routes = remember(nav) { SourceRouteOwner(installer, flow, coverCache, nav, {}, library, {}) }
+                        NavHost(nav, startDestination = Routes.SourceHome,
+                            enterTransition = { androidx.compose.animation.EnterTransition.None }, exitTransition = { androidx.compose.animation.ExitTransition.None }) {
+                            composable(Routes.SourceHome) { entry -> ModernSourceHome(routes, nav, installed, entry, list = listMode.value) }
+                        }
+                    } }
+                }
+            }
+            composeRule.waitForIdle()
+            assertEquals("Mounting an admitted cache is not continuation authority", before, requests.size)
+            composeRule.onNodeWithText(context.getString(R.string.modern_source_next)).assertDoesNotExist()
+            val grid = composeRule.onNodeWithTag("source-home-v2")
+            grid.performScrollToIndex(21)
+            grid.performTouchInput { swipeUp() }
+            composeRule.waitUntil(timeoutMillis = 10_000) { !flow.modern.working && flow.modern.failure != null }
+            composeRule.waitForIdle()
+            assertEquals(before + 1, requests.size)
+            assertSame(initial, flow.modern.home)
+            assertTrue(flow.modern.homeAppendFailure)
+            grid.performTouchInput { swipeUp() }
+            composeRule.waitForIdle()
+            assertEquals("Forward gestures never automatically retry an append failure", before + 1, requests.size)
+            val retry = context.getString(org.tsuyomi.core.ui.R.string.coreui_retry)
+            grid.performScrollToNode(hasText(retry))
+            composeRule.onNodeWithText(retry).assertIsDisplayed().assertIsEnabled().performClick()
+            composeRule.waitUntil(timeoutMillis = 10_000) { !flow.modern.working && flow.modern.home !== initial }
+            composeRule.waitForIdle()
+            assertNull(flow.modern.failure)
+            val appended = requireNotNull(flow.modern.home)
+            assertEquals(48, appended.sections.sumOf { it.items.size })
+            assertFalse("The filtered second page still has an opaque continuation", appended.complete)
+            assertNotNull(appended.nextCursor)
+            assertEquals(before + 2, requests.size)
+            assertEquals(requests[before].url, requests[before + 1].url)
+            assertEquals(mapOf("fid" to "49", "typeid" to "119", "page" to "2"),
+                query(requests.last().url).filterKeys { it in setOf("fid", "typeid", "page") })
+            revealMenus()
+            val retained = visibleTopic()
+            selectPrimary("55")
+            val cachedCount = requests.size
+            assertEquals(before + 3, cachedCount)
+            selectPrimary("49")
+            assertSame(appended, flow.modern.home)
+            assertEquals("A near-end cached restoration must not fetch page three", cachedCount, requests.size)
+            val restored = visibleTopic()
+            assertEquals(retained.first, restored.first)
+            assertTrue("Cached return preserves the semantic topic offset", kotlin.math.abs((retained.second - restored.second).value) <= 1f)
+            composeRule.runOnIdle { listMode.value = false }
+            composeRule.waitForIdle()
+            assertEquals("Reflow/restoration and a new cursor are not forward progress", cachedCount, requests.size)
+            composeRule.onNodeWithText(context.getString(R.string.modern_source_next)).assertDoesNotExist()
+            // The unfiltered second page is terminal: exercise a successful automatic request too.
+            val beforeSuccess = requests.size
+            main { flow.modern.loadHome(selected = mapOf("board" to "49", "type" to "all")) }
+            composeRule.waitForIdle()
+            assertEquals(beforeSuccess + 1, requests.size)
+            grid.performScrollToIndex(21)
+            grid.performTouchInput { swipeUp() }
+            composeRule.waitUntil(timeoutMillis = 10_000) { !flow.modern.working && flow.modern.home?.complete == true }
+            composeRule.waitForIdle()
+            assertNull(flow.modern.failure)
+            assertEquals(47, requireNotNull(flow.modern.home).sections.sumOf { it.items.size })
+            assertEquals(beforeSuccess + 2, requests.size)
+            grid.performTouchInput { swipeUp() }
+            composeRule.waitForIdle()
+            assertEquals("A complete traversal never requests another source page", beforeSuccess + 2, requests.size)
+        } finally {
+            composeRule.runOnIdle { mounted.value = false }
+            composeRule.waitForIdle()
+            main { try { if (flowCreated) flow.close() } finally { coverCache.clear() } }
+            preferences.edit().apply { if (original == null) remove(sourceId) else putString(sourceId, original) }.commit()
+        }
+    }
+
+    @Test
+    fun modernHomeAutomaticAppendFencesInFlightRetiredQueryAndDuplicateOnlyPage() = runBlocking {
+        val input = externalProvider(needHome = true)
+        withContext(Dispatchers.Main.immediate) {
+            val installed = install(input)
+            val sourceId = installed.manifest.sourceId.value
+            val preferences = context.getSharedPreferences("source-home-v2", android.content.Context.MODE_PRIVATE)
+            val original = preferences.getString(sourceId, null)
+            val requests = CopyOnWriteArrayList<HostHttpRequest>()
+            val entered = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            var blockNext = false
+            val flow = homeFlow(input, requests) {
+                if (blockNext) {
+                    blockNext = false
+                    entered.complete(Unit)
+                    withContext(kotlinx.coroutines.NonCancellable) { release.await() }
+                }
+            }
+            try {
+                preferences.edit().remove(sourceId).commit()
+                flow.open(installed)
+                flow.modern.loadHome(selected = mapOf("board" to "49", "type" to "119"))
+                flow.modern.selectHomePrimary("55")
+                val cachedReplacement = requireNotNull(flow.modern.home)
+                flow.modern.selectHomePrimary("49")
+                val initial = requireNotNull(flow.modern.home)
+                val before = requests.size
+                blockNext = true
+                val pending = async { flow.modern.appendHomeIfCurrent(initial, "automatic-home-owner") }
+                withTimeout(10_000) { entered.await() }
+                flow.modern.appendHomeIfCurrent(initial, "automatic-home-owner")
+                assertEquals(before + 1, requests.size)
+                assertTrue("A duplicate viewport must not cancel the in-flight cursor", pending.isActive && flow.modern.working)
+                flow.modern.selectHomePrimary("55")
+                val replacement = requireNotNull(flow.modern.home)
+                assertEquals("55", replacement.selectedFilters["board"])
+                assertSame(cachedReplacement, replacement)
+                val replacedCount = requests.size
+                flow.modern.appendHomeIfCurrent(initial, "automatic-home-owner")
+                assertEquals("A retired query callback must not fetch or replace the current board", replacedCount, requests.size)
+                release.complete(Unit)
+                withTimeout(10_000) { pending.join() }
+                assertSame("A suspended old response cannot publish into the new query", replacement, flow.modern.home)
+                assertNull(flow.modern.failure)
+                flow.modern.selectHomePrimary("49")
+                assertSame(initial, flow.modern.home)
+                flow.modern.appendHomeIfCurrent(initial, "automatic-home-owner")
+                assertEquals("cursor-expired", flow.modern.failure)
+                assertEquals("A consumed retired traversal requires explicit refresh, not a replacement GET", replacedCount, requests.size)
+            } finally {
+                release.complete(Unit)
+                flow.close()
+                preferences.edit().apply { if (original == null) remove(sourceId) else putString(sourceId, original) }.commit()
+            }
+            val duplicateRequests = CopyOnWriteArrayList<HostHttpRequest>()
+            val duplicateFlow = homeFlow(input, duplicateRequests, repeatHomeItems = true) {}
+            try {
+                preferences.edit().remove(sourceId).commit()
+                duplicateFlow.open(installed)
+                duplicateFlow.modern.loadHome(selected = mapOf("board" to "49", "type" to "119"))
+                val initial = requireNotNull(duplicateFlow.modern.home)
+                val before = duplicateRequests.size
+                duplicateFlow.modern.appendHomeIfCurrent(initial, "duplicate-home-owner")
+                assertEquals(before + 1, duplicateRequests.size)
+                assertEquals("incomplete", duplicateFlow.modern.failure)
+                assertSame("Duplicate-only data must not claim successful catalog progress", initial, duplicateFlow.modern.home)
+                assertFalse(duplicateFlow.modern.homeAppendFailure)
+                duplicateFlow.modern.appendHomeIfCurrent(initial, "duplicate-home-owner")
+                assertEquals("An incomplete traversal never advances into another duplicate page", before + 1, duplicateRequests.size)
+                duplicateFlow.modern.loadHome(selected = initial.selectedFilters)
+                assertNull(duplicateFlow.modern.failure)
+                assertEquals("1", query(duplicateRequests.last().url)["page"])
+            } finally {
+                duplicateFlow.close()
+                preferences.edit().apply { if (original == null) remove(sourceId) else putString(sourceId, original) }.commit()
+            }
+        }
+    }
+
+    @Test
+    fun modernStandardHomeCollapsedRowPublishesTwoConsecutiveChangedSelections() {
+        val external = externalProvider(needHome = true)
+        val homeWire = JSONObject(requireNotNull(external.home).toString(Charsets.UTF_8))
+        val variables = homeWire.getJSONObject("board49").getJSONObject("Variables")
+        val template = variables.getJSONArray("forum_threadlist").getJSONObject(0).toString()
+        // A full physical page lets the real producer publish both default and filtered reads.
+        variables.put("tpp", "2")
+        variables.getJSONObject("forum").put("threads", "6")
+        variables.put("forum_threadlist", JSONArray().apply {
+            repeat(2) { index ->
+                put(JSONObject(template).put("tid", (87200 + index).toString())
+                    .put("subject", "Consecutive row catalogue $index"))
+            }
+        })
+        val input = external.copy(home = homeWire.toString().toByteArray(Charsets.UTF_8))
+        val requests = CopyOnWriteArrayList<HostHttpRequest>()
+        val preferences = context.getSharedPreferences("source-home-v2", android.content.Context.MODE_PRIVATE)
+        val sourceId = "org.tsuyomi.yamibo"
+        val original = preferences.getString(sourceId, null)
+        val mounted = androidx.compose.runtime.mutableStateOf(true)
+        val environment = DisplayEnvironment(
+            preferences = DisplayPreferences(displayPreference = DisplayPreference.STANDARD),
+            effectiveProfile = DisplayProfile.STANDARD, decisionReason = DisplayDecisionReason.MANUAL_STANDARD,
+            detectedDeviceLabel = null, dynamicColorEligible = false, dynamicColorEffective = false,
+            effectiveDarkTheme = false, motionPolicy = MotionPolicy.STANDARD, redrawEpoch = 0L,
+        )
+        lateinit var flow: SourceFlowController
+        lateinit var installed: VerifiedHxpPackage
+        lateinit var installer: SourceInstallController
+        val coverCache = SourceCoverCache(context)
+        var flowCreated = false
+        fun <T> main(block: suspend () -> T): T = runBlocking { withContext(Dispatchers.Main.immediate) { block() } }
+        try {
+            main {
+                preferences.edit().remove(sourceId).commit()
+                installed = install(input)
+                installer = SourceInstallController(context, library)
+                assertNotNull(installer.activateInstalledSource(sourceId))
+                flow = homeFlow(input, requests) {}
+                flowCreated = true
+                flow.open(installed)
+                flow.modern.loadHome()
+                assertNull(flow.modern.failure)
+            }
+            val initial = requireNotNull(flow.modern.home)
+            val primary = initial.filters.first()
+            val initialPrimary = flow.modern.homePrimary
+            val board = initial.selectedFilters[primary.id] ?: primary.defaultValue
+            val filter = initial.filters.single { it.id == "type" }
+            val initialValue = initial.selectedFilters[filter.id] ?: filter.defaultValue
+            val initialOption = filter.options.single { it.value == initialValue }
+            val changedOption = filter.options.first { it.value != initialValue }
+            val advertisedOrder = filter.options.map { it.value }
+            val authority = main { flow.modern.sourceReadLease(installed) }
+            val session = main { requireNotNull(flow.sourceMediaSession(installed)) }
+            composeRule.setContent {
+                if (mounted.value) DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(360.dp, 640.dp))) {
+                    DisplayEnvironmentProvider(environment) { TsuyomiTheme(environment) {
+                        val nav = rememberNavController()
+                        val routes = remember(nav) { SourceRouteOwner(installer, flow, coverCache, nav, {}, library, {}) }
+                        NavHost(nav, startDestination = Routes.SourceHome,
+                            enterTransition = { androidx.compose.animation.EnterTransition.None }, exitTransition = { androidx.compose.animation.ExitTransition.None }) {
+                            composable(Routes.SourceHome) { entry -> ModernSourceHome(routes, nav, installed, entry, list = false) }
+                        }
+                    } }
+                }
+            }
+            val rowTag = "source-home-v2-filter-${filter.id}"
+            fun rowOption(label: String) = composeRule.onNode(hasText(label) and hasAnyAncestor(hasTestTag(rowTag)))
+            rowOption(initialOption.label).assertIsDisplayed().assertIsSelected()
+            val before = requests.size
+            assertEquals(1, before)
+            var previous = initial
+            for ((index, option) in listOf(changedOption, initialOption).withIndex()) {
+                composeRule.onNodeWithTag("filter-capsule-panel").assertDoesNotExist()
+                rowOption(option.label).performScrollTo().assertIsDisplayed().assertIsEnabled().assertIsNotSelected().performClick()
+                // Keep the persistent row mounted; v2's advancing wait drives its queued launch.
+                // Reopening a panel would create fresh callbacks and miss the retained-reference bug.
+                composeRule.waitUntil(conditionDescription = "Collapsed-row selection ${index + 1} must publish its new source catalogue", timeoutMillis = 10_000) {
+                    val page = flow.modern.home
+                    !flow.modern.working && page != null && page !== previous &&
+                        (page.selectedFilters[filter.id] ?: page.filters.single { it.id == filter.id }.defaultValue) == option.value
+                }
+                assertNull(flow.modern.failure)
+                val published = requireNotNull(flow.modern.home)
+                assertNotSame(previous, published)
+                assertEquals(sourceId, published.sourceId)
+                assertEquals(initialPrimary, flow.modern.homePrimary)
+                val publishedFilter = published.filters.single { it.id == filter.id }
+                assertEquals("Unchanged advertised options must not preserve an obsolete callback", advertisedOrder,
+                    publishedFilter.options.map { it.value })
+                assertEquals(option.value, published.selectedFilters[filter.id] ?: publishedFilter.defaultValue)
+                assertEquals(before + index + 1, requests.size)
+                val request = requests.last()
+                val selectedQuery = query(request.url)
+                assertEquals(NetworkMethod.GET, request.method)
+                assertEquals("bbs.yamibo.com", request.url.host)
+                assertEquals("forumdisplay", selectedQuery["module"])
+                assertEquals(board, selectedQuery["fid"])
+                assertEquals(if (option.value == filter.defaultValue) null else option.value, selectedQuery["typeid"])
+                assertEquals("1", selectedQuery["page"])
+                val items = published.sections.single().items
+                assertEquals(listOf("87200", "87201"), items.map { it.summary.identity.remoteBookId })
+                assertEquals(listOf("Consecutive row catalogue 0", "Consecutive row catalogue 1"), items.map { it.summary.title })
+                assertTrue(items.all { it.summary.identity.sourceId == sourceId && it.thread?.boardId == board })
+                composeRule.onNodeWithTag("source-home-book-87200").assertIsDisplayed()
+                rowOption(option.label).assertIsDisplayed().assertIsSelected()
+                composeRule.onNodeWithTag("filter-capsule-panel").assertDoesNotExist()
+                assertEquals(published.selectedFilters, JSONObject(requireNotNull(preferences.getString(sourceId, null))).let { saved ->
+                    saved.keys().asSequence().associateWith { saved.getString(it) }
+                })
+                main { authority.admit(); assertSame(session, flow.sourceMediaSession(installed)) }
+                previous = published
+            }
+        } finally {
+            composeRule.runOnIdle { mounted.value = false }
+            composeRule.waitForIdle()
+            main { try { if (flowCreated) flow.close() } finally { coverCache.clear() } }
+            preferences.edit().apply { if (original == null) remove(sourceId) else putString(sourceId, original) }.commit()
+        }
+    }
+
+    @Test
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun modernEinkHomeFilterPublishesDelayedCatalogueAfterOverlayRemoval() {
+        val external = externalProvider(needHome = true)
+        val homeWire = JSONObject(requireNotNull(external.home).toString(Charsets.UTF_8))
+        val variables = homeWire.getJSONObject("board49").getJSONObject("Variables")
+        val template = variables.getJSONArray("forum_threadlist").getJSONObject(0).toString()
+        // Keep the filtered response full and non-final, as required by the unchanged producer.
+        variables.put("tpp", "2")
+        variables.getJSONObject("forum").put("threads", "6")
+        variables.put("forum_threadlist", JSONArray().apply {
+            repeat(2) { index ->
+                put(JSONObject(template).put("tid", (87100 + index).toString())
+                    .put("subject", "Delayed filter catalogue $index"))
+            }
+        })
+        val input = external.copy(home = homeWire.toString().toByteArray(Charsets.UTF_8))
+        val requests = CopyOnWriteArrayList<HostHttpRequest>()
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val preferences = context.getSharedPreferences("source-home-v2", android.content.Context.MODE_PRIVATE)
+        val sourceId = "org.tsuyomi.yamibo"
+        val original = preferences.getString(sourceId, null)
+        val mounted = androidx.compose.runtime.mutableStateOf(true)
+        val environment = DisplayEnvironment(
+            preferences = DisplayPreferences(displayPreference = DisplayPreference.EINK),
+            effectiveProfile = DisplayProfile.EINK, decisionReason = DisplayDecisionReason.MANUAL_EINK,
+            detectedDeviceLabel = null, dynamicColorEligible = false, dynamicColorEffective = false,
+            effectiveDarkTheme = false, motionPolicy = MotionPolicy.INSTANT, redrawEpoch = 0L,
+        )
+        lateinit var flow: SourceFlowController
+        lateinit var installed: VerifiedHxpPackage
+        lateinit var installer: SourceInstallController
+        val coverCache = SourceCoverCache(context)
+        var flowCreated = false
+        fun <T> main(block: suspend () -> T): T = runBlocking { withContext(Dispatchers.Main.immediate) { block() } }
+        try {
+            main {
+                preferences.edit().remove(sourceId).commit()
+                installed = install(input)
+                installer = SourceInstallController(context, library)
+                assertNotNull(installer.activateInstalledSource(sourceId))
+                flow = homeFlow(input, requests) {
+                    if (query(requests.last().url)["typeid"] == "119") {
+                        entered.complete(Unit)
+                        withTimeout(10_000) { release.await() }
+                    }
+                }
+                flowCreated = true
+                flow.open(installed)
+                flow.modern.loadHome()
+                assertNull(flow.modern.failure)
+            }
+            val initial = requireNotNull(flow.modern.home)
+            val initialPrimary = flow.modern.homePrimary
+            val filter = initial.filters.single { it.id == "type" }
+            val option = filter.options.single { it.value == "119" }
+            assertNotEquals(initial.selectedFilters[filter.id], option.value)
+            val authority = main { flow.modern.sourceReadLease(installed) }
+            val session = main { requireNotNull(flow.sourceMediaSession(installed)) }
+            val policy = main { library.sourceRemotePolicy(sourceId) }
+            composeRule.setContent {
+                if (mounted.value) DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(360.dp, 640.dp))) {
+                    DisplayEnvironmentProvider(environment) { TsuyomiTheme(environment) {
+                        val nav = rememberNavController()
+                        val routes = remember(nav) { SourceRouteOwner(installer, flow, coverCache, nav, {}, library, {}) }
+                        NavHost(nav, startDestination = Routes.SourceHome,
+                            enterTransition = { androidx.compose.animation.EnterTransition.None }, exitTransition = { androidx.compose.animation.ExitTransition.None }) {
+                            composable(Routes.SourceHome) { entry -> ModernSourceHome(routes, nav, installed, entry, list = false) }
+                        }
+                    } }
+                }
+            }
+            assertEquals(1, requests.size)
+            composeRule.onNodeWithTag("source-home-toggle-filters").assertIsDisplayed().performClick()
+            composeRule.onNodeWithTag("source-home-eink-filter-panel").assertIsDisplayed()
+            val choice = composeRule.onNodeWithTag("source-home-filter-choice-${filter.id}-${option.value}")
+                .assertIsDisplayed().assertIsEnabled().assertIsNotSelected()
+            assertEquals("Opening the native overlay must not read the source", 1, requests.size)
+            // v2 queues scope launches on StandardTestDispatcher. Drain current-time continuations
+            // without producing the recomposition frame that disposes the overlay's child scope.
+            composeRule.mainClock.autoAdvance = false
+            try {
+                choice.performClick()
+                composeRule.waitUntil(conditionDescription = "EINK filter transport entry before overlay disposal", timeoutMillis = 10_000) {
+                    composeRule.mainClock.scheduler.runCurrent()
+                    entered.isCompleted
+                }
+            } finally {
+                composeRule.mainClock.autoAdvance = true
+            }
+            composeRule.onNodeWithTag("source-home-eink-filter-panel").assertDoesNotExist()
+            assertFalse("The physical response is still held after overlay removal", release.isCompleted)
+            assertSame("A held response cannot publish a new catalogue", initial, flow.modern.home)
+            assertEquals(2, requests.size)
+            val selectedQuery = query(requests.last().url)
+            assertEquals("forumdisplay", selectedQuery["module"])
+            assertEquals("49", selectedQuery["fid"])
+            assertEquals(option.value, selectedQuery["typeid"])
+            assertEquals("1", selectedQuery["page"])
+            main { authority.admit() }
+
+            release.complete(Unit)
+            composeRule.waitUntil(timeoutMillis = 10_000) { !flow.modern.working }
+            assertNull("Removing only the filter overlay must not cancel its admitted Home read", flow.modern.failure)
+            val published = requireNotNull(flow.modern.home)
+            assertNotSame("The delayed producer response must replace the original catalogue", initial, published)
+            assertEquals(option.value, published.selectedFilters[filter.id])
+            assertEquals("A secondary filter must preserve the original primary", initialPrimary, flow.modern.homePrimary)
+            val items = published.sections.single().items
+            assertEquals(listOf("87100", "87101"), items.map { it.summary.identity.remoteBookId })
+            assertEquals(listOf("Delayed filter catalogue 0", "Delayed filter catalogue 1"), items.map { it.summary.title })
+            assertTrue(items.all { it.summary.identity.sourceId == sourceId && it.thread?.boardId == "49" && it.thread?.typeId == option.value })
+            assertFalse(published.complete)
+            assertNotNull(published.nextCursor)
+            composeRule.onNodeWithTag("source-home-book-87100").assertIsDisplayed()
+            assertEquals("No retry or replacement read may rescue the disposed selection", 2, requests.size)
+            assertEquals(published.selectedFilters, JSONObject(requireNotNull(preferences.getString(sourceId, null))).let { saved ->
+                saved.keys().asSequence().associateWith { saved.getString(it) }
+            })
+            main {
+                authority.admit() // Re-admit the ORIGINAL proof; do not substitute a newly captured authority.
+                assertSame(session, flow.sourceMediaSession(installed))
+                assertEquals(policy, library.sourceRemotePolicy(sourceId))
+                assertEquals(installed.packageSha256, installer.activePackage?.packageSha256)
+                assertEquals(installed.effectiveGrantFingerprint, installer.activePackage?.effectiveGrantFingerprint)
+            }
+        } finally {
+            release.complete(Unit)
+            composeRule.mainClock.autoAdvance = true
+            composeRule.runOnIdle { mounted.value = false }
+            composeRule.waitForIdle()
+            main { try { if (flowCreated) flow.close() } finally { coverCache.clear() } }
+            preferences.edit().apply { if (original == null) remove(sourceId) else putString(sourceId, original) }.commit()
+        }
+    }
+
+    @Test
+    fun modernHomeExpandedFilterShowsEveryOptionWithoutReadsAndRestoresCataloguePosition() {
+        val external = externalProvider(needHome = true)
+        val homeWire = JSONObject(requireNotNull(external.home).toString(Charsets.UTF_8))
+        val variables = homeWire.getJSONObject("board49").getJSONObject("Variables")
+        val template = variables.getJSONArray("forum_threadlist").getJSONObject(0).toString()
+        // A full, non-final page remains valid for both all-types and filtered producer reads.
+        variables.put("tpp", "24")
+        variables.getJSONObject("forum").put("threads", "48")
+        variables.put("forum_threadlist", JSONArray().apply {
+            repeat(24) { index ->
+                put(JSONObject(template).apply {
+                    put("tid", (86500 + index).toString())
+                    put("subject", "Panel catalogue ${index.toString().padStart(2, '0')}")
+                    put("author", "分栏作者${index}：" + "长".repeat(20 + index % 3 * 31) + "终")
+                    put("views", (970 + index).toString())
+                    // A unique view count is the final metadata segment, after unequal long author passages.
+                    remove("dblastpost")
+                })
+            }
+        })
+        val input = external.copy(home = homeWire.toString().toByteArray(Charsets.UTF_8))
+        val extraTypes = (1000..1023).associate { it.toString() to "Panel type $it" }
+        val requests = CopyOnWriteArrayList<HostHttpRequest>()
+        val preferences = context.getSharedPreferences("source-home-v2", android.content.Context.MODE_PRIVATE)
+        val sourceId = "org.tsuyomi.yamibo"
+        val original = preferences.getString(sourceId, null)
+        val mounted = androidx.compose.runtime.mutableStateOf(true)
+        val fontScale = androidx.compose.runtime.mutableFloatStateOf(1f)
+        val listMode = androidx.compose.runtime.mutableStateOf(false)
+        val windowWidth = androidx.compose.runtime.mutableStateOf(360.dp)
+        val environment = androidx.compose.runtime.mutableStateOf(DisplayEnvironment(
+            preferences = DisplayPreferences(displayPreference = DisplayPreference.STANDARD),
+            effectiveProfile = DisplayProfile.STANDARD, decisionReason = DisplayDecisionReason.MANUAL_STANDARD,
+            detectedDeviceLabel = null, dynamicColorEligible = false, dynamicColorEffective = false,
+            effectiveDarkTheme = false, motionPolicy = MotionPolicy.STANDARD, redrawEpoch = 0L,
+        ))
+        lateinit var flow: SourceFlowController
+        lateinit var installed: VerifiedHxpPackage
+        lateinit var installer: SourceInstallController
+        lateinit var homeEntry: androidx.navigation.NavBackStackEntry
+        val coverCache = SourceCoverCache(context)
+        var flowCreated = false
+        fun main(block: suspend () -> Unit) = runBlocking { withContext(Dispatchers.Main.immediate) { block() } }
+        val rowTag = "source-home-v2-filter-type"
+        fun row() = composeRule.onNodeWithTag(rowTag)
+        fun arrow(expanded: Boolean) = composeRule.onNode(
+            hasContentDescription(context.getString(if (expanded) R.string.modern_source_filters_expanded else R.string.modern_source_filters_collapsed)) and
+                hasAnyAncestor(hasTestTag(rowTag)),
+        )
+        fun panelOption(label: String) = composeRule.onNode(hasText(label) and hasAnyAncestor(hasTestTag("filter-capsule-panel")))
+        fun rowOption(label: String) = composeRule.onNode(hasText(label) and hasAnyAncestor(hasTestTag(rowTag)))
+        fun assertFullyVisible(option: SemanticsNodeInteraction, viewport: SemanticsNodeInteraction) {
+            option.assertIsDisplayed().assertIsEnabled()
+            val full = option.getUnclippedBoundsInRoot()
+            val boundary = viewport.getUnclippedBoundsInRoot()
+            assertTrue("Option must fit wholly inside its viewport: $full / $boundary",
+                full.left >= boundary.left && full.right <= boundary.right && full.top >= boundary.top && full.bottom <= boundary.bottom)
+            val node = option.fetchSemanticsNode()
+            with(node.layoutInfo.density) {
+                assertEquals("Option width must not be ancestor-clipped", (full.right - full.left).toPx(), node.boundsInRoot.width, 1f)
+                assertEquals("Option height must not be ancestor-clipped", (full.bottom - full.top).toPx(), node.boundsInRoot.height, 1f)
+            }
+        }
+        try {
+            main {
+                preferences.edit().remove(sourceId).commit()
+                installed = install(input)
+                installer = SourceInstallController(context, library)
+                assertNotNull(installer.activateInstalledSource(sourceId))
+                flow = homeFlow(input, requests, extraTypes = extraTypes) {}
+                flowCreated = true
+                flow.open(installed)
+                flow.modern.loadHome(selected = mapOf("board" to "49", "type" to "1023"))
+                assertNull(flow.modern.failure)
+            }
+            val initial = requireNotNull(flow.modern.home)
+            val options = initial.filters.single { it.id == "type" }.options
+            assertEquals(26, options.size) // Neutral all + existing 119 + 24 supplied numeric types, below producer cap 128.
+            assertEquals(24, initial.sections.single().items.size)
+            val before = requests.size
+            assertEquals(2, before) // Unpublished default evidence, then the requested non-default choice.
+            composeRule.setContent {
+                if (mounted.value) DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(windowWidth.value, 640.dp))) {
+                    CompositionLocalProvider(androidx.compose.ui.platform.LocalDensity provides androidx.compose.ui.unit.Density(
+                        androidx.compose.ui.platform.LocalDensity.current.density, fontScale.floatValue)) {
+                    DisplayEnvironmentProvider(environment.value) { TsuyomiTheme(environment.value) {
+                        val nav = rememberNavController()
+                        val routes = remember(nav) { SourceRouteOwner(installer, flow, coverCache, nav, {}, library, {}) }
+                        NavHost(nav, startDestination = Routes.SourceHome,
+                            enterTransition = { androidx.compose.animation.EnterTransition.None }, exitTransition = { androidx.compose.animation.ExitTransition.None }) {
+                            composable(Routes.SourceHome) { entry ->
+                                androidx.compose.runtime.SideEffect { homeEntry = entry }
+                                ModernSourceHome(routes, nav, installed, entry, list = listMode.value)
+                            }
+                        }
+                    } }
+                    }
+                }
+            }
+            val grid = composeRule.onNodeWithTag("source-home-v2")
+            grid.performScrollToIndex(1)
+            composeRule.waitForIdle()
+            val rowPosition = row().getUnclippedBoundsInRoot()
+            val bookPosition = composeRule.onNodeWithText("Panel catalogue 00").assertIsDisplayed().getUnclippedBoundsInRoot()
+            fun assertOriginalCatalogue() {
+                assertEquals(rowPosition, row().getUnclippedBoundsInRoot())
+                assertEquals(bookPosition, composeRule.onNodeWithText("Panel catalogue 00").assertIsDisplayed().getUnclippedBoundsInRoot())
+                rowOption("Panel type 1023").assertIsSelected()
+                assertFullyVisible(rowOption("Panel type 1023"), composeRule.onNode(hasTestTag("filter-capsule-scroll") and hasAnyAncestor(hasTestTag(rowTag))))
+            }
+            assertOriginalCatalogue()
+            arrow(false).assertIsDisplayed().performClick()
+            val panel = composeRule.onNodeWithTag("filter-capsule-panel").assertIsDisplayed()
+            assertEquals(options.size, composeRule.onAllNodes(hasAnyAncestor(hasTestTag("filter-capsule-panel")) and hasClickAction()).fetchSemanticsNodes().size)
+            for (option in options) {
+                val chip = panelOption(option.label).performScrollTo()
+                assertFullyVisible(chip, panel)
+                panelOption("Panel type 1023").assertIsSelected()
+                assertEquals("Panel browsing must not move the catalogue", rowPosition, row().getUnclippedBoundsInRoot())
+                assertEquals(before, requests.size)
+            }
+            arrow(true).performClick()
+            panel.assertDoesNotExist()
+            assertOriginalCatalogue()
+            assertEquals(before, requests.size)
+            assertSame(initial, flow.modern.home)
+
+            arrow(false).performClick()
+            panelOption("Panel type 1023").performScrollTo().assertIsSelected().performClick()
+            panel.assertDoesNotExist()
+            assertOriginalCatalogue()
+            assertSame(initial, flow.modern.home)
+            assertEquals(before, requests.size)
+
+            arrow(false).performClick()
+            panelOption("Controlled type 119").performScrollTo().performClick()
+            composeRule.waitUntil(timeoutMillis = 10_000) { !flow.modern.working && flow.modern.home?.selectedFilters?.get("type") == "119" }
+            assertNull(flow.modern.failure)
+            panel.assertDoesNotExist()
+            rowOption("Controlled type 119").assertIsSelected().assertIsDisplayed()
+            assertEquals(before + 1, requests.size)
+            assertEquals("119", query(requests.last().url)["typeid"])
+            assertEquals("1", query(requests.last().url)["page"])
+            composeRule.onNodeWithTag("source-home-primary-tabs").assertIsDisplayed()
+
+            arrow(false).performClick()
+            panelOption("Panel type 1023").performScrollTo().performClick()
+            composeRule.waitUntil(timeoutMillis = 10_000) { !flow.modern.working && flow.modern.home?.selectedFilters?.get("type") == "1023" }
+            assertNull(flow.modern.failure)
+            assertEquals(before + 2, requests.size)
+            assertEquals("1023", query(requests.last().url)["typeid"])
+            panel.assertDoesNotExist()
+            assertOriginalCatalogue() // The original query restores its nonzero catalogue anchor, not the new query's top.
+            fun primaryOption(value: String) = composeRule.onNode(
+                hasText(requireNotNull(flow.modern.homeNavigation).filters.first().options.single { it.value == value }.label) and
+                    hasAnyAncestor(hasTestTag("source-home-primary-tabs")))
+            primaryOption("55").performScrollTo().performClick()
+            composeRule.waitUntil(timeoutMillis = 10_000) { !flow.modern.working && flow.modern.homePrimary == "55" }
+            assertEquals("all", requireNotNull(flow.modern.home).selectedFilters["type"])
+            assertEquals(before + 3, requests.size)
+            composeRule.waitForIdle()
+            val retainedBoardQuery = requireNotNull(homeEntry.savedStateHandle.get<ArrayList<String>>("source.home.viewport.queries")).last()
+            val retainedBoardAnchor = homeEntry.savedStateHandle.get<ArrayList<String>>("source.home.anchor.$retainedBoardQuery")
+            primaryOption("49").performScrollTo().performClick()
+            composeRule.waitUntil(timeoutMillis = 10_000) { !flow.modern.working && flow.modern.homePrimary == "49" && flow.modern.home != null }
+            assertEquals("Cached primary return must perform no HTTP", before + 3, requests.size)
+            assertEquals("1023", requireNotNull(flow.modern.home).selectedFilters["type"])
+            assertOriginalCatalogue()
+            val expiredQuery = requireNotNull(homeEntry.savedStateHandle.get<ArrayList<String>>("source.home.viewport.queries")).last()
+            // Seed the paired storage slot explicitly to prove pair eviction, not native rendering.
+            main { homeEntry.savedStateHandle["source.home.native-anchor.$expiredQuery"] = "paired-anchor-fixture" }
+            for (type in extraTypes.keys.take(13)) {
+                main { flow.modern.selectHomeFilter(requireNotNull(flow.modern.home), "type", type) }
+                composeRule.waitForIdle()
+            }
+            val retainedQueries = requireNotNull(homeEntry.savedStateHandle.get<ArrayList<String>>("source.home.viewport.queries"))
+            assertTrue("Secondary query viewports must remain bounded", retainedQueries.size <= 12)
+            assertFalse(homeEntry.savedStateHandle.contains("source.home.anchor.$expiredQuery"))
+            assertFalse(homeEntry.savedStateHandle.contains("source.home.native-anchor.$expiredQuery"))
+            assertTrue("A cached primary's actual anchor is protected from secondary-query eviction", retainedBoardQuery in retainedQueries)
+            assertEquals(retainedBoardAnchor, homeEntry.savedStateHandle.get<ArrayList<String>>("source.home.anchor.$retainedBoardQuery"))
+            val beforeCachedReturn = requests.size
+            primaryOption("55").performScrollTo().performClick()
+            composeRule.waitUntil(timeoutMillis = 10_000) { !flow.modern.working && flow.modern.homePrimary == "55" }
+            primaryOption("49").performScrollTo().performClick()
+            composeRule.waitUntil(timeoutMillis = 10_000) { !flow.modern.working && flow.modern.homePrimary == "49" }
+            assertEquals(beforeCachedReturn, requests.size)
+            composeRule.waitForIdle()
+            val pairedQuery = requireNotNull(homeEntry.savedStateHandle.get<ArrayList<String>>("source.home.viewport.queries")).last()
+            val standardAnchor = homeEntry.savedStateHandle.get<ArrayList<String>>("source.home.anchor.$pairedQuery")
+
+            composeRule.runOnIdle {
+                fontScale.floatValue = 2f
+                environment.value = environment.value.copy(
+                    preferences = environment.value.preferences.copy(displayPreference = DisplayPreference.EINK),
+                    effectiveProfile = DisplayProfile.EINK, decisionReason = DisplayDecisionReason.MANUAL_EINK,
+                    motionPolicy = MotionPolicy.INSTANT)
+            }
+            fun contentAction(label: String) = composeRule.onNode(hasText(label) and hasAnyAncestor(hasTestTag("source-home-content-page-controls")))
+            fun nativeStatus() = composeRule.onAllNodes(
+                SemanticsMatcher.keyIsDefined(SemanticsProperties.Text) and hasAnyAncestor(hasTestTag("source-home-content-page-controls")))
+                .fetchSemanticsNodes().flatMap { it.config[SemanticsProperties.Text].map { text -> text.text } }
+            fun nativeBooks() = composeRule.onAllNodes(hasText("Panel catalogue ", substring = true)).fetchSemanticsNodes()
+                .flatMap { it.config[SemanticsProperties.Text].map { text -> text.text } }.filter { it.startsWith("Panel catalogue ") }.sorted()
+            val nextLabel = context.getString(org.tsuyomi.core.ui.R.string.coreui_pagination_next)
+            composeRule.onNodeWithTag("source-home-primary-tabs").assertIsDisplayed()
+            composeRule.onNodeWithTag("source-home-v2-filter-type").assertDoesNotExist()
+            composeRule.onNodeWithTag("source-home-toggle-filters").assertIsDisplayed()
+            composeRule.onNodeWithTag("source-home-eink-filter-panel").assertDoesNotExist()
+            contentAction(nextLabel).assertIsEnabled().performClick()
+            val nativeBeforeBooks = nativeBooks()
+            val nativeBeforeStatus = nativeStatus()
+            val nativeBeforeBounds = grid.getUnclippedBoundsInRoot()
+            assertEquals("Display profiles share one bounded query entry, not duplicate protected slots", pairedQuery,
+                requireNotNull(homeEntry.savedStateHandle.get<ArrayList<String>>("source.home.viewport.queries")).last())
+            assertEquals(standardAnchor, homeEntry.savedStateHandle.get<ArrayList<String>>("source.home.anchor.$pairedQuery"))
+            assertTrue(homeEntry.savedStateHandle.contains("source.home.native-anchor.$pairedQuery"))
+            assertTrue(nativeBeforeBooks.isNotEmpty())
+            composeRule.onNodeWithTag("source-home-toggle-filters").performClick()
+            composeRule.onNodeWithTag("source-home-eink-filter-panel").assertIsDisplayed()
+            composeRule.onNodeWithTag("source-home-primary-tabs").assertIsDisplayed()
+            assertEquals(nativeBeforeStatus, nativeStatus())
+            assertEquals(nativeBeforeBounds, grid.getUnclippedBoundsInRoot())
+            composeRule.onNodeWithTag("source-home-toggle-filters").performClick()
+            assertEquals(nativeBeforeBooks, nativeBooks())
+            assertEquals(nativeBeforeStatus, nativeStatus())
+            composeRule.onNodeWithTag("source-home-toggle-filters").performClick()
+            contentAction(nextLabel).assertIsEnabled().performClick()
+            composeRule.onNodeWithTag("source-home-eink-filter-panel").assertDoesNotExist()
+            val restoredNativeBooks = nativeBooks()
+            val restoredNativeStatus = nativeStatus()
+            primaryOption("55").performClick()
+            composeRule.waitUntil(timeoutMillis = 10_000) { !flow.modern.working && flow.modern.homePrimary == "55" }
+            primaryOption("49").performClick()
+            composeRule.waitUntil(timeoutMillis = 10_000) { !flow.modern.working && flow.modern.homePrimary == "49" }
+            assertEquals(restoredNativeBooks, nativeBooks())
+            assertEquals(restoredNativeStatus, nativeStatus())
+            assertTrue(requireNotNull(homeEntry.savedStateHandle.get<ArrayList<String>>("source.home.viewport.queries")).size <= MODERN_SOURCE_HOME_CACHE_LIMIT)
+            assertEquals("Native local paging, filter disclosure and cached primary return must not read HTTP", beforeCachedReturn, requests.size)
+            val admittedBeforeRegroup = requireNotNull(flow.modern.home)
+            val section = admittedBeforeRegroup.sections.first { it.items.size >= 6 }
+            val sixth = section.items[5].summary
+            val sixthKey = "${section.id}:${sixth.identity.remoteBookId}"
+            fun sixthFocused() = homeEntry.savedStateHandle.get<String>("source.home.native-anchor.$pairedQuery")?.endsWith(sixthKey) == true
+            fun assertSixthVisible() {
+                assertTrue("The semantic topic must be rendered, not merely saved in a stale row key",
+                    composeRule.onNodeWithTag("source-home-book-${sixth.identity.remoteBookId}").isDisplayed() ||
+                        composeRule.onNodeWithTag("source-home-book-${sixth.identity.remoteBookId}-metadata").isDisplayed())
+                assertTrue("A restoration echo must preserve the nonleading semantic topic", sixthFocused())
+                assertSame(admittedBeforeRegroup, flow.modern.home)
+                assertEquals(beforeCachedReturn, requests.size)
+            }
+            composeRule.runOnIdle { listMode.value = true }
+            composeRule.waitForIdle()
+            var nativeTurns = 0
+            while (!sixthFocused() && nativeTurns < 64) {
+                contentAction(nextLabel).assertIsEnabled().performClick()
+                composeRule.waitForIdle()
+                nativeTurns++
+            }
+            assertSixthVisible()
+            // Sixth topic is not the leading key of the three-column row starting at topic four.
+            composeRule.runOnIdle { listMode.value = false }
+            composeRule.waitForIdle()
+            assertSixthVisible()
+            // The same topic moves to the four-column row starting at topic five, without server traversal.
+            composeRule.runOnIdle { windowWidth.value = 760.dp }
+            composeRule.waitForIdle()
+            assertSixthVisible()
+            composeRule.runOnIdle { windowWidth.value = 360.dp }
+            composeRule.waitForIdle()
+            assertSixthVisible()
+            val terminalSiblings = section.items.subList(6, 9)
+            assertEquals(3, terminalSiblings.map { requireNotNull(it.thread?.authorReference).name.length }.distinct().size)
+            assertTrue(terminalSiblings.all { requireNotNull(it.thread?.authorReference).name.length > 20 })
+            val seenTerminalTopics = mutableSetOf<String>()
+            var unequalTerminalOverlap = false
+            fun observeTerminalSegments() {
+                var visibleCells = 0
+                var terminalCells = 0
+                terminalSiblings.forEach { item ->
+                    val id = item.summary.identity.remoteBookId
+                    val tag = "source-home-book-$id-metadata"
+                    if (composeRule.onNodeWithTag(tag).isDisplayed()) visibleCells++
+                    val marker = requireNotNull(item.thread?.viewCount).toString()
+                    val cell = hasTestTag(tag)
+                    val candidates = composeRule.onAllNodes(hasText(marker, substring = true) and (cell or hasAnyAncestor(cell)),
+                        useUnmergedTree = true)
+                    if (candidates.fetchSemanticsNodes().indices.any { candidates[it].isDisplayed() }) {
+                        terminalCells++
+                        seenTerminalTopics.add(id)
+                    }
+                }
+                if (visibleCells == 3 && terminalCells in 1..2) unequalTerminalOverlap = true
+            }
+            observeTerminalSegments()
+            var terminalTurns = 0
+            while (seenTerminalTopics.size < terminalSiblings.size && terminalTurns < 128) {
+                contentAction(nextLabel).assertIsEnabled().performClick()
+                composeRule.waitForIdle()
+                observeTerminalSegments()
+                terminalTurns++
+            }
+            assertTrue("A short terminal cell must coexist with a sibling's continuing long passage", unequalTerminalOverlap)
+            assertEquals("Every sibling's complete terminal view-count segment must be reachable",
+                terminalSiblings.map { it.summary.identity.remoteBookId }.toSet(), seenTerminalTopics)
+            contentAction(nextLabel).assertIsEnabled().performClick()
+            composeRule.waitForIdle()
+            assertSame(admittedBeforeRegroup, flow.modern.home)
+            assertEquals("Complete unequal metadata traversal must remain native", beforeCachedReturn, requests.size)
+            main { flow.modern.retire() }
+            composeRule.waitForIdle()
+            assertTrue(homeEntry.savedStateHandle.keys().none { it.startsWith("source.home.anchor.") ||
+                it.startsWith("source.home.native-anchor.") || it.startsWith("source.home.native-presentation.") })
+            assertTrue(homeEntry.savedStateHandle.get<ArrayList<String>>("source.home.viewport.queries").orEmpty().isEmpty())
+            assertEquals(beforeCachedReturn, requests.size)
+            assertTrue(runBlocking { library.readerHistoryEntries().isEmpty() })
+        } finally {
+            composeRule.runOnIdle { mounted.value = false }
+            composeRule.waitForIdle()
+            main {
+                try { if (flowCreated) flow.close() } finally { coverCache.clear() }
+            }
+            preferences.edit().apply { if (original == null) remove(sourceId) else putString(sourceId, original) }.commit()
+        }
+    }
+
+    @Test
+    fun modernHomeEmptyGridKeepsStateAndFilterRecoveryVisible() {
+        val input = externalProvider(needHome = true)
+        val requests = CopyOnWriteArrayList<HostHttpRequest>()
+        val preferences = context.getSharedPreferences("source-home-v2", android.content.Context.MODE_PRIVATE)
+        val sourceId = "org.tsuyomi.yamibo"
+        val original = preferences.getString(sourceId, null)
+        val mounted = androidx.compose.runtime.mutableStateOf(true)
+        val environment = DisplayEnvironment(
+            preferences = DisplayPreferences(displayPreference = DisplayPreference.STANDARD),
+            effectiveProfile = DisplayProfile.STANDARD, decisionReason = DisplayDecisionReason.MANUAL_STANDARD,
+            detectedDeviceLabel = null, dynamicColorEligible = false, dynamicColorEffective = false,
+            effectiveDarkTheme = false, motionPolicy = MotionPolicy.STANDARD, redrawEpoch = 0L,
+        )
+        lateinit var flow: SourceFlowController
+        lateinit var installed: VerifiedHxpPackage
+        lateinit var installer: SourceInstallController
+        val coverCache = SourceCoverCache(context)
+        var flowCreated = false
+        var rejectNext = false
+        fun main(block: suspend () -> Unit) = runBlocking { withContext(Dispatchers.Main.immediate) { block() } }
+        val rowTag = "source-home-primary-tabs"
+        fun rowOption(value: String) = composeRule.onNode(
+            hasText(requireNotNull(flow.modern.homeNavigation).filters.first().options.single { it.value == value }.label) and
+                hasAnyAncestor(hasTestTag(rowTag)))
+        fun selectBoard(value: String) { rowOption(value).performScrollTo().assertIsDisplayed().assertIsEnabled().performClick() }
+        try {
+            main {
+                preferences.edit().remove(sourceId).commit()
+                installed = install(input)
+                installer = SourceInstallController(context, library)
+                assertNotNull(installer.activateInstalledSource(sourceId))
+                flow = homeFlow(input, requests, emptyBoards = setOf("55")) { if (rejectNext) throw java.io.IOException("Controlled cold-tab failure") }
+                flowCreated = true
+                flow.open(installed)
+                flow.modern.loadHome(selected = mapOf("board" to "49", "type" to "all"))
+                assertNull(flow.modern.failure)
+            }
+            val initial = requireNotNull(flow.modern.home)
+            val firstTitle = initial.sections.first { it.items.isNotEmpty() }.items.first().summary.title
+            composeRule.setContent {
+                if (mounted.value) DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(360.dp, 640.dp))) {
+                    DisplayEnvironmentProvider(environment) { TsuyomiTheme(environment) {
+                        val nav = rememberNavController()
+                        val routes = remember(nav) { SourceRouteOwner(installer, flow, coverCache, nav, {}, library, {}) }
+                        NavHost(nav, startDestination = Routes.SourceHome,
+                            enterTransition = { androidx.compose.animation.EnterTransition.None }, exitTransition = { androidx.compose.animation.ExitTransition.None }) {
+                            composable(Routes.SourceHome) { entry -> ModernSourceHome(routes, nav, installed, entry, list = false) }
+                        }
+                    } }
+                }
+            }
+            composeRule.onNodeWithText(firstTitle).assertIsDisplayed()
+            val before = requests.size
+            selectBoard("55")
+            composeRule.waitUntil(timeoutMillis = 10_000) { !flow.modern.working && flow.modern.home?.selectedFilters?.get("board") == "55" }
+            assertNull(flow.modern.failure)
+            val empty = requireNotNull(flow.modern.home)
+            assertTrue(empty.sections.isNotEmpty() && empty.sections.all { it.items.isEmpty() })
+            assertTrue(empty.complete)
+            assertNull(empty.nextCursor)
+            assertEquals(mapOf("board" to "55", "type" to "all"), empty.selectedFilters)
+            assertEquals(before + 1, requests.size)
+            assertEquals("55", query(requests.last().url)["fid"])
+            assertNull(query(requests.last().url)["typeid"])
+            composeRule.onNodeWithTag("filter-capsule-panel").assertDoesNotExist()
+            composeRule.onNodeWithText(firstTitle).assertDoesNotExist()
+            val grid = composeRule.onNodeWithTag("source-home-v2").assertIsDisplayed()
+            val emptyTitle = context.getString(R.string.modern_source_empty)
+            grid.performScrollToNode(hasText(emptyTitle))
+            composeRule.onNodeWithText(emptyTitle, useUnmergedTree = true).assertIsDisplayed()
+            composeRule.onNodeWithText(context.getString(R.string.modern_source_next)).assertDoesNotExist()
+            grid.performScrollToIndex(0)
+            val expandMenus = SemanticsMatcher.keyIsDefined(SemanticsActions.Expand)
+            if (composeRule.onAllNodes(expandMenus).fetchSemanticsNodes().isNotEmpty()) {
+                composeRule.onNode(expandMenus).performSemanticsAction(SemanticsActions.Expand)
+            }
+            rowOption("55")
+                .assertIsSelected().assertIsDisplayed().assertIsEnabled()
+            composeRule.onNodeWithTag("source-home-v2-filter-type").assertIsDisplayed()
+
+            composeRule.onNodeWithTag("source-home-pager").performTouchInput { swipeRight() }
+            composeRule.waitUntil(timeoutMillis = 10_000) { !flow.modern.working && flow.modern.home?.selectedFilters?.get("board") == "49" }
+            assertNull(flow.modern.failure)
+            assertEquals("Swipe back to cached primary performs no HTTP", before + 1, requests.size)
+            rowOption("49")
+                .assertIsSelected().assertIsDisplayed()
+            composeRule.onNodeWithText(firstTitle).assertIsDisplayed()
+            composeRule.onNodeWithText(emptyTitle).assertDoesNotExist()
+            val admittedQuery = preferences.getString(sourceId, null)
+            main { rejectNext = true }
+            selectBoard("60")
+            composeRule.waitUntil(timeoutMillis = 10_000) { !flow.modern.working && flow.modern.failure != null }
+            assertEquals("60", flow.modern.homePrimary)
+            assertNull("A failed cold primary must not mount the previous board", flow.modern.home)
+            assertEquals("A failed cold tab cannot replace the admitted saved query", admittedQuery, preferences.getString(sourceId, null))
+            rowOption("60").assertIsSelected().assertIsDisplayed()
+            composeRule.onNodeWithText(firstTitle).assertDoesNotExist()
+            val failedCount = requests.size
+            selectBoard("49")
+            composeRule.waitUntil(timeoutMillis = 10_000) { !flow.modern.working && flow.modern.homePrimary == "49" && flow.modern.home != null }
+            assertEquals(failedCount, requests.size)
+            composeRule.onNodeWithText(firstTitle).assertIsDisplayed()
+            selectBoard("60")
+            composeRule.waitUntil(timeoutMillis = 10_000) { !flow.modern.working && flow.modern.homePrimary == "60" }
+            assertEquals("Returning to a failed tab must not implicitly retry", failedCount, requests.size)
+            assertNull(flow.modern.home)
+            assertNotNull(flow.modern.failure)
+            assertEquals("Revisiting a failed cold tab keeps its choices memory-only", admittedQuery, preferences.getString(sourceId, null))
+            main { rejectNext = false }
+            composeRule.onNodeWithText(context.getString(R.string.modern_source_refresh)).assertIsDisplayed().performClick()
+            composeRule.waitUntil(timeoutMillis = 10_000) { !flow.modern.working && flow.modern.home?.selectedFilters?.get("board") == "60" }
+            assertNull(flow.modern.failure)
+            assertEquals(failedCount + 1, requests.size)
+            assertEquals("60", query(requests.last().url)["fid"])
+            assertEquals("1", query(requests.last().url)["page"])
+            assertTrue(runBlocking { library.readerHistoryEntries().isEmpty() })
+        } finally {
+            try {
+                try {
+                    composeRule.runOnIdle { mounted.value = false }
+                    composeRule.waitForIdle()
+                } finally {
+                    main {
+                        try { if (flowCreated) flow.close() } finally { coverCache.clear() }
+                    }
+                }
+            } finally {
+                preferences.edit().apply { if (original == null) remove(sourceId) else putString(sourceId, original) }.commit()
+            }
+        }
+    }
+
+    @Test
+    fun modernHomeValidSavedChoiceBootstrapsDefaultEvidenceWithoutPublishingIt() = runBlocking {
+        val input = externalProvider(needHome = true)
+        withContext(Dispatchers.Main.immediate) {
+            val installed = install(input)
+            val requests = CopyOnWriteArrayList<HostHttpRequest>()
+            val preferences = context.getSharedPreferences("source-home-v2", android.content.Context.MODE_PRIVATE)
+            val sourceId = installed.manifest.sourceId.value
+            val original = preferences.getString(sourceId, null)
+            val saved = "{\"board\":\"60\",\"type\":\"all\"}"
+            preferences.edit().putString(sourceId, saved).commit()
+            lateinit var flow: SourceFlowController
+            flow = homeFlow(input, requests, verificationRequests = setOf(1)) {
+                assertNull(flow.modern.home)
+                assertEquals(saved, preferences.getString(sourceId, null))
+            }
+            try {
+                flow.open(installed)
+                val recoveryOwner = "home-default-probe-renewal"
+                flow.modern.loadHome(recoveryOwnerId = recoveryOwner)
+                assertEquals("verification-required", flow.modern.failure)
+                assertNull(flow.modern.home)
+                assertEquals(listOf("49"), requests.map { query(it.url)["fid"] })
+                resumeHomeRenewal(flow, installed, input, requests, recoveryOwner)
+                assertNull(flow.modern.failure)
+                assertEquals("Only the failed physical default is replayed before the remaining target", listOf("49", "49", "60"), requests.map { query(it.url)["fid"] })
+                assertEquals(mapOf("board" to "60", "type" to "all"), flow.modern.home?.selectedFilters)
+                assertEquals("Controlled board 60", flow.modern.home?.title)
+                assertEquals("60", JSONObject(preferences.getString(sourceId, null)!!).getString("board"))
+                assertTrue(library.readerHistoryEntries().isEmpty())
+            } finally {
+                flow.close()
+                preferences.edit().apply { if (original == null) remove(sourceId) else putString(sourceId, original) }.commit()
+            }
+        }
+    }
+
+    @Test
+    fun modernHomeDependentBoardTransitionUsesDeclaredDefaultFreshTypesAndNewCursor() = runBlocking {
+        val input = externalProvider(needHome = true)
+        withContext(Dispatchers.Main.immediate) {
+            val installed = install(input)
+            val requests = CopyOnWriteArrayList<HostHttpRequest>()
+            val preferences = context.getSharedPreferences("source-home-v2", android.content.Context.MODE_PRIVATE)
+            val sourceId = installed.manifest.sourceId.value
+            val original = preferences.getString(sourceId, null)
+            preferences.edit().remove(sourceId).commit()
+            var rejectNext = false
+            val verificationRequests = mutableSetOf<Int>()
+            val flow = homeFlow(input, requests, verificationRequests = verificationRequests) { if (rejectNext) throw java.io.IOException("Controlled replacement failure") }
+            try {
+                flow.open(installed)
+                flow.modern.loadHome()
+                flow.modern.selectHomeFilter(requireNotNull(flow.modern.home), "type", "119")
+                assertNull(flow.modern.failure)
+                assertEquals("119", query(requests.last().url)["typeid"])
+                val retained = linkedMapOf<String, SourceHomePageV2>("49" to requireNotNull(flow.modern.home))
+                for ((board, type) in listOf("55" to "120", "60" to "121")) {
+                    val old = requireNotNull(flow.modern.home)
+                    val before = requests.size
+                    flow.modern.selectHomeFilter(old, "board", board)
+                    assertNull(flow.modern.failure)
+                    assertEquals(before + 1, requests.size)
+                    assertEquals(board, query(requests.last().url)["fid"])
+                    assertNull(query(requests.last().url)["typeid"])
+                    assertEquals("1", query(requests.last().url)["page"])
+                    val page = requireNotNull(flow.modern.home)
+                    assertEquals(mapOf("board" to board, "type" to "all"), page.selectedFilters)
+                    assertEquals(listOf("all", type), page.filters.single { it.id == "type" }.options.map { it.value })
+                    assertNotEquals(old.nextCursor, page.nextCursor)
+                    flow.modern.loadHome(append = true)
+                    assertNull(flow.modern.failure)
+                    assertEquals(board, query(requests.last().url)["fid"])
+                    assertEquals("2", query(requests.last().url)["page"])
+                    assertNull(query(requests.last().url)["typeid"])
+                    assertEquals(3, requireNotNull(flow.modern.home).sections.sumOf { it.items.size })
+                    assertTrue(requireNotNull(flow.modern.home).complete)
+                    flow.modern.selectHomeFilter(requireNotNull(flow.modern.home), "type", type)
+                    assertNull(flow.modern.failure)
+                    assertEquals(type, query(requests.last().url)["typeid"])
+                    retained[board] = requireNotNull(flow.modern.home)
+                }
+                val cachedCount = requests.size
+                flow.modern.selectHomePrimary("49")
+                assertEquals(cachedCount, requests.size)
+                assertSame(retained.getValue("49"), flow.modern.home)
+                flow.modern.selectHomePrimary("60", expectedNavigation = retained.getValue("55"))
+                assertEquals("A retired tab callback must not select against another mounted navigation", cachedCount, requests.size)
+                assertEquals("49", flow.modern.homePrimary)
+                assertSame(retained.getValue("49"), flow.modern.home)
+                assertEquals("119", requireNotNull(flow.modern.home).selectedFilters["type"])
+                flow.modern.loadHome(append = true)
+                assertNull(flow.modern.failure)
+                assertEquals("49", query(requests.last().url)["fid"])
+                assertEquals("119", query(requests.last().url)["typeid"])
+                assertEquals("2", query(requests.last().url)["page"])
+                val merged49 = requireNotNull(flow.modern.home)
+                assertEquals(4, merged49.sections.sumOf { it.items.size })
+                assertFalse("A full filtered page does not prove filtered exhaustion", merged49.complete)
+                assertNotNull(merged49.nextCursor)
+                flow.modern.selectHomePrimary("55")
+                assertSame(retained.getValue("55"), flow.modern.home)
+                assertEquals(cachedCount + 1, requests.size)
+                flow.modern.loadHome(append = true)
+                assertNull(flow.modern.failure)
+                assertEquals("55", query(requests.last().url)["fid"])
+                assertEquals("120", query(requests.last().url)["typeid"])
+                assertEquals("2", query(requests.last().url)["page"])
+                assertEquals(4, requireNotNull(flow.modern.home).sections.sumOf { it.items.size })
+                assertFalse(requireNotNull(flow.modern.home).complete)
+                assertNotNull(requireNotNull(flow.modern.home).nextCursor)
+                flow.modern.selectHomePrimary("60")
+                val mounted = requireNotNull(flow.modern.home)
+                assertSame(retained.getValue("60"), mounted)
+                val saved = preferences.getString(sourceId, null)
+                rejectNext = true
+                flow.modern.selectHomeFilter(mounted, "type", "all")
+                assertNotNull(flow.modern.failure)
+                val replacementFailure = flow.modern.failure
+                assertSame(mounted, flow.modern.home)
+                assertEquals(saved, preferences.getString(sourceId, null))
+                val failedCount = requests.size
+                flow.modern.selectHomePrimary("49")
+                assertSame(merged49, flow.modern.home)
+                assertNull(flow.modern.failure)
+                flow.modern.selectHomePrimary("60")
+                assertSame(mounted, flow.modern.home)
+                assertEquals(replacementFailure, flow.modern.failure)
+                assertEquals(failedCount, requests.size)
+                rejectNext = false
+                flow.modern.selectHomeFilter(mounted, "type", "all")
+                assertNull(flow.modern.failure)
+                assertEquals("60", query(requests.last().url)["fid"])
+                assertNull(query(requests.last().url)["typeid"])
+                assertEquals("1", query(requests.last().url)["page"])
+                val beforeRenewal = requests.size
+                verificationRequests += beforeRenewal + 1
+                verificationRequests += beforeRenewal + 2
+                val recoveryOwner = "home-selected-first-page-renewal"
+                flow.modern.selectHomeFilter(requireNotNull(flow.modern.home), "type", "121", recoveryOwner)
+                assertEquals("verification-required", flow.modern.failure)
+                resumeHomeRenewal(flow, installed, input, requests, recoveryOwner)
+                assertEquals("verification-required", flow.modern.failure)
+                resumeHomeRenewal(flow, installed, input, requests, recoveryOwner)
+                assertNull(flow.modern.failure)
+                assertEquals(3, requests.size - beforeRenewal)
+                assertTrue("A selected first-page renewal must not issue unrelated default/probe GETs", requests.drop(beforeRenewal).all {
+                    query(it.url).let { values -> values["fid"] == "60" && values["page"] == "1" && values["typeid"] == "121" }
+                })
+                assertEquals(mapOf("board" to "60", "type" to "121"), flow.modern.home?.selectedFilters)
+                assertTrue(library.readerHistoryEntries().isEmpty())
+            } finally {
+                flow.close()
+                preferences.edit().apply { if (original == null) remove(sourceId) else putString(sourceId, original) }.commit()
+            }
+        }
+    }
+
+    @Test
+    fun modernHomeSavedDependentTypeRequiresUnpublishedSameBoardBootstrap() = runBlocking {
+        val input = externalProvider(needHome = true)
+        withContext(Dispatchers.Main.immediate) {
+            val installed = install(input)
+            val requests = CopyOnWriteArrayList<HostHttpRequest>()
+            val preferences = context.getSharedPreferences("source-home-v2", android.content.Context.MODE_PRIVATE)
+            val sourceId = installed.manifest.sourceId.value
+            val original = preferences.getString(sourceId, null)
+            val saved = "{\"board\":\"60\",\"type\":\"121\"}"
+            preferences.edit().putString(sourceId, saved).commit()
+            lateinit var flow: SourceFlowController
+            flow = homeFlow(input, requests, verificationRequests = setOf(2, 3)) {
+                assertNull(flow.modern.home)
+                assertEquals(saved, preferences.getString(sourceId, null))
+            }
+            try {
+                flow.open(installed)
+                val recoveryOwner = "home-dependent-probe-renewal"
+                flow.modern.loadHome(recoveryOwnerId = recoveryOwner)
+                assertEquals("verification-required", flow.modern.failure)
+                assertNull(flow.modern.home)
+                resumeHomeRenewal(flow, installed, input, requests, recoveryOwner)
+                assertEquals("verification-required", flow.modern.failure)
+                assertNull(flow.modern.home)
+                resumeHomeRenewal(flow, installed, input, requests, recoveryOwner)
+                assertNull(flow.modern.failure)
+                assertEquals("Earlier successful defaults must not repeat after a dependent probe challenge", listOf("49", "60", "60", "60", "60"), requests.map { query(it.url)["fid"] })
+                assertEquals(listOf(null, null, null, null, "121"), requests.map { query(it.url)["typeid"] })
+                assertEquals(mapOf("board" to "60", "type" to "121"), flow.modern.home?.selectedFilters)
+                assertEquals("121", JSONObject(preferences.getString(sourceId, null)!!).getString("type"))
+                assertTrue(library.readerHistoryEntries().isEmpty())
+            } finally {
+                flow.close()
+                preferences.edit().apply { if (original == null) remove(sourceId) else putString(sourceId, original) }.commit()
+            }
+        }
+    }
+
+    @Test
+    fun modernHomeSavedOldBoardTypeNeverBorrowsDefaultBoardOptionAuthority() = runBlocking {
+        val input = externalProvider(needHome = true)
+        withContext(Dispatchers.Main.immediate) {
+            val installed = install(input)
+            val requests = CopyOnWriteArrayList<HostHttpRequest>()
+            val preferences = context.getSharedPreferences("source-home-v2", android.content.Context.MODE_PRIVATE)
+            val sourceId = installed.manifest.sourceId.value
+            val original = preferences.getString(sourceId, null)
+            val saved = "{\"board\":\"60\",\"type\":\"119\"}"
+            preferences.edit().putString(sourceId, saved).commit()
+            lateinit var flow: SourceFlowController
+            flow = homeFlow(input, requests) {
+                assertNull(flow.modern.home)
+                assertEquals(saved, preferences.getString(sourceId, null))
+            }
+            try {
+                flow.open(installed)
+                flow.modern.loadHome()
+                assertEquals("invalid-input", flow.modern.failure)
+                assertNull(flow.modern.home)
+                assertEquals(listOf("49", "60"), requests.map { query(it.url)["fid"] })
+                assertTrue(requests.all { query(it.url)["typeid"] == null })
+                assertEquals(saved, preferences.getString(sourceId, null))
+                assertTrue(library.readerHistoryEntries().isEmpty())
+            } finally {
+                flow.close()
+                preferences.edit().apply { if (original == null) remove(sourceId) else putString(sourceId, original) }.commit()
+            }
+        }
+    }
+
+    @Test
+    fun modernHomeInvalidSavedChoiceFailsWithoutProducerSelectionOrPreferenceReset() = runBlocking {
+        val input = externalProvider(needHome = true)
+        withContext(Dispatchers.Main.immediate) {
+            val installed = install(input)
+            val requests = CopyOnWriteArrayList<HostHttpRequest>()
+            val preferences = context.getSharedPreferences("source-home-v2", android.content.Context.MODE_PRIVATE)
+            val sourceId = installed.manifest.sourceId.value
+            val original = preferences.getString(sourceId, null)
+            val invalid = "{\"board\":\"49\",\"type\":\"999\"}"
+            preferences.edit().putString(sourceId, invalid).commit()
+            lateinit var flow: SourceFlowController
+            flow = homeFlow(input, requests) {
+                assertNull(flow.modern.home)
+                assertEquals(invalid, preferences.getString(sourceId, null))
+            }
+            try {
+                flow.open(installed)
+                flow.modern.loadHome()
+                assertEquals("invalid-input", flow.modern.failure)
+                assertNull(flow.modern.home)
+                assertEquals(1, requests.size)
+                assertEquals("49", query(requests.single().url)["fid"])
+                assertNull(query(requests.single().url)["typeid"])
+                assertEquals(invalid, preferences.getString(sourceId, null))
+                assertTrue(library.readerHistoryEntries().isEmpty())
+                val malformed = "{\"board\":60}"
+                preferences.edit().putString(sourceId, malformed).commit()
+                flow.modern.loadHome()
+                assertEquals("invalid-input", flow.modern.failure)
+                assertNull(flow.modern.home)
+                assertEquals(1, requests.size) // No default fallback GET for a malformed saved preference.
+                assertEquals(malformed, preferences.getString(sourceId, null))
+            } finally {
+                flow.close()
+                preferences.edit().apply { if (original == null) remove(sourceId) else putString(sourceId, original) }.commit()
+            }
+        }
+    }
+
+    @Test
+    fun modernHomeAccountAndReplacementCancellationPreserveAdmittedContinuation() = runBlocking {
+        val input = externalProvider(needHome = true)
+        withContext(Dispatchers.Main.immediate) {
+            val installed = install(input)
+            val requests = CopyOnWriteArrayList<HostHttpRequest>()
+            val preferences = context.getSharedPreferences("source-home-v2", android.content.Context.MODE_PRIVATE)
+            val sourceId = installed.manifest.sourceId.value
+            val original = preferences.getString(sourceId, null)
+            val selected = mapOf("board" to "60", "type" to "all")
+            preferences.edit().putString(sourceId, JSONObject(selected).toString()).commit()
+            var blockNext = false
+            var entered = CompletableDeferred<Unit>()
+            var release = CompletableDeferred<Unit>()
+            val flow = homeFlow(input, requests) {
+                if (blockNext) { entered.complete(Unit); withContext(kotlinx.coroutines.NonCancellable) { release.await() } }
+            }
+            try {
+                flow.open(installed)
+                for (account in listOf(true, false)) {
+                    flow.modern.loadHome(selected = selected)
+                    assertNull(flow.modern.failure)
+                    val mounted = requireNotNull(flow.modern.home)
+                    val saved = preferences.getString(sourceId, null)
+                    entered = CompletableDeferred()
+                    release = CompletableDeferred()
+                    blockNext = true
+                    val pending = async {
+                        if (account) flow.modern.checkAccount()
+                        else flow.modern.selectHomeFilter(mounted, "board", "49")
+                    }
+                    withTimeout(10_000) { entered.await() }
+                    pending.cancel()
+                    blockNext = false
+                    if (!account) {
+                        assertEquals("49", flow.modern.homePrimary)
+                        assertNull("Pending board must never expose board 60 as board 49", flow.modern.home)
+                        val count = requests.size
+                        flow.modern.selectHomePrimary("60")
+                        assertEquals("Returning while a retired response is suspended must use admitted cache", count, requests.size)
+                    }
+                    assertSame(mounted, flow.modern.home)
+                    release.complete(Unit)
+                    pending.join()
+                    assertSame("Late response must not overwrite the returned cached board", mounted, flow.modern.home)
+                    assertEquals(selected, mounted.selectedFilters)
+                    assertEquals(saved, preferences.getString(sourceId, null))
+                    val before = requests.size
+                    flow.modern.loadHome(append = true)
+                    assertNull(flow.modern.failure)
+                    assertEquals(before + 1, requests.size)
+                    assertEquals("60", query(requests.last().url)["fid"])
+                    assertEquals("2", query(requests.last().url)["page"])
+                    assertNull(query(requests.last().url)["typeid"])
+                    assertEquals(selected, flow.modern.home?.selectedFilters)
+                    assertEquals(3, requireNotNull(flow.modern.home).sections.sumOf { it.items.size })
+                    assertEquals(saved, preferences.getString(sourceId, null))
+                    if (!account) {
+                        val merged = requireNotNull(flow.modern.home)
+                        val cachedCount = requests.size
+                        flow.modern.selectHomePrimary("49")
+                        assertEquals("Returning to a canceled cold tab must not implicitly retry", cachedCount, requests.size)
+                        assertNull(flow.modern.home)
+                        assertEquals("cancelled", flow.modern.failure)
+                        assertEquals("A canceled cold tab cannot replace the admitted saved query", saved, preferences.getString(sourceId, null))
+                        flow.modern.selectHomePrimary("60")
+                        assertSame(merged, flow.modern.home)
+                        assertEquals(cachedCount, requests.size)
+                    }
+                }
+                assertTrue(library.readerHistoryEntries().isEmpty())
+            } finally {
+                release.complete(Unit)
+                flow.close()
+                preferences.edit().apply { if (original == null) remove(sourceId) else putString(sourceId, original) }.commit()
+            }
+        }
+    }
+
+    @Test
+    fun modernHomeAbsentOrCancelledAppendRejectsWithoutChangingQueryAndRefreshRestoresMountedChoices() = runBlocking {
+        val input = externalProvider(needHome = true)
+        withContext(Dispatchers.Main.immediate) {
+            val installed = install(input)
+            val requests = CopyOnWriteArrayList<HostHttpRequest>()
+            val preferences = context.getSharedPreferences("source-home-v2", android.content.Context.MODE_PRIVATE)
+            val sourceId = installed.manifest.sourceId.value
+            val original = preferences.getString(sourceId, null)
+            val selected = mapOf("board" to "60", "type" to "all")
+            preferences.edit().putString(sourceId, JSONObject(selected).toString()).commit()
+            val entered = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            var blockNext = false
+            val verificationRequests = mutableSetOf<Int>()
+            lateinit var flow: SourceFlowController
+            var expectedMounted: org.tsuyomi.source.extensionmanager.SourceHomePageV2? = null
+            flow = homeFlow(input, requests, verificationRequests = verificationRequests) {
+                if (expectedMounted != null) assertSame(expectedMounted, flow.modern.home)
+                if (blockNext) { entered.complete(Unit); release.await() }
+            }
+            try {
+                flow.open(installed)
+                val initialSaved = preferences.getString(sourceId, null)
+                flow.modern.loadHome(append = true)
+                assertEquals("cursor-expired", flow.modern.failure)
+                assertNull(flow.modern.home)
+                assertTrue(requests.isEmpty())
+                assertEquals(initialSaved, preferences.getString(sourceId, null))
+                flow.modern.loadHome()
+                assertNull(flow.modern.failure)
+                val mounted = requireNotNull(flow.modern.home)
+                expectedMounted = mounted
+                val saved = preferences.getString(sourceId, null)
+                blockNext = true
+                val pending = async { flow.modern.loadHome(append = true) }
+                withTimeout(10_000) { entered.await() }
+                pending.cancel()
+                pending.join()
+                blockNext = false
+                assertSame(mounted, flow.modern.home)
+                assertEquals(saved, preferences.getString(sourceId, null))
+                val before = requests.size
+                flow.modern.loadHome(append = true)
+                assertEquals("cursor-expired", flow.modern.failure)
+                assertEquals(before, requests.size)
+                assertSame(mounted, flow.modern.home)
+                assertEquals(saved, preferences.getString(sourceId, null))
+                flow.modern.loadHome()
+                assertNull(flow.modern.failure)
+                assertEquals(listOf("60"), requests.drop(before).map { query(it.url)["fid"] })
+                assertTrue(requests.drop(before).all { query(it.url)["page"] == "1" && query(it.url)["typeid"] == null })
+                assertEquals(selected, flow.modern.home?.selectedFilters)
+                assertEquals(saved, preferences.getString(sourceId, null))
+                expectedMounted = null
+                val beforeRenewal = requests.size
+                verificationRequests += beforeRenewal + 1
+                val recoveryOwner = "home-append-renewal"
+                flow.modern.loadHome(append = true, recoveryOwnerId = recoveryOwner)
+                assertEquals("verification-required", flow.modern.failure)
+                resumeHomeRenewal(flow, installed, input, requests, recoveryOwner)
+                assertNull(flow.modern.failure)
+                assertEquals(2, requests.size - beforeRenewal)
+                assertTrue(requests.drop(beforeRenewal).all { query(it.url)["fid"] == "60" && query(it.url)["page"] == "2" })
+                assertEquals(3, requireNotNull(flow.modern.home).sections.sumOf { it.items.size })
+                assertEquals(selected, flow.modern.home?.selectedFilters)
+                assertTrue(library.readerHistoryEntries().isEmpty())
+            } finally {
+                release.complete(Unit)
+                flow.close()
+                preferences.edit().apply { if (original == null) remove(sourceId) else putString(sourceId, original) }.commit()
+            }
+        }
+    }
+
+    @Test
+    fun modernHomeSourceOptionsRejectDisabledAndAbaWhilePullOnlyChangePreservesRead() = runBlocking {
+        val input = externalProvider(needHome = true)
+        withContext(Dispatchers.Main.immediate) {
+            val installed = install(input)
+            val id = installed.manifest.sourceId.value
+            val preferences = context.getSharedPreferences("source-home-v2", android.content.Context.MODE_PRIVATE)
+            val originalPreference = preferences.getString(id, null)
+            preferences.edit().remove(id).commit()
+            val requests = CopyOnWriteArrayList<HostHttpRequest>()
+            var entered = CompletableDeferred<Unit>()
+            var release = CompletableDeferred<Unit>()
+            var block = false
+            val flow = homeFlow(input, requests) {
+                if (block) {
+                    block = false
+                    entered.complete(Unit)
+                    withContext(kotlinx.coroutines.NonCancellable) { release.await() }
+                }
+            }
+            try {
+                flow.open(installed)
+                flow.modern.loadHome()
+                assertNull(flow.modern.failure)
+                val original = requireNotNull(flow.modern.home)
+                val primary = original.filters.first()
+                val initialPrimary = original.selectedFilters[primary.id] ?: primary.defaultValue
+                val otherPrimary = primary.options.first { it.value != initialPrimary }.value
+                flow.modern.selectHomePrimary(otherPrimary)
+                val retiredTab = requireNotNull(flow.modern.home)
+                val cachedCount = requests.size
+                flow.modern.selectHomePrimary(initialPrimary)
+                assertSame(original, flow.modern.home)
+                assertEquals(cachedCount, requests.size)
+                block = true
+                val unaffected = async { flow.modern.loadHome() }
+                withTimeout(10_000) { entered.await() }
+                library.setFavoritesPullEnabled(id, false)
+                flow.sourceOptionsChanged(id, sourceEnabledChanged = false, favoritesPullChanged = true)
+                release.complete(Unit)
+                unaffected.await()
+                assertNull(flow.modern.failure)
+                assertNotSame(original, flow.modern.home)
+                val retained = requireNotNull(flow.modern.home)
+                val count = requests.size
+                flow.modern.pullFavorites()
+                assertEquals("favorites-pull-disabled", flow.modern.failure)
+                assertEquals(count, requests.size)
+                entered = CompletableDeferred(); release = CompletableDeferred(); block = true
+                val retired = async { flow.modern.loadHome() }
+                withTimeout(10_000) { entered.await() }
+                library.setSourceEnabled(id, false)
+                library.setSourceEnabled(id, true)
+                release.complete(Unit)
+                retired.await()
+                assertEquals("source-disabled", flow.modern.failure)
+                assertSame(retained, flow.modern.home)
+                library.setSourceEnabled(id, false)
+                flow.sourceOptionsChanged(id, sourceEnabledChanged = true, favoritesPullChanged = false)
+                val beforeDisabled = requests.size
+                flow.modern.loadHome(); assertEquals("source-disabled", flow.modern.failure)
+                flow.modern.checkAccount(); assertEquals("source-disabled", flow.modern.failure)
+                flow.modern.pullFavorites(); assertEquals("source-disabled", flow.modern.failure)
+                assertEquals(beforeDisabled, requests.size)
+                assertNull("Source revision retirement must discard the mounted Home", flow.modern.home)
+                assertNull(flow.modern.homeNavigation)
+                assertNull(flow.modern.homePrimary)
+                library.setSourceEnabled(id, true)
+                flow.sourceOptionsChanged(id, sourceEnabledChanged = true, favoritesPullChanged = false)
+                assertEquals("Enabling a source never starts a read", beforeDisabled, requests.size)
+                assertNull(flow.modern.home)
+                assertNull(flow.modern.homeNavigation)
+                flow.modern.loadHome()
+                assertNull(flow.modern.failure)
+                assertEquals(initialPrimary, flow.modern.homePrimary)
+                flow.modern.selectHomePrimary(otherPrimary)
+                assertNull(flow.modern.failure)
+                assertNotSame("Availability retirement must discard the old tab snapshot", retiredTab, flow.modern.home)
+                assertEquals(otherPrimary, requireNotNull(flow.modern.home).selectedFilters[primary.id])
+                assertTrue("An invalidated tab needs fresh admission, not implicit cached acceptance", requests.size > beforeDisabled)
+                assertTrue(requests.drop(beforeDisabled).all { query(it.url)["page"] == "1" })
+                val freshTab = requireNotNull(flow.modern.home)
+                val beforeRetire = requests.size
+                flow.modern.retire()
+                assertNull(flow.modern.home)
+                assertNull(flow.modern.homeNavigation)
+                assertNull(flow.modern.homePrimary)
+                assertEquals("Retiring a Home owner must not read or resurrect its tabs", beforeRetire, requests.size)
+                flow.modern.loadHome()
+                assertNull(flow.modern.failure)
+                assertNotSame(freshTab, flow.modern.home)
+                assertEquals(otherPrimary, requireNotNull(flow.modern.home).selectedFilters[primary.id])
+                assertTrue(requests.size > beforeRetire)
+            } finally {
+                release.complete(Unit)
+                flow.close()
+                preferences.edit().apply { if (originalPreference == null) remove(id) else putString(id, originalPreference) }.commit()
+            }
+        }
+    }
+
+    @Test
+    fun nativeFavoriteOptionsRejectAbaPublicationAndKeepDisabledLocalMirrorWithoutTransport() = runBlocking {
+        val input = externalProvider(needHome = true)
+        withContext(Dispatchers.Main.immediate) {
+            val installed = install(input)
+            val id = installed.manifest.sourceId.value
+            val identity = BookIdentity.Remote(id, "86420")
+            org.tsuyomi.core.security.VerifiedBrowserSessionStore(context).put(
+                org.tsuyomi.core.security.SourceCredentialPartition(id, HttpsOrigin("https://bbs.yamibo.com")),
+                org.tsuyomi.core.security.VerifiedBrowserSession("fixture_session=pull-option-account", "fixture-webview-agent/1",
+                    cookieInfo = listOf("fixture_session=pull-option-account; Domain=bbs.yamibo.com; Path=/; Secure; HttpOnly")))
+            var retire: String? = null
+            var listedTitle = "Retained complete favorite"
+            val requests = CopyOnWriteArrayList<HostHttpRequest>()
+            val wire = FixtureTransport { request ->
+                requests += request
+                val payload = when (query(request.url)["module"]) {
+                    "forumdisplay" -> JSONObject(requireNotNull(input.home).toString(Charsets.UTF_8)).getJSONObject("board49").apply {
+                        getJSONObject("Variables").apply {
+                            remove("member"); put("member_uid", "2468"); put("member_username", "Controlled pull options")
+                        }
+                    }
+                    "myfavthread" -> {
+                        val option = retire.also { retire = null }
+                        if (option == "source") { library.setSourceEnabled(id, false); library.setSourceEnabled(id, true) }
+                        if (option == "pull") { library.setFavoritesPullEnabled(id, false); library.setFavoritesPullEnabled(id, true) }
+                        JSONObject().put("Variables", JSONObject().put("member_uid", "2468").put("member_username", "Controlled pull options")
+                            .put("page", "1").put("count", "1").put("perpage", "20").put("list", JSONArray().put(JSONObject()
+                                .put("id", identity.remoteBookId).put("uid", "2468").put("favid", "7001").put("title", listedTitle)
+                                .put("lastpost", "1761600000").put("dateline", "1761500000"))))
+                    }
+                    else -> error("Unexpected native option request")
+                }
+                HostHttpResponse(200, request.url, HostResponseHeaders.of("Content-Type" to "application/json; charset=utf-8"), payload.toString().toByteArray())
+            }
+            fun freshFlow(): SourceFlowController {
+                lateinit var next: SourceFlowController
+                next = controller { pkg ->
+                    val client = SourceExtensionClient.open(pkg, SourceGatewayFactory.create(context, pkg, wire, directActionTokens),
+                        nativeReadLease = { operation, remote, chapter -> next.modern.nativeReadLease(pkg, operation, remote, chapter) })
+                    ExtensionSourceFlowSession(client, { throw AssertionError("Native options must not open browser verification") },
+                        SourceGatewayFactory.searchCredentialAuthority(context, pkg), SourceGatewayFactory.credentialStorageRevision(context, pkg))
+                }
+                return next
+            }
+            var flow = freshFlow()
+            try {
+                flow.open(installed); flow.modern.pullFavorites(); assertNull(flow.modern.failure)
+                val baseline = requireNotNull(flow.modern.libraryMirrorSnapshot(id))
+                assertEquals(listOf(identity), baseline.books.map { it.book.identity })
+                listedTitle = "Late result must not replace retained mirror"
+                for (option in listOf("source", "pull")) {
+                    retire = option
+                    flow.modern.pullFavorites()
+                    assertEquals(if (option == "source") "source-disabled" else "favorites-pull-disabled", flow.modern.failure)
+                    val retained = requireNotNull(flow.modern.libraryMirrorSnapshot(id))
+                    assertEquals(baseline, retained)
+                }
+                library.setFavoritesPullEnabled(id, false)
+                flow.sourceOptionsChanged(id, sourceEnabledChanged = false, favoritesPullChanged = true)
+                val count = requests.size
+                flow.modern.pullFavorites()
+                assertEquals("favorites-pull-disabled", flow.modern.failure)
+                assertEquals(count, requests.size)
+                library.setSourceEnabled(id, false)
+                flow.sourceOptionsChanged(id, sourceEnabledChanged = true, favoritesPullChanged = false)
+                flow.modern.restoreFavorites()
+                assertNull(flow.modern.failure)
+                assertEquals(baseline, flow.modern.libraryMirrorSnapshot(id))
+                assertEquals("Disabled local mirror restore cannot perform an account or favorites request", count, requests.size)
+                assertEquals("Retained complete favorite", flow.modern.favorites.single().title)
+                flow.close()
+                flow = freshFlow()
+                flow.open(installed)
+                assertFalse("Fresh controller has no live account observation", flow.modern.authenticated)
+                flow.modern.restoreFavorites()
+                assertNull(flow.modern.failure)
+                assertEquals("Disabled fresh controller must restore the exact same-credential retained mirror",
+                    baseline.books.map { it.book.identity }, flow.modern.favorites.map { it.identity })
+                assertEquals("Retained complete favorite", flow.modern.favorites.single().title)
+                assertEquals(baseline, flow.modern.libraryMirrorSnapshot(id))
+                assertFalse("Local saved-data restoration is not fresh website authentication", flow.modern.authenticated)
+                assertNull(flow.modern.accountName)
+                assertEquals("Cold disabled restoration cannot issue account, favorites or Detail requests", count, requests.size)
+                org.tsuyomi.core.security.VerifiedBrowserSessionStore(context).put(
+                    org.tsuyomi.core.security.SourceCredentialPartition(id, HttpsOrigin("https://bbs.yamibo.com")),
+                    org.tsuyomi.core.security.VerifiedBrowserSession("fixture_session=different-pull-account", "fixture-webview-agent/1",
+                        cookieInfo = listOf("fixture_session=different-pull-account; Domain=bbs.yamibo.com; Path=/; Secure; HttpOnly")))
+                flow.close()
+                flow = freshFlow()
+                flow.open(installed)
+                flow.modern.restoreFavorites()
+                assertTrue("Replacement credentials must never adopt the previous account's retained mirror", flow.modern.favorites.isEmpty())
+                assertNull(flow.modern.libraryMirrorSnapshot(id))
+                assertEquals(count, requests.size)
+                library.setSourceEnabled(id, true); library.setFavoritesPullEnabled(id, true)
+                flow.sourceOptionsChanged(id, sourceEnabledChanged = true, favoritesPullChanged = true)
+                assertEquals(count, requests.size)
+            } finally { flow.close() }
+        }
+    }
+
+    @Test
+    fun signedNativeFavoriteOptionsFencePhysicalAcceptanceButPreserveMandatorySettlement() = runBlocking {
+        val base = externalProvider(needHome = true)
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue("Signed native-write archive requires forumWriteArchive and forumWriteArchiveSha256", args.containsKey("forumWriteArchive"))
+        val archive = File(requireNotNull(args.getString("forumWriteArchive"))).readBytes()
+        val expected = requireNotNull(args.getString("forumWriteArchiveSha256"))
+        require(sha256(archive) == expected)
+        val members = mutableMapOf<String, ByteArray>()
+        ZipInputStream(ByteArrayInputStream(archive)).use { zip ->
+            while (true) {
+                val entry = zip.nextEntry ?: break
+                if (entry.name == "index.mjs" || entry.name == SourcePolicyV1.ASSET_PATH) members[entry.name] = zip.readBytes()
+            }
+        }
+        val input = base.copy(archive = archive, archiveSha256 = expected,
+            module = requireNotNull(members["index.mjs"]), policy = requireNotNull(members[SourcePolicyV1.ASSET_PATH]))
+        withContext(Dispatchers.Main.immediate) {
+            val installed = install(input)
+            assertTrue(installed.publisherIdentity is org.tsuyomi.source.extensionmanager.HxpPublisherIdentity.Signed)
+            assertTrue("The original signed fixture must carry its approved native ADD grant", "remote-library:write:add" in installed.effectiveCapabilities)
+            val id = installed.manifest.sourceId.value
+            val initialOptions = requireNotNull(library.sourceRemotePolicy(id))
+            assertTrue("Fresh native installation must materialize default-on source options", initialOptions.sourceEnabled && initialOptions.favoritesPullEnabled)
+            assertEquals(0L, initialOptions.sourceEnabledRevision)
+            assertEquals(0L, initialOptions.favoritesPullRevision)
+            assertFalse("Option defaults must not grant website mutation permission",
+                initialOptions.addWritebackEnabled || initialOptions.removeWritebackEnabled || initialOptions.moveWritebackEnabled)
+            val identity = BookIdentity.Remote(id, "86420")
+            val book = SourceBookSummary(identity, "Controlled native favorite", null, null, "https://bbs.yamibo.com/thread-86420-1-1.html")
+            org.tsuyomi.core.security.VerifiedBrowserSessionStore(context).put(
+                org.tsuyomi.core.security.SourceCredentialPartition(id, HttpsOrigin("https://bbs.yamibo.com")),
+                org.tsuyomi.core.security.VerifiedBrowserSession("fixture_session=option-account", "fixture-webview-agent/1",
+                    cookieInfo = listOf("fixture_session=option-account; Domain=bbs.yamibo.com; Path=/; Secure; HttpOnly")))
+            var present = false
+            var mutations = 0
+            var listReads = 0
+            var requests = 0
+            var acceptFirst = false
+            var reachedHandoff = CompletableDeferred<Unit>()
+            var release = CompletableDeferred<Unit>()
+            suspend fun respond(request: HostHttpRequest): HostHttpResponse {
+                require(request.url.host == "bbs.yamibo.com")
+                requests++
+                val parameters = query(request.url)
+                val payload = if (request.method == NetworkMethod.POST) {
+                    require(parameters["ac"] == "favorite" && parameters["id"] == identity.remoteBookId)
+                    mutations++; present = true
+                    "<html><body>Controlled mutation response; not success evidence</body></html>"
+                } else when (parameters["module"]) {
+                    "forumdisplay" -> JSONObject(requireNotNull(input.home).toString(Charsets.UTF_8)).getJSONObject("board49").apply {
+                        getJSONObject("Variables").apply {
+                            remove("member"); put("member_uid", "2468"); put("member_username", "Controlled option account")
+                        }
+                    }.toString()
+                    "myfavthread" -> {
+                        listReads++
+                        JSONObject().put("Variables", JSONObject().put("member_uid", "2468").put("member_username", "Controlled option account")
+                            .put("formhash", "controlled-formhash").put("page", "1").put("count", if (present) "1" else "0").put("perpage", "20")
+                            .put("list", JSONArray().apply { if (present) put(JSONObject().put("id", identity.remoteBookId).put("uid", "2468")
+                                .put("favid", "7001").put("title", book.title).put("lastpost", "1761600000").put("dateline", "1761500000")) })).toString()
+                    }
+                    else -> error("Unexpected controlled native request")
+                }
+                return HostHttpResponse(200, request.url, HostResponseHeaders.of("Content-Type" to
+                    if (request.method == NetworkMethod.POST) "text/html; charset=utf-8" else "application/json; charset=utf-8"), payload.toByteArray())
+            }
+            val wire = object : HostHttpTransport, HostNativeSingleHandoffTransport {
+                override suspend fun execute(request: HostHttpRequest) = respond(request)
+                override suspend fun executeSingleHandoff(request: HostHttpRequest): HostHttpResponse {
+                    if (request.method != NetworkMethod.POST) {
+                        requireNotNull(request.nativeAcceptance).invoke()
+                        return respond(request)
+                    }
+                    if (acceptFirst) requireNotNull(request.nativeAcceptance).invoke()
+                    reachedHandoff.complete(Unit)
+                    release.await()
+                    if (!acceptFirst) requireNotNull(request.nativeAcceptance).invoke()
+                    return respond(request)
+                }
+            }
+            lateinit var flow: SourceFlowController
+            flow = controller { pkg ->
+                val client = SourceExtensionClient.open(pkg, SourceGatewayFactory.create(context, pkg, wire, directActionTokens),
+                    nativeReadLease = { operation, remote, chapter -> flow.modern.nativeReadLease(pkg, operation, remote, chapter) },
+                    favoriteWriteAdmission = { lease -> flow.modern.admitFavoriteWrite(pkg, lease) })
+                ExtensionSourceFlowSession(client, { throw AssertionError("Native mutation must not open browser verification") },
+                    SourceGatewayFactory.searchCredentialAuthority(context, pkg), SourceGatewayFactory.credentialStorageRevision(context, pkg))
+            }
+            try {
+                flow.open(installed)
+                flow.modern.checkAccount(); assertNull(flow.modern.failure)
+                val permission = requireNotNull(flow.modern.captureFavoriteAction(installed, book, true, initialOptions))
+                assertTrue(flow.modern.authorizeFavoriteWrite(installed, true, permission))
+                val authorizedPolicy = requireNotNull(library.sourceRemotePolicy(id))
+                assertTrue("Native ADD authorization must commit before installer restoration", authorizedPolicy.addWritebackEnabled)
+                // Exercise the real root-drag preparation boundary, not a forwarding callback:
+                // prepare while enabled, queue across a persisted off/on cycle, then invoke.
+                val rootInstaller = SourceInstallController(context, library).also { it.restoreInstalled() }
+                assertEquals("Restoring the same signed publisher and full native grant must retain its receipt",
+                    authorizedPolicy, library.sourceRemotePolicy(id))
+                assertEquals(authorizedPolicy, rootInstaller.sourcePolicies[id])
+                val rootViewModels = ViewModelStore()
+                val rootNavigation = NavHostController(context).apply {
+                    setViewModelStore(rootViewModels)
+                    navigatorProvider.addNavigator(ComposeNavigator())
+                    graph = createGraph(startDestination = Routes.Library) {
+                        composable(Routes.Library) {}; composable(Routes.Detail) {}
+                    }
+                }
+                val rootCovers = SourceCoverCache(context)
+                try {
+                    val rootOwner = SourceRouteOwner(rootInstaller, flow, rootCovers, rootNavigation, {}, library, {})
+                    library.addToLibrary(org.tsuyomi.shared.librarydomain.LibraryBook(identity, book.title,
+                        SOURCE_FLOW_TEST_TIME, SOURCE_FLOW_TEST_TIME, canonicalUrl = book.canonicalUrl))
+                    val retainedProgress = org.tsuyomi.shared.librarydomain.ReadingProgress(identity,
+                        ReaderLocator(org.tsuyomi.shared.locator.DocumentIdentity(identity, "root-retained"),
+                            blockId = "retained-paragraph", characterOffset = 3, chapterProgress = 0.4,
+                            capturedAt = SOURCE_FLOW_TEST_TIME))
+                    library.saveProgress(retainedProgress)
+                    library.setRating(identity, 4)
+                    val retainedEntry = requireNotNull(library.libraryEntry(identity))
+                    val destination = org.tsuyomi.feature.library.LibraryDropDestination.RemoteMirror(id, null, "Website favorites")
+                    val origin = rootNavigation.currentBackStackEntry
+                    val requestsBeforePreparation = requests
+                    val prepared = rootOwner.prepareRemoteDestination(retainedEntry, destination)
+                    assertEquals("Synchronous root preparation must not issue a request", requestsBeforePreparation, requests)
+                    rootOwner.setSourceOption(id, false, favoritesPull = false)
+                    rootOwner.setSourceOption(id, true, favoritesPull = false)
+                    assertEquals("Off/on itself must not dispatch root work", requestsBeforePreparation, requests)
+                    assertNotNull("A prepared root intent cannot revive across source ABA", prepared())
+                    assertEquals("Retired root continuation must not perform even a fresh account read", requestsBeforePreparation, requests)
+                    assertSame("Retired root continuation must not navigate", origin, rootNavigation.currentBackStackEntry)
+                    assertNull("Retired root continuation must not hand Detail a new native intent", flow.takeFavoriteAction(identity, true))
+                    assertEquals(retainedEntry, library.libraryEntry(identity))
+                    assertEquals(retainedProgress, library.progress(identity))
+                    assertTrue(requireNotNull(library.sourceRemotePolicy(id)).addWritebackEnabled)
+
+                    // Positive control: a new explicit drag with the current projection reaches
+                    // real account preparation and Detail, without dispatching a website write.
+                    val fresh = rootOwner.prepareRemoteDestination(retainedEntry, destination)
+                    assertEquals(requestsBeforePreparation, requests)
+                    assertNull("Fresh root preparation must remain usable", fresh())
+                    assertTrue("Positive control must reach actual native preparation transport", requests > requestsBeforePreparation)
+                    assertEquals(Routes.Detail, rootNavigation.currentDestination?.route)
+                    assertEquals(identity, flow.selectedBook?.identity)
+                    assertNotNull(flow.takeFavoriteAction(identity, true))
+                    assertEquals(0, mutations)
+                    assertEquals(retainedEntry, library.libraryEntry(identity))
+                    assertEquals(retainedProgress, library.progress(identity))
+                    assertTrue(rootNavigation.popBackStack())
+                } finally { rootCovers.clear(); rootViewModels.clear() }
+                for (acceptedBeforeDisable in listOf(false, true)) {
+                    acceptFirst = acceptedBeforeDisable
+                    val actionOptions = requireNotNull(library.sourceRemotePolicy(id))
+                    reachedHandoff = CompletableDeferred(); release = CompletableDeferred()
+                    val lease = requireNotNull(flow.modern.captureFavoriteAction(installed, book, true, actionOptions))
+                    val readsBefore = listReads
+                    val pending = async { flow.modern.setFavorite(book, true, lease) }
+                    withTimeout(10_000) { reachedHandoff.await() }
+                    val readsAtHandoff = listReads
+                    val queued = if (!acceptedBeforeDisable) {
+                        val queuedLease = requireNotNull(flow.modern.captureFavoriteAction(installed, book, true, actionOptions))
+                        listOf(
+                            async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { flow.modern.setFavorite(book, true, queuedLease) },
+                            async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { flow.modern.reconcileFavorite(book, actionOptions) },
+                        )
+                    } else emptyList()
+                    val requestsAtHandoff = requests
+                    library.setSourceEnabled(id, false)
+                    library.setFavoritesPullEnabled(id, false)
+                    flow.sourceOptionsChanged(id, sourceEnabledChanged = true, favoritesPullChanged = true)
+                    if (!acceptedBeforeDisable) {
+                        library.setSourceEnabled(id, true)
+                        library.setFavoritesPullEnabled(id, true)
+                        flow.sourceOptionsChanged(id, sourceEnabledChanged = true, favoritesPullChanged = true)
+                    }
+                    release.complete(Unit)
+                    val result = withTimeout(10_000) { pending.await() }
+                    queued.forEach { queuedAction ->
+                        assertEquals("Queued old native intent must reject source ABA before account or favorites reads",
+                            RemoteMutationUiResult.Failure("source-disabled"), withTimeout(10_000) { queuedAction.await() })
+                    }
+                    val record = requireNotNull(library.bookReconciliation(id, identity.remoteBookId))
+                    if (acceptedBeforeDisable) {
+                        assertEquals(RemoteMutationUiResult.Confirmed, result)
+                        assertEquals(org.tsuyomi.shared.librarydomain.RemoteReconciliationState.CONFIRMED, record.state)
+                        assertEquals(1, mutations)
+                        assertEquals("Only bounded mandatory verification follows acceptance; no new full pull", readsAtHandoff + 1, listReads)
+                    } else {
+                        assertTrue(result is RemoteMutationUiResult.Failure || result == RemoteMutationUiResult.Cancelled)
+                        assertEquals(org.tsuyomi.shared.librarydomain.RemoteReconciliationState.CANCELLED, record.state)
+                        assertEquals(0, mutations)
+                        assertEquals(readsAtHandoff, listReads)
+                        assertEquals(requestsAtHandoff, requests)
+                    }
+                    assertTrue(readsAtHandoff > readsBefore)
+                    library.setSourceEnabled(id, true)
+                    library.setFavoritesPullEnabled(id, true)
+                    flow.sourceOptionsChanged(id, sourceEnabledChanged = true, favoritesPullChanged = true)
+                    assertEquals("Re-enable cannot trigger another favorites read", if (acceptedBeforeDisable) readsAtHandoff + 1 else readsAtHandoff, listReads)
+                    if (!acceptedBeforeDisable) {
+                        val currentOptions = requireNotNull(library.sourceRemotePolicy(id))
+                        assertTrue(currentOptions.sourceEnabledRevision > actionOptions.sourceEnabledRevision)
+                        val readsBeforeStaleCapture = listReads
+                        val writesBeforeStaleCapture = mutations
+                        val requestsBeforeStaleCapture = requests
+                        val delayedLease = flow.modern.captureFavoriteAction(installed, book, true, actionOptions)
+                        if (delayedLease != null) assertEquals("Delayed direct capture must retain its original pre-ABA policy revision",
+                            RemoteMutationUiResult.Failure("source-disabled"), flow.modern.setFavorite(book, true, delayedLease))
+                        assertEquals("A stale captured policy cannot mint a fresh account/pull epoch", readsBeforeStaleCapture, listReads)
+                        assertEquals("A delayed stale policy cannot perform any native request", requestsBeforeStaleCapture, requests)
+                        assertEquals("A stale captured policy cannot dispatch a mutation", writesBeforeStaleCapture, mutations)
+                    }
+                }
+            } finally { release.complete(Unit); flow.close() }
+        }
+    }
+
+    @Test
+    fun nativeFavoriteListedRevisionMarksPersistAcrossPullRestoreAndLocalCopyWithoutWebsiteWrites() {
+        val input = externalProvider()
+        val requests = CopyOnWriteArrayList<HostHttpRequest>()
+        val book = BookIdentity.Remote("org.tsuyomi.yamibo", "86420")
+        val unselectedBook = BookIdentity.Remote(book.sourceId, "86421")
+        val mirrorIdentities = listOf(book, unselectedBook)
+        val refreshedTitle = "[Controlled tag] Refreshed favorite title"
+        val refreshedAuthor = "Zulu"
+        val canonicalAuthor = "Alpha"
+        val refreshedCover = "https://bbs.yamibo.com/data/attachment/forum/controlled-metadata-cover.jpg"
+        val knownCover = "https://bbs.yamibo.com/data/attachment/forum/known-metadata-cover.jpg"
+        val canonical = "https://bbs.yamibo.com/thread-86420-1-1.html"
+        var detailCover: String? = null
+        var detailTitle = refreshedTitle
+        var listedTitle = "Controlled favorite revision"
+        var pausedModule: String? = null
+        var rejectedModule: String? = null
+        var entered = CompletableDeferred<Unit>()
+        var release = CompletableDeferred<Unit>()
+        val updates = RoomUpdateStore(database)
+        val updatePolicy = UpdatePolicy(UpdateCadence.HOURS_12, unmeteredOnly = true, requiresCharging = true)
+        var listedTimestamp = "1761600000"
+        val wire = FixtureTransport { request ->
+            requests += request
+            require(request.method == NetworkMethod.GET && request.url.host == "bbs.yamibo.com")
+            assertEquals("Controlled native reads must carry the seeded synthetic cookie custody",
+                "fixture_session=revision-account", request.headers["cookie"])
+            val parameters = query(request.url)
+            require(parameters["version"] == "1")
+            if (parameters["module"] == pausedModule) {
+                entered.complete(Unit)
+                withContext(kotlinx.coroutines.NonCancellable) { release.await() }
+            }
+            val response = when (parameters["module"]) {
+                "profile" -> JSONObject().put("Variables", JSONObject()
+                    .put("member_uid", "2468").put("member_username", "Controlled revision account"))
+                "myfavthread" -> JSONObject().put("Variables", JSONObject()
+                    .put("member_uid", "2468").put("member_username", "Controlled revision account")
+                    .put("page", "1").put("count", "2").put("perpage", "20")
+                    .put("list", JSONArray().put(JSONObject()
+                        .put("id", book.remoteBookId).put("uid", "2468").put("favid", "7001")
+                        .put("title", listedTitle).put("author", refreshedAuthor)
+                        .put("lastpost", listedTimestamp).put("dateline", "1761500000"))
+                        .put(JSONObject().put("id", unselectedBook.remoteBookId).put("uid", "2468").put("favid", "7002")
+                            .put("title", "Unselected favorite stays unchanged")
+                            .put("lastpost", "1761600000").put("dateline", "1761500000"))))
+                "viewthread" -> {
+                    require(parameters["tid"] == book.remoteBookId && parameters["authorid"] == null)
+                    // Synthetic source wire metadata, parsed by the unchanged installed producer.
+                    // No new physical page, chapter, reply or append-only evidence is introduced.
+                    JSONObject(input.page1.toString(Charsets.UTF_8)).apply {
+                        getJSONObject("Variables").apply {
+                            getJSONObject("thread").put("subject", detailTitle).put("author", refreshedAuthor)
+                            getJSONArray("postlist").getJSONObject(0).apply {
+                                put("author", refreshedAuthor)
+                                put("message", detailCover?.let {
+                                    "<img src='$it' alt='Controlled cover' width='800' height='1200'>" + getString("message")
+                                } ?: "<p>Controlled metadata without artwork</p>")
+                            }
+                            if (detailCover == null) getJSONArray("postlist").let { posts ->
+                                for (index in 0 until posts.length()) posts.getJSONObject(index).apply {
+                                    put("message", "<p>Controlled metadata without artwork</p>")
+                                    remove("attachments")
+                                }
+                            }
+                        }
+                    }
+                }
+                else -> error("Unexpected native favorites request")
+            }
+            if (parameters["module"] == rejectedModule) response.getJSONObject("Variables").apply {
+                if (rejectedModule == "myfavthread") getJSONArray("list").getJSONObject(0).put("uid", "9999")
+                else getJSONObject("thread").put("tid", "99999")
+            }
+            HostHttpResponse(200, request.url, HostResponseHeaders.of("Content-Type" to "application/json; charset=utf-8"),
+                response.toString().toByteArray(Charsets.UTF_8))
+        }
+        fun newFlow(): SourceFlowController {
+            lateinit var flow: SourceFlowController
+            flow = controller { pkg ->
+                val client = SourceExtensionClient.open(pkg, SourceGatewayFactory.create(context, pkg, wire, directActionTokens),
+                    nativeReadLease = { operation, identity, chapter -> flow.modern.nativeReadLease(pkg, operation, identity, chapter) })
+                ExtensionSourceFlowSession(client, { throw AssertionError("Controlled favorites must not open browser verification") },
+                    SourceGatewayFactory.searchCredentialAuthority(context, pkg), SourceGatewayFactory.credentialStorageRevision(context, pkg))
+            }
+            return flow
+        }
+        fun main(block: suspend () -> Unit) = runBlocking { withContext(Dispatchers.Main.immediate) { block() } }
+        val environment = DisplayEnvironment(
+            preferences = DisplayPreferences(displayPreference = DisplayPreference.STANDARD),
+            effectiveProfile = DisplayProfile.STANDARD, decisionReason = DisplayDecisionReason.MANUAL_STANDARD,
+            detectedDeviceLabel = null, dynamicColorEligible = false, dynamicColorEffective = false,
+            effectiveDarkTheme = false, motionPolicy = MotionPolicy.STANDARD, redrawEpoch = 0L,
+        )
+        val mounted = androidx.compose.runtime.mutableStateOf(false)
+        val coverCache = SourceCoverCache(context)
+        lateinit var installed: VerifiedHxpPackage
+        lateinit var installer: SourceInstallController
+        var flow: SourceFlowController? = null
+        val models = ViewModelStore()
+        val application = context.applicationContext as TsuyomiApplication
+        lateinit var libraryFlow: LibraryFlowController
+        lateinit var localBook: LocalBookFlow
+        lateinit var publicationImports: PublicationImportCoordinator
+        val navReference = AtomicReference<NavHostController>()
+        val detailReference = AtomicReference<SourceDetailRouteOwner>()
+        var remotePolicyBefore: org.tsuyomi.shared.librarydomain.SourceRemotePolicy? = null
+        var availabilityBefore: org.tsuyomi.shared.librarydomain.SourceAvailability? = null
+        try {
+            main {
+                installed = install(input)
+                assertTrue("This regression requires the unchanged signed native-favorites producer", installed.publisherIdentity is HxpPublisherIdentity.Signed)
+                assertTrue("Legacy remoteLibrary.read does not authorize flat native favorites",
+                    "remote-library:read:flat" in installed.effectiveCapabilities)
+                library.saveBook(org.tsuyomi.shared.librarydomain.LibraryBook(book, "Known favorite", coverUrl = knownCover,
+                    author = refreshedAuthor, authors = linkedSetOf(refreshedAuthor, canonicalAuthor),
+                    canonicalUrl = "https://bbs.yamibo.com/forum.php?mod=viewthread&tid=86420",
+                    addedAt = SOURCE_FLOW_TEST_TIME, metadataUpdatedAt = SOURCE_FLOW_TEST_TIME))
+                installer = SourceInstallController(context, library)
+                // Normal route bootstrap publishes the trusted package catalog used by sourceRoutes.
+                // Foreground activation alone does not populate that catalog.
+                installer.restoreInstalled()
+                val routePackage = installer.trustedInstalledPackages.single { it.manifest.sourceId.value == book.sourceId }
+                assertEquals(installed.packageSha256, routePackage.packageSha256)
+                assertEquals(installed.effectiveGrantFingerprint, routePackage.effectiveGrantFingerprint)
+                assertNotNull(routePackage.sourcePolicy?.favorites?.read)
+                assertNotNull(installer.activateInstalledSource(book.sourceId))
+                remotePolicyBefore = requireNotNull(library.sourceRemotePolicy(book.sourceId))
+                assertFalse(requireNotNull(remotePolicyBefore).addWritebackEnabled)
+                assertFalse(requireNotNull(remotePolicyBefore).removeWritebackEnabled)
+                availabilityBefore = requireNotNull(library.sourceAvailability(book.sourceId))
+                assertTrue(requireNotNull(availabilityBefore).available)
+                assertNotNull(installed.sourcePolicy?.favorites?.read)
+                // Use the real persisted settings owner, without scheduling a scan or inventing evidence.
+                updates.setPolicy(updatePolicy)
+                updates.excludeSource(book.sourceId, true)
+                assertEquals(updatePolicy, updates.snapshots.first().policy)
+                assertEquals(setOf(book.sourceId), updates.snapshots.first().excludedSources)
+                libraryFlow = LibraryFlowController(library, application.libraryPreferencesRepository)
+                localBook = LocalBookFlow(application, SavedStateHandle()).also { models.put("metadata-local-book", it) }
+                publicationImports = PublicationImportCoordinator(application, SavedStateHandle()).also { models.put("metadata-imports", it) }
+                // A positive account response cannot authenticate anonymous host credential authority.
+                // Seed the real encrypted store, including cookie metadata required by native custody.
+                org.tsuyomi.core.security.VerifiedBrowserSessionStore(context).put(
+                    org.tsuyomi.core.security.SourceCredentialPartition(book.sourceId, HttpsOrigin("https://bbs.yamibo.com")),
+                    org.tsuyomi.core.security.VerifiedBrowserSession("fixture_session=revision-account", "fixture-webview-agent/1",
+                        cookieInfo = listOf("fixture_session=revision-account; Domain=bbs.yamibo.com; Path=/; Secure; HttpOnly")),
+                )
+                assertNotEquals("anonymous", SourceGatewayFactory.searchCredentialAuthority(context, installed))
+                val first = newFlow().also { flow = it }
+                assertTrue(first.open(installed) in setOf(SourceSessionOpenResult.OPENED, SourceSessionOpenResult.ALREADY_OPEN, SourceSessionOpenResult.PACKAGE_CHANGED))
+                assertEquals("Activating/opening a source is not an explicit favorites pull", 0,
+                    requests.count { query(it.url)["module"] == "myfavthread" })
+                first.modern.pullFavorites()
+                assertNull(first.modern.failure)
+                assertTrue(first.modern.authenticated)
+                assertEquals(mirrorIdentities, first.modern.favorites.map { it.identity })
+                assertTrue("First listed revision establishes a baseline", first.modern.favoriteMetadataChanged.isEmpty())
+                assertTrue("A read-only pull cannot COPY to local Library", library.libraryEntries().isEmpty())
+                assertEquals("A fresh pull must immediately expose the exact book's retained artwork", knownCover, first.modern.favorites.first().coverUrl)
+                assertEquals("A supplied canonical replacement is the mounted artwork referrer", canonical, first.modern.favorites.first().canonicalUrl)
+                assertEquals(library.book(book)?.coverUrl, first.modern.favorites.first().coverUrl)
+                assertEquals("Fresh multi-author metadata must match committed Room canonicalization", canonicalAuthor, first.modern.favorites.first().author)
+                assertEquals(library.book(book)?.author, first.modern.favorites.first().author)
+                assertEquals("Retaining known artwork must not crawl Detail during a fresh pull", 0,
+                    requests.count { query(it.url)["module"] == "viewthread" })
+                first.modern.refreshFavoriteMetadata(setOf(book))
+                assertNull(first.modern.failure)
+                assertEquals("Explicit Detail omission must not blank known artwork before re-entry", knownCover, first.modern.favorites.first().coverUrl)
+                assertEquals(canonical, first.modern.favorites.first().canonicalUrl)
+                assertEquals(library.book(book)?.coverUrl, first.modern.favorites.first().coverUrl)
+                assertEquals("Explicit refresh must expose the committed author, not the incoming preferred author", canonicalAuthor, first.modern.favorites.first().author)
+                assertEquals(library.book(book)?.author, first.modern.favorites.first().author)
+                assertTrue(first.modern.favoriteMetadataChanged.isEmpty())
+                val favoriteReadsBeforeCopy = requests.count { query(it.url)["module"] == "myfavthread" }
+                assertEquals(1, first.modern.copyFavorites(setOf(book)))
+                assertNull(first.modern.failure)
+                assertEquals("COPY must not reread or mutate website favorites", favoriteReadsBeforeCopy,
+                    requests.count { query(it.url)["module"] == "myfavthread" })
+                assertEquals(listOf(book), library.libraryEntries().map { it.book.identity })
+                library.setRating(book, 4)
+                library.setReadLater(book, true)
+                library.setLocalTags(book, listOf("Keep local metadata"))
+
+                // Only the website-listed lastpost changes. The original maintained producer consumes
+                // the native safeView output; no test parser or normalized metadata echo is involved.
+                listedTimestamp = "1761600060"
+                first.modern.pullFavorites()
+                assertNull(first.modern.failure)
+                assertEquals("Native public filtering must preserve the producer's listed revision evidence",
+                    setOf(book), first.modern.favoriteMetadataChanged)
+                first.modern.pullFavorites()
+                assertNull(first.modern.failure)
+                assertEquals("An unresolved mark survives an identical listed timestamp", setOf(book), first.modern.favoriteMetadataChanged)
+                assertEquals(listOf(book), library.libraryEntries().map { it.book.identity })
+                assertTrue(library.readerHistoryEntries().isEmpty())
+                assertNull(library.progress(book))
+                assertEquals(3, requests.count { query(it.url)["module"] == "myfavthread" })
+
+                first.modern.restoreFavorites()
+                assertNull(first.modern.failure)
+                assertEquals(mirrorIdentities, first.modern.favorites.map { it.identity })
+                assertEquals("The current owner's persisted marker survives saved restoration",
+                    setOf(book), first.modern.favoriteMetadataChanged)
+                assertEquals("Saved restoration must not reread website favorites", 3,
+                    requests.count { query(it.url)["module"] == "myfavthread" })
+
+                first.close()
+                val restored = newFlow().also { flow = it }
+                assertTrue(restored.open(installed) in setOf(SourceSessionOpenResult.OPENED, SourceSessionOpenResult.ALREADY_OPEN, SourceSessionOpenResult.PACKAGE_CHANGED))
+                restored.modern.restoreFavorites()
+                assertNull(restored.modern.failure)
+                assertTrue("A new controller cannot adopt the retired owner's saved membership", restored.modern.favorites.isEmpty())
+                assertTrue(restored.modern.favoriteMetadataChanged.isEmpty())
+                assertNull(restored.modern.favoritesObservedAt)
+                assertEquals("Retired-owner restoration must not reread website favorites", 3,
+                    requests.count { query(it.url)["module"] == "myfavthread" })
+                assertEquals("Retiring the website mirror owner cannot remove the local COPY",
+                    listOf(book), library.libraryEntries().map { it.book.identity })
+
+                // A fresh explicit complete pull establishes this new owner. The unchanged timestamp
+                // cannot create a mark from an empty baseline: it must retain the persisted prior mark.
+                restored.modern.pullFavorites()
+                assertNull(restored.modern.failure)
+                assertEquals(mirrorIdentities, restored.modern.favorites.map { it.identity })
+                assertEquals("The new complete owner must retain the persisted same-credential mark",
+                    setOf(book), restored.modern.favoriteMetadataChanged)
+                assertEquals(4, requests.count { query(it.url)["module"] == "myfavthread" })
+                restored.modern.restoreFavorites()
+                assertNull(restored.modern.failure)
+                assertEquals(mirrorIdentities, restored.modern.favorites.map { it.identity })
+                assertEquals("The admitted new owner's marker must restore from the persisted mirror",
+                    setOf(book), restored.modern.favoriteMetadataChanged)
+                assertTrue("Listed metadata changes are not signed appended-chapter updates", updates.snapshots.first().updates.isEmpty())
+                assertNull(updates.previousAnchor(book))
+                mounted.value = true
+            }
+            composeRule.setContent {
+                if (mounted.value) DisplayEnvironmentProvider(environment) { TsuyomiTheme(environment) {
+                    val current = requireNotNull(flow)
+                    val nav = rememberNavController()
+                    navReference.set(nav)
+                    val owner = remember(nav) { SourceRouteOwner(installer, current, coverCache, nav, {}, library, {}) }
+                    BoxWithConstraints(Modifier.fillMaxSize()) {
+                        val windowSize = TsuyomiWindowSize(maxWidth.value.toInt(), maxHeight.value.toInt())
+                        CompositionLocalProvider(LocalDestinationScaffold provides DestinationScaffold(
+                            windowSize = windowSize,
+                            instantNavigation = true,
+                            topBar = { route, _ ->
+                                if (!destinationOwnsAppBar(route)) {
+                                    TsuyomiTopBar(routeTitle(route), onNavigateUp = { nav.navigateUp() })
+                                }
+                            },
+                            navigation = { route, entry, layout ->
+                                if (destinationShowsPrimaryNavigation(route, layout)) {
+                                    TsuyomiNavigation(layout = layout, items = navigationItems(),
+                                        selectedRoute = entry.savedStateHandle.get<String>(BookCallerRootKey) ?: rootRouteFor(route),
+                                        onSelect = { nav.selectRoot(it.route) })
+                                }
+                            },
+                        )) {
+                            NavHost(nav, startDestination = Routes.RemoteLibrary,
+                                enterTransition = { androidx.compose.animation.EnterTransition.None }, exitTransition = { androidx.compose.animation.ExitTransition.None }) {
+                                sourceRoutes(navController = nav, owner = owner, libraryFlow = libraryFlow,
+                                    readerPreferences = PortableReaderPreferences(), onReaderPreferencesChanged = {},
+                                    detailChrome = { detail, _, _ -> detailReference.set(detail) },
+                                    onExactChapterCompleted = {}, onRequestRemoveFromLibrary = {},
+                                    localBook = localBook, publicationImports = publicationImports, sourceHomeList = false)
+                            }
+                        }
+                    }
+                } }
+            }
+            composeRule.onNodeWithText("元数据有变化").assertIsDisplayed()
+            composeRule.onNodeWithText("+1").assertDoesNotExist()
+            val mirrorBeforeRefresh = requireNotNull(flow).modern.favorites.toList()
+            val localBeforeRefresh = runBlocking { requireNotNull(library.libraryEntry(book)) }
+            detailCover = refreshedCover
+            composeRule.onNodeWithText("Controlled favorite revision").performTouchInput { longClick() }
+            composeRule.onNodeWithContentDescription("更多操作").performClick()
+            composeRule.onNodeWithText("刷新所选书目信息").performClick()
+            composeRule.waitUntil(10_000) {
+                requireNotNull(flow).modern.favorites.firstOrNull()?.title == refreshedTitle && !requireNotNull(flow).modern.working
+            }
+            composeRule.onNodeWithText(refreshedTitle).assertIsDisplayed()
+            composeRule.onNodeWithText("元数据有变化").assertIsDisplayed()
+            composeRule.onNodeWithText(context.getString(R.string.modern_source_metadata_refreshed, 1, 0)).assertIsDisplayed()
+            main {
+                val current = requireNotNull(flow)
+                assertNull(current.modern.failure)
+                assertEquals("Only declared selected metadata may change", mirrorBeforeRefresh.map {
+                    if (it.identity == book) it.copy(title = refreshedTitle, author = canonicalAuthor, coverUrl = refreshedCover) else it
+                }, current.modern.favorites)
+                assertEquals(setOf(book), current.modern.favoriteMetadataChanged)
+                assertEquals("Refresh must not read an unselected Detail or pull website membership", 2,
+                    requests.count { query(it.url)["module"] == "viewthread" })
+                assertEquals(4, requests.count { query(it.url)["module"] == "myfavthread" })
+                val localAfterRefresh = requireNotNull(library.libraryEntry(book))
+                assertEquals("Metadata refresh retains local membership, rating, tags and Read Later",
+                    localBeforeRefresh.copy(book = localAfterRefresh.book), localAfterRefresh)
+                assertEquals(localBeforeRefresh.book.copy(title = refreshedTitle, author = canonicalAuthor,
+                    coverUrl = refreshedCover, metadataUpdatedAt = localAfterRefresh.book.metadataUpdatedAt),
+                    localAfterRefresh.book)
+                assertEquals("Supplied artwork replaces known artwork in the mounted mirror immediately", refreshedCover, current.modern.favorites.first().coverUrl)
+                assertEquals(localAfterRefresh.book.canonicalUrl, current.modern.favorites.first().canonicalUrl)
+                assertEquals(setOf(canonicalAuthor, refreshedAuthor), localAfterRefresh.book.authors)
+                assertEquals("Mounted metadata must equal the committed multi-author record before re-entry", localAfterRefresh.book.author, current.modern.favorites.first().author)
+                val freshMetadata = current.modern.favorites.associateBy { it.identity }
+                current.modern.restoreFavorites()
+                assertNull(current.modern.failure)
+                assertEquals("Saved restoration cannot change freshly published canonical metadata", freshMetadata,
+                    current.modern.favorites.associateBy { it.identity })
+                assertEquals("Selected metadata and unresolved mark are durable, not UI-only", refreshedTitle, current.modern.favorites.first().title)
+                assertEquals(setOf(book), current.modern.favoriteMetadataChanged)
+                assertEquals(updatePolicy, updates.snapshots.first().policy)
+                assertEquals(setOf(book.sourceId), updates.snapshots.first().excludedSources)
+                assertTrue(updates.snapshots.first().updates.isEmpty())
+                assertNull(updates.previousAnchor(book))
+            }
+            composeRule.onNodeWithContentDescription("退出选择").performClick()
+            composeRule.onNodeWithText(refreshedTitle).performClick()
+            composeRule.waitUntil(10_000) {
+                navReference.get().currentBackStackEntry?.destination?.route == Routes.Detail &&
+                    requireNotNull(flow).modern.favoriteMetadataChanged.isEmpty() &&
+                    detailReference.get()?.state is org.tsuyomi.feature.book.SourceBookState.Content &&
+                    detailReference.get()?.directoryState is org.tsuyomi.feature.book.SourceBookState.Content
+            }
+            composeRule.onNodeWithText(refreshedTitle).assertIsDisplayed()
+            composeRule.onNodeWithText(refreshedAuthor).assertIsDisplayed()
+            main {
+                val entry = requireNotNull(navReference.get().currentBackStackEntry)
+                assertEquals(book.sourceId, entry.savedStateHandle.get<String>(DetailSourceIdKey))
+                assertEquals(installed.packageSha256, entry.savedStateHandle.get<String>(DetailPackageShaKey))
+                assertEquals(book, requireNotNull(flow).selectedBook?.identity)
+                assertEquals(book, (requireNotNull(detailReference.get()).state as org.tsuyomi.feature.book.SourceBookState.Content).value.summary.identity)
+                assertEquals(refreshedCover, (requireNotNull(detailReference.get()).state as org.tsuyomi.feature.book.SourceBookState.Content).value.summary.coverUrl)
+                assertTrue("The real mirror-to-Detail action acknowledges the persisted mark", requireNotNull(flow).modern.favoriteMetadataChanged.isEmpty())
+            }
+            // Return through the actual graph, which restores from the persisted observation again.
+            composeRule.runOnIdle { assertTrue(navReference.get().popBackStack()) }
+            composeRule.onNodeWithText(refreshedTitle).assertIsDisplayed()
+            composeRule.onNodeWithText("元数据有变化").assertDoesNotExist()
+            main {
+                val current = requireNotNull(flow)
+                current.modern.restoreFavorites()
+                assertNull(current.modern.failure)
+                assertEquals(mirrorIdentities, current.modern.favorites.map { it.identity })
+                assertTrue("Acknowledgement survives a persisted mirror restore", current.modern.favoriteMetadataChanged.isEmpty())
+                assertEquals(remotePolicyBefore, library.sourceRemotePolicy(book.sourceId))
+                assertEquals(availabilityBefore, library.sourceAvailability(book.sourceId))
+                assertEquals(installed.packageSha256, installer.resolveInstalledSource(book.sourceId)?.packageSha256)
+                assertEquals(installed.effectiveGrantFingerprint, installer.resolveInstalledSource(book.sourceId)?.effectiveGrantFingerprint)
+                assertEquals(updatePolicy, updates.snapshots.first().policy)
+                assertEquals(setOf(book.sourceId), updates.snapshots.first().excludedSources)
+                assertTrue("No metadata operation may manufacture append-only update items", updates.snapshots.first().updates.isEmpty())
+                assertNull(updates.previousAnchor(book))
+                assertEquals(listOf(book), library.libraryEntries().map { it.book.identity })
+                assertEquals("Neither saved restoration nor UI entry may reread website favorites", 4,
+                    requests.count { query(it.url)["module"] == "myfavthread" })
+                assertTrue("Pull, restore, selected metadata refresh, Detail acknowledgement and local COPY must never write the website",
+                    requests.all { it.method == NetworkMethod.GET && query(it.url)["module"] in setOf("profile", "myfavthread", "viewthread") })
+                assertTrue(library.readerHistoryEntries().isEmpty())
+                assertNull(library.progress(book))
+                current.modern.pullFavorites()
+                assertNull(current.modern.failure)
+                assertEquals("A later fresh pull must retain replaced artwork without saved restoration", refreshedCover, current.modern.favorites.first().coverUrl)
+                assertEquals(canonical, current.modern.favorites.first().canonicalUrl)
+                assertEquals("Fresh pulls keep committed canonical authors as well as artwork", library.book(book)?.author, current.modern.favorites.first().author)
+                val visibleBeforeRetirement = current.modern.favorites.toList()
+                val storedBeforeRetirement = requireNotNull(library.book(book))
+                listedTitle = "Cancelled or rejected favorite title"
+                detailTitle = "Cancelled or rejected Detail title"
+                detailCover = "https://bbs.yamibo.com/data/attachment/forum/retired-metadata-cover.jpg"
+                for (module in listOf("myfavthread", "viewthread")) {
+                    pausedModule = module
+                    entered = CompletableDeferred(); release = CompletableDeferred()
+                    coroutineScope {
+                        val pending = async {
+                            if (module == "myfavthread") current.modern.pullFavorites()
+                            else current.modern.refreshFavoriteMetadata(setOf(book))
+                        }
+                        withTimeout(10_000) { entered.await() }
+                        pending.cancel()
+                        release.complete(Unit)
+                        withTimeout(10_000) { pending.join() }
+                        assertTrue(pending.isCancelled)
+                    }
+                    pausedModule = null
+                    assertEquals("Cancelled $module cannot publish late artwork", visibleBeforeRetirement, current.modern.favorites)
+                    assertEquals(storedBeforeRetirement, library.book(book))
+                    rejectedModule = module
+                    if (module == "myfavthread") current.modern.pullFavorites()
+                    else current.modern.refreshFavoriteMetadata(setOf(book))
+                    rejectedModule = null
+                    if (module == "myfavthread") assertNotNull(current.modern.failure)
+                    else assertEquals(context.getString(R.string.modern_source_metadata_refreshed, 0, 1), current.modern.receipt)
+                    assertEquals("Rejected $module cannot publish foreign metadata", visibleBeforeRetirement, current.modern.favorites)
+                    assertEquals(storedBeforeRetirement, library.book(book))
+                }
+            }
+        } finally {
+            release.complete(Unit)
+            composeRule.runOnIdle { mounted.value = false }
+            composeRule.waitForIdle()
+            main { try { models.clear(); flow?.close() } finally { coverCache.clear() } }
+        }
+    }
+
+    @Test
+    fun verifiedPageCaptureDoesNotInheritPausedRequestAfterGesturelessNonredirectNavigation() {
+        val requestUrl = "https://allowed.example/search?query=fixture"
+        val laterPageUrl = "https://allowed.example/book/1234.htm"
+        val session = ControlledWebLoginSession(
+            context, "fixture.provenance", setOf(HttpsOrigin("https://allowed.example")), SourceCredentialStore(context),
+        )
+        val mounted = androidx.compose.runtime.mutableStateOf(true)
+        lateinit var view: WebView
+        fun main(block: suspend () -> Unit) = runBlocking { withContext(Dispatchers.Main.immediate) { block() } }
+        suspend fun loadSyntheticPage(url: String, marker: String) {
+            val readyMessage = "tsuyomi-provenance-ready:$url"
+            val previousClient = view.webChromeClient
+            try {
+                withTimeout(5_000) {
+                    val document = suspendCancellableCoroutine<String> { continuation ->
+                        var documentLoaded = false
+                        var probePending = false
+                        fun observeCommittedDocument() {
+                            if (!documentLoaded || probePending || !continuation.isActive) return
+                            probePending = true
+                            view.post {
+                                if (!continuation.isActive) return@post
+                                view.evaluateJavascript(
+                                    """(function(){var marker=document.getElementById('fixture-marker');return JSON.stringify({url:window.location.href,state:document.readyState,marker:marker?marker.textContent:null});})()""",
+                                ) { value ->
+                                    probePending = false
+                                    if (continuation.isActive) {
+                                        val serialized = org.json.JSONTokener(value).nextValue() as? String
+                                        val actual = serialized?.let { JSONObject(it) }
+                                        if (view.url == url && view.progress == 100 && actual?.optString("url") == url &&
+                                            actual.optString("state") == "complete" && actual.optString("marker") == marker) {
+                                            continuation.resume(value)
+                                        } else {
+                                            // Observe on the next UI turn; never reload or accept a previous document.
+                                            observeCommittedDocument()
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        view.webChromeClient = object : WebChromeClient() {
+                            override fun onProgressChanged(current: WebView?, progress: Int) {
+                                super.onProgressChanged(current, progress)
+                                observeCommittedDocument()
+                            }
+
+                            override fun onConsoleMessage(message: android.webkit.ConsoleMessage): Boolean {
+                                if (message.message() != readyMessage) return super.onConsoleMessage(message)
+                                documentLoaded = true
+                                observeCommittedDocument()
+                                return true
+                            }
+                        }
+                        val html = """<html><body><h1 id="fixture-marker">$marker</h1><script>window.addEventListener('load',function(){console.log(${JSONObject.quote(readyMessage)});});</script></body></html>"""
+                        // Set the synthetic history URL explicitly; null defaults to about:blank.
+                        view.loadDataWithBaseURL(url, html, "text/html", "utf-8", url)
+                    }
+                    val actual = JSONObject(org.json.JSONTokener(document).nextValue() as String)
+                    assertEquals("The loaded DOM, not WebView's provisional URL, must match", url, actual.getString("url"))
+                    assertEquals("complete", actual.getString("state"))
+                    assertEquals(marker, actual.getString("marker"))
+                }
+            } finally {
+                view.webChromeClient = previousClient
+            }
+            assertEquals(url, view.url)
+            // Deliver settlement only after this synthetic document's load event and DOM identity.
+            view.webViewClient.onPageStarted(view, url, null)
+            view.webViewClient.onPageFinished(view, url)
+        }
+        try {
+            main {
+                view = session.open(requestUrl, bindAsVerifiedPage = true)
+                view.settings.blockNetworkLoads = true
+            }
+            composeRule.setContent {
+                if (mounted.value) AndroidView(factory = { view }, modifier = Modifier.fillMaxSize())
+            }
+            composeRule.waitForIdle()
+            main {
+                assertTrue(view.isAttachedToWindow)
+                // Attachment queues the real bound load. This later post runs only after its dispatch.
+                val initialLoadDispatched = CompletableDeferred<Unit>()
+                view.post { initialLoadDispatched.complete(Unit) }
+                withTimeout(5_000) { initialLoadDispatched.await() }
+                view.stopLoading()
+                loadSyntheticPage(requestUrl, "Original paused request")
+                val original = session.captureCurrentPage(maxBytes = 4_096)
+                assertEquals(requestUrl, original.requestUrl)
+                assertEquals(requestUrl, original.pageUrl)
+                assertTrue(original.html.contains("Original paused request"))
+                assertNotNull("The original page must have a settled production binding", session.renewalGeneration())
+
+                val navigation = object : WebResourceRequest {
+                    override fun getUrl(): Uri = Uri.parse(laterPageUrl)
+                    override fun isForMainFrame(): Boolean = true
+                    override fun isRedirect(): Boolean = false
+                    override fun hasGesture(): Boolean = false
+                    override fun getMethod(): String = "GET"
+                    override fun getRequestHeaders(): Map<String, String> = emptyMap()
+                }
+                assertFalse(view.webViewClient.shouldOverrideUrlLoading(view, navigation))
+                loadSyntheticPage(laterPageUrl, "Distinct nonredirect page")
+                val later = session.captureCurrentPage(maxBytes = 4_096)
+                assertEquals(laterPageUrl, later.pageUrl)
+                assertTrue(later.html.contains("Distinct nonredirect page"))
+                assertFalse(later.html.contains("Original paused request"))
+                assertNotEquals(requestUrl, later.requestUrl)
+                assertEquals(laterPageUrl, later.requestUrl)
+                assertNull(session.renewalGeneration())
+            }
+        } finally {
+            composeRule.runOnIdle { mounted.value = false }
+            composeRule.waitForIdle()
+            main { session.cancel() }
+        }
+    }
+
+    private suspend fun resumeHomeRenewal(flow: SourceFlowController, installed: VerifiedHxpPackage,
+        input: Provider, requests: List<HostHttpRequest>, ownerId: String) {
+        val capability = requireNotNull(flow.modern.readVerification("home", ownerId))
+        val retry = requireNotNull(flow.modern.renewalReadRetry(capability, ownerId))
+        val request = requests.last()
+        val url = request.url.toString()
+        val page = org.tsuyomi.core.webview.CapturedVerifiedPage(url, url, homeWire(input, request).toString())
+        assertTrue("Original signed native classifier must approve the exact paused request", flow.classifyNativeReadVerification(installed, capability, page))
+        flow.modern.retire()
+        assertTrue(flow.reopenWithStoredCredentials())
+        retry()
+    }
+
+    private fun homeWire(input: Provider, request: HostHttpRequest,
+        extraTypes: Map<String, String> = emptyMap(), emptyBoards: Set<String> = emptySet(), repeatHomeItems: Boolean = false): JSONObject {
+        require(request.method == NetworkMethod.GET && request.url.host == "bbs.yamibo.com")
+        val parameters = query(request.url)
+        require(parameters["module"] == "forumdisplay" && parameters["page"] in listOf("1", "2"))
+        val board = parameters.getValue("fid")
+        val type = mapOf("49" to "119", "55" to "120", "60" to "121").getValue(board)
+        require(parameters["typeid"] == null || parameters["typeid"] == type || parameters["typeid"] in extraTypes)
+        val fixture = JSONObject(requireNotNull(input.home).toString(Charsets.UTF_8)).getJSONObject("board49")
+        val variables = fixture.getJSONObject("Variables")
+        // Host-authored board/type/page wire fixtures, parsed by the unchanged external producer.
+        variables.put("page", parameters.getValue("page"))
+        variables.getJSONObject("threadtypes").put("types", JSONObject().put(type, "Controlled type $type").apply {
+            extraTypes.forEach { (value, label) -> put(value, label) }
+        })
+        variables.getJSONObject("forum").put("fid", board).put("name", "Controlled board $board")
+        if (parameters["typeid"] != null) {
+            // The board total only bounds traversal: filtered pages need a full page before that bound.
+            variables.getJSONObject("forum").put("threads", (variables.getString("tpp").toInt() * 3).toString())
+        }
+        if (board in emptyBoards) {
+            require(parameters["typeid"] == null && parameters["page"] == "1")
+            variables.getJSONObject("forum").put("threads", "0")
+            variables.put("forum_threadlist", JSONArray())
+        }
+        val threads = variables.getJSONArray("forum_threadlist")
+        if (parameters["page"] == "2") {
+            if (parameters["typeid"] == null) threads.remove(1)
+            if (!repeatHomeItems) for (index in 0 until threads.length()) threads.getJSONObject(index).put("tid", (86422 + index).toString())
+        }
+        for (index in 0 until threads.length()) threads.getJSONObject(index).put("fid", board).put("typeid", parameters["typeid"] ?: type)
+        return fixture
+    }
+
+    private fun homeFlow(input: Provider, requests: MutableList<HostHttpRequest>,
+        extraTypes: Map<String, String> = emptyMap(), emptyBoards: Set<String> = emptySet(),
+        verificationRequests: Set<Int> = emptySet(), repeatHomeItems: Boolean = false,
+        beforeResponse: suspend () -> Unit): SourceFlowController {
+        lateinit var flow: SourceFlowController
+        val transport = FixtureTransport { request ->
+            requests += request
+            beforeResponse()
+            val fixture = homeWire(input, request, extraTypes, emptyBoards, repeatHomeItems)
+            if (requests.size in verificationRequests) fixture.put("Message", JSONObject()
+                .put("messageval", "verification-required").put("messagestr", "Controlled native verification"))
+            HostHttpResponse(200, request.url, HostResponseHeaders.of("Content-Type" to "application/json; charset=utf-8"),
+                fixture.toString().toByteArray(Charsets.UTF_8))
+        }
+        flow = controller { pkg ->
+            val client = SourceExtensionClient.open(pkg, SourceGatewayFactory.create(context, pkg, transport, directActionTokens),
+                nativeReadLease = { operation, book, chapter -> flow.modern.nativeReadLease(pkg, operation, book, chapter) })
+            ExtensionSourceFlowSession(client, { throw AssertionError("Home restoration must not use browser verification") },
+                SourceGatewayFactory.searchCredentialAuthority(context, pkg), SourceGatewayFactory.credentialStorageRevision(context, pkg))
+        }
+        return flow
+    }
+
+    @Test
+    fun nativeForumLogicalReadRejectsAbaBetweenPagesAndAtSuspendedCatalogueCommit() = runBlocking {
+        val input = externalProvider()
+        withContext(Dispatchers.Main.immediate) {
+            val installed = install(input)
+            val requests = CopyOnWriteArrayList<HostHttpRequest>()
+            val wire = transport(input, requests) {}
+            lateinit var flow: SourceFlowController
+            flow = controller { pkg ->
+                val sdk = SourceExtensionClient.open(pkg, SourceGatewayFactory.create(context, pkg, wire, directActionTokens),
+                    nativeReadLease = { operation, book, chapter -> flow.modern.nativeReadLease(pkg, operation, book, chapter) })
+                ExtensionSourceFlowSession(sdk, { throw AssertionError("Unexpected browser handoff") },
+                    SourceGatewayFactory.searchCredentialAuthority(context, pkg), SourceGatewayFactory.credentialStorageRevision(context, pkg))
+            }
+            val book = BookIdentity.Remote(installed.manifest.sourceId.value, "86420")
+            val summary = SourceBookSummary(book, "Controlled epoch thread", author = null, coverUrl = null,
+                canonicalUrl = "https://bbs.yamibo.com/forum.php?mod=viewthread&tid=86420")
+            var source: InstalledForumReaderSource? = null
+            var reader: ForumReaderController? = null
+            var release = CompletableDeferred<Unit>()
+            try {
+                flow.open(installed); flow.prepareBook(summary)
+                val captured = flow.captureForumSource(installed, book).also { source = it }
+                val operation = captured.captureOperation()
+                val initial = captured.load(ForumPageTarget.PhysicalPage(1), false, captured.limits.deadlineMillis, operation)
+                val lease = captured.lease(initial)
+                val durable = flow.forumStore(captured,
+                    SourceCoverCacheState(null, book.sourceId, installed.packageSha256, captured.credentialPartition), summary.canonicalUrl)
+                var suspendAt: String? = null
+                var entered = CompletableDeferred<Unit>()
+                val store = object : ForumReaderStore by durable {
+                    override suspend fun writePage(lease: ForumSourceLease, page: ForumPageResult, fence: ForumCacheWriteFence) {
+                        if (suspendAt == "page") { suspendAt = null; entered.complete(Unit); release.await() }
+                        durable.writePage(lease, page, fence)
+                    }
+                    override suspend fun writeCatalogue(lease: ForumSourceLease, catalogue: VerifiedForumCatalogue, fence: ForumCacheWriteFence) {
+                        if (suspendAt == "catalogue") { suspendAt = null; entered.complete(Unit); release.await() }
+                        durable.writeCatalogue(lease, catalogue, fence)
+                    }
+                }
+                val engine = ForumReaderController(lease, captured, store, {}).also { reader = it }
+                engine.loadInitial(initial, operation)
+                assertNull(engine.state.failure)
+                for (phase in listOf("page", "catalogue")) {
+                    val before = durable.readCatalogue(lease)
+                    val requestCount = requests.size
+                    suspendAt = phase; entered = CompletableDeferred(); release = CompletableDeferred()
+                    coroutineScope {
+                        val pending = async { runCatching { engine.buildCatalogue() } }
+                        withTimeout(30_000) { entered.await() }
+                        library.setSourceEnabled(book.sourceId, false)
+                        flow.sourceOptionsChanged(book.sourceId, sourceEnabledChanged = true, favoritesPullChanged = false)
+                        library.setSourceEnabled(book.sourceId, true)
+                        flow.sourceOptionsChanged(book.sourceId, sourceEnabledChanged = true, favoritesPullChanged = false)
+                        release.complete(Unit)
+                        assertTrue(withTimeout(30_000) { pending.await() }.exceptionOrNull() is CancellationException)
+                    }
+                    assertEquals("Retired logical operation cannot replace durable catalogue evidence", before, durable.readCatalogue(lease))
+                    assertEquals(before?.fingerprint, engine.state.acceptedCatalogue?.fingerprint)
+                    if (phase == "page") assertEquals("No later page may renew the retired epoch", requestCount + 1, requests.size)
+                    engine.buildCatalogue()
+                    assertTrue("A new explicit operation after re-enable uses fresh authority", engine.state.catalogue is ForumCatalogueState.Complete)
+                }
+                val retained = requireNotNull(durable.readCatalogue(lease))
+                val beforeDisabled = requests.size
+                library.setSourceEnabled(book.sourceId, false)
+                flow.sourceOptionsChanged(book.sourceId, sourceEnabledChanged = true, favoritesPullChanged = false)
+                val offline = ForumReaderController(lease, captured, durable, {})
+                try {
+                    offline.loadPhysical(offlineOnly = true); offline.restoreCatalogue()
+                    assertNull(offline.state.failure)
+                    assertEquals(retained, offline.state.acceptedCatalogue)
+                    assertEquals(beforeDisabled, requests.size)
+                } finally { offline.close() }
+            } finally { release.complete(Unit); reader?.close(); source?.close(); flow.close() }
+        }
+    }
+
+    @Test
+    fun sourceRetirementAndPrecommitFenceRejectProviderPagesWithoutWritingPrivateRecords() = runBlocking {
+        val input = externalProvider()
+        withContext(Dispatchers.Main.immediate) {
+            val installed = install(input)
+            val requests = CopyOnWriteArrayList<HostHttpRequest>()
+            val entered = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            var hold = false
+            val wire = transport(input, requests) {
+                if (hold) { entered.complete(Unit); release.await() }
+            }
+            lateinit var flow: SourceFlowController
+            flow = controller { pkg ->
+                val client = SourceExtensionClient.open(pkg, SourceGatewayFactory.create(context, pkg, wire, directActionTokens),
+                    nativeReadLease = { operation, book, chapter -> flow.modern.nativeReadLease(pkg, operation, book, chapter) })
+                ExtensionSourceFlowSession(client, { throw AssertionError("Unexpected browser handoff") },
+                    SourceGatewayFactory.searchCredentialAuthority(context, pkg), SourceGatewayFactory.credentialStorageRevision(context, pkg))
+            }
+            val book = BookIdentity.Remote("org.tsuyomi.yamibo", "86420")
+            val summary = SourceBookSummary(book, "Controlled thread", author = null, coverUrl = null,
+                canonicalUrl = "https://bbs.yamibo.com/forum.php?mod=viewthread&tid=86420")
+            try {
+                flow.open(installed)
+                flow.prepareBook(summary)
+                val source = flow.captureForumSource(installed, book)
+                val initial = source.load(ForumPageTarget.PhysicalPage(1), false, 10_000, source.captureOperation())
+                val lease = source.lease(initial)
+                val store = flow.forumStore(source, SourceCoverCacheState(null, book.sourceId, installed.packageSha256, source.credentialPartition), summary.canonicalUrl)
+                val rejected = ForumCacheWriteFence(lease, 1, 1, networkAdmission = {}, commit = { it() }) { false }
+                try { store.writePage(lease, initial, rejected); fail("A retired atomic precommit fence wrote a page") }
+                catch (_: CancellationException) { }
+                assertNull(store.readPage(lease, 1))
+                hold = true
+                coroutineScope {
+                    val pending = async { source.load(ForumPageTarget.Post("9004"), false, 10_000, source.captureOperation()) }
+                    withTimeout(10_000) { entered.await() }
+                    flow.prepareBook(summary.copy(identity = BookIdentity.Remote(book.sourceId, "86421")))
+                    release.complete(Unit)
+                    try { pending.await(); fail("A retired installed source published a physical response") }
+                    catch (_: CancellationException) { }
+                }
+                assertFalse(source.isCurrent(lease))
+                assertEquals(2, requests.size) // initial physical + resolver only; retirement prevents the second PID GET.
+                assertTrue(library.readerHistoryEntries().isEmpty())
+                assertNull(library.progress(book))
+                source.close()
+            } finally { release.complete(Unit); flow.close() }
+        }
+    }
+
+    @Test
+    fun nativeRealProviderPostReadUsesObserved301LocationWithEmptyBody() = runBlocking {
+        val input = externalProvider()
+        withContext(Dispatchers.Main.immediate) {
+            val installed = install(input)
+            val requests = CopyOnWriteArrayList<HostHttpRequest>()
+            val physical = transport(input, requests) {}
+            val location = "https://bbs.yamibo.com/forum.php?mod=viewthread&tid=86420&page=2&pid=9004#pid9004"
+            val wire = FixtureTransport { request ->
+                if (query(request.url)["goto"] == "findpost") {
+                    requests += request
+                    assertEquals(NetworkMethod.GET, request.method)
+                    assertEquals("https://bbs.yamibo.com/forum.php?mod=redirect&goto=findpost&ptid=86420&pid=9004", request.url.toString())
+                    // No followed URL or body can substitute for the optional fourth parser argument.
+                    HostHttpResponse(301, request.url, HostResponseHeaders.of("Location" to location), ByteArray(0))
+                } else physical.execute(request)
+            }
+            lateinit var flow: SourceFlowController
+            flow = controller { pkg ->
+                val client = SourceExtensionClient.open(pkg, SourceGatewayFactory.create(context, pkg, wire, directActionTokens),
+                    nativeReadLease = { operation, book, chapter -> flow.modern.nativeReadLease(pkg, operation, book, chapter) })
+                ExtensionSourceFlowSession(client, { throw AssertionError("Unexpected browser handoff") },
+                    SourceGatewayFactory.searchCredentialAuthority(context, pkg), SourceGatewayFactory.credentialStorageRevision(context, pkg))
+            }
+            val book = BookIdentity.Remote(installed.manifest.sourceId.value, "86420")
+            val summary = SourceBookSummary(book, "Observed redirect thread", null, null,
+                "https://bbs.yamibo.com/forum.php?mod=viewthread&tid=86420")
+            var captured: InstalledForumReaderSource? = null
+            try {
+                flow.open(installed)
+                flow.prepareBook(summary)
+                val source = flow.captureForumSource(installed, book).also { captured = it }
+                val page = source.load(ForumPageTarget.Post("9004"), false, source.limits.deadlineMillis, source.captureOperation())
+                assertEquals(book, page.book)
+                assertEquals("86420", page.threadId)
+                assertEquals(2, page.physicalPage)
+                assertEquals("2468", page.ownerId)
+                assertEquals(book, page.document.identity.book)
+                assertEquals("thread-86420-page-2", page.document.identity.contentId)
+                assertEquals(ReaderDocumentKind.THREAD_PAGE, page.document.kind)
+                assertEquals(book, page.navigation.book)
+                assertEquals("86420", page.navigation.threadId)
+                assertEquals(page.document.identity.contentId, requireNotNull(page.navigation.canonical(2)).contentId)
+                val posts = page.document.blocks.filterIsInstance<ReaderBlock.Post>()
+                assertEquals(listOf("9004", "9005", "9006"), posts.map { it.postId })
+                val target = posts.single { it.postId == "9004" }
+                assertEquals("post-9004", target.blockId)
+                assertEquals("2468", target.authorId)
+                assertEquals(listOf("Second-page beginning.", "Second-page ending."),
+                    target.blocks.filterIsInstance<ReaderBlock.Paragraph>().map { it.text })
+                assertEquals(target.blockId, page.document.anchors.getValue("pid9004").blockId)
+                assertEquals("Only findpost and the admitted physical-page GET are legal", 2, requests.size)
+                val followup = requests[1]
+                assertEquals(NetworkMethod.GET, followup.method)
+                assertEquals("bbs.yamibo.com", followup.url.host)
+                assertEquals("/api/mobile/index.php", followup.url.path)
+                assertEquals("viewthread", query(followup.url)["module"])
+                assertEquals("86420", query(followup.url)["tid"])
+                assertEquals("2", query(followup.url)["page"])
+                assertNull(query(followup.url)["pid"])
+                assertTrue("The observed Location is evidence, never an implicit transport hop", requests.none { it.url.toString() == location })
+                assertNull(library.progress(book))
+                assertTrue(library.readerHistoryEntries().isEmpty())
+            } finally { captured?.close(); flow.close() }
+        }
+    }
+
+    @Test
+    fun nativeRealProviderPostReadRejectsObservedLocationConflictingWithActiveBody() = runBlocking {
+        val input = externalProvider()
+        withContext(Dispatchers.Main.immediate) {
+            val installed = install(input)
+            val requests = CopyOnWriteArrayList<HostHttpRequest>()
+            val physical = transport(input, requests) {}
+            val location = "https://bbs.yamibo.com/forum.php?mod=viewthread&tid=86420&page=2&pid=9004#pid9004"
+            val conflicting = "https://bbs.yamibo.com/forum.php?mod=viewthread&tid=86420&page=1&pid=9004#pid9004"
+            var body = ""
+            val wire = FixtureTransport { request ->
+                if (query(request.url)["goto"] == "findpost") {
+                    requests += request
+                    assertEquals(NetworkMethod.GET, request.method)
+                    assertEquals("https://bbs.yamibo.com/forum.php?mod=redirect&goto=findpost&ptid=86420&pid=9004", request.url.toString())
+                    HostHttpResponse(301, request.url,
+                        HostResponseHeaders.of("Location" to location, "Content-Type" to "text/html; charset=utf-8"), body.toByteArray(Charsets.UTF_8))
+                } else physical.execute(request)
+            }
+            lateinit var flow: SourceFlowController
+            flow = controller { pkg ->
+                val client = SourceExtensionClient.open(pkg, SourceGatewayFactory.create(context, pkg, wire, directActionTokens),
+                    nativeReadLease = { operation, book, chapter -> flow.modern.nativeReadLease(pkg, operation, book, chapter) })
+                ExtensionSourceFlowSession(client, { throw AssertionError("Unexpected browser handoff") },
+                    SourceGatewayFactory.searchCredentialAuthority(context, pkg), SourceGatewayFactory.credentialStorageRevision(context, pkg))
+            }
+            val book = BookIdentity.Remote(installed.manifest.sourceId.value, "86420")
+            val summary = SourceBookSummary(book, "Conflicting redirect thread", null, null,
+                "https://bbs.yamibo.com/forum.php?mod=viewthread&tid=86420")
+            var captured: InstalledForumReaderSource? = null
+            try {
+                flow.open(installed)
+                flow.prepareBook(summary)
+                val source = flow.captureForumSource(installed, book).also { captured = it }
+                for (activeBody in listOf(
+                    "<html><head><meta http-equiv='refresh' content='0;url=$conflicting'></head><body></body></html>",
+                    "<html><head><script>window.location.href = '$conflicting';</script></head><body></body></html>",
+                )) {
+                    body = activeBody
+                    requests.clear()
+                    var accepted: ForumPageResult? = null
+                    try {
+                        accepted = source.load(ForumPageTarget.Post("9004"), false, source.limits.deadlineMillis, source.captureOperation())
+                        fail("Conflicting observed physical pages must not publish a post response")
+                    } catch (failure: ForumEvidenceException) {
+                        assertEquals(ForumEvidenceFailureKind.STRUCTURAL, failure.kind)
+                    }
+                    assertNull(accepted)
+                    assertEquals("Reject all contradictory destinations before any physical follow-up", 1, requests.size)
+                    assertEquals("findpost", query(requests.single().url)["goto"])
+                    assertNull(library.progress(book))
+                    assertTrue(library.readerHistoryEntries().isEmpty())
+                }
+            } finally { captured?.close(); flow.close() }
+        }
+    }
+
+    private data class Provider(
+        val archive: ByteArray,
+        val archiveSha256: String,
+        val module: ByteArray,
+        val policy: ByteArray,
+        val page1: ByteArray,
+        val page2: ByteArray,
+        val home: ByteArray?,
+    )
+
+    private fun externalProvider(needHome: Boolean = false): Provider {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue("External provider opt-in requires forumProviderArchive/Module/Policy/Page1/Page2 files and their Sha256 arguments",
+            args.keySet().any { it.startsWith("forumProvider") })
+        fun bytes(name: String): ByteArray {
+            val path = requireNotNull(args.getString(name)) { "Missing external artifact $name" }
+            val expected = requireNotNull(args.getString("${name}Sha256")) { "Missing recorded provenance digest for $name" }
+            require(expected.matches(Regex("[a-f0-9]{64}")))
+            val file = File(path)
+            require(file.isFile && file.length() in 1..2_097_152) { "Unreadable or oversized external artifact $name" }
+            return file.readBytes().also { require(sha256(it) == expected) { "External artifact digest mismatch: $name" } }
+        }
+        val archive = bytes("forumProviderArchive")
+        val archiveSha256 = requireNotNull(args.getString("forumProviderArchiveSha256"))
+        val module = bytes("forumProviderModule")
+        val policy = bytes("forumProviderPolicy")
+        val first = JSONObject(bytes("forumProviderPage1").toString(Charsets.UTF_8))
+        // Host-authored synthetic directory evidence exercises two real candidate starts. Never replace provider exports.
+        val intro = first.getJSONObject("Variables").getJSONArray("postlist").getJSONObject(0)
+        intro.put("message", "<a href='forum.php?mod=viewthread&amp;tid=86420&amp;page=1&amp;pid=9001#pid9001'>First chapter</a>" + intro.getString("message"))
+        return Provider(archive, archiveSha256, module, policy, first.toString().toByteArray(), bytes("forumProviderPage2"),
+            if (needHome) bytes("forumProviderHome") else null)
+    }
+
+    private suspend fun install(input: Provider): VerifiedHxpPackage {
+        val archive = File(context.cacheDir, "external-forum-provider-test.hxp")
+        try {
+            // Import the frozen producer archive unchanged; never reconstruct its manifest or grants.
+            archive.writeBytes(input.archive)
+            val installer = SourceInstallController(context, library)
+            installer.prepare(Uri.fromFile(archive), context.contentResolver)
+            val publisherRequired = installer.state as? org.tsuyomi.feature.browse.BrowseUiState.PublisherKeyRequired
+            if (publisherRequired != null) {
+                val args = InstrumentationRegistry.getArguments()
+                assertEquals("Signed fixture must request its recorded publisher identity",
+                    requireNotNull(args.getString("sourcePolicyPublisherKeyId")), publisherRequired.keyId)
+                installer.providePublisherKey(requireNotNull(args.getString("sourcePolicyPublisherKeyBase64")))
+            }
+            val approval = installer.state as? org.tsuyomi.feature.browse.BrowseUiState.Approval
+            check(approval != null) { installer.state.toString() }
+            assertEquals("Prepared archive differs from the frozen producer input", input.archiveSha256, approval.packageSha256)
+            installer.approve(allowUnsignedRisk = true, allowDowngrade = false,
+                allowNonOfficial = approval.requiresNonOfficialConsent, expectedPackageSha256 = input.archiveSha256)
+            check(installer.state is org.tsuyomi.feature.browse.BrowseUiState.Installed) { installer.state.toString() }
+            val verified = requireNotNull(installer.activePackage)
+            assertEquals("Installed archive differs from the frozen producer input", input.archiveSha256, verified.packageSha256)
+            assertArrayEquals("Verified producer module differs from the original input", input.module, verified.readVerifiedEntryModule())
+            val policy = ZipInputStream(ByteArrayInputStream(verified.archiveBytes)).use { zip ->
+                var value: ByteArray? = null
+                while (true) {
+                    val entry = zip.nextEntry ?: break
+                    if (entry.name == SourcePolicyV1.ASSET_PATH) {
+                        value = zip.readBytes()
+                        break
+                    }
+                }
+                requireNotNull(value) { "Verified producer archive is missing ${SourcePolicyV1.ASSET_PATH}" }
+            }
+            assertArrayEquals("Verified producer policy differs from the original input", input.policy, policy)
+            return verified
+        } finally { archive.delete() }
+    }
+
+    private class FixtureTransport(private val respond: suspend (HostHttpRequest) -> HostHttpResponse) :
+        HostHttpTransport, HostNativeSingleHandoffTransport {
+        override suspend fun execute(request: HostHttpRequest): HostHttpResponse = respond(request)
+        override suspend fun executeSingleHandoff(request: HostHttpRequest): HostHttpResponse {
+            requireNotNull(request.nativeAcceptance).invoke()
+            return respond(request)
+        }
+    }
+
+    private fun transport(input: Provider, requests: MutableList<HostHttpRequest>, admission: suspend () -> Unit) = FixtureTransport { request ->
+        requests += request
+        admission()
+        require(request.method == NetworkMethod.GET && request.url.host == "bbs.yamibo.com")
+        val query = query(request.url)
+        val resolver = query["goto"] == "findpost"
+        val bytes = if (resolver) {
+            val pid = requireNotNull(query["pid"])
+            val page = when (pid) { "9001" -> 1; "9004", "9006" -> 2; else -> error("Unexpected PID $pid") }
+            val target = "https://bbs.yamibo.com/forum.php?mod=viewthread&tid=86420&page=$page&pid=$pid#pid$pid"
+            "<html><head><meta http-equiv='refresh' content='0;url=$target'></head><body>Controlled redirect evidence</body></html>".toByteArray()
+        } else if (query["authorid"] != null) {
+            require(query["authorid"] == "2468" && query["page"] == "1")
+            val boundary = JSONObject(input.page1.toString(Charsets.UTF_8))
+            val variables = boundary.getJSONObject("Variables")
+            val ownerPosts = JSONArray()
+            listOf(input.page1, input.page2).forEach { pageBytes ->
+                val posts = JSONObject(pageBytes.toString(Charsets.UTF_8)).getJSONObject("Variables").getJSONArray("postlist")
+                for (index in 0 until posts.length()) {
+                    val post = posts.getJSONObject(index)
+                    if (post.getString("authorid") == query["authorid"]) ownerPosts.put(post)
+                }
+            }
+            // Controlled owner-filtered metadata is distinct from physical thread pagination.
+            variables.put("postlist", ownerPosts).put("page", "1").put("totalpage", "1").put("ppp", "20")
+            boundary.toString().toByteArray(Charsets.UTF_8)
+        } else when (query["page"]) { "1" -> input.page1; "2" -> input.page2; else -> error("Unexpected physical target ${request.url}") }
+        HostHttpResponse(200, request.url, HostResponseHeaders.of("Content-Type" to if (resolver) "text/html; charset=utf-8" else "application/json; charset=utf-8"), bytes)
+    }
+    private fun query(uri: URI): Map<String, String> = uri.rawQuery.orEmpty().split('&').associate { part ->
+        part.substringBefore('=') to part.substringAfter('=')
+    }
+    private fun sha256(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+}

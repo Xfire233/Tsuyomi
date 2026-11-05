@@ -11,6 +11,8 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import org.tsuyomi.core.database.RoomLibraryRepository
 import org.tsuyomi.core.files.QuotaFileStore
 import org.tsuyomi.core.files.StorageQuota
@@ -20,6 +22,7 @@ import org.tsuyomi.core.library.UpdateCoordinator
 import org.tsuyomi.core.network.DirectActionTokenRegistry
 import org.tsuyomi.shared.librarydomain.UpdateCandidate
 import org.tsuyomi.shared.librarydomain.UpdateProbe
+import org.tsuyomi.shared.librarydomain.UpdatePublicationLease
 import org.tsuyomi.shared.librarydomain.UpdateProbeResult
 import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.sourcecontract.SourceErrorCode
@@ -32,6 +35,10 @@ import org.tsuyomi.source.extensionmanager.ExtensionInstaller
 import org.tsuyomi.source.extensionmanager.HxpArchiveVerifier
 import org.tsuyomi.source.extensionmanager.InstalledExtensionStore
 import org.tsuyomi.source.extensionmanager.SourceExtensionClient
+import org.tsuyomi.source.extensionmanager.SourceReadLease
+import org.tsuyomi.source.extensionmanager.SourcePolicyNativeReadOperation
+import org.tsuyomi.source.extensionmanager.SourceProjectionException
+import org.tsuyomi.source.extensionmanager.SourceFailureCodeV1
 import org.tsuyomi.source.extensionmanager.VerifiedHxpPackage
 
 /**
@@ -42,10 +49,18 @@ import org.tsuyomi.source.extensionmanager.VerifiedHxpPackage
 internal class UpdateSourceRuntime(
     context: Context,
     private val libraryRepository: RoomLibraryRepository,
+    private val credentialAuthority: (Context, VerifiedHxpPackage) -> String = SourceGatewayFactory::searchCredentialAuthority,
 ) {
     private val applicationContext = context.applicationContext
     private val application = applicationContext as TsuyomiApplication
     private val repositoryClient = application.officialRepository
+
+    internal suspend fun publishUpdate(commit: suspend () -> Boolean): Boolean =
+        SourceGatewayFactory.withSourcePublication(applicationContext) {
+            // The update store's bounded Room callback never dispatches to Main.
+            application.sourceCredentials.withPublication(commit)
+        }
+
     private val installer = ExtensionInstaller(
         verifier = HxpArchiveVerifier(OfficialRepositoryConfiguration.publisherKeys(repositoryClient, application)),
         store = InstalledExtensionStore(
@@ -59,8 +74,9 @@ internal class UpdateSourceRuntime(
         stagingDirectory = File(applicationContext.cacheDir, "hxp-update-staging"),
         packageExecutionTrust = application.packageTrust,
     )
+    private val credentialRevisions = mutableMapOf<String, Pair<String, Long>>()
 
-    /** Includes only local library books and books in enabled (not frozen) mirror bindings. */
+    /** Protected mirrors require a live native proof that this background owner never borrows. */
     suspend fun candidates(): List<UpdateCandidate> {
         val scoped = LinkedHashMap<BookIdentity.Remote, String>()
         libraryRepository.libraryEntries().forEach { entry ->
@@ -68,7 +84,15 @@ internal class UpdateSourceRuntime(
         }
         for (binding in libraryRepository.remoteMirrorBindings()) {
             if (binding.frozen) continue
-            libraryRepository.remoteMirrorSnapshot(binding.sourceId)?.books?.forEach { mirrorBook ->
+            if (libraryRepository.sourceRemotePolicy(binding.sourceId)?.sourceEnabled == false) continue
+            val packageInfo = readVerifiedPackage(binding.sourceId)
+                ?: throw UpdateSourcePrerequisiteException(binding.sourceId, UpdateSourceStatus.Unavailable("source-not-installed"))
+            if (packageInfo.sourcePolicy != null) {
+                throw UpdateSourcePrerequisiteException(binding.sourceId, UpdateSourceStatus.Unavailable("protected-mirror-proof-unavailable"))
+            }
+            val snapshot = libraryRepository.remoteMirrorSnapshot(binding.sourceId)
+                ?: throw UpdateSourcePrerequisiteException(binding.sourceId, UpdateSourceStatus.Unavailable("mirror-snapshot-unavailable"))
+            snapshot.books.forEach { mirrorBook ->
                 (mirrorBook.book.identity as? BookIdentity.Remote)?.let { scoped.putIfAbsent(it, mirrorBook.book.title) }
             }
         }
@@ -90,26 +114,41 @@ internal class UpdateSourceRuntime(
         }
     }
 
-    suspend fun currentSource(sourceId: String): UpdateSource? = when (val status = sourceStatus(sourceId)) {
+    suspend fun currentSource(sourceId: String, requireEnabled: Boolean = true): UpdateSource? = when (val status = sourceStatus(sourceId, requireEnabled)) {
         is UpdateSourceStatus.Ready -> status.source
         is UpdateSourceStatus.Unavailable -> null
     }
 
 
-    internal suspend fun sourceStatus(sourceId: String): UpdateSourceStatus {
+    internal suspend fun sourceStatus(sourceId: String, requireEnabled: Boolean = true): UpdateSourceStatus {
         val packageInfo = readVerifiedPackage(sourceId) ?: return UpdateSourceStatus.Unavailable("source-not-installed")
+        val options = libraryRepository.sourceRemotePolicy(sourceId)
+        if (requireEnabled && options?.sourceEnabled == false) return UpdateSourceStatus.Unavailable("source-disabled")
+        if (!OfficialRepositoryConfiguration.isTrusted(packageInfo,
+                OfficialRepositoryConfiguration.publisherKeys(repositoryClient, application), application.packageTrust)) {
+            return UpdateSourceStatus.Unavailable("source-execution-not-approved")
+        }
         val availability = libraryRepository.sourceAvailability(sourceId)
             ?: return UpdateSourceStatus.Unavailable("source-unavailable")
         if (!availability.available) return UpdateSourceStatus.Unavailable("source-unavailable")
         if (availability.verifiedVersion != packageInfo.manifest.version.original) {
             return UpdateSourceStatus.Unavailable("source-unverified")
         }
-        val credentialRevision = try {
-            SourceGatewayFactory.mediaCredentialRevision(applicationContext, packageInfo)
+        val credentialRevision: String
+        val credentialStorageRevision: String
+        try {
+            credentialRevision = credentialAuthority(applicationContext, packageInfo)
+            credentialStorageRevision = SourceGatewayFactory.credentialStorageRevision(applicationContext, packageInfo)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Throwable) {
             return UpdateSourceStatus.Unavailable("source-credentials-unavailable")
+        }
+        val nativeRevision = synchronized(credentialRevisions) {
+            val old = credentialRevisions[sourceId]
+            if (old?.first == credentialStorageRevision) old.second else ((old?.second ?: 0L) + 1L).also {
+                credentialRevisions[sourceId] = credentialStorageRevision to it
+            }
         }
         return UpdateSourceStatus.Ready(
             UpdateSource(
@@ -120,6 +159,10 @@ internal class UpdateSourceRuntime(
                     packageSha256 = packageInfo.packageSha256,
                     sourceGeneration = availability.generation,
                     credentialRevision = credentialRevision,
+                    credentialStorageRevision = credentialStorageRevision,
+                    nativeCredentialRevision = nativeRevision,
+                    effectiveGrantFingerprint = packageInfo.effectiveGrantFingerprint ?: installer.remoteCapabilitySetFingerprint(packageInfo),
+                    sourceEnabledRevision = options?.sourceEnabledRevision ?: 0L,
                 ),
             ),
         )
@@ -148,6 +191,10 @@ internal data class UpdateSourceLease(
     val packageSha256: String,
     val sourceGeneration: Long,
     val credentialRevision: String,
+    val credentialStorageRevision: String,
+    val nativeCredentialRevision: Long,
+    val effectiveGrantFingerprint: String,
+    val sourceEnabledRevision: Long = 0L,
 )
 
 internal data class UpdateSource(
@@ -159,6 +206,12 @@ internal sealed interface UpdateSourceStatus {
     data class Ready(val source: UpdateSource) : UpdateSourceStatus
     data class Unavailable(val reason: String) : UpdateSourceStatus
 }
+/** A source-only capture prerequisite cannot be represented as a fabricated book candidate. */
+internal class UpdateSourcePrerequisiteException(
+    val sourceId: String,
+    val status: UpdateSourceStatus.Unavailable,
+) : Exception(status.reason)
+
 
 /** Turns one signed source adapter check into storage-admissible update evidence. */
 internal class UpdateSourceProbe(
@@ -175,17 +228,35 @@ internal class UpdateSourceProbe(
             is UpdateSourceStatus.Unavailable -> return UpdateProbeResult.Unavailable(candidate.identity, status.reason)
         }
         checkedLease.set(candidate.identity to source.lease)
+        suspend fun admitAuthority() {
+            currentCoroutineContext().ensureActive()
+            if (checkedLease.get() != (candidate.identity to source.lease) ||
+                runtime.currentSource(candidate.identity.sourceId)?.lease != source.lease) {
+                throw CancellationException("Source update authority retired")
+            }
+            currentCoroutineContext().ensureActive()
+        }
         return try {
             val (native, verifiedGet) = Phase2SourceGateway.createSession(
                 applicationContext,
                 source.packageInfo,
                 DirectActionTokenRegistry(),
             )
-            SourceExtensionClient.open(source.packageInfo, native, verifiedGet).use { client ->
+            admitAuthority()
+            SourceExtensionClient.open(source.packageInfo, native, verifiedGet, nativeReadLease = { operation, bookId, chapter ->
+                if (operation != SourcePolicyNativeReadOperation.UPDATE_CHECK || bookId != candidate.identity.remoteBookId || chapter != null) {
+                    throw CancellationException("Source update identity mismatch")
+                }
+                admitAuthority()
+                SourceReadLease(source.lease.sourceId, source.lease.packageSha256,
+                    requireNotNull(source.lease.effectiveGrantFingerprint), source.lease.nativeCredentialRevision,
+                    source.lease.sourceGeneration, source.lease.credentialRevision, ::admitAuthority)
+            }).use { client ->
                 if (!client.supportsUpdateChecks) {
                     unavailable(candidate, previousAnchor, source.lease, "updates-not-supported")
                 } else {
-                    client.checkUpdates(candidate.identity.remoteBookId, previousAnchor).let { result ->
+                    client.checkUpdates(candidate.identity.remoteBookId, previousAnchor, admission = ::admitAuthority).let { result ->
+                        admitAuthority()
                         if (
                             result.identity != candidate.identity ||
                             result.sourceVersion != source.lease.sourceVersion ||
@@ -193,7 +264,7 @@ internal class UpdateSourceProbe(
                         ) {
                             unavailable(candidate, previousAnchor, source.lease, "source-evidence-mismatch")
                         } else {
-                            UpdateProbeResult.Checked(result)
+                            UpdateProbeResult.Checked(result, publicationLease(candidate.identity, source.lease))
                         }
                     }
                 }
@@ -201,6 +272,7 @@ internal class UpdateSourceProbe(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: SourceException) {
+            admitAuthority()
             val outcome = when (failure.code) {
                 SourceErrorCode.NETWORK_TIMEOUT,
                 SourceErrorCode.NETWORK_OFFLINE,
@@ -210,18 +282,35 @@ internal class UpdateSourceProbe(
                 -> SourceUpdateOutcome.UNAVAILABLE
                 else -> SourceUpdateOutcome.FAILED
             }
-            UpdateProbeResult.Checked(terminal(candidate, previousAnchor, source.lease, outcome, failure.code.reason()))
+            UpdateProbeResult.Checked(terminal(candidate, previousAnchor, source.lease, outcome, failure.code.reason()),
+                publicationLease(candidate.identity, source.lease))
+        } catch (failure: SourceProjectionException) {
+            if (failure.code == SourceFailureCodeV1.CANCELLED) {
+                throw CancellationException("Source update check cancelled").apply { initCause(failure) }
+            }
+            admitAuthority()
+            val unavailable = failure.code in setOf(SourceFailureCodeV1.UNSUPPORTED, SourceFailureCodeV1.UPGRADE_REQUIRED,
+                SourceFailureCodeV1.LOGIN_REQUIRED, SourceFailureCodeV1.SESSION_EXPIRED, SourceFailureCodeV1.VERIFICATION_REQUIRED,
+                SourceFailureCodeV1.RATE_LIMITED, SourceFailureCodeV1.SERVER_UNAVAILABLE, SourceFailureCodeV1.MAINTENANCE)
+            UpdateProbeResult.Checked(terminal(candidate, previousAnchor, source.lease,
+                if (unavailable) SourceUpdateOutcome.UNAVAILABLE else SourceUpdateOutcome.FAILED,
+                "source-${failure.code.wireValue}.update-check"), publicationLease(candidate.identity, source.lease))
         } catch (_: Throwable) {
+            admitAuthority()
             UpdateProbeResult.Checked(
                 terminal(candidate, previousAnchor, source.lease, SourceUpdateOutcome.FAILED, "source-check-failed"),
+                publicationLease(candidate.identity, source.lease),
             )
         }
     }
 
 
-    override suspend fun isStillValid(candidate: UpdateCandidate): Boolean {
-        val (identity, checked) = checkedLease.get() ?: return false
-        return identity == candidate.identity && runtime.currentSource(identity.sourceId)?.lease == checked
+    private fun publicationLease(identity: BookIdentity.Remote, checked: UpdateSourceLease) = UpdatePublicationLease(
+        identity, checked.sourceVersion, checked.packageSha256, checked.sourceGeneration, checked.effectiveGrantFingerprint,
+        runtime::publishUpdate,
+    ) {
+        currentCoroutineContext().ensureActive()
+        checkedLease.get() == (identity to checked) && runtime.currentSource(identity.sourceId)?.lease == checked
     }
 
     private fun unavailable(
@@ -231,6 +320,7 @@ internal class UpdateSourceProbe(
         reason: String,
     ): UpdateProbeResult.Checked = UpdateProbeResult.Checked(
         terminal(candidate, previousAnchor, lease, SourceUpdateOutcome.UNAVAILABLE, reason),
+        publicationLease(candidate.identity, lease),
     )
 
     private fun terminal(

@@ -37,6 +37,65 @@ class QuickJsRuntimeLaneInstrumentedTest {
     }
 
     @Test
+    fun inspectsOwnCallableExportsWithoutInvokingFunctionsGettersOrProxyTraps() = runBlocking {
+        for (definition in listOf(
+            "{ parser: () => { calls++; return null; } }",
+            "{ get parser() { calls++; return () => null; } }",
+            "Object.create({parser: () => null})",
+            "{ parser: 42 }",
+            "new Proxy({parser: () => null}, {getOwnPropertyDescriptor() { calls++; return undefined; }})",
+        )) {
+            QuickJsRuntimeLane("export-inspection", QuickJsRuntimeLimits(4L * 1024 * 1024, 1_000)).use { lane ->
+                lane.evaluateModule("""
+                    let calls = 0;
+                    globalThis.tsuyomiExtension = $definition;
+                    Object.defineProperty(globalThis.tsuyomiExtension, 'count', {value: () => calls});
+                """.trimIndent().encodeToByteArray(), "exports.mjs")
+                val accepted = try { lane.requireFunctions(setOf("parser")); true }
+                catch (error: QuickJsRuntimeException) { assertEquals(QuickJsRuntimeError.MISSING_FUNCTION, error.error); false }
+                assertEquals(definition.startsWith("{ parser: ()"), accepted)
+                assertEquals("0", lane.callJson("count", "[]"))
+            }
+        }
+    }
+
+    @Test
+    fun rejectsGlobalExportAccessorWithoutExecutingItAndPreservesLegacyCalls() = runBlocking {
+        QuickJsRuntimeLane("global-export-accessor", QuickJsRuntimeLimits(4L * 1024 * 1024, 1_000)).use { lane ->
+            lane.evaluateModule("""
+                Object.defineProperty(globalThis, 'tsuyomiExtension', {get() { throw new Error('must not execute'); }});
+            """.trimIndent().encodeToByteArray(), "accessor.mjs")
+            try { lane.requireFunctions(setOf("parser")); throw AssertionError("Expected missing own data export") }
+            catch (error: QuickJsRuntimeException) { assertEquals(QuickJsRuntimeError.MISSING_FUNCTION, error.error) }
+        }
+        QuickJsRuntimeLane("legacy-inspection", QuickJsRuntimeLimits(4L * 1024 * 1024, 1_000)).use { lane ->
+            lane.evaluateModule("globalThis.tsuyomiExtension = {sum: (a,b) => a+b};".encodeToByteArray(), "legacy.mjs")
+            assertEquals("5", lane.callJson("sum", "[2,3]"))
+        }
+    }
+
+    @Test
+    fun completeNativePolicyExportUnionPassesJniAndReplacementAccessorNeverExecutes() = runBlocking {
+        val names = setOf("buildHomeRequestV2", "parseHomeV2", "parseAccountV1", "parseReadHistoryPageV1",
+            "parseFavoritesPageV1", "parseFavoriteStateV1", "buildForumPageRequestV1", "parseForumPostResolutionV1", "parseForumPageV1",
+            "getSearchDescriptorV1", "buildSearchRequestV1", "parseSearchStepV1", "classifyPage",
+            "buildDetailRequest", "parseDetail", "buildDirectoryRequest", "parseDirectory", "buildChapterRequest", "parseChapter",
+            "buildUpdateCheckV2Request", "parseUpdateCheckV2", "buildForumBoundaryRequestV1", "parseForumBoundaryV1")
+        QuickJsRuntimeLane("complete-policy-exports", QuickJsRuntimeLimits(4L * 1024 * 1024, 1_000)).use { lane ->
+            lane.evaluateModule(("globalThis.tsuyomiExtension = {" + names.joinToString(",") { "$it: () => null" } + "};")
+                .encodeToByteArray(), "complete-policy.mjs")
+            lane.requireFunctions(names)
+            lane.evaluateModule("""
+                Object.defineProperty(globalThis.tsuyomiExtension, 'parseUpdateCheckV2', {
+                    get() { throw new Error('private response getter must never execute'); }
+                });
+            """.trimIndent().encodeToByteArray(), "replace-export.mjs")
+            try { lane.requireFunctions(names); throw AssertionError("Expected missing own data export") }
+            catch (error: QuickJsRuntimeException) { assertEquals(QuickJsRuntimeError.MISSING_FUNCTION, error.error) }
+        }
+    }
+
+    @Test
     fun evaluatesUnicodeScriptAndExtensionsThroughJni() = runBlocking {
         QuickJsRuntimeLane("unicode", QuickJsRuntimeLimits(4L * 1024 * 1024, 1_000)).use { lane ->
             lane.evaluateModule(

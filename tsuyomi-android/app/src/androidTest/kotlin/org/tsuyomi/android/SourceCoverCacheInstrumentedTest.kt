@@ -11,6 +11,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.async
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.Flow
@@ -19,12 +21,21 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertNull
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.tsuyomi.core.media.api.CoverRepository
 import org.tsuyomi.core.media.api.CoverRequest
 import org.tsuyomi.core.media.api.CoverUiState
 import org.tsuyomi.core.media.api.FallbackSpec
+import org.tsuyomi.core.media.api.MediaKind
+import org.tsuyomi.core.media.api.SourceMediaReference
+import org.tsuyomi.shared.locator.DocumentIdentity
+import org.tsuyomi.shared.model.BookIdentity
+import org.tsuyomi.shared.sourcecontract.ReaderBlock
+import org.tsuyomi.shared.sourcecontract.ReaderDocument
+import org.tsuyomi.shared.sourcecontract.ReaderResourceRef
+import org.tsuyomi.shared.sourcecontract.SourceChapter
 
 @RunWith(AndroidJUnit4::class)
 internal class SourceCoverCacheInstrumentedTest : SourceFlowInstrumentedTestFixture() {
@@ -34,7 +45,7 @@ internal class SourceCoverCacheInstrumentedTest : SourceFlowInstrumentedTestFixt
         val packageInfo = installFixture()
         val encoded = encodedCover()
         val trusted = java.util.concurrent.atomic.AtomicBoolean(true)
-        val cache = SourceCoverCache(context, isPackageTrusted = { trusted.get() })
+        val cache = SourceCoverCache(context, library = library, isPackageTrusted = { trusted.get() })
         putCredential(packageInfo.manifest.sourceId.value)
         Phase2SourceGateway.useCredentialCoverFixture(encoded)
         try {
@@ -60,13 +71,18 @@ internal class SourceCoverCacheInstrumentedTest : SourceFlowInstrumentedTestFixt
             assertEquals(1, reentryStates.size)
             assertTrue(reentryStates.single() is CoverUiState.Ready)
             assertEquals(1, Phase2SourceGateway.acceptedCredentialCoverCount())
+            val requestsBeforeRetirement = Phase2SourceGateway.sourceRequestCount()
 
             trusted.set(false)
             val revokedStates = mutableListOf<CoverUiState>()
-            repository.observe(request.copy(transportUrl = "${request.transportUrl}?revoked=1"))
-                .collect { revokedStates += it }
+            val revokedFailure = runCatching {
+                repository.observe(request.copy(transportUrl = "${request.transportUrl}?revoked=1"))
+                    .collect { revokedStates += it }
+            }.exceptionOrNull()
+            assertTrue("Revoked trust must cancel retained media work", revokedFailure is CancellationException)
             assertTrue(revokedStates.none { it is CoverUiState.Ready })
             assertEquals(1, Phase2SourceGateway.acceptedCredentialCoverCount())
+            assertEquals(requestsBeforeRetirement, Phase2SourceGateway.sourceRequestCount())
             assertEquals(null, cache.resolve(packageInfo).repository)
 
             trusted.set(true)
@@ -77,6 +93,7 @@ internal class SourceCoverCacheInstrumentedTest : SourceFlowInstrumentedTestFixt
                 .collect { absentStates += it }
             assertTrue(absentStates.none { it is CoverUiState.Ready })
             assertEquals(1, Phase2SourceGateway.acceptedCredentialCoverCount())
+            assertEquals(requestsBeforeRetirement, Phase2SourceGateway.sourceRequestCount())
         } finally {
             Phase2SourceGateway.clearCredentialCoverFixture()
             clearCoverCaches()
@@ -91,7 +108,7 @@ internal class SourceCoverCacheInstrumentedTest : SourceFlowInstrumentedTestFixt
         val started = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
         val trusted = java.util.concurrent.atomic.AtomicBoolean(true)
-        val cache = SourceCoverCache(context, isPackageTrusted = { trusted.get() })
+        val cache = SourceCoverCache(context, library = library, isPackageTrusted = { trusted.get() })
         Phase2SourceGateway.useCredentialCoverFixture(encodedCover()) {
             started.complete(Unit)
             release.await()
@@ -137,11 +154,415 @@ internal class SourceCoverCacheInstrumentedTest : SourceFlowInstrumentedTestFixt
     }
 
     @Test
+    fun capturedForumAuthoritiesPartitionDurableMediaEvenWhenCookieRevisionIsUnchanged() = runBlocking {
+        clearCoverCaches()
+        val packageInfo = installFixture()
+        putCredential(packageInfo.manifest.sourceId.value)
+        val cookieRevision = SourceGatewayFactory.mediaCredentialRevision(context, packageInfo)
+        val authorityA = SourceSearchStore.digest("authority-a\u0000storage-revision")
+        val authorityB = SourceSearchStore.digest("authority-b\u0000storage-revision")
+        val cache = SourceCoverCache(context, library = library, isPackageTrusted = { true })
+        Phase2SourceGateway.useCredentialCoverFixture(encodedCover())
+        try {
+            val first = cache.resolve(packageInfo, authorityA)
+            assertEquals(authorityA, first.credentialRevision)
+            val request = CoverRequest(requireNotNull(first.sourceId), requireNotNull(first.packageRevision), authorityA,
+                "https://www.wenku8.net/files/article/image/12/1234/1234s.jpg", targetWidthPx = 4, targetHeightPx = 6,
+                fallback = FallbackSpec("论坛图片", "Source"))
+            val firstRepository = requireNotNull(first.repository)
+            firstRepository.cacheForOffline(request) { it() }
+            assertTrue(firstRepository.readOffline(request) {} != null)
+            val second = cache.resolve(packageInfo, authorityB)
+            assertEquals(authorityB, second.credentialRevision)
+            assertEquals(cookieRevision, SourceGatewayFactory.mediaCredentialRevision(context, packageInfo))
+            val secondRequest = request.copy(credentialRevision = authorityB)
+            val secondRepository = requireNotNull(second.repository)
+            assertEquals(null, secondRepository.readOffline(secondRequest) {})
+            secondRepository.cacheForOffline(secondRequest) { it() }
+            assertTrue(secondRepository.readOffline(secondRequest) {} != null)
+            assertEquals(2, Phase2SourceGateway.acceptedCredentialCoverCount())
+            assertEquals(cookieRevision, cache.resolve(packageInfo).credentialRevision)
+        } finally {
+            cache.clear()
+            Phase2SourceGateway.clearCredentialCoverFixture()
+            clearCoverCaches()
+        }
+    }
+
+    @Test
+    fun ancillary_images_keep_original_operation_epoch_without_gating_retained_local_media() = runBlocking {
+        clearCoverCaches()
+        val pkg = installFixture()
+        val sourceId = pkg.manifest.sourceId.value
+        putCredential(sourceId)
+        val cache = SourceCoverCache(context, library = library, isPackageTrusted = { true })
+        Phase2SourceGateway.useCredentialCoverFixture(encodedCover())
+        try {
+            val state = cache.resolve(pkg)
+            val repository = requireNotNull(state.repository)
+            for (forum in listOf(false, true)) {
+                val originalRevision = requireNotNull(library.sourceRemotePolicy(sourceId)).sourceEnabledRevision
+                var inheritedNetworkUsed = false
+                val originalAdmission: suspend () -> Unit = {
+                    inheritedNetworkUsed = true
+                    val options = requireNotNull(library.sourceRemotePolicy(sourceId))
+                    if (!options.sourceEnabled || options.sourceEnabledRevision != originalRevision)
+                        throw CancellationException("Original image operation retired")
+                }
+                val retained = inheritedImageRequest(state, "retained-$forum", forum, originalAdmission)
+                repository.cacheForOffline(retained) { it() }
+                val initialTransportCount = Phase2SourceGateway.acceptedCredentialCoverCount()
+                inheritedNetworkUsed = false
+
+                library.setSourceEnabled(sourceId, false)
+                library.setSourceEnabled(sourceId, true)
+                val retainedStates = mutableListOf<CoverUiState>()
+                repository.observe(retained).collect { retainedStates += it }
+                assertTrue(retainedStates.last() is CoverUiState.Ready)
+                assertTrue(repository.readOffline(retained) {} != null)
+                repository.cacheForOffline(retained) { it() }
+                assertEquals(false, inheritedNetworkUsed)
+                assertEquals(initialTransportCount, Phase2SourceGateway.acceptedCredentialCoverCount())
+
+                // Preparation happens after ABA; a fresh media-owner epoch must not replace the old operation.
+                val missing = inheritedImageRequest(state, "missing-$forum", forum, originalAdmission)
+                val failure = runCatching { repository.cacheForOffline(missing) { it() } }.exceptionOrNull()
+                assertTrue(failure is CancellationException)
+                assertTrue(inheritedNetworkUsed)
+                assertEquals(initialTransportCount, Phase2SourceGateway.acceptedCredentialCoverCount())
+                assertEquals(null, repository.readOffline(missing) {})
+
+                val currentRevision = requireNotNull(library.sourceRemotePolicy(sourceId)).sourceEnabledRevision
+                val freshAdmission: suspend () -> Unit = {
+                    val options = requireNotNull(library.sourceRemotePolicy(sourceId))
+                    if (!options.sourceEnabled || options.sourceEnabledRevision != currentRevision)
+                        throw CancellationException("Fresh image operation retired")
+                }
+                val fresh = inheritedImageRequest(state, "missing-$forum", forum, freshAdmission)
+                withTimeout(10_000) {
+                    repository.cacheForOffline(fresh) { action ->
+                        library.withSourceEnabledRevision(sourceId, currentRevision) {
+                            withContext(Dispatchers.Main.immediate) { action() }
+                        }
+                    }
+                }
+                assertTrue(repository.readOffline(fresh) {} != null)
+                assertEquals(initialTransportCount + 1, Phase2SourceGateway.acceptedCredentialCoverCount())
+            }
+        } finally {
+            cache.clear()
+            Phase2SourceGateway.clearCredentialCoverFixture()
+            clearCoverCaches()
+        }
+    }
+
+    private fun inheritedImageRequest(
+        state: SourceCoverCacheState,
+        scenario: String,
+        forum: Boolean,
+        networkAdmission: suspend () -> Unit,
+    ): CoverRequest {
+        val request = optionMediaRequest(state, scenario, MediaKind.READER_ILLUSTRATION)
+        val sourceId = requireNotNull(state.sourceId)
+        val chapter = SourceChapter("123401", "Illustrations", "https://www.wenku8.net/novel/1/1234/123401.htm")
+        val image = ReaderBlock.Image("$scenario-image", ReaderResourceRef.RemoteHttps(request.transportUrl), "Illustration")
+        val reference = if (forum) SourceMediaReference.Forum(sourceId, "1234", image, chapter.url,
+            networkAdmission = networkAdmission) {} else SourceMediaReference.Chapter(
+            ReaderDocument(DocumentIdentity(BookIdentity.Remote(sourceId, "1234"), chapter.chapterId), chapter.title, listOf(image)),
+            chapter, networkAdmission = networkAdmission,
+        )
+        return request.copy(referrerUrl = chapter.url, sourceReference = reference)
+    }
+
+    @Test
+    fun source_options_keep_cached_covers_and_illustrations_but_prevent_new_media_transport() = runBlocking {
+        clearCoverCaches()
+        val pkg = installFixture()
+        val sourceId = pkg.manifest.sourceId.value
+        putCredential(sourceId)
+        var cache = SourceCoverCache(context, library = library, isPackageTrusted = { true })
+        Phase2SourceGateway.useCredentialCoverFixture(encodedCover())
+        try {
+            val initial = cache.resolve(pkg)
+            val originalRepository = requireNotNull(initial.repository)
+            val retained = listOf(
+                optionMediaRequest(initial, "retained-cover", MediaKind.COVER),
+                optionMediaRequest(initial, "retained-illustration", MediaKind.READER_ILLUSTRATION),
+            )
+            for (request in retained) {
+                val states = mutableListOf<CoverUiState>()
+                originalRepository.observe(request).collect { states += it }
+                assertTrue(states.last() is CoverUiState.Ready)
+            }
+            assertEquals(2, Phase2SourceGateway.acceptedCredentialCoverCount())
+            library.setFavoritesPullEnabled(sourceId, false)
+            val unrelated = optionMediaRequest(initial, "pull-only-does-not-block-media", MediaKind.READER_ILLUSTRATION)
+            val unrelatedStates = mutableListOf<CoverUiState>()
+            originalRepository.observe(unrelated).collect { unrelatedStates += it }
+            assertTrue(unrelatedStates.last() is CoverUiState.Ready)
+            assertEquals(3, Phase2SourceGateway.acceptedCredentialCoverCount())
+
+            library.setSourceEnabled(sourceId, false)
+            val beforeDisabled = Phase2SourceGateway.sourceRequestCount()
+            assertSame(originalRepository, cache.resolve(pkg).repository)
+            for (request in retained) {
+                assertTrue(originalRepository.cached(request) is CoverUiState.Ready)
+                val states = mutableListOf<CoverUiState>()
+                originalRepository.observe(request).collect { states += it }
+                assertTrue(states.single() is CoverUiState.Ready)
+                assertTrue(originalRepository.readOffline(request) {} is CoverUiState.Ready)
+                originalRepository.cacheForOffline(request) { it() }
+            }
+            cache.clear()
+            cache = SourceCoverCache(context, library = library, isPackageTrusted = { true })
+            val cold = cache.resolve(pkg)
+            assertEquals(initial.credentialRevision, cold.credentialRevision)
+            val repository = requireNotNull(cold.repository)
+            for (request in retained) {
+                val states = mutableListOf<CoverUiState>()
+                repository.observe(request).collect { states += it }
+                assertTrue("Disabled cold owner must restore durable media", states.last() is CoverUiState.Ready)
+            }
+            val missing = optionMediaRequest(cold, "disabled-new-illustration", MediaKind.READER_ILLUSTRATION)
+            val rejected = mutableListOf<CoverUiState>()
+            val failure = runCatching { repository.observe(missing).collect { rejected += it } }.exceptionOrNull()
+            assertTrue(failure is CancellationException)
+            assertTrue(rejected.none { it is CoverUiState.Ready })
+            assertEquals(beforeDisabled, Phase2SourceGateway.sourceRequestCount())
+            assertEquals(3, Phase2SourceGateway.acceptedCredentialCoverCount())
+            library.setSourceEnabled(sourceId, true)
+            assertSame(repository, cache.resolve(pkg).repository)
+            assertEquals("Re-enable must not submit image requests", beforeDisabled, Phase2SourceGateway.sourceRequestCount())
+            val enabled = mutableListOf<CoverUiState>()
+            repository.observe(missing).collect { enabled += it }
+            assertTrue(enabled.last() is CoverUiState.Ready)
+            assertEquals(4, Phase2SourceGateway.acceptedCredentialCoverCount())
+        } finally {
+            cache.clear(); Phase2SourceGateway.clearCredentialCoverFixture(); clearCoverCaches()
+        }
+    }
+
+    @Test
+    fun queued_media_keeps_original_option_epoch_before_loader_dispatch() = runBlocking {
+        clearCoverCaches()
+        val pkg = installFixture()
+        putCredential(pkg.manifest.sourceId.value)
+        val cache = SourceCoverCache(context, library = library, isPackageTrusted = { true })
+        val loading = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        Phase2SourceGateway.useCredentialCoverFixture(encodedCover())
+        try {
+            val state = cache.resolve(pkg)
+            val repository = requireNotNull(state.repository)
+            val request = optionMediaRequest(state, "queued-option-aba", MediaKind.COVER)
+            val states = mutableListOf<CoverUiState>()
+            val before = Phase2SourceGateway.sourceRequestCount()
+            val pending = async {
+                repository.observe(request).collect {
+                    states += it
+                    if (it is CoverUiState.Loading) { loading.complete(Unit); release.await() }
+                }
+            }
+            withTimeout(5_000) { loading.await() }
+            library.setSourceEnabled(request.sourceId, false)
+            library.setSourceEnabled(request.sourceId, true)
+            release.complete(Unit)
+            val failure = runCatching { withTimeout(5_000) { pending.await() } }.exceptionOrNull()
+            assertTrue(failure is CancellationException)
+            assertTrue(states.none { it is CoverUiState.Ready })
+            assertEquals("A queued old request must not regain transport after off/on", before, Phase2SourceGateway.sourceRequestCount())
+            val fresh = mutableListOf<CoverUiState>()
+            repository.observe(request).collect { fresh += it }
+            assertTrue(fresh.last() is CoverUiState.Ready)
+            assertEquals(1, Phase2SourceGateway.acceptedCredentialCoverCount())
+        } finally {
+            release.complete(Unit); cache.clear(); Phase2SourceGateway.clearCredentialCoverFixture(); clearCoverCaches()
+        }
+    }
+
+    @Test
+    fun pending_media_response_rejects_source_aba_before_ready_or_durable_cache() = runBlocking {
+        clearCoverCaches()
+        val pkg = installFixture()
+        putCredential(pkg.manifest.sourceId.value)
+        val cache = SourceCoverCache(context, library = library, isPackageTrusted = { true })
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        Phase2SourceGateway.useCredentialCoverFixture(encodedCover()) { entered.complete(Unit); release.await() }
+        try {
+            val state = cache.resolve(pkg)
+            val repository = requireNotNull(state.repository)
+            val request = optionMediaRequest(state, "response-option-aba", MediaKind.READER_ILLUSTRATION)
+            val states = mutableListOf<CoverUiState>()
+            val pending = async { repository.observe(request).collect { states += it } }
+            withTimeout(5_000) { entered.await() }
+            library.setSourceEnabled(request.sourceId, false)
+            library.setSourceEnabled(request.sourceId, true)
+            release.complete(Unit)
+            val failure = runCatching { withTimeout(5_000) { pending.await() } }.exceptionOrNull()
+            assertTrue(failure is CancellationException)
+            assertTrue(states.none { it is CoverUiState.Ready })
+            assertEquals(null, repository.readOffline(request) {})
+            assertEquals(1, Phase2SourceGateway.acceptedCredentialCoverCount())
+            val fresh = mutableListOf<CoverUiState>()
+            repository.observe(request).collect { fresh += it }
+            assertTrue(fresh.last() is CoverUiState.Ready)
+            assertEquals(2, Phase2SourceGateway.acceptedCredentialCoverCount())
+        } finally {
+            release.complete(Unit); cache.clear(); Phase2SourceGateway.clearCredentialCoverFixture(); clearCoverCaches()
+        }
+    }
+
+    @Test
+    fun fetched_media_rechecks_source_epoch_at_actual_offline_cache_commit() = runBlocking {
+        clearCoverCaches()
+        val pkg = installFixture()
+        putCredential(pkg.manifest.sourceId.value)
+        val cache = SourceCoverCache(context, library = library, isPackageTrusted = { true })
+        val entered = CompletableDeferred<Unit>()
+        val release = java.util.concurrent.CountDownLatch(1)
+        val paused = java.util.concurrent.atomic.AtomicBoolean(false)
+        Phase2SourceGateway.useCredentialCoverFixture(encodedCover())
+        try {
+            val state = cache.resolve(pkg)
+            val repository = requireNotNull(state.repository)
+            val request = optionMediaRequest(state, "commit-option-aba", MediaKind.READER_ILLUSTRATION)
+            val pending = async {
+                repository.cacheForOffline(request) { move ->
+                    if (paused.compareAndSet(false, true)) {
+                        entered.complete(Unit)
+                        check(release.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                    }
+                    move()
+                }
+            }
+            withTimeout(5_000) { entered.await() }
+            assertEquals(1, Phase2SourceGateway.acceptedCredentialCoverCount())
+            library.setSourceEnabled(request.sourceId, false)
+            library.setSourceEnabled(request.sourceId, true)
+            release.countDown()
+            val failure = runCatching { withTimeout(5_000) { pending.await() } }.exceptionOrNull()
+            assertTrue(failure is CancellationException)
+            assertEquals(null, repository.readOffline(request) {})
+            repository.cacheForOffline(request) { it() }
+            assertTrue(repository.readOffline(request) {} is CoverUiState.Ready)
+            assertEquals(2, Phase2SourceGateway.acceptedCredentialCoverCount())
+        } finally {
+            release.countDown(); cache.clear(); Phase2SourceGateway.clearCredentialCoverFixture(); clearCoverCaches()
+        }
+    }
+
+    @Test
+    fun search_cover_storage_revision_change_before_final_main_move_cannot_commit_old_bytes() = runBlocking {
+        clearCoverCaches()
+        val pkg = installFixture()
+        putCredential(pkg.manifest.sourceId.value)
+        val provider = InstalledSourceSearchSessionProvider(context, library, fixtureInstaller)
+        val source = requireNotNull(provider.evidence(pkg.manifest.sourceId.value))
+        val owner = requireNotNull(provider.covers(source))
+        val request = optionMediaRequest(owner.second, "search-final-storage-retirement", MediaKind.COVER)
+        val repository = requireNotNull(owner.second.repository)
+        val publicationEntered = CompletableDeferred<Unit>()
+        val release = java.util.concurrent.CountDownLatch(1)
+        val paused = java.util.concurrent.atomic.AtomicBoolean()
+        var caching: kotlinx.coroutines.Deferred<Throwable?>? = null
+        var inspector: SourceCoverCache? = null
+        Phase2SourceGateway.useCredentialCoverFixture(encodedCover())
+        try {
+            queryObserver = { sql ->
+                if (sql.startsWith("SELECT", ignoreCase = true) && sql.contains("source_remote_policy", ignoreCase = true) &&
+                    database.inTransaction() && paused.compareAndSet(false, true)) {
+                    publicationEntered.complete(Unit)
+                    check(release.await(30, java.util.concurrent.TimeUnit.SECONDS))
+                }
+            }
+            caching = async(Dispatchers.IO) {
+                runCatching { repository.cacheForOffline(request) { action -> action() } }.exceptionOrNull()
+            }
+            withTimeout(30_000) { publicationEntered.await() }
+            withContext(Dispatchers.IO) { putCredential(request.sourceId, cookieHeader = "fixture_session=replaced") }
+            release.countDown()
+            assertTrue(withTimeout(30_000) { requireNotNull(caching).await() } is CancellationException)
+            assertEquals(1, Phase2SourceGateway.acceptedCredentialCoverCount())
+            // Inspect the ORIGINAL durable partition, not a new-credential partition whose miss
+            // could hide an already committed stale image. This reader performs no transport.
+            val probe = SourceCoverCache(context, library = library, credentialAuthority = request.credentialRevision)
+            inspector = probe
+            val retained = probe.resolve(pkg)
+            assertEquals(request.credentialRevision, retained.credentialRevision)
+            assertNull(withContext(Dispatchers.IO) { requireNotNull(retained.repository).readOffline(request) {} })
+            assertEquals(1, Phase2SourceGateway.acceptedCredentialCoverCount())
+        } finally {
+            release.countDown(); queryObserver = null
+            caching?.cancel()
+            caching?.join()
+            inspector?.clear(); owner.first.clear()
+            Phase2SourceGateway.clearCredentialCoverFixture(); clearCoverCaches()
+        }
+    }
+
+    private fun optionMediaRequest(state: SourceCoverCacheState, scenario: String, kind: MediaKind) = CoverRequest(
+        sourceId = requireNotNull(state.sourceId), packageRevision = requireNotNull(state.packageRevision),
+        credentialRevision = requireNotNull(state.credentialRevision),
+        transportUrl = "https://www.wenku8.net/files/article/image/12/1234/1234s.jpg?e11=$scenario",
+        targetWidthPx = 4, targetHeightPx = 6, mediaKind = kind,
+        fallback = FallbackSpec("Retained source media", "Wenku8"),
+    )
+
+    @Test
+    fun aggregate_cover_owner_keeps_retained_media_without_reviving_search_lease() = runBlocking {
+        clearCoverCaches()
+        val pkg = installFixture()
+        putCredential(pkg.manifest.sourceId.value)
+        val provider = InstalledSourceSearchSessionProvider(context, library, fixtureInstaller)
+        val source = requireNotNull(provider.evidence(pkg.manifest.sourceId.value))
+        val initial = requireNotNull(provider.covers(source))
+        var retained: Pair<SourceCoverCache, SourceCoverCacheState>? = null
+        Phase2SourceGateway.useCredentialCoverFixture(encodedCover())
+        try {
+            val request = optionMediaRequest(initial.second, "aggregate-retained-cover", MediaKind.COVER)
+            val original = requireNotNull(initial.second.repository)
+            val warm = mutableListOf<CoverUiState>()
+            original.observe(request).collect { warm += it }
+            assertTrue(warm.last() is CoverUiState.Ready)
+            assertEquals(1, Phase2SourceGateway.acceptedCredentialCoverCount())
+            library.setSourceEnabled(request.sourceId, false)
+            assertTrue(!provider.isCurrent(source))
+            val retainedOwner = requireNotNull(provider.covers(source))
+            retained = retainedOwner
+            assertEquals(initial.second.credentialRevision, retainedOwner.second.credentialRevision)
+            val repository = requireNotNull(retainedOwner.second.repository)
+            val cached = mutableListOf<CoverUiState>()
+            repository.observe(request).collect { cached += it }
+            assertTrue(cached.last() is CoverUiState.Ready)
+            val missing = optionMediaRequest(retainedOwner.second, "aggregate-disabled-missing", MediaKind.COVER)
+            val before = Phase2SourceGateway.sourceRequestCount()
+            val failure = runCatching { repository.observe(missing).collect {} }.exceptionOrNull()
+            assertTrue(failure is CancellationException)
+            assertEquals(before, Phase2SourceGateway.sourceRequestCount())
+            library.setSourceEnabled(request.sourceId, true)
+            assertTrue("Re-enable must not revive the captured aggregate query", !provider.isCurrent(source))
+            assertEquals(before, Phase2SourceGateway.sourceRequestCount())
+            val fresh = mutableListOf<CoverUiState>()
+            repository.observe(missing).collect { fresh += it }
+            assertTrue(fresh.last() is CoverUiState.Ready)
+            assertEquals(2, Phase2SourceGateway.acceptedCredentialCoverCount())
+        } finally {
+            retained?.first?.clear(); initial.first.clear()
+            Phase2SourceGateway.clearCredentialCoverFixture(); clearCoverCaches()
+        }
+    }
+
+    @Test
     fun presenter_keeps_ready_cover_during_recycled_item_reload() = runBlocking {
         val bitmap = Bitmap.createBitmap(4, 6, Bitmap.Config.ARGB_8888)
         val secondObservationStarted = CompletableDeferred<Unit>()
         var observations = 0
         val repository = object : CoverRepository {
+            override suspend fun cacheForOffline(request: CoverRequest, commit: suspend (suspend () -> Unit) -> Unit) =
+                throw AssertionError("Cover presenter must not download Reader resources")
+            override suspend fun readOffline(request: CoverRequest, admission: () -> Unit): CoverUiState.Ready? =
+                throw AssertionError("Cover presenter must not read Reader offline resources")
             override fun cached(request: CoverRequest): CoverUiState.Ready? = null
 
             override fun observe(request: CoverRequest): Flow<CoverUiState> = flow {

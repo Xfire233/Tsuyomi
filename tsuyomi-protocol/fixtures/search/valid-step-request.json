@@ -1,0 +1,9 @@
+{
+  "kind": "request",
+  "request": {
+    "url": "https://bbs.yamibo.com/search.php?mod=forum",
+    "method": "GET",
+    "decode": "utf-8",
+    "cache": "network-only"
+  }
+}

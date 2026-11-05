@@ -128,8 +128,11 @@ internal interface UpdateDao {
         reason: String?,
     ): Int
 
-    @Query("SELECT EXISTS(SELECT 1 FROM library_entries le JOIN books b USING(identity_key) WHERE b.origin = 'remote' AND le.source_id = :sourceId AND le.remote_book_id = :remoteBookId AND le.local_pin = 1) OR EXISTS(SELECT 1 FROM remote_mirror_items i INNER JOIN remote_mirror_bindings binding ON binding.source_id = i.source_id INNER JOIN books b ON b.source_id = i.source_id AND b.remote_book_id = i.remote_book_id WHERE b.origin = 'remote' AND i.source_id = :sourceId AND i.remote_book_id = :remoteBookId AND binding.frozen = 0)")
+    @Query("SELECT EXISTS(SELECT 1 FROM library_entries le JOIN books b USING(identity_key) WHERE b.origin = 'remote' AND le.source_id = :sourceId AND le.remote_book_id = :remoteBookId AND le.local_pin = 1) OR EXISTS(SELECT 1 FROM remote_mirror_items i INNER JOIN remote_mirror_bindings binding ON binding.source_id = i.source_id INNER JOIN books b ON b.source_id = i.source_id AND b.remote_book_id = i.remote_book_id WHERE b.origin = 'remote' AND i.source_id = :sourceId AND i.remote_book_id = :remoteBookId AND binding.frozen = 0 AND NOT EXISTS(SELECT 1 FROM protected_source_observations p WHERE p.source_id = i.source_id AND p.kind = 'favorites'))")
     suspend fun isBookInUpdateScope(sourceId: String, remoteBookId: String): Boolean
+
+    @Query("SELECT EXISTS(SELECT 1 FROM protected_source_observations WHERE source_id = :sourceId AND kind = 'favorites')")
+    suspend fun hasProtectedMirror(sourceId: String): Boolean
 
     @Query("SELECT * FROM update_baselines WHERE source_id = :sourceId AND remote_book_id = :remoteBookId")
     suspend fun baseline(sourceId: String, remoteBookId: String): UpdateBaselineEntity?

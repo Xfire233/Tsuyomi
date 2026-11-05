@@ -45,14 +45,13 @@ class AppNavigationTest {
     @Test
     fun restorationTargetsRemainSemanticAndRouteSpecific() {
         mapOf(
-            Routes.Search to SourceRestorationTarget.SEARCH,
             Routes.Detail to SourceRestorationTarget.DETAIL,
             Routes.Reader to SourceRestorationTarget.READER,
-            Routes.RemoteLibrary to SourceRestorationTarget.SEARCH,
+            Routes.RemoteLibrary to SourceRestorationTarget.SESSION,
         ).forEach { (route, expectedTarget) ->
             assertEquals(route, expectedTarget, restorationTargetForRoute(route))
         }
-        listOf(Routes.Browse, Routes.Library, Routes.LibrarySearch).forEach { route ->
+        listOf(Routes.Search, Routes.Browse, Routes.Library, Routes.LibrarySearch).forEach { route ->
             assertNull(route, restorationTargetForRoute(route))
         }
     }

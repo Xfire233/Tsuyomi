@@ -25,6 +25,8 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -43,6 +45,7 @@ private const val MAX_SOURCE_PIXELS = 50_000_000L
 private const val MAX_REDIRECTS = 3
 private const val COVER_MEMORY_BYTES = 32 * 1024 * 1024
 private const val READER_MEMORY_BYTES = 24 * 1024 * 1024
+private val SOURCE_IMAGE_MIME_TYPES = setOf("image/jpeg", "image/png", "image/webp")
 
 /** Exact HTTPS-origin grant derived from a verified source manifest. */
 internal class MediaOriginPolicy(origins: Set<HttpsOrigin>) {
@@ -92,7 +95,7 @@ internal class UrlConnectionMediaTransport : MediaTransport {
                 instanceFollowRedirects = false
                 connectTimeout = 15_000
                 readTimeout = 20_000
-                setRequestProperty("Accept", "image/jpeg,image/png;q=0.9")
+                setRequestProperty("Accept", "image/jpeg,image/png;q=0.9,image/webp;q=0.9")
                 setRequestProperty("Cache-Control", "no-cache")
             }
             try {
@@ -106,7 +109,7 @@ internal class UrlConnectionMediaTransport : MediaTransport {
                 }
                 if (status !in 200..299) throw MediaLoadException(MediaFailure.HTTP_FAILURE)
                 val contentType = connection.contentType?.substringBefore(';')?.trim()?.lowercase().orEmpty()
-                if (!contentType.startsWith("image/")) throw MediaLoadException(MediaFailure.UNSUPPORTED_CONTENT)
+                if (contentType !in SOURCE_IMAGE_MIME_TYPES) throw MediaLoadException(MediaFailure.UNSUPPORTED_CONTENT)
                 val declaredLength = connection.contentLengthLong
                 if (declaredLength > maxBytes) throw MediaLoadException(MediaFailure.RESPONSE_TOO_LARGE)
                 return@withContext EncodedMedia(readBounded(connection.inputStream, maxBytes), contentType)
@@ -139,6 +142,7 @@ internal class HostCoverLoader(
     private val maxResponseBytes: Int = DEFAULT_MAX_RESPONSE_BYTES,
     private val mediaFetcher: CoverMediaFetcher? = null,
     private val transport: MediaTransport = UrlConnectionMediaTransport(),
+    diskQuota: StorageQuota = StorageQuota(maxBytes = 128L * 1024L * 1024L, maxEntries = 4_000),
 ) {
     private data class LoadKey(
         val normalizedUrl: String,
@@ -146,6 +150,7 @@ internal class HostCoverLoader(
         val targetWidthPx: Int,
         val targetHeightPx: Int,
         val mediaKind: MediaKind,
+        val ownerIdentity: Any?,
     )
 
     private class InFlightLoad(
@@ -157,7 +162,7 @@ internal class HostCoverLoader(
         roots = StorageRoots.from(context),
         root = StorageRoot.CACHE,
         namespace = cacheNamespace,
-        quota = StorageQuota(maxBytes = 128L * 1024L * 1024L, maxEntries = 4_000),
+        quota = diskQuota,
     )
     private val coverMemory = bitmapCache(COVER_MEMORY_BYTES)
     private val readerMemory = bitmapCache(READER_MEMORY_BYTES)
@@ -207,15 +212,91 @@ internal class HostCoverLoader(
         targetWidthPx: Int,
         targetHeightPx: Int,
         mediaKind: MediaKind = MediaKind.COVER,
+        sourceFetcher: CoverMediaFetcher? = mediaFetcher,
     ): Bitmap {
+        admit(sourceFetcher)
         require(targetWidthPx > 0 && targetHeightPx > 0)
         if (closed.get()) throw CancellationException("media-loader-closed")
         val normalized = policy.requireAllowed(url)
         val normalizedReferrer = referrerUrl?.let(policy::requireAllowed)
         val memoryKey = memoryKey(normalized, targetWidthPx, targetHeightPx)
-        memoryFor(mediaKind).get(memoryKey)?.let { return it }
-        val key = LoadKey(normalized, normalizedReferrer, targetWidthPx, targetHeightPx, mediaKind)
-        return coalescedLoad(key)
+        memoryFor(mediaKind).get(memoryKey)?.let { admit(sourceFetcher); return it }
+        val key = LoadKey(normalized, normalizedReferrer, targetWidthPx, targetHeightPx, mediaKind, sourceFetcher?.ownerIdentity)
+        return coalescedLoad(key, sourceFetcher).also { admit(sourceFetcher) }
+    }
+
+    /** Explicit downloads do not reuse a memory-only/coalesced Ready as durable evidence. */
+    suspend fun cacheForOffline(
+        url: String,
+        referrerUrl: String?,
+        targetWidthPx: Int,
+        targetHeightPx: Int,
+        mediaKind: MediaKind,
+        sourceFetcher: CoverMediaFetcher? = mediaFetcher,
+        commit: suspend (suspend () -> Unit) -> Unit,
+    ) {
+        admit(sourceFetcher)
+        require(targetWidthPx > 0 && targetHeightPx > 0)
+        currentCoroutineContext().ensureActive()
+        if (closed.get()) throw CancellationException("media-loader-closed")
+        val normalized = policy.requireAllowed(url)
+        val referrer = referrerUrl?.let(policy::requireAllowed)
+        val path = "${sha256(normalized)}.image"
+        val cached = withContext(Dispatchers.IO) { disk.read(path) }
+        val response = if (cached == null) fetchBoundedToSource(normalized, referrer, sourceFetcher) else null
+        if (response != null && response.contentType !in SOURCE_IMAGE_MIME_TYPES) {
+            throw MediaLoadException(MediaFailure.UNSUPPORTED_CONTENT)
+        }
+        val bytes = cached ?: requireNotNull(response).bytes
+        val bitmap = decodeValidated(bytes, targetWidthPx, targetHeightPx, response?.contentType)
+        var retained = false
+        try {
+            admit(sourceFetcher)
+            withContext(Dispatchers.IO) {
+                val job = currentCoroutineContext()
+                job.ensureActive()
+                if (closed.get()) throw CancellationException("media-loader-closed")
+                if (cached == null) disk.writeSuspending(path, bytes) { move ->
+                    admit(sourceFetcher)
+                    commit { publish(sourceFetcher, move) }
+                }
+                val persisted = disk.read(path) ?: throw java.io.IOException("offline-image-cache-miss")
+                if (!persisted.contentEquals(bytes)) throw java.io.IOException("offline-image-cache-changed")
+                admit(sourceFetcher)
+                job.ensureActive()
+                commit {
+                    publish(sourceFetcher) {
+                        memoryFor(mediaKind).put(memoryKey(normalized, targetWidthPx, targetHeightPx), bitmap)
+                        retained = true
+                    }
+                }
+            }
+        } finally {
+            if (!retained) bitmap.recycle()
+        }
+    }
+
+    /** Offline reads require disk evidence, including after process restart; no transport fallback. */
+    suspend fun readOffline(url: String, targetWidthPx: Int, targetHeightPx: Int, mediaKind: MediaKind,
+        sourceFetcher: CoverMediaFetcher? = mediaFetcher): Bitmap? {
+        admit(sourceFetcher)
+        require(targetWidthPx > 0 && targetHeightPx > 0)
+        currentCoroutineContext().ensureActive()
+        if (closed.get()) throw CancellationException("media-loader-closed")
+        val normalized = policy.requireAllowed(url)
+        val bytes = withContext(Dispatchers.IO) { disk.read("${sha256(normalized)}.image") } ?: return null
+        val bitmap = decodeValidated(bytes, targetWidthPx, targetHeightPx)
+        var retained = false
+        try {
+            admit(sourceFetcher)
+            currentCoroutineContext().ensureActive()
+            if (closed.get()) throw CancellationException("media-loader-closed")
+            memoryFor(mediaKind).put(memoryKey(normalized, targetWidthPx, targetHeightPx), bitmap)
+            retained = true
+            return bitmap
+        } finally {
+            if (!retained) bitmap.recycle()
+        }
     }
 
     fun close() {
@@ -225,11 +306,11 @@ internal class HostCoverLoader(
         readerMemory.evictAll()
     }
 
-    private suspend fun coalescedLoad(key: LoadKey): Bitmap {
+    private suspend fun coalescedLoad(key: LoadKey, fetcher: CoverMediaFetcher?): Bitmap {
         val entry = inFlightMutex.withLock {
             if (closed.get()) throw CancellationException("media-loader-closed")
             inFlight[key]?.also { it.observers += 1 } ?: InFlightLoad(
-                deferred = scope.async(start = CoroutineStart.LAZY) { loadUnshared(key) },
+                deferred = scope.async(start = CoroutineStart.LAZY) { loadUnshared(key, fetcher) },
                 observers = 1,
             ).also { inFlight[key] = it }
         }
@@ -252,40 +333,58 @@ internal class HostCoverLoader(
         }
     }
 
-    private suspend fun loadUnshared(key: LoadKey): Bitmap {
+    private suspend fun loadUnshared(key: LoadKey, fetcher: CoverMediaFetcher?): Bitmap {
+        admit(fetcher)
         val memory = memoryFor(key.mediaKind)
         val memoryKey = memoryKey(key.normalizedUrl, key.targetWidthPx, key.targetHeightPx)
-        memory.get(memoryKey)?.let { return it }
+        memory.get(memoryKey)?.let { admit(fetcher); return it }
         val diskPath = "${sha256(key.normalizedUrl)}.image"
         val cached = readDisk(diskPath)
         if (cached != null) {
             try {
-                return decodeValidated(cached, key.targetWidthPx, key.targetHeightPx).also {
-                    memory.put(memoryKey, it)
-                }
+                val bitmap = decodeValidated(cached, key.targetWidthPx, key.targetHeightPx)
+                try {
+                    admit(fetcher)
+                    memory.put(memoryKey, bitmap)
+                    return bitmap
+                } catch (failure: Throwable) { bitmap.recycle(); throw failure }
             } catch (_: MediaLoadException) {
                 deleteDisk(diskPath)
             }
         }
-        val response = fetchBoundedToSource(key.normalizedUrl, key.normalizedReferrerUrl)
-        if (response.contentType !in setOf("image/jpeg", "image/png")) {
+        val response = fetchBoundedToSource(key.normalizedUrl, key.normalizedReferrerUrl, fetcher)
+        if (response.contentType !in SOURCE_IMAGE_MIME_TYPES) {
             throw MediaLoadException(MediaFailure.UNSUPPORTED_CONTENT)
         }
-        val bitmap = decodeValidated(response.bytes, key.targetWidthPx, key.targetHeightPx)
-        writeDisk(diskPath, response.bytes)
-        memory.put(memoryKey, bitmap)
-        return bitmap
+        val bitmap = decodeValidated(response.bytes, key.targetWidthPx, key.targetHeightPx, response.contentType)
+        var retained = false
+        try {
+            admit(fetcher)
+            writeDisk(diskPath, response.bytes, fetcher)
+            publish(fetcher) {
+                memory.put(memoryKey, bitmap)
+                retained = true
+            }
+            return bitmap
+        } finally { if (!retained) bitmap.recycle() }
     }
 
-    private suspend fun fetchBoundedToSource(normalized: String, referrerUrl: String?): EncodedMedia =
+    private suspend fun fetchBoundedToSource(normalized: String, referrerUrl: String?, fetcher: CoverMediaFetcher?): EncodedMedia =
         networkConcurrency.withPermit {
-            mediaFetcher?.fetch(normalized, referrerUrl)
-                ?.let { EncodedMedia(it.bytes, it.contentType) }
+            admit(fetcher)
+            fetcher?.fetch(normalized, referrerUrl)
+                ?.let { admit(fetcher); EncodedMedia(it.bytes, it.contentType) }
                 ?: transport.fetch(normalized, policy, maxResponseBytes)
         }
 
-    private suspend fun decodeValidated(bytes: ByteArray, targetWidthPx: Int, targetHeightPx: Int): Bitmap =
-        decodeValidatedBitmap(bytes, targetWidthPx, targetHeightPx, maxResponseBytes)
+    private suspend fun decodeValidated(
+        bytes: ByteArray,
+        targetWidthPx: Int,
+        targetHeightPx: Int,
+        expectedMimeType: String? = null,
+    ): Bitmap = decodeValidatedBitmap(
+        bytes, targetWidthPx, targetHeightPx, maxResponseBytes, expectedMimeType, staticSourceImage = true,
+    )
 
     private suspend fun readDisk(path: String): ByteArray? = withContext(Dispatchers.IO) {
         try {
@@ -301,9 +400,12 @@ internal class HostCoverLoader(
         }
     }
 
-    private suspend fun writeDisk(path: String, bytes: ByteArray) = withContext(Dispatchers.IO) {
+    private suspend fun writeDisk(path: String, bytes: ByteArray, fetcher: CoverMediaFetcher?) = withContext(Dispatchers.IO) {
         try {
-            disk.write(path, bytes)
+            admit(fetcher)
+            disk.writeSuspending(path, bytes) { move ->
+                publish(fetcher, move)
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (security: SecurityException) {
@@ -327,6 +429,24 @@ internal class HostCoverLoader(
         } catch (_: Exception) {
             Unit
         }
+    }
+
+    private suspend fun publish(fetcher: CoverMediaFetcher?, action: () -> Unit) {
+        val job = currentCoroutineContext()
+        val publish = {
+            job.ensureActive()
+            if (closed.get()) throw CancellationException("media-loader-closed")
+            action()
+        }
+        if (fetcher == null) publish() else fetcher.admitPublication(publish)
+    }
+
+    private suspend fun admit(fetcher: CoverMediaFetcher?) {
+        currentCoroutineContext().ensureActive()
+        if (closed.get()) throw CancellationException("media-loader-closed")
+        fetcher?.admit()
+        currentCoroutineContext().ensureActive()
+        if (closed.get()) throw CancellationException("media-loader-closed")
     }
 
     private fun memoryFor(mediaKind: MediaKind): LruCache<String, Bitmap> = when (mediaKind) {
@@ -353,10 +473,14 @@ internal suspend fun decodeValidatedBitmap(
     targetHeightPx: Int,
     maxResponseBytes: Int,
     expectedMimeType: String? = null,
+    staticSourceImage: Boolean = false,
 ): Bitmap = withContext(Dispatchers.Default) {
     if (bytes.isEmpty() || bytes.size > maxResponseBytes) throw MediaLoadException(MediaFailure.RESPONSE_TOO_LARGE)
     try {
         ImageDecoder.decodeBitmap(ImageDecoder.createSource(ByteBuffer.wrap(bytes))) { decoder, info, _ ->
+            if (staticSourceImage && (info.mimeType !in SOURCE_IMAGE_MIME_TYPES || info.isAnimated)) {
+                throw MediaLoadException(MediaFailure.UNSUPPORTED_CONTENT)
+            }
             val width = info.size.width
             val height = info.size.height
             if (width <= 0 || height <= 0 || width.toLong() * height > MAX_SOURCE_PIXELS ||

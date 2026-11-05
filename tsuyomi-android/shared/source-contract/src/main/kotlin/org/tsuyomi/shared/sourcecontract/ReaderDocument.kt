@@ -125,8 +125,8 @@ data class ReaderNavigationTarget(
     val fragment: String? = null,
 ) {
     init {
-        requireReaderTextId(contentId, "navigation content ID", 256)
-        requireReaderTextId(title, "navigation title", 512)
+        requireReaderTextId(contentId, "navigation content ID", 1024)
+        requireReaderTextId(title, "navigation title", 4096)
         sectionTitle?.let { requireReaderTextId(it, "navigation section title", 512) }
         fragment?.let { requireReaderTextId(it, "navigation fragment", 256) }
     }

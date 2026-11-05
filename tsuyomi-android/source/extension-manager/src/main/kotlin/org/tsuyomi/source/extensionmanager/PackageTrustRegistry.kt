@@ -62,6 +62,7 @@ data class PackageExecutionGrant(
     val publisherKeyId: String,
     val publisherFingerprint: String,
     val packageSha256: String,
+    val effectiveGrantFingerprint: String? = null,
 )
 
 /** No publisher is asserted: the complete archive hash binds local consent to exact bytes. */
@@ -69,6 +70,7 @@ data class LocalUnsignedExecutionGrant(
     val sourceId: String,
     val packageSha256: String,
     val capabilityGrantFingerprint: String,
+    val effectiveGrantFingerprint: String? = null,
 )
 
 enum class PackageTrustError {
@@ -92,7 +94,10 @@ class PackageTrustException(
  * unsigned publisher identity. No grant authorizes another archive or future bytes. Repository
  * roots remain owned by authenticated catalog caches, not this registry.
  */
-class PackageTrustRegistry(storageDirectory: File) : PackageActivationTrust {
+class PackageTrustRegistry(
+    storageDirectory: File,
+    private val hostApiVersion: SemanticVersion = HxpArchiveVerifier.SUPPORTED_HOST_API_VERSION,
+) : PackageActivationTrust {
     private val directory = storageDirectory.canonicalFile
     private val stateFile: File
     private val lockFile: File
@@ -154,7 +159,7 @@ class PackageTrustRegistry(storageDirectory: File) : PackageActivationTrust {
         val resolver = CompositePublisherKeyResolver(
             listOf(InMemoryPublisherKeyStore(listOf(key)), additionalTrust),
         )
-        val verified = HxpArchiveVerifier(resolver).verify(candidateFile)
+        val verified = HxpArchiveVerifier(resolver, hostApiVersion).verify(candidateFile)
         if (verified.publisherTrust != PublisherTrust.USER_ADDED || verified.publisherFingerprint != key.fingerprint) {
             throw HxpVerificationException(HxpVerificationError.UNKNOWN_PUBLISHER)
         }
@@ -182,11 +187,12 @@ class PackageTrustRegistry(storageDirectory: File) : PackageActivationTrust {
         if (!prepared.localFileImport || prepared.repositoryBinding != null || candidate.publisherTrust != PublisherTrust.LOCAL_UNSIGNED) {
             throw PackageTrustException(PackageTrustError.LOCAL_FILE_REQUIRED)
         }
-        val checked = HxpArchiveVerifier(InMemoryPublisherKeyStore(emptyList())).verify(candidate.archiveBytes)
+        val checked = HxpArchiveVerifier(InMemoryPublisherKeyStore(emptyList()), hostApiVersion).verify(candidate.archiveBytes)
         if (checked.publisherTrust != PublisherTrust.LOCAL_UNSIGNED || checked.manifest != candidate.manifest ||
-            checked.packageSha256 != candidate.packageSha256
+            checked.packageSha256 != candidate.packageSha256 || checked.effectiveGrantFingerprint != candidate.effectiveGrantFingerprint
         ) throw PackageTrustException(PackageTrustError.INVALID_STATE)
-        val grant = LocalUnsignedExecutionGrant(candidate.manifest.sourceId.value, candidate.packageSha256, prepared.capabilityGrantFingerprint)
+        val grant = LocalUnsignedExecutionGrant(candidate.manifest.sourceId.value, candidate.packageSha256,
+            prepared.capabilityGrantFingerprint, candidate.effectiveGrantFingerprint)
         transaction { state ->
             val transitioning = state.pins.any { it.sourceId == grant.sourceId }
             if (transitioning && prepared.active != null) throw PackageTrustException(PackageTrustError.SOURCE_IDENTITY_CONFLICT)
@@ -206,11 +212,7 @@ class PackageTrustRegistry(storageDirectory: File) : PackageActivationTrust {
 
     override fun requireActivation(prepared: PreparedExtensionInstall) {
         if (prepared.candidate.publisherTrust != PublisherTrust.LOCAL_UNSIGNED) {
-            transaction { state ->
-                if (prepared.candidate.manifest.sourceId.value in state.unsignedPins &&
-                    synchronized(pendingSigned) { pendingSigned[prepared] }?.grant?.packageSha256 != prepared.candidate.packageSha256
-                ) throw PackageTrustException(PackageTrustError.SOURCE_IDENTITY_CONFLICT)
-            }
+            transaction { state -> requirePendingSignedApproval(prepared, state) }
             return
         }
         val grant = synchronized(pendingUnsigned) { pendingUnsigned[prepared] }
@@ -250,35 +252,41 @@ class PackageTrustRegistry(storageDirectory: File) : PackageActivationTrust {
             publisherKeyId = publisher.keyId,
             publisherFingerprint = publisher.fingerprint,
             packageSha256 = candidate.packageSha256,
+            effectiveGrantFingerprint = candidate.effectiveGrantFingerprint,
         )
-        if (prepared.requiresPublisherTransition && prepared.active == null && allowPublisherTransition &&
-            transaction { state -> grant.sourceId in state.unsignedPins }
+        val approvedPublisher = copyPublisherKey(publisher)
+        if (candidate.publisherTrust == PublisherTrust.USER_ADDED ||
+            prepared.requiresPublisherTransition && !prepared.isLegacyMigration
         ) {
-            val checked = HxpArchiveVerifier(InMemoryPublisherKeyStore(listOf(publisher))).verify(candidate.archiveBytes)
-            if (checked.packageSha256 != candidate.packageSha256 || checked.manifest != candidate.manifest ||
-                checked.publisherFingerprint != candidate.publisherFingerprint
+            val checked = HxpArchiveVerifier(InMemoryPublisherKeyStore(listOf(approvedPublisher)), hostApiVersion).verify(candidate.archiveBytes)
+            if (checked.packageSha256 != grant.packageSha256 || checked.manifest != candidate.manifest ||
+                checked.publisherFingerprint != grant.publisherFingerprint || checked.publisherTrust != candidate.publisherTrust ||
+                checked.effectiveGrantFingerprint != grant.effectiveGrantFingerprint
             ) throw PackageTrustException(PackageTrustError.INVALID_STATE)
-            synchronized(pendingSigned) { pendingSigned[prepared] = PendingSignedApproval(grant, copyPublisherKey(publisher), retainPublisherKey) }
-            return grant
         }
         snapshot = transaction { state ->
-            val encodedKey = Base64.getEncoder().encodeToString(publisher.publicKey)
-            val existingKey = state.keys.singleOrNull { it.keyId == publisher.keyId }
+            val encodedKey = Base64.getEncoder().encodeToString(approvedPublisher.publicKey)
+            val existingKey = state.keys.singleOrNull { it.keyId == approvedPublisher.keyId }
             if (retainPublisherKey && existingKey != null && existingKey.publicKey != encodedKey) {
                 throw PackageTrustException(PackageTrustError.PUBLISHER_KEY_CONFLICT)
             }
-            if (grant.sourceId in state.unsignedPins) throw PackageTrustException(PackageTrustError.SOURCE_IDENTITY_CONFLICT)
+            val unsignedOrigin = grant.sourceId in state.unsignedPins
             val pin = state.pins.singleOrNull { it.sourceId == grant.sourceId }
             val pinChangesPublisher = pin != null &&
                 (pin.publisherKeyId != grant.publisherKeyId || pin.publisherFingerprint != grant.publisherFingerprint)
-            if (pinChangesPublisher &&
-                !(prepared.isLegacyMigration && candidate.publisherTrust == PublisherTrust.BUILT_IN_OFFICIAL)
-            ) {
-                throw PackageTrustException(PackageTrustError.SOURCE_IDENTITY_CONFLICT)
-            }
-            if (candidate.publisherTrust == PublisherTrust.USER_ADDED) {
+            val localTransition = unsignedOrigin || pinChangesPublisher && !prepared.isLegacyMigration
+            if (localTransition && (!prepared.localFileImport || prepared.repositoryBinding != null ||
+                prepared.active != null || !prepared.requiresPublisherTransition || !allowPublisherTransition)
+            ) throw PackageTrustException(PackageTrustError.SOURCE_IDENTITY_CONFLICT)
+            if (unsignedOrigin && prepared.isLegacyMigration ||
+                pinChangesPublisher && !localTransition && candidate.publisherTrust != PublisherTrust.BUILT_IN_OFFICIAL
+            ) throw PackageTrustException(PackageTrustError.SOURCE_IDENTITY_CONFLICT)
+            if (prepared.requiresPublisherTransition != localTransition) throw PackageTrustException(PackageTrustError.INVALID_STATE)
+            if (localTransition || candidate.publisherTrust == PublisherTrust.USER_ADDED) {
                 synchronized(pendingSigned) {
-                    pendingSigned[prepared] = PendingSignedApproval(grant, copyPublisherKey(publisher), retainPublisherKey)
+                    pendingSigned[prepared] = PendingSignedApproval(
+                        grant, approvedPublisher, retainPublisherKey, prepared.capabilityGrantFingerprint, pin, unsignedOrigin,
+                    )
                 }
                 return@transaction state.toSnapshot()
             }
@@ -328,17 +336,11 @@ class PackageTrustRegistry(storageDirectory: File) : PackageActivationTrust {
                 synchronized(pendingUnsigned) { pendingUnsigned.remove(prepared) }
                 return@transaction next.toSnapshot()
             }
+            val pendingApproval = requirePendingSignedApproval(prepared, state)
             val signedReturn = candidate.manifest.sourceId.value in state.unsignedPins
-            val pendingApproval = synchronized(pendingSigned) { pendingSigned[prepared] }
-            if (signedReturn && (pendingApproval == null || pendingApproval.grant.packageSha256 != candidate.packageSha256 ||
-                pendingApproval.grant.publisherFingerprint != candidate.publisherFingerprint)
-            ) throw PackageTrustException(PackageTrustError.SOURCE_IDENTITY_CONFLICT)
             val pin = state.pins.singleOrNull { it.sourceId == candidate.manifest.sourceId.value }
             val changesPublisher = pin != null &&
                 (pin.publisherKeyId != candidate.manifest.publisherKeyId || pin.publisherFingerprint != candidate.publisherFingerprint)
-            if (changesPublisher && !state.migrationReceipts.any { it.matches(pin, candidate) }) {
-                throw PackageTrustException(PackageTrustError.SOURCE_IDENTITY_CONFLICT)
-            }
             if (pin == null || changesPublisher || pendingApproval != null) {
                 val next = state.copy(
                     pins = state.pins.filterNot { it.sourceId == candidate.manifest.sourceId.value } + StoredSourcePin(
@@ -352,7 +354,7 @@ class PackageTrustRegistry(storageDirectory: File) : PackageActivationTrust {
                         if (previous != null && previous.publicKey != encoded) throw PackageTrustException(PackageTrustError.PUBLISHER_KEY_CONFLICT)
                         if (previous == null) state.keys + StoredUserPublisherKey(pendingApproval.publisher.keyId, encoded) else state.keys
                     } else state.keys,
-                    grants = if (pendingApproval != null && candidate.publisherTrust == PublisherTrust.USER_ADDED &&
+                    grants = if (pendingApproval != null &&
                         state.grants.none { it.matches(pendingApproval.grant) }
                     ) state.grants + StoredPackageGrant.from(pendingApproval.grant) else state.grants,
                     pinHistory = if (changesPublisher && pin != null && pin !in state.pinHistory) state.pinHistory + pin else state.pinHistory,
@@ -406,12 +408,23 @@ class PackageTrustRegistry(storageDirectory: File) : PackageActivationTrust {
         }
     }
 
+    /** Removal of unverifiable bytes must not invent or discard a possibly uncommitted identity. */
+    fun requireRetainedIdentityForRemoval(sourceId: org.tsuyomi.shared.sourcecontract.SourceId) {
+        transaction { state ->
+            val source = sourceId.value
+            if (state.migrationReceipts.any { it.sourceId == source } ||
+                state.pins.none { it.sourceId == source } && source !in state.unsignedPins
+            ) throw PackageTrustException(PackageTrustError.SOURCE_IDENTITY_CONFLICT)
+        }
+    }
+
     /** Only exact consented unsigned bytes are executable, never future bytes with matching metadata. */
     fun isApproved(packageInfo: VerifiedHxpPackage): Boolean {
         if (packageInfo.publisherTrust == PublisherTrust.LOCAL_UNSIGNED) {
             return snapshot.unsignedPins.contains(packageInfo.manifest.sourceId.value) &&
                 snapshot.unsignedGrants.any {
-                    it.sourceId == packageInfo.manifest.sourceId.value && it.packageSha256 == packageInfo.packageSha256
+                    it.sourceId == packageInfo.manifest.sourceId.value && it.packageSha256 == packageInfo.packageSha256 &&
+                        it.effectiveGrantFingerprint == packageInfo.effectiveGrantFingerprint
                 }
         }
         if (packageInfo.manifest.sourceId.value in snapshot.unsignedPins) return false
@@ -426,6 +439,7 @@ class PackageTrustRegistry(storageDirectory: File) : PackageActivationTrust {
             publisherKeyId = requireNotNull(packageInfo.manifest.publisherKeyId),
             publisherFingerprint = requireNotNull(packageInfo.publisherFingerprint),
             packageSha256 = packageInfo.packageSha256,
+            effectiveGrantFingerprint = packageInfo.effectiveGrantFingerprint,
         ) in snapshot.grants
     }
 
@@ -433,7 +447,8 @@ class PackageTrustRegistry(storageDirectory: File) : PackageActivationTrust {
         if (isApproved(packageInfo)) return
         if (packageInfo.publisherTrust == PublisherTrust.LOCAL_UNSIGNED && synchronized(pendingUnsigned) {
             pendingUnsigned.values.any {
-                it.sourceId == packageInfo.manifest.sourceId.value && it.packageSha256 == packageInfo.packageSha256
+                it.sourceId == packageInfo.manifest.sourceId.value && it.packageSha256 == packageInfo.packageSha256 &&
+                    it.effectiveGrantFingerprint == packageInfo.effectiveGrantFingerprint
             }
         }) return
         if (packageInfo.publisherTrust != PublisherTrust.LOCAL_UNSIGNED && synchronized(pendingSigned) {
@@ -442,6 +457,7 @@ class PackageTrustRegistry(storageDirectory: File) : PackageActivationTrust {
                     pending.grant.publisherKeyId == packageInfo.manifest.publisherKeyId &&
                     pending.grant.publisherFingerprint == packageInfo.publisherFingerprint &&
                     pending.grant.packageSha256 == packageInfo.packageSha256
+                    && pending.grant.effectiveGrantFingerprint == packageInfo.effectiveGrantFingerprint
             }
         }) return
         if (packageInfo.publisherTrust == PublisherTrust.BUILT_IN_OFFICIAL && transaction { state ->
@@ -450,6 +466,51 @@ class PackageTrustRegistry(storageDirectory: File) : PackageActivationTrust {
             } == true
         }) return
         throw ExtensionInstallException(ExtensionInstallError.PACKAGE_GRANT_REQUIRED)
+    }
+
+    /** The pending object owns consent; matching bytes in another preparation cannot borrow it. */
+    private fun requirePendingSignedApproval(
+        prepared: PreparedExtensionInstall,
+        state: PackageTrustState,
+    ): PendingSignedApproval? {
+        val candidate = prepared.candidate
+        val sourceId = candidate.manifest.sourceId.value
+        val pin = state.pins.singleOrNull { it.sourceId == sourceId }
+        val unsignedOrigin = sourceId in state.unsignedPins
+        val changesPublisher = pin != null &&
+            (pin.publisherKeyId != candidate.manifest.publisherKeyId || pin.publisherFingerprint != candidate.publisherFingerprint)
+        val pending = synchronized(pendingSigned) { pendingSigned[prepared] }
+        if (pending == null) {
+            if (unsignedOrigin || prepared.requiresPublisherTransition ||
+                changesPublisher && !state.migrationReceipts.any { it.matches(pin, candidate) }
+            ) throw PackageTrustException(PackageTrustError.SOURCE_IDENTITY_CONFLICT)
+            if (candidate.publisherTrust == PublisherTrust.USER_ADDED && !isApproved(candidate)) {
+                throw ExtensionInstallException(ExtensionInstallError.PACKAGE_GRANT_REQUIRED)
+            }
+            return null
+        }
+        if (pending.grant.sourceId != sourceId ||
+            pending.grant.publisherKeyId != candidate.manifest.publisherKeyId ||
+            pending.grant.publisherFingerprint != candidate.publisherFingerprint ||
+            pending.grant.packageSha256 != candidate.packageSha256 ||
+            pending.grant.effectiveGrantFingerprint != candidate.effectiveGrantFingerprint ||
+            pending.publisher.trust != candidate.publisherTrust ||
+            pending.capabilityGrantFingerprint != prepared.capabilityGrantFingerprint
+        ) throw ExtensionInstallException(ExtensionInstallError.APPROVAL_MISMATCH)
+        if (pending.previousPin != pin || pending.unsignedOrigin != unsignedOrigin) {
+            throw PackageTrustException(PackageTrustError.SOURCE_IDENTITY_CONFLICT)
+        }
+        val transitioning = unsignedOrigin || changesPublisher
+        if (transitioning != prepared.requiresPublisherTransition || transitioning &&
+            (!prepared.localFileImport || prepared.repositoryBinding != null || prepared.active != null || prepared.isLegacyMigration)
+        ) throw PackageTrustException(PackageTrustError.SOURCE_IDENTITY_CONFLICT)
+        if (pending.retainPublisherKey) {
+            val existingKey = state.keys.singleOrNull { it.keyId == pending.publisher.keyId }
+            if (existingKey != null && existingKey.publicKey != Base64.getEncoder().encodeToString(pending.publisher.publicKey)) {
+                throw PackageTrustException(PackageTrustError.PUBLISHER_KEY_CONFLICT)
+            }
+        }
+        return pending
     }
 
     private fun <T> transaction(block: (PackageTrustState) -> T): T {
@@ -563,7 +624,9 @@ class PackageTrustRegistry(storageDirectory: File) : PackageActivationTrust {
             unsignedGrants.forEach { grant ->
                 try { org.tsuyomi.shared.sourcecontract.SourceId(grant.sourceId) }
                 catch (error: IllegalArgumentException) { throw PackageTrustException(PackageTrustError.INVALID_STATE, error) }
-                if (!KEY_FINGERPRINT.matches(grant.packageSha256) || !KEY_FINGERPRINT.matches(grant.capabilityGrantFingerprint)) {
+                if (!KEY_FINGERPRINT.matches(grant.packageSha256) || !KEY_FINGERPRINT.matches(grant.capabilityGrantFingerprint) ||
+                    grant.effectiveGrantFingerprint?.let { !KEY_FINGERPRINT.matches(it) } == true
+                ) {
                     throw PackageTrustException(PackageTrustError.INVALID_STATE)
                 }
             }
@@ -574,7 +637,9 @@ class PackageTrustRegistry(storageDirectory: File) : PackageActivationTrust {
                 } catch (error: IllegalArgumentException) {
                     throw PackageTrustException(PackageTrustError.INVALID_STATE, error)
                 }
-                if (!KEY_FINGERPRINT.matches(grant.publisherFingerprint) || !KEY_FINGERPRINT.matches(grant.packageSha256)) {
+                if (!KEY_FINGERPRINT.matches(grant.publisherFingerprint) || !KEY_FINGERPRINT.matches(grant.packageSha256) ||
+                    grant.effectiveGrantFingerprint?.let { !KEY_FINGERPRINT.matches(it) } == true
+                ) {
                     throw PackageTrustException(PackageTrustError.INVALID_STATE)
                 }
             }
@@ -612,11 +677,17 @@ class PackageTrustRegistry(storageDirectory: File) : PackageActivationTrust {
             }
             unsignedPins.sorted().forEach { append("unsigned-pin:").append(it).append('\n') }
             pinHistory.forEach { append("pin-history:").append(it.sourceId).append(':').append(it.publisherKeyId).append(':').append(it.publisherFingerprint).append('\n') }
-            unsignedGrants.forEach { append("unsigned-grant:").append(it.sourceId).append(':').append(it.packageSha256).append(':').append(it.capabilityGrantFingerprint).append('\n') }
+            unsignedGrants.forEach {
+                append("unsigned-grant:").append(it.sourceId).append(':').append(it.packageSha256).append(':').append(it.capabilityGrantFingerprint)
+                it.effectiveGrantFingerprint?.let { fingerprint -> append(':').append(fingerprint) }
+                append('\n')
+            }
             unsignedHistory.sorted().forEach { append("unsigned-history:").append(it).append('\n') }
             grants.forEach {
                 append("grant:").append(it.sourceId).append(':').append(it.publisherKeyId).append(':')
-                    .append(it.publisherFingerprint).append(':').append(it.packageSha256).append('\n')
+                    .append(it.publisherFingerprint).append(':').append(it.packageSha256)
+                it.effectiveGrantFingerprint?.let { fingerprint -> append(':').append(fingerprint) }
+                append('\n')
             }
             migrationReceipts.forEach {
                 append("migration:").append(it.sourceId).append(':').append(it.fromPublisherKeyId).append(':')
@@ -630,7 +701,7 @@ class PackageTrustRegistry(storageDirectory: File) : PackageActivationTrust {
                 record.keyId to PublisherKey(record.keyId, decodeCanonicalEd25519PublicKey(record.publicKey), PublisherTrust.USER_ADDED)
             },
             grants = grants.map { grant ->
-                PackageExecutionGrant(grant.sourceId, grant.publisherKeyId, grant.publisherFingerprint, grant.packageSha256)
+                PackageExecutionGrant(grant.sourceId, grant.publisherKeyId, grant.publisherFingerprint, grant.packageSha256, grant.effectiveGrantFingerprint)
             }.toSet(),
             unsignedPins = unsignedPins,
             unsignedGrants = unsignedGrants.toSet(),
@@ -658,10 +729,10 @@ class PackageTrustRegistry(storageDirectory: File) : PackageActivationTrust {
                     when (fields.firstOrNull()) {
                         "key" -> if (fields.size == 3) keys += StoredUserPublisherKey(fields[1], fields[2]) else invalidState()
                         "pin" -> if (fields.size == 4) pins += StoredSourcePin(fields[1], fields[2], fields[3]) else invalidState()
-                        "grant" -> if (fields.size == 5) grants += StoredPackageGrant(fields[1], fields[2], fields[3], fields[4]) else invalidState()
+                        "grant" -> if (fields.size in 5..6) grants += StoredPackageGrant(fields[1], fields[2], fields[3], fields[4], fields.getOrNull(5)) else invalidState()
                         "unsigned-pin" -> if (fields.size == 2 && unsignedPins.add(fields[1])) Unit else invalidState()
                         "pin-history" -> if (fields.size == 4) pinHistory += StoredSourcePin(fields[1], fields[2], fields[3]) else invalidState()
-                        "unsigned-grant" -> if (fields.size == 4) unsignedGrants += LocalUnsignedExecutionGrant(fields[1], fields[2], fields[3]) else invalidState()
+                        "unsigned-grant" -> if (fields.size in 4..5) unsignedGrants += LocalUnsignedExecutionGrant(fields[1], fields[2], fields[3], fields.getOrNull(4)) else invalidState()
                         "unsigned-history" -> if (fields.size == 2 && unsignedHistory.add(fields[1])) Unit else invalidState()
                         "migration" -> if (fields.size == 7) migrations += StoredMigrationReceipt(
                             fields[1], fields[2], fields[3], fields[4], fields[5], fields[6],
@@ -689,12 +760,14 @@ class PackageTrustRegistry(storageDirectory: File) : PackageActivationTrust {
         val publisherKeyId: String,
         val publisherFingerprint: String,
         val packageSha256: String,
+        val effectiveGrantFingerprint: String? = null,
     ) {
         fun matches(grant: PackageExecutionGrant): Boolean =
             sourceId == grant.sourceId &&
                 publisherKeyId == grant.publisherKeyId &&
                 publisherFingerprint == grant.publisherFingerprint &&
                 packageSha256 == grant.packageSha256
+                && effectiveGrantFingerprint == grant.effectiveGrantFingerprint
 
         companion object {
             fun from(grant: PackageExecutionGrant) = StoredPackageGrant(
@@ -702,6 +775,7 @@ class PackageTrustRegistry(storageDirectory: File) : PackageActivationTrust {
                 publisherKeyId = grant.publisherKeyId,
                 publisherFingerprint = grant.publisherFingerprint,
                 packageSha256 = grant.packageSha256,
+                effectiveGrantFingerprint = grant.effectiveGrantFingerprint,
             )
         }
     }
@@ -734,6 +808,9 @@ class PackageTrustRegistry(storageDirectory: File) : PackageActivationTrust {
         val grant: PackageExecutionGrant,
         val publisher: PublisherKey,
         val retainPublisherKey: Boolean,
+        val capabilityGrantFingerprint: String,
+        val previousPin: StoredSourcePin?,
+        val unsignedOrigin: Boolean,
     )
 
     private data class Snapshot(

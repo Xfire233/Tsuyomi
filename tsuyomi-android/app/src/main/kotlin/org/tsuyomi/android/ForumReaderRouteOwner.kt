@@ -1,0 +1,674 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Tsuyomi Contributors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+package org.tsuyomi.android
+
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.SavedStateHandle
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.navigation.NavBackStackEntry
+import androidx.navigation.NavHostController
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import org.tsuyomi.core.media.api.*
+import org.tsuyomi.feature.reader.*
+import org.tsuyomi.reader.engine.*
+import org.tsuyomi.shared.locator.*
+import org.tsuyomi.shared.sourcecontract.*
+import org.tsuyomi.source.extensionmanager.VerifiedHxpPackage
+
+internal const val ForumReaderSummaryKey = "source.reader.forum.summary"
+private const val ForumPackageKey = "source.reader.forum.package"
+private const val ForumGrantKey = "source.reader.forum.grant"
+private const val ForumCredentialKey = "source.reader.forum.credential"
+private const val ForumOwnerKey = "source.reader.forum.owner-generation"
+private const val ForumLeaseKey = "source.reader.forum.lease"
+private const val ForumCatalogueKey = "source.reader.forum.catalogue"
+private const val ForumRepliesKey = "source.reader.forum.replies"
+private const val ForumHeaderKey = "source.reader.forum.header"
+private const val ForumOfflineKey = "source.reader.forum.offline"
+private const val ForumEntryContentKey = "source.reader.forum.entry-content"
+
+/** Generic Detail content identifies a physical document, never a PID alias or owner candidate. */
+internal fun forumEntrySelection(state: ForumReaderState, contentId: String): ForumReaderAction.SelectPhysical {
+    val navigation = state.navigation
+    if (state.retired || navigation == null || navigation.book != state.lease.book ||
+        navigation.threadId != state.lease.threadId || navigation.revision != state.lease.navigationRevision) {
+        throw SourceException(SourceErrorCode.MALFORMED_SOURCE_RESPONSE,
+            SourceDiagnostic("forum-entry-navigation", "forum-reader", "entry-navigation-unavailable"))
+    }
+    var matching: ForumNavigationEntry? = null
+    var canonical: ForumNavigationEntry? = null
+    var matchingCount = 0
+    var canonicalCount = 0
+    for (entry in navigation.catalogueEntries) if (entry.contentId == contentId) {
+        matching = entry
+        matchingCount++
+        if (entry.selectionRole == ForumSelectionRole.CANONICAL) {
+            canonical = entry
+            canonicalCount++
+        }
+    }
+    val entry = when {
+        canonicalCount == 1 -> canonical
+        canonicalCount == 0 && matchingCount == 1 -> matching
+        else -> null
+    } ?: throw SourceException(SourceErrorCode.MALFORMED_SOURCE_RESPONSE,
+        SourceDiagnostic("forum-entry-target", "forum-reader",
+            if (matchingCount == 0) "entry-target-unknown" else "entry-target-ambiguous"))
+    return ForumReaderAction.SelectPhysical(entry.entryId)
+}
+
+private fun forumStartupFailure(rejected: ForumReaderFailure): SourceException = rejected.sourceFailure ?: SourceException(
+    when (rejected.kind) {
+        ForumFailureKind.TRANSIENT, ForumFailureKind.OFFLINE_MISSING -> SourceErrorCode.NETWORK_OFFLINE
+        ForumFailureKind.STALE -> SourceErrorCode.EXTENSION_CANCELLED
+        else -> SourceErrorCode.MALFORMED_SOURCE_RESPONSE
+    }, SourceDiagnostic("forum-entry-${rejected.kind.name.lowercase()}", "forum-reader", rejected.reason))
+
+/** Detail captures installed authority and an optional opaque physical content selection. */
+internal suspend fun openForumReader(
+    navController: NavHostController, flow: SourceFlowController,
+    packageInfo: VerifiedHxpPackage, summary: SourceBookSummary,
+    contentId: String? = null,
+) {
+    currentCoroutineContext().ensureActive()
+    val origin = navController.currentBackStackEntry
+    val source = nativeProjection { flow.captureForumSource(packageInfo, summary.identity) }
+    try {
+        currentCoroutineContext().ensureActive()
+        if (!source.isCurrent() || navController.currentBackStackEntry !== origin)
+            throw CancellationException("Forum entry retired")
+        navController.navigateToBookRoute(Routes.Reader)
+        val entry = requireNotNull(navController.currentBackStackEntry)
+        entry.savedStateHandle.apply {
+            set(ForumReaderSummaryKey, SourceValueCodec.encodeSummary(summary).toString())
+            set(ForumPackageKey, packageInfo.packageSha256)
+            set(ForumGrantKey, requireNotNull(packageInfo.effectiveGrantFingerprint))
+            set(ForumCredentialKey, source.credentialPartition)
+            set(ForumOwnerKey, source.ownerGeneration)
+            set(ForumEntryContentKey, contentId)
+        }
+        forumReaderRouteOwner(entry, flow).bind(source)
+    } catch (error: Throwable) {
+        source.close()
+        throw error
+    }
+}
+
+/** A back-stack owner, serialized on Main with the engine. Builds/cache/actions never write visits. */
+internal class ForumReaderRouteOwner(
+    private val flow: SourceFlowController,
+    private val savedState: SavedStateHandle,
+) : ViewModel() {
+    val summary: SourceBookSummary = SourceValueCodec.decodeSummary(
+        Json.parseToJsonElement(requireNotNull(savedState.get<String>(ForumReaderSummaryKey))).jsonObject)
+    var state: ForumReaderState? by mutableStateOf(null); private set
+    var initialLoading by mutableStateOf(false); private set
+    var failure: SourceException? by mutableStateOf(null); private set
+    var entryAborted by mutableStateOf(false); private set
+    var imageStates: Map<String, CoverUiState> by mutableStateOf(emptyMap()); private set
+    var readVerification: org.tsuyomi.source.extensionmanager.SourceReadVerification? by mutableStateOf(null); private set
+    var awaitingRenewal by mutableStateOf(false); private set
+    private var renewalProgress: ReaderLocator? = null
+    private var source: InstalledForumReaderSource? = null
+    private var controller: ForumReaderController? = null
+    private var operation: Job? = null
+    private var initialJob: Job? = null
+    private var mediaCache: SourceCoverCacheState? = null
+    private val imageJobs = mutableMapOf<String, Job>()
+    private val visibleImageIds = HashSet<String>()
+    var imageGeneration: Long by mutableLongStateOf(0L); private set
+    private val retainedImages = ReaderImageStates()
+    private var preloadJob: Job? = null
+    private val preloadImageJobs = mutableMapOf<String, Job>()
+    private var preloadGeneration = 0L
+    private var preloadContext: ReaderPreloadContext? = null
+    private data class ReaderPreloadContext(val documentGeneration: Long, val contentId: String,
+        val packageRevision: String, val credentialRevision: String)
+    private data class MountedObservation(val generation: Long, val document: ReaderDocument, val locator: ReaderLocator, val precision: LocatorPrecision)
+    private var mountedObservation: MountedObservation? by mutableStateOf(null)
+    val mountedDocumentGeneration: Long? get() = mountedObservation?.generation
+    private var closed = false
+    private var started = false
+    private var entryAdmissionPending = true
+    private var visited = false
+    private var offlineOnly = false
+    val packageSha: String? get() = savedState[ForumPackageKey]
+    var credentialPartition: String by mutableStateOf(requireNotNull(savedState.get<String>(ForumCredentialKey))); private set
+    val mountedFailure: SourceException? get() = failure ?: state?.failure?.sourceFailure
+    val isRetired: Boolean get() = closed
+
+    fun bind(source: InstalledForumReaderSource) {
+        require(!started && this.source == null && source.book == summary.identity)
+        require(source.packageInfo.packageSha256 == packageSha && source.credentialPartition == savedState.get<String>(ForumCredentialKey) &&
+            source.ownerGeneration == savedState.get<Long>(ForumOwnerKey))
+        this.source = source
+    }
+    fun bindMedia(cache: SourceCoverCacheState) { mediaCache = cache }
+    fun beginRenewal() { awaitingRenewal = true }
+    fun clearReadVerification() {
+        readVerification = null
+        failure?.takeIf { it.nativeReadVerification() != null }?.let { failure = SourceException(it.code, it.diagnostic) }
+    }
+    private fun pauseForVerification(error: SourceException) {
+        val capability = error.nativeReadVerification()
+        if (error.code != SourceErrorCode.VERIFICATION_REQUIRED || capability == null) { retire(error); return }
+        failure = error
+        readVerification = capability
+        renewalProgress = state?.locator ?: controller?.state?.locator ?: renewalProgress
+        operation?.cancel(); operation = null
+        initialJob?.cancel(); initialJob = null
+        state = state?.copy(loading = false)
+        clearImages()
+    }
+
+    fun retryAfterRenewal(scope: CoroutineScope, packageInfo: VerifiedHxpPackage?, offline: Boolean = false,
+        mediaForPartition: (String) -> SourceCoverCacheState) {
+        if (closed || packageInfo == null || packageInfo.packageSha256 != packageSha ||
+            packageInfo.effectiveGrantFingerprint != savedState.get<String>(ForumGrantKey)) return
+        release()
+        clearReadVerification()
+        awaitingRenewal = true
+        operation = scope.launch {
+            try {
+                val captured = nativeProjection { flow.captureForumSource(packageInfo, summary.identity) }
+                currentCoroutineContext().ensureActive()
+                if (closed || !captured.isCurrent()) { captured.close(); return@launch }
+                source = captured
+                credentialPartition = captured.credentialPartition
+                savedState[ForumCredentialKey] = captured.credentialPartition
+                savedState[ForumOwnerKey] = captured.ownerGeneration
+                mediaCache = mediaForPartition(captured.credentialPartition)
+                awaitingRenewal = false
+                start(packageInfo, offline)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: SourceException) {
+                failure = error
+            } finally {
+                awaitingRenewal = false
+            }
+        }
+    }
+
+    suspend fun start(packageInfo: VerifiedHxpPackage?, offline: Boolean = savedState.get<Boolean>(ForumOfflineKey) == true) {
+        val entryContentId = savedState.get<String>(ForumEntryContentKey)
+        var entryTarget: ForumNavigationEntry? = null
+        if (closed || initialLoading || started && !entryAdmissionPending && controller?.state?.document != null) return
+        entryAdmissionPending = true
+        state = null
+        mountedObservation = null
+        clearImages()
+        val initializingJob = currentCoroutineContext()[Job]
+        initialJob = initializingJob
+        initialLoading = true
+        failure = null
+        offlineOnly = offline
+        savedState[ForumOfflineKey] = offline
+        try {
+            require(packageInfo != null && packageInfo.packageSha256 == packageSha &&
+                packageInfo.manifest.sourceId.value == summary.identity.sourceId &&
+                packageInfo.effectiveGrantFingerprint == savedState.get<String>(ForumGrantKey) && packageInfo.sourcePolicy?.forum != null)
+            val captured = source ?: run {
+                // Only process re-entry may open an absent owner. Never switch an existing foreign source.
+                val active = flow.operationPackage
+                val reopeningExistingOwner = active != null
+                if (active != null && active.packageSha256 != packageSha) throw CancellationException("Foreign source route")
+                if (active == null && flow.open(packageInfo) in setOf(SourceSessionOpenResult.UNAVAILABLE, SourceSessionOpenResult.SUPERSEDED))
+                    throw CancellationException("Forum source unavailable")
+                if (flow.selectedBook != null && flow.selectedBook?.identity != summary.identity)
+                    throw CancellationException("Foreign book route")
+                flow.prepareBook(summary)
+                nativeProjection { flow.captureForumSource(packageInfo, summary.identity) }.also {
+                    if (it.credentialPartition != savedState.get<String>(ForumCredentialKey) ||
+                        reopeningExistingOwner && it.ownerGeneration != savedState.get<Long>(ForumOwnerKey)) {
+                        it.close(); throw CancellationException("Forum credentials changed")
+                    }
+                    source = it
+                    savedState[ForumOwnerKey] = it.ownerGeneration
+                }
+            }
+            if (!captured.isCurrent()) throw CancellationException("Forum entry retired")
+            val progress = if (entryContentId == null) renewalProgress ?: flow.selectedReadingProgress?.locator else null
+            require(progress == null || progress.document.book == summary.identity)
+            var targetRequested = false
+            val store = flow.forumStore(captured, requireNotNull(mediaCache), summary.canonicalUrl)
+            val restoring = savedState.get<String>(ForumLeaseKey) != null
+            val restoreCatalogue = savedState.get<Boolean>(ForumCatalogueKey) == true
+            val restoreReplies = savedState.get<Boolean>(ForumRepliesKey)
+            val restoreHeader = savedState.get<Boolean>(ForumHeaderKey) == true
+            val cachedLease = if (offline || restoring) {
+                val savedLease = savedState.get<String>(ForumLeaseKey)?.let {
+                    runCatching { ForumCacheCodec.decodeLease(Json.parseToJsonElement(it).jsonObject) }.getOrNull()
+                }?.takeIf(captured::isCurrent)
+                savedLease ?: store.readInitialLease()?.takeIf(captured::isCurrent)
+            } else null
+            val initialOperation = if (offline) null else captured.captureOperation()
+            val initial = if (offline) null else {
+                (if (restoring && cachedLease != null) store.readPage(cachedLease, 1) else null)
+                    ?: captured.load(ForumPageTarget.PhysicalPage(1), false, captured.limits.deadlineMillis,
+                        requireNotNull(initialOperation))
+            }
+            val lease = initial?.let(captured::lease) ?: cachedLease
+                ?: throw SourceException(SourceErrorCode.NETWORK_OFFLINE,
+                    SourceDiagnostic("forum-offline-missing", "forum-reader", "initial-page-cache-miss"))
+            if (closed || !captured.isCurrent()) throw CancellationException("Forum initial publication retired")
+            val previous = controller
+            controller = null
+            previous?.close()
+            val publishState: (ForumReaderState) -> Unit = { next ->
+                if (!closed && controller?.state === next && captured.isCurrent(lease)) {
+                    if (next.loading) cancelPreload()
+                    val sourceFailure = next.failure?.sourceFailure
+                    if (sourceFailure?.code == SourceErrorCode.SESSION_REQUIRED || sourceFailure?.code == SourceErrorCode.VERIFICATION_REQUIRED) {
+                        pauseForVerification(sourceFailure)
+                    } else {
+                        val targetAdmitted = targetRequested && !next.loading && next.failure == null && next.document != null && when {
+                            entryTarget != null -> (next.unit as? ForumReadingUnit.Physical)?.selectedEntryId == entryTarget?.entryId ||
+                                (next.unit as? ForumReadingUnit.TrailingReplies)?.page == entryTarget?.physicalPage
+                            progress != null -> next.locator?.let { restored ->
+                                restored.document.book == progress.document.book && restored.blockId == progress.blockId &&
+                                    restored.textAnchorDigest == progress.textAnchorDigest && restored.characterOffset == progress.characterOffset &&
+                                    (!next.tailResumePending || next.unit is ForumReadingUnit.TrailingReplies)
+                            } == true
+                            else -> true
+                        }
+                        if (entryAdmissionPending && targetAdmitted) {
+                            entryAdmissionPending = false
+                            renewalProgress = null
+                            failure = null
+                            savedState.remove<String>(ForumEntryContentKey)
+                        }
+                        if (!entryAdmissionPending) {
+                            if (state?.document != next.document) clearImages()
+                            if (state?.documentGeneration != next.documentGeneration) mountedObservation = null
+                            state = next
+                        } else {
+                            // Startup metadata/dialogs are usable; provisional body and resources are never mounted.
+                            state = next.copy(document = null, locator = null, unit = null)
+                            next.failure?.let { failure = forumStartupFailure(it) }
+                        }
+                        if (!entryAdmissionPending) {
+                            savedState[ForumCatalogueKey] = next.catalogueEnabled
+                            savedState[ForumRepliesKey] = next.repliesEnabled
+                            savedState[ForumHeaderKey] = next.ownerHeaderVisible
+                        }
+                    }
+                }
+            }
+            val engine = ForumReaderController(lease, captured, store, onState = publishState)
+            controller = engine
+            started = true
+            savedState[ForumLeaseKey] = ForumCacheCodec.lease(lease).toString()
+            // Exactly this physical response supplies BOTH mounted content and navigation, no second initial GET.
+            if (initial != null) engine.loadInitial(initial, requireNotNull(initialOperation),
+                allowUnresolvedRoot = progress == null && entryContentId == null)
+            else engine.loadPhysical(physicalPage = 1, offlineOnly = true)
+            if (!closed && !captured.isCurrent(lease)) throw CancellationException("Forum initial admission retired")
+            if (!closed && engine.state.document == null) state = engine.state
+            if (engine.state.document == null || closed) return
+            if (restoreReplies != null && restoreReplies != engine.state.repliesEnabled &&
+                (if (restoreReplies) captured.capabilities.repliesMode else captured.capabilities.ownerMode))
+                engine.setRepliesEnabled(restoreReplies, offlineOnly = true)
+            if (!closed && !captured.isCurrent(lease)) throw CancellationException("Forum presentation restoration retired")
+            if (closed || engine.state.failure != null) return
+            engine.setOwnerHeaderVisible(restoreHeader)
+            if (entryContentId != null) {
+                // Resolve only against the engine-admitted same-lease physical navigation, never the Detail directory.
+                val selection = forumEntrySelection(engine.state, entryContentId)
+                entryTarget = requireNotNull(engine.state.navigation?.entry(selection.entryId))
+                targetRequested = true
+                selectPhysical(engine, selection)
+                val rejected = engine.state.failure
+                if (rejected != null) {
+                    failure = forumStartupFailure(rejected)
+                    return
+                }
+                if (closed || !captured.isCurrent(lease)) throw CancellationException("Forum selection retired")
+                if (entryAdmissionPending) {
+                    if (engine.state.repliesOffer != null) return
+                    throw SourceException(SourceErrorCode.MALFORMED_SOURCE_RESPONSE,
+                        SourceDiagnostic("forum-entry-unavailable", "forum-reader", "entry-target-unavailable"))
+                }
+                return
+            }
+            val cachedCatalogue = if (captured.capabilities.ownerCatalogue) store.readCatalogue(lease) else null
+            val ownerResume = progress != null && cachedCatalogue?.entries?.any { forumOwnerContentId(it.candidate.entryId) == progress.document.contentId } == true
+            if (cachedCatalogue != null && (restoreCatalogue || ownerResume)) engine.restoreCatalogue()
+            if (!closed && !captured.isCurrent(lease)) throw CancellationException("Forum catalogue restoration retired")
+            // Reuse the admitted first response; only demanded target dependencies follow entry's online/offline policy.
+            if (closed || engine.state.failure != null) return
+            targetRequested = true
+            if (progress != null) engine.resume(progress, offlineOnly = offline)
+            else publishState(engine.state)
+            if (!closed && !captured.isCurrent(lease)) throw CancellationException("Forum resume publication retired")
+            if (!closed && entryAdmissionPending && engine.state.failure == null && engine.state.repliesOffer == null)
+                throw SourceException(SourceErrorCode.MALFORMED_SOURCE_RESPONSE,
+                    SourceDiagnostic("forum-resume-unavailable", "forum-reader", "semantic-target-unavailable"))
+        } catch (cancelled: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            retire(SourceException(SourceErrorCode.EXTENSION_CANCELLED,
+                SourceDiagnostic("forum-route-retired", "forum-reader", "captured-authority-retired")))
+        } catch (error: SourceException) {
+            failure = error
+            if (error.code == SourceErrorCode.SESSION_REQUIRED || error.code == SourceErrorCode.VERIFICATION_REQUIRED) pauseForVerification(error)
+        } catch (error: ForumEvidenceException) {
+            failure = SourceException(if (error.kind == ForumEvidenceFailureKind.TRANSIENT) SourceErrorCode.NETWORK_OFFLINE else SourceErrorCode.MALFORMED_SOURCE_RESPONSE,
+                SourceDiagnostic("forum-initial-${error.kind.name.lowercase()}", "forum-reader", error.kind.name.lowercase()))
+        } catch (_: IllegalArgumentException) {
+            retire(SourceException(SourceErrorCode.EXTENSION_RUNTIME_FAILURE,
+                SourceDiagnostic("forum-route-unavailable", "forum-reader", "installed-policy-route-mismatch")))
+        } finally {
+            if (initialJob === initializingJob) initialJob = null
+            initialLoading = false
+        }
+    }
+
+    fun invalidateIfRetired(packageInfo: VerifiedHxpPackage?) {
+        if (closed) return
+        if (packageInfo?.packageSha256 != packageSha || packageInfo?.effectiveGrantFingerprint != savedState.get<String>(ForumGrantKey) ||
+            flow.operationPackage?.packageSha256 != packageSha || flow.selectedBook?.identity != summary.identity ||
+            !awaitingRenewal && source?.isCurrent() == false) retire(SourceException(
+            SourceErrorCode.EXTENSION_CANCELLED, SourceDiagnostic("forum-source-retired", "forum-reader", "source-or-credential-retired")))
+    }
+    fun dispatch(scope: CoroutineScope, action: ForumReaderAction) {
+        val engine = controller ?: return
+        if (closed || source?.isCurrent(engine.lease) != true) { invalidateIfRetired(null); return }
+        if (action !is ForumReaderAction.ControlsVisible && action !is ForumReaderAction.OwnerHeaderVisible &&
+            action !is ForumReaderAction.ObservedLocator) cancelPreload()
+        when (action) {
+            is ForumReaderAction.ControlsVisible -> engine.setControlsVisible(action.visible)
+            is ForumReaderAction.OwnerHeaderVisible -> engine.setOwnerHeaderVisible(action.visible)
+            is ForumReaderAction.ObservedLocator -> {
+                if (action.documentGeneration == engine.state.documentGeneration && action.document == engine.state.document &&
+                    action.locator.document == action.document.identity) {
+                    mountedObservation = MountedObservation(action.documentGeneration, action.document, action.locator, action.precision)
+                    engine.observeDisplayed(action.document, action.locator, action.precision)
+                }
+            }
+            is ForumReaderAction.ConfirmAdoption -> engine.confirmAdoption(action.offer)
+            ForumReaderAction.DismissAdoption -> engine.dismissAdoption()
+            ForumReaderAction.RequestTrailingReplies -> {
+                operation?.cancel()
+                operation = scope.launch { engine.selectTrailingReplies(offlineOnly) }
+            }
+            ForumReaderAction.DismissTrailingReplies -> if (!abortEntry()) engine.dismissTrailingReplies()
+            is ForumReaderAction.ConfirmTrailingReplies -> {
+                operation?.cancel()
+                operation = scope.launch { engine.confirmTrailingReplies(action.offer, offlineOnly) }
+            }
+            ForumReaderAction.DismissFailure -> dismissFailure()
+            ForumReaderAction.Cancel -> if (!abortEntry()) { operation?.cancel(); engine.cancel() }
+            else -> {
+                operation?.cancel(); engine.cancel()
+                operation = scope.launch {
+                    when (action) {
+                        is ForumReaderAction.CatalogueEnabled -> engine.setCatalogueEnabled(action.enabled, offlineOnly)
+                        is ForumReaderAction.RepliesEnabled -> engine.setRepliesEnabled(action.enabled, offlineOnly)
+                        ForumReaderAction.RebuildCatalogue -> engine.buildCatalogue(offlineOnly)
+                        ForumReaderAction.OfferAdoption -> engine.offerAdoption()
+                        is ForumReaderAction.SelectPhysical -> selectPhysical(engine, action)
+                        is ForumReaderAction.SelectOwner -> engine.selectOwner(action.entryId, offlineOnly)
+                        is ForumReaderAction.SelectPost -> engine.loadPost(action.pid, offlineOnly)
+                        ForumReaderAction.RetryBoundary -> engine.loadPhysical(resume = engine.state.locator, offlineOnly = offlineOnly)
+                        is ForumReaderAction.CacheOwnerChapter -> engine.cacheOwnerChapter(action.entryId)
+                        is ForumReaderAction.Adjacent -> when (engine.state.unit) {
+                            is ForumReadingUnit.OwnerChapter -> engine.navigateOwner(action.forward, offlineOnly, action.landAtEnd)
+                            is ForumReadingUnit.TrailingReplies -> engine.navigateTrailingReplies(action.forward, offlineOnly, action.landAtEnd)
+                            else -> engine.navigatePhysical(action.forward, offlineOnly, action.landAtEnd)
+                        }
+                        else -> Unit // All synchronous actions are handled above.
+                    }
+                    if (source?.isCurrent(engine.lease) != true) invalidateIfRetired(null)
+                }
+            }
+        }
+    }
+    private fun abortEntry(): Boolean {
+        if (!entryAdmissionPending) return false
+        entryAborted = true
+        dispose()
+        return true
+    }
+    private suspend fun selectPhysical(engine: ForumReaderController, action: ForumReaderAction.SelectPhysical) {
+        if (closed || source?.isCurrent(engine.lease) != true) throw CancellationException("Forum selection retired")
+        engine.loadPhysical(entryId = action.entryId, offlineOnly = offlineOnly)
+        if (closed || source?.isCurrent(engine.lease) != true) throw CancellationException("Forum selection publication retired")
+    }
+    fun selectLocator(scope: CoroutineScope, locator: ReaderLocator) {
+        val engine = controller ?: return
+        if (closed || locator.document.book != summary.identity) return
+        cancelPreload()
+        operation?.cancel(); engine.cancel()
+        operation = scope.launch { engine.resume(locator, offlineOnly) }
+    }
+    fun navigateLink(scope: CoroutineScope, target: ReaderLinkTarget.Internal) {
+        val engine = controller ?: return
+        if (closed || source?.isCurrent(engine.lease) != true) { invalidateIfRetired(null); return }
+        cancelPreload()
+        operation?.cancel(); engine.cancel()
+        operation = scope.launch { engine.navigateInternal(target.contentId, target.fragment, offlineOnly) }
+    }
+    suspend fun saveProgress(locator: ReaderLocator, precision: LocatorPrecision, expectedDocumentGeneration: Long): Boolean {
+        val engine = controller ?: return false
+        val mounted = engine.state.document ?: return false
+        val observed = mountedObservation ?: return false
+        if (closed || entryAdmissionPending || initialLoading || engine.state.loading || engine.state.documentGeneration != expectedDocumentGeneration ||
+            observed.generation != expectedDocumentGeneration || observed.document != mounted || observed.locator != locator ||
+            observed.precision != precision || mounted.identity != locator.document || source?.isCurrent(engine.lease) != true) return false
+        if (engine.state.rootOnly) return false
+        if (engine.state.tailResumePending && engine.state.unit !is ForumReadingUnit.TrailingReplies) return false
+        // Decorations and layout changes cannot replace a saved canonical body position.
+        if ((precision != LocatorPrecision.EXACT || locator.precision != LocatorPrecision.EXACT) &&
+            flow.selectedReadingProgress?.locator?.precision == LocatorPrecision.EXACT) return false
+        engine.observeDisplayed(mounted, locator, precision)
+        // Only the mounted native surface's semantic observation reaches the existing history/progress owner.
+        val admitted = flow.saveForumObservation(locator, firstVisit = !visited) {
+            runBlocking(Dispatchers.Main.immediate) {
+                if (closed || entryAdmissionPending || controller !== engine || engine.state.documentGeneration != expectedDocumentGeneration ||
+                    engine.state.document != mounted || source?.isCurrent(engine.lease) != true)
+                    throw CancellationException("Mounted forum observation retired")
+            }
+        }
+        if (admitted) visited = true
+        return admitted
+    }
+    suspend fun flushMountedObservation(): Boolean {
+        val observed = mountedObservation ?: return false
+        return saveProgress(observed.locator, observed.precision, observed.generation)
+    }
+    fun dismissFailure() {
+        if (!abortEntry()) { failure = null; controller?.dismissFailure() }
+    }
+    fun retry(scope: CoroutineScope, packageInfo: VerifiedHxpPackage?, offline: Boolean) {
+        if (closed) return
+        cancelPreload()
+        clearReadVerification()
+        offlineOnly = offline
+        savedState[ForumOfflineKey] = offline
+        val engine = controller
+        operation?.cancel()
+        operation = scope.launch {
+            failure = null
+            if (engine == null || engine.state.document == null || entryAdmissionPending)
+                start(packageInfo, offline)
+            else {
+                val locator = engine.state.locator
+                if (locator != null) engine.resume(locator, offline) else engine.loadPhysical(offlineOnly = offline)
+            }
+        }
+    }
+    fun preloadAdjacent(scope: CoroutineScope, enabled: Boolean, cache: SourceCoverCacheState) {
+        val snapshot = state
+        val document = snapshot?.document
+        val engine = controller
+        val captured = source
+        if (!enabled || closed || initialLoading || entryAdmissionPending || offlineOnly || mountedFailure != null ||
+            snapshot == null || snapshot.loading || snapshot.failure != null || document == null || engine == null || captured == null ||
+            mountedObservation?.generation != snapshot.documentGeneration || mountedObservation?.document != document ||
+            !captured.isCurrent(snapshot.lease) || cache.sourceId != summary.identity.sourceId ||
+            cache.packageRevision != captured.packageInfo.packageSha256 || cache.credentialRevision != captured.credentialPartition) {
+            cancelPreload()
+            return
+        }
+        val context = ReaderPreloadContext(snapshot.documentGeneration, document.identity.contentId,
+            captured.packageInfo.packageSha256, captured.credentialPartition)
+        if (preloadContext == context) return
+        cancelPreload()
+        preloadContext = context
+        val token = preloadGeneration
+        preloadJob = scope.launch {
+            val job = currentCoroutineContext()[Job]
+            fun current() = job?.isActive != false && token == preloadGeneration && !closed && !offlineOnly &&
+                controller === engine && source === captured && captured.isCurrent(snapshot.lease) &&
+                state?.documentGeneration == context.documentGeneration && state?.document == document &&
+                state?.loading == false && state?.failure == null && mountedFailure == null
+            delay(600L)
+            if (!current()) return@launch
+            document.blocks.asSequence().flatMap { it.nestedBlocks().asSequence() }
+                .filterIsInstance<ReaderBlock.Image>()
+                .filter { !retainedImages.contains(it.blockId) && !imageJobs.containsKey(it.blockId) }
+                .take(2).forEach { image ->
+                    if (!current()) return@launch
+                    loadImage(image, cache, scope, silentFailure = true)
+                }
+            if (current()) engine.prefetchAdjacent(offlineOnly = false, isCurrent = ::current)
+        }
+    }
+
+    fun cancelPreload() {
+        preloadGeneration++
+        preloadJob?.cancel(); preloadJob = null
+        controller?.cancelPrefetch()
+        preloadImageJobs.forEach { (blockId, job) ->
+            job.cancel()
+            if (imageJobs[blockId] === job) { imageJobs.remove(blockId); retainedImages.remove(blockId) }
+        }
+        preloadImageJobs.clear()
+        imageStates = retainedImages.values
+    }
+
+    fun loadImage(block: ReaderBlock.Image, cache: SourceCoverCacheState, scope: CoroutineScope, retry: Boolean = false,
+        silentFailure: Boolean = false) {
+        val snapshot = state ?: return
+        val document = snapshot.document ?: return
+        val captured = source ?: return
+        if (cache.sourceId != summary.identity.sourceId || cache.packageRevision != captured.packageInfo.packageSha256 ||
+            cache.credentialRevision != captured.credentialPartition) return
+        if (closed || !captured.isCurrent(snapshot.lease) || !captured.isMediaGranted((block.resource as? ReaderResourceRef.RemoteHttps)?.url ?: return)) return
+        val isBody = document.blocks.any { block in it.nestedBlocks() }
+        val isDecoration = snapshot.postPresentation.any { p ->
+            document.blocks.any { (it as? ReaderBlock.Post)?.postId == p.postId } &&
+                (block.blockId == forumDecorationImageId(p.postId) && (block.resource as? ReaderResourceRef.RemoteHttps)?.url == p.avatarUrl ||
+                    p.signature?.any { root -> root.nestedBlocks().any { original -> original is ReaderBlock.Image &&
+                        block.blockId == forumDecorationImageId(p.postId, original.blockId) && block.resource == original.resource } } == true)
+        }
+        if (!isBody && !isDecoration) return
+        if (!silentFailure) {
+            visibleImageIds += block.blockId
+            preloadImageJobs.remove(block.blockId)
+        }
+        val expectedImageGeneration = imageGeneration
+        if (retry) { imageJobs.remove(block.blockId)?.cancel(); retainedImages.remove(block.blockId) }
+        else if (retainedImages.contains(block.blockId) || imageJobs[block.blockId]?.isActive == true) return
+        val repository = cache.repository ?: return
+        val resource = block.resource as ReaderResourceRef.RemoteHttps
+        val request = CoverRequest(summary.identity.sourceId, cache.packageRevision ?: return, cache.credentialRevision ?: return,
+            resource.url, summary.canonicalUrl, 1080, 2400, FallbackSpec(block.altText ?: document.title, null), mediaKind = MediaKind.READER_ILLUSTRATION,
+            sourceReference = org.tsuyomi.core.media.api.SourceMediaReference.Forum(summary.identity.sourceId, summary.identity.remoteBookId, block, summary.canonicalUrl) {
+                if (closed || !captured.isCurrent(snapshot.lease) || imageGeneration != expectedImageGeneration)
+                    throw CancellationException("Forum image owner retired")
+            })
+        val imageJob = scope.launch(start = CoroutineStart.LAZY) {
+            val imageContext = currentCoroutineContext()
+            fun publishImage(image: CoverUiState) {
+                imageContext.ensureActive()
+                if (!closed && captured.isCurrent(snapshot.lease) && imageGeneration == expectedImageGeneration) {
+                    if (silentFailure && block.blockId !in visibleImageIds && image is CoverUiState.Failed) retainedImages.remove(block.blockId)
+                    else retainedImages.put(block.blockId, image)
+                    imageStates = retainedImages.values
+                }
+            }
+            if (offlineOnly) {
+                try {
+                    val image = repository.readOffline(request) {
+                        if (closed || !captured.isCurrent(snapshot.lease) || imageGeneration != expectedImageGeneration)
+                            throw CancellationException("Forum offline image retired")
+                    }
+                    publishImage(image ?: CoverUiState.Failed(CoverFailureReason.NETWORK, request.fallback))
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) { publishImage(CoverUiState.Failed(CoverFailureReason.RESPONSE_REJECTED, request.fallback)) }
+            } else try {
+                repository.observe(request).collect(::publishImage)
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (error: Exception) {
+                if (!silentFailure) throw error
+                currentCoroutineContext().ensureActive()
+                if (!closed && captured.isCurrent(snapshot.lease) && imageGeneration == expectedImageGeneration) {
+                    if (block.blockId in visibleImageIds) publishImage(CoverUiState.Failed(CoverFailureReason.RESPONSE_REJECTED, request.fallback))
+                    else { retainedImages.remove(block.blockId); imageStates = retainedImages.values }
+                }
+            }
+        }
+        // Observation may re-enter visibility/navigation on Main.immediate; ownership must already exist.
+        imageJobs[block.blockId] = imageJob
+        if (silentFailure && block.blockId !in visibleImageIds) preloadImageJobs[block.blockId] = imageJob
+        imageJob.start()
+    }
+    fun hideImage(block: ReaderBlock.Image, expectedImageGeneration: Long) {
+        if (imageGeneration != expectedImageGeneration) return
+        visibleImageIds.remove(block.blockId)
+        preloadImageJobs.remove(block.blockId)
+        imageJobs.remove(block.blockId)?.cancel(); retainedImages.remove(block.blockId); imageStates = retainedImages.values
+    }
+    private fun clearImages() {
+        imageGeneration++
+        cancelPreload(); preloadContext = null
+        imageJobs.values.forEach(Job::cancel); imageJobs.clear(); visibleImageIds.clear()
+        retainedImages.clear(); imageStates = emptyMap()
+    }
+    private fun retire(error: SourceException?) {
+        closed = true
+        awaitingRenewal = false
+        readVerification = null
+        initialJob?.cancel(); initialJob = null
+        operation?.cancel(); operation = null
+        source?.close(); controller?.close(); controller = null
+        clearImages(); state = null; failure = error; initialLoading = false
+    }
+    fun release() {
+        if (closed) return
+        initialJob?.cancel(); initialJob = null
+        operation?.cancel(); operation = null
+        source?.close(); source = null
+        controller?.close(); controller = null
+        clearImages(); state = null; initialLoading = false; started = false
+        entryAdmissionPending = true
+        mountedObservation = null
+    }
+    fun dispose() = retire(failure)
+    override fun onCleared() { dispose() }
+}
+
+internal fun forumReaderRouteOwner(entry: NavBackStackEntry, flow: SourceFlowController): ForumReaderRouteOwner =
+    ViewModelProvider(entry, object : ViewModelProvider.Factory {
+        @Suppress("UNCHECKED_CAST")
+        override fun <T : ViewModel> create(modelClass: Class<T>): T = ForumReaderRouteOwner(flow, entry.savedStateHandle) as T
+    })[ForumReaderRouteOwner::class.java]

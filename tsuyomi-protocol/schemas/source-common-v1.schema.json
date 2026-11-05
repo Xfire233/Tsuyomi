@@ -1,0 +1,293 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tsuyomi.org/schemas/source-common-v1.schema.json",
+  "title": "Tsuyomi source response primitives v1",
+  "description": "Closed Host API 1.4 contract; semantic admission in docs/source-projections-v1.md and docs/source-policy-v1.md.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/failure"
+    }
+  ],
+  "$defs": {
+    "sourceId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[a-z][a-z0-9]*(?:[.-][a-z0-9]+)+$"
+    },
+    "requestId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+    },
+    "remoteId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024
+    },
+    "httpsUrl": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096,
+      "pattern": "^https://",
+      "format": "uri"
+    },
+    "selection": {
+      "type": "object",
+      "maxProperties": 16,
+      "propertyNames": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 64,
+        "pattern": "^[A-Za-z0-9._-]{1,64}$"
+      },
+      "additionalProperties": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 64,
+        "pattern": "^[A-Za-z0-9._-]{1,64}$"
+      }
+    },
+    "cursor": {
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "failure": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "sourceId",
+        "requestId",
+        "code"
+      ],
+      "properties": {
+        "kind": {
+          "const": "error"
+        },
+        "sourceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-z][a-z0-9]*(?:[.-][a-z0-9]+)+$"
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+        },
+        "code": {
+          "enum": [
+            "invalid-input",
+            "unsupported",
+            "upgrade-required",
+            "login-required",
+            "session-expired",
+            "verification-required",
+            "access-denied",
+            "method-rejected",
+            "rate-limited",
+            "server-unavailable",
+            "maintenance",
+            "malformed",
+            "empty-content",
+            "cursor-expired",
+            "incomplete",
+            "capped",
+            "cancelled"
+          ]
+        },
+        "retryAfterMs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 120000
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "code": {
+                "not": {
+                  "const": "rate-limited"
+                }
+              }
+            },
+            "required": [
+              "code"
+            ]
+          },
+          "then": {
+            "properties": {
+              "retryAfterMs": false
+            }
+          }
+        }
+      ]
+    },
+    "pagingRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "sourceId",
+        "requestId",
+        "cursor"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "sourceId": {
+          "$ref": "https://tsuyomi.org/schemas/source-common-v1.schema.json#/$defs/sourceId"
+        },
+        "requestId": {
+          "$ref": "https://tsuyomi.org/schemas/source-common-v1.schema.json#/$defs/requestId"
+        },
+        "cursor": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "threadMetadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "threadId",
+        "authorReference",
+        "boardId",
+        "boardLabel",
+        "typeId",
+        "typeLabel",
+        "replyCount",
+        "viewCount",
+        "lastActivity",
+        "pinned",
+        "digest"
+      ],
+      "properties": {
+        "threadId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "authorReference": {
+          "anyOf": [
+            {
+              "$ref": "https://tsuyomi.org/schemas/source-search-v1.schema.json#/$defs/authorReference"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "boardId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "boardLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "typeId": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "typeLabel": {
+          "description": "Unavailable labels remain null even when typeId is known; a nonnull label requires a nonnull typeId.",
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "replyCount": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2147483647
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "viewCount": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2147483647
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "lastActivity": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pinned": {
+          "type": "boolean"
+        },
+        "digest": {
+          "type": "boolean"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "typeId": { "type": "null" } },
+            "required": ["typeId"]
+          },
+          "then": {
+            "properties": { "typeLabel": { "type": "null" } }
+          }
+        }
+      ]
+    }
+  }
+}

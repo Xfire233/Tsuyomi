@@ -28,6 +28,7 @@ import org.tsuyomi.source.extensionmanager.ReaderDocumentJsonCodec
 import org.tsuyomi.shared.sourcecontract.ReaderDocument
 import org.tsuyomi.shared.sourcecontract.SourceBookDetail
 import org.tsuyomi.shared.sourcecontract.SourceBookSummary
+import org.tsuyomi.shared.sourcecontract.SourceAuthorReference
 import org.tsuyomi.shared.sourcecontract.SourceChapter
 import org.tsuyomi.shared.sourcecontract.SourceDirectory
 import org.tsuyomi.shared.sourcecontract.SourceHomeFeature
@@ -49,48 +50,58 @@ internal class NormalizedSourceStore(context: Context) {
         quota = StorageQuota(maxBytes = 256L * 1024L * 1024L, maxEntries = 20_000),
     )
 
-    fun writeDetail(detail: SourceBookDetail) {
-        files.write(detailPath(detail.summary.identity), SourceValueCodec.encodeDetail(detail))
+    internal fun readForumRecord(key: String): ByteArray? = files.read("forum/$key.json")
+    internal suspend fun writeForumRecord(key: String, bytes: ByteArray, commit: suspend (() -> Unit) -> Unit) {
+        require(bytes.size <= 16 * 1024 * 1024)
+        try { files.writeSuspending("forum/$key.json", bytes, commit) }
+        catch (error: org.tsuyomi.core.files.StorageException) { throw java.io.IOException("forum-private-storage", error) }
     }
 
-    fun readDetail(identity: BookIdentity.Remote): SourceBookDetail? = runCatching {
-        files.read(detailPath(identity))?.let(SourceValueCodec::decodeDetail)
-    }.getOrNull()
-
-    fun writeDirectory(directory: SourceDirectory) {
-        files.write(directoryPath(directory.bookIdentity), SourceValueCodec.encodeDirectory(directory))
+    suspend fun writeDetail(detail: SourceBookDetail, authority: String? = null, commit: suspend (() -> Unit) -> Unit = { it() }) {
+        files.writeSuspending(detailPath(detail.summary.identity, authority), SourceValueCodec.encodeDetail(detail), commit)
     }
 
-    fun readDirectory(identity: BookIdentity.Remote): SourceDirectory? = runCatching {
-        files.read(directoryPath(identity))?.let(SourceValueCodec::decodeDirectory)
+    fun readDetail(identity: BookIdentity.Remote, authority: String? = null): SourceBookDetail? = runCatching {
+        files.read(detailPath(identity, authority))?.let(SourceValueCodec::decodeDetail)
     }.getOrNull()
 
-    fun writeDocument(identity: BookIdentity.Remote, document: ReaderDocument) {
+    suspend fun writeDirectory(directory: SourceDirectory, authority: String? = null, commit: suspend (() -> Unit) -> Unit = { it() }) {
+        files.writeSuspending(directoryPath(directory.bookIdentity, authority), SourceValueCodec.encodeDirectory(directory), commit)
+    }
+
+    fun readDirectory(identity: BookIdentity.Remote, authority: String? = null): SourceDirectory? = runCatching {
+        files.read(directoryPath(identity, authority))?.let(SourceValueCodec::decodeDirectory)
+    }.getOrNull()
+
+    suspend fun writeDocument(identity: BookIdentity.Remote, document: ReaderDocument, authority: String? = null,
+        commit: suspend (() -> Unit) -> Unit = { it() }) {
         require(document.identity.book == identity) {
             "Document identity does not match storage identity"
         }
-        files.write(documentPath(identity, document.identity.contentId), SourceValueCodec.encodeDocument(document))
+        files.writeSuspending(documentPath(identity, document.identity.contentId, authority), SourceValueCodec.encodeDocument(document), commit)
     }
 
-    fun readDocument(identity: BookIdentity.Remote, contentId: String): ReaderDocument? = runCatching {
-        files.read(documentPath(identity, contentId))?.let(SourceValueCodec::decodeDocument)
+    fun readDocument(identity: BookIdentity.Remote, contentId: String, authority: String? = null): ReaderDocument? = runCatching {
+        files.read(documentPath(identity, contentId, authority))?.let(SourceValueCodec::decodeDocument)
             ?.takeIf { it.identity.book == identity && it.identity.contentId == contentId }
     }.getOrNull()
 
-    fun writeHome(
+    suspend fun writeHome(
         sourceId: String,
         packageRevision: String,
         credentialRevision: String,
         selectedFilters: Map<String, String>,
         cursor: String?,
         page: SourceHomePage,
+        commit: suspend (() -> Unit) -> Unit = { it() },
     ) {
         require(page.sections.all { section ->
             section.items.all { item -> item.identity.sourceId == sourceId }
         }) { "Source Home page contains a foreign source identity" }
-        files.write(
+        files.writeSuspending(
             homePath(sourceId, packageRevision, credentialRevision, selectedFilters, cursor),
             SourceValueCodec.encodeHome(page),
+            commit,
         )
     }
 
@@ -141,19 +152,22 @@ internal class NormalizedSourceStore(context: Context) {
      * back as the exact requested document. Callers must perform this potentially large decode off
      * the UI thread.
      */
-    fun writeAndVerifyDocument(
+    suspend fun writeAndVerifyDocument(
         identity: BookIdentity.Remote,
         chapterId: String,
         document: ReaderDocument,
+        authority: String?,
+        commit: suspend (() -> Unit) -> Unit,
     ): Boolean {
         require(document.identity.contentId == chapterId) { "Document content ID does not match chapter" }
-        writeDocument(identity, document)
-        return hasReadableDocument(identity, chapterId)
+        require(document.identity.book == identity) { "Document identity does not match storage identity" }
+        files.writeSuspending(documentPath(identity, chapterId, authority), SourceValueCodec.encodeDocument(document), commit)
+        return readDocument(identity, chapterId, authority) == document
     }
 
     /** Reads and validates the full normalized document; callers must use a background dispatcher. */
-    fun hasReadableDocument(identity: BookIdentity.Remote, chapterId: String): Boolean =
-        readDocument(identity, chapterId)?.let { document ->
+    fun hasReadableDocument(identity: BookIdentity.Remote, chapterId: String, authority: String? = null): Boolean =
+        readDocument(identity, chapterId, authority)?.let { document ->
             document.identity.book == identity && document.identity.contentId == chapterId
         } == true
 
@@ -165,30 +179,30 @@ internal class NormalizedSourceStore(context: Context) {
      * is derived from the identity, the write is atomic, and [writeAndVerifyDocument] still
      * read-verifies every document it records.
      */
-    fun cachedDocumentIds(identity: BookIdentity.Remote, chapterIds: Collection<String>): Set<String> {
+    fun cachedDocumentIds(identity: BookIdentity.Remote, chapterIds: Collection<String>, authority: String? = null): Set<String> {
         if (chapterIds.isEmpty()) return emptySet()
         val stored = files.entries()
             .asSequence()
             .filter { entry -> entry.byteCount > 0L }
             .mapTo(hashSetOf()) { entry -> entry.relativePath }
-        return chapterIds.filterTo(linkedSetOf()) { chapterId -> documentPath(identity, chapterId) in stored }
+        return chapterIds.filterTo(linkedSetOf()) { chapterId -> documentPath(identity, chapterId, authority) in stored }
     }
 
-    private fun detailPath(identity: BookIdentity.Remote): String = "detail/${key(identity)}.json"
+    private fun detailPath(identity: BookIdentity.Remote, authority: String?): String = "detail/${key(identity, authority = authority)}.json"
 
-    private fun directoryPath(identity: BookIdentity.Remote): String = "directory/${key(identity)}.json"
+    private fun directoryPath(identity: BookIdentity.Remote, authority: String?): String = "directory/${key(identity, authority = authority)}.json"
 
-    private fun documentPath(identity: BookIdentity.Remote, contentId: String): String =
-        "document/${key(identity, contentId)}.json"
+    private fun documentPath(identity: BookIdentity.Remote, contentId: String, authority: String?): String =
+        "document/${key(identity, contentId, authority)}.json"
 
-    private fun key(identity: BookIdentity.Remote, suffix: String = ""): String {
+    private fun key(identity: BookIdentity.Remote, suffix: String = "", authority: String? = null): String {
         val digest = MessageDigest.getInstance("SHA-256")
-            .digest("${identity.sourceId}\u0000${identity.remoteBookId}\u0000$suffix".toByteArray(Charsets.UTF_8))
+            .digest(("${identity.sourceId}\u0000${identity.remoteBookId}\u0000$suffix" + (authority?.let { "\u0000$it" } ?: "")).toByteArray(Charsets.UTF_8))
         return digest.joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
     }
 }
 
-private object SourceValueCodec {
+internal object SourceValueCodec {
     private const val SCHEMA = 1
     private val json = Json { ignoreUnknownKeys = false }
 
@@ -201,6 +215,7 @@ private object SourceValueCodec {
             put("tags", buildJsonArray { value.tags.forEach { add(JsonPrimitive(it)) } })
             putNullableString("status", value.status)
             putNullableString("lastUpdatedDate", value.lastUpdatedDate)
+            put("directoryAvailable", JsonPrimitive(value.directoryAvailable))
         },
     )
 
@@ -212,6 +227,7 @@ private object SourceValueCodec {
             tags = value.requiredArray("tags").map { it.jsonPrimitive.content },
             status = value.nullableString("status"),
             lastUpdatedDate = value.nullableString("lastUpdatedDate"),
+            directoryAvailable = value["directoryAvailable"]?.jsonPrimitive?.content?.toBooleanStrict() ?: true,
         )
     }
 
@@ -350,22 +366,32 @@ private object SourceValueCodec {
     private fun decodeStringMap(value: JsonObject): Map<String, String> =
         value.mapValues { (_, entry) -> entry.jsonPrimitive.content }
 
-    private fun encodeSummary(value: SourceBookSummary): JsonObject = buildJsonObject {
+    internal fun encodeSummary(value: SourceBookSummary): JsonObject = buildJsonObject {
         put("identity", encodeIdentity(value.identity))
         put("title", JsonPrimitive(value.title))
         putNullableString("author", value.author)
         putNullableString("coverUrl", value.coverUrl)
         put("canonicalUrl", JsonPrimitive(value.canonicalUrl))
         putNullableString("remoteTargetId", value.remoteTargetId)
+        value.authorReference?.let { reference ->
+            put("authorReference", buildJsonObject {
+                put("sourceId", JsonPrimitive(reference.sourceId))
+                putNullableString("id", reference.id)
+                put("name", JsonPrimitive(reference.name))
+            })
+        }
     }
 
-    private fun decodeSummary(value: JsonObject): SourceBookSummary = SourceBookSummary(
+    internal fun decodeSummary(value: JsonObject): SourceBookSummary = SourceBookSummary(
         identity = decodeIdentity(value.requiredObject("identity")),
         title = value.requiredString("title"),
         author = value.nullableString("author"),
         coverUrl = value.nullableString("coverUrl"),
         canonicalUrl = value.requiredString("canonicalUrl"),
         remoteTargetId = value.nullableString("remoteTargetId"),
+        authorReference = value["authorReference"]?.jsonObject?.let { reference ->
+            SourceAuthorReference(reference.requiredString("sourceId"), reference.nullableString("id"), reference.requiredString("name"))
+        },
     )
 
     private fun encodeIdentity(value: BookIdentity.Remote): JsonObject = buildJsonObject {

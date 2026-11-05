@@ -33,6 +33,14 @@ internal data class ReaderHistoryRow(
 
 @Dao
 internal interface LibraryDao {
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertProtectedObservation(entity: org.tsuyomi.core.database.ProtectedSourceObservationEntity)
+
+    @Query("SELECT * FROM protected_source_observations WHERE source_id = :sourceId AND kind = :kind")
+    suspend fun protectedObservation(sourceId: String, kind: String): org.tsuyomi.core.database.ProtectedSourceObservationEntity?
+
+    @Query("DELETE FROM protected_source_observations WHERE source_id = :sourceId")
+    suspend fun deleteProtectedObservations(sourceId: String)
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertBook(entity: BookEntity): Long
 
@@ -89,6 +97,12 @@ internal interface LibraryDao {
 
     @Query("SELECT * FROM source_remote_policy WHERE source_id = :sourceId")
     suspend fun sourceRemotePolicy(sourceId: String): SourceRemotePolicyEntity?
+
+    @Query("UPDATE source_remote_policy SET source_enabled = :enabled, source_enabled_revision = source_enabled_revision + 1 WHERE source_id = :sourceId AND source_enabled != :enabled")
+    suspend fun setSourceEnabled(sourceId: String, enabled: Boolean): Int
+
+    @Query("UPDATE source_remote_policy SET favorites_pull_enabled = :enabled, favorites_pull_revision = favorites_pull_revision + 1 WHERE source_id = :sourceId AND favorites_pull_enabled != :enabled")
+    suspend fun setFavoritesPullEnabled(sourceId: String, enabled: Boolean): Int
 
     @Query("UPDATE source_remote_policy SET add_writeback_enabled = :enabled WHERE source_id = :sourceId AND capability_set_fingerprint = :capabilityFingerprint")
     suspend fun setAddWritebackEnabled(sourceId: String, capabilityFingerprint: String, enabled: Boolean): Int

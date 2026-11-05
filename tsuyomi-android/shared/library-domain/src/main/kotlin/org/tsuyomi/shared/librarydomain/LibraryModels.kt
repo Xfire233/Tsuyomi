@@ -120,6 +120,8 @@ data class LibraryEntry(
     /** Actual successful Reader admission, or a preserved legacy semantic progress capture. */
     val readerVisitedAt: Instant? = null,
     val localMembership: Boolean = true,
+    /** Website-mirror listed revision changed (L042-M25); never appended-chapter evidence. */
+    val sourceMetadataChanged: Boolean = false,
 )
 
 enum class RemoteReconciliationState {
@@ -140,7 +142,16 @@ data class RemoteReconciliationRecord(
     val targetName: String? = null,
     val diagnosticId: String? = null,
     val updatedAtEpochSecond: Long,
-)
+    val packageDigest: String = "",
+    val capabilitySetFingerprint: String = "",
+    val credentialAuthority: String? = null,
+    val credentialStorageRevision: String? = null,
+    val accountId: String? = null,
+    val writeIdentityMode: String? = null,
+    val capturedOwnerGeneration: Long? = null,
+) {
+    override fun toString(): String = "RemoteReconciliationRecord(redacted)"
+}
 
 data class SourceRemotePolicy(
     val sourceId: String,
@@ -151,6 +162,10 @@ data class SourceRemotePolicy(
     val firstImportPromptDismissed: Boolean,
     val removeWritebackEnabled: Boolean = false,
     val moveWritebackEnabled: Boolean = false,
+    val sourceEnabled: Boolean = true,
+    val favoritesPullEnabled: Boolean = true,
+    val sourceEnabledRevision: Long = 0,
+    val favoritesPullRevision: Long = 0,
 )
 
 data class RemoteMirrorBinding(

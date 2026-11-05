@@ -13,6 +13,7 @@ import org.tsuyomi.core.display.LocalDisplayEnvironment
 import org.tsuyomi.core.media.api.CoverUiState
 import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.sourcecontract.ReaderNavigationTarget
+import org.tsuyomi.shared.sourcecontract.SourceAuthorReference
 import org.tsuyomi.shared.sourcecontract.SourceBookDetail
 import org.tsuyomi.shared.sourcecontract.SourceDirectory
 import org.tsuyomi.shared.sourcecontract.SourceDiagnostic
@@ -27,6 +28,8 @@ data class BookDetailContent(
     val tags: List<String> = emptyList(),
     val status: String? = null,
     val lastUpdatedDate: String? = null,
+    val authorReference: SourceAuthorReference? = null,
+    val directoryAvailable: Boolean = true,
 )
 
 @Immutable
@@ -106,6 +109,9 @@ fun BookDetailScreen(
     resyncMessage: String? = null,
     focusChapterId: String? = null,
     onFocusHandled: () -> Unit = {},
+    onSearchSourceAuthor: ((SourceAuthorReference) -> Unit)? = null,
+    onSearchSourceTag: ((BookIdentity.Remote, String) -> Unit)? = null,
+    onReadSource: (() -> Unit)? = null,
 ) {
     StandardBookDetailScreen(
         state = state,
@@ -119,7 +125,18 @@ fun BookDetailScreen(
         cacheState = cacheState,
         onCacheAction = onCacheAction,
         onSetRating = onSetRating,
-        onSearchAuthor = onSearchAuthor,
+        onSearchAuthor = when (val content = (state as? BookScreenState.Content)?.value) {
+            null -> null
+            else -> if (content.identity is BookIdentity.Local) onSearchAuthor else {
+                content.authorReference?.takeIf { it.sourceId == (content.identity as? BookIdentity.Remote)?.sourceId }
+                    ?.let { reference -> onSearchSourceAuthor?.let { callback -> { _: String -> callback(reference) } } }
+            }
+        },
+        onSearchTag = (state as? BookScreenState.Content)?.value?.let { content ->
+            (content.identity as? BookIdentity.Remote)?.let { identity ->
+                onSearchSourceTag?.let { callback -> { tag: String -> callback(identity, tag) } }
+            }
+        },
         tagEditorOpen = tagEditorOpen,
         tagDraft = tagDraft,
         onOpenTagEditor = onOpenTagEditor,
@@ -130,6 +147,7 @@ fun BookDetailScreen(
         onToggleOrder = onToggleOrder,
         onSelectChapter = onSelectChapter,
         onContinueReading = onContinueReading,
+        onReadSource = onReadSource,
         onAddToLibrary = onAddToLibrary,
         onRequestRemoveFromLibrary = onRequestRemoveFromLibrary,
         onOpenDestinations = onOpenDestinations,

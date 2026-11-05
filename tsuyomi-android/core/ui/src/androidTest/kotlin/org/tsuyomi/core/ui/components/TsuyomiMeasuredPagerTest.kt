@@ -19,6 +19,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -835,6 +836,69 @@ class TsuyomiMeasuredPagerTest {
         composeRule.onNodeWithText("Remove extra").performClick()
         assertEquals(savedSegment, visibleLines("retained-line-"))
         composeRule.onNodeWithText("Previous").assertIsEnabled()
+    }
+
+    @Test
+    fun replacedRowIdentitiesRetireSavedChildrenWhileSurvivingIdentityKeepsItsState() {
+        val restoration = StateRestorationTester(composeRule)
+        fun rowKeys(generation: String) = listOf("$generation-first", "survivor", "$generation-last")
+        val keys = mutableStateOf(rowKeys("original"))
+        var restoredKeys: List<String>? = null
+        restoration.setContent {
+            DisplayEnvironmentProvider(standardEnvironment) {
+                TsuyomiTheme(standardEnvironment) {
+                    // Keep observing live replacements while the one-restore override is admitted.
+                    val currentKeys = keys.value
+                    val snapshot = restoredKeys ?: currentKeys
+                    TsuyomiMeasuredPager(
+                        itemCount = snapshot.size,
+                        itemKey = { snapshot[it] },
+                        itemContent = { index ->
+                            val value = rememberSaveable { mutableStateOf("initial") }
+                            Box(Modifier.height(120.dp)) {
+                                TsuyomiButton("${snapshot[index]}: ${value.value}", { value.value = "edited" })
+                            }
+                        },
+                        modifier = Modifier.size(320.dp, 220.dp),
+                        pageControls = { page, previous, next, onPrevious, onNext, _, _, _ ->
+                            TestPagerControls(page, previous, next, onPrevious, onNext)
+                        },
+                    )
+                }
+            }
+        }
+        composeRule.onNodeWithText("original-first: initial").assertIsDisplayed().performClick()
+        composeRule.onNodeWithText("Next").performClick()
+        composeRule.onNodeWithText("survivor: initial").assertIsDisplayed().performClick()
+        composeRule.onNodeWithText("Next").performClick()
+        composeRule.onNodeWithText("original-last: initial").assertIsDisplayed().performClick()
+        for ((index, generation) in listOf("replacement", "third", "original", "replacement").withIndex()) {
+            // Replace both the active last row and the first row whose child was saved off-page.
+            if (index == 0) {
+                // A non-state override admits new identities only when the saved holder is recreated.
+                composeRule.runOnIdle { restoredKeys = rowKeys(generation) }
+                restoration.emulateSavedInstanceStateRestore()
+                composeRule.runOnIdle {
+                    keys.value = rowKeys(generation)
+                    restoredKeys = null
+                }
+            } else composeRule.runOnIdle { keys.value = rowKeys(generation) }
+            // Missing-key fallback is not this contract: reach the new last row through its controls.
+            repeat(2) {
+                val next = composeRule.onNodeWithText("Next")
+                if (!next.fetchSemanticsNode().config.contains(SemanticsProperties.Disabled)) next.performClick()
+            }
+            composeRule.onNodeWithText("$generation-last: initial").assertIsDisplayed().performClick()
+            composeRule.onNodeWithText("Previous").performClick()
+            composeRule.onNodeWithText("survivor: edited").assertIsDisplayed()
+            composeRule.onNodeWithText("Previous").performClick()
+            composeRule.onNodeWithText("$generation-first: initial").assertIsDisplayed().performClick()
+            composeRule.onNodeWithText("Next").performClick()
+            composeRule.onNodeWithText("survivor: edited").assertIsDisplayed()
+            composeRule.onNodeWithText("Next").performClick()
+            composeRule.onNodeWithText("$generation-last: edited").assertIsDisplayed()
+            if (generation == "third") restoration.emulateSavedInstanceStateRestore()
+        }
     }
 
     @Test

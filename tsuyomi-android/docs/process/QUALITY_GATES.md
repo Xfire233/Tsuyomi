@@ -7,7 +7,7 @@
 
 Gate 是进入下一阶段或合并/发布的判定点，不是工作范围或完成百分比。每个 gate 必须有明确入口条件、判定主体和 `pass` / `fail`（或 `authorize` / `block`）结果；设计批准、代码审阅和验证证据必须绑定同一 Git 输入，输入变化后受影响批准自动失效。
 
-每个问题只有在“源头修复、回归防线、规则沉淀、可回退提交”全部完成后才能关闭。
+问题按 owning observable claim 关闭：修复实际源头，在最低既有可观察 seam 复用或更新受影响回归/证据，记录结果、限制与回退边界。已有防线足够时不另造测试、规则或提交仪式；新增长期规则只进入已有责任文档。Finding 严重度、Phase evidence、受保护检查和人工批准要求仍有效，未完成项不得伪装关闭。
 普通贡献者的参与方式与项目强制要求见 [`CONTRIBUTING.md`](../../CONTRIBUTING.md)；本文件定义项目 gate，不要求特定 agent 名称、私有记忆服务或个人工作站配置。
 
 ## 命名与统一 Change Packet
@@ -29,7 +29,7 @@ Plan summary and independent review findings, when required by the affected cont
 Implementation/merge authorization result
 ```
 
-字段可以嵌入 Phase 文档、PR 描述或已有版本化计划；不得再建立一份复制当前状态的新总流程文档。
+字段可以嵌入 Phase 文档、PR 描述或已有版本化计划；不得再建立一份复制当前状态的新总流程文档。复用该包维护一份简洁、原位替换的当前摘要：候选输入、授权范围、已观察结果、当前 blocker 和下一步；历史回执归档作证据，不作为并行的实时指令。
 
 ## 每个 Phase 的固定治理流程
 
@@ -53,6 +53,10 @@ Implementation/merge authorization result
 
 ### G2. Design
 
+G2 按实际设计变更适用，不因非平凡工作自动触发。Workflow-only／无产品设计变更不创建 G2 设计包。Settled known-owner 小修复复用已接受的受影响设计与 authority，不新增不相关的完整设计包、创意方向或 UI/UX 准入轮次；适用的 contract、evidence、Android/API、accessibility 和人工批准义务仍保留。
+
+新建可见 UI、material reshape 或尚未解决的设计决策使用下面的完整适用设计包与独立批准。既有 Phase／人工批准要求和不可变输入绑定不被绕过；G5 仍单独拥有执行授权，设计需求不授予额外测试／设备权限。
+
 设计包必须包含：
 
 - 信息架构、状态转换和错误恢复；
@@ -71,6 +75,7 @@ Implementation/merge authorization result
 - 每个可见控件必须有真实 handler、持久反馈和失败恢复。
 - clean cutover：迁移所有调用者并删除旧路径、重复实现和失效文档。
 - 新依赖必须同时更新 version/lock、verification metadata、第三方声明和许可证。
+- 在 affected original tests/production seam 保护 owning observable claim；先检查已有回归与证据覆盖，再决定必要更新，不为每次修复自动增加测试类、fixture、golden 或独立验收轮次。
 
 ### G4. Independent technical review
 
@@ -83,7 +88,11 @@ Implementation/merge authorization result
 - 测试是否保护用户可观察契约；
 - 是否存在文档、代码、fixture、golden 或协议漂移。
 
-每个 finding 必须记录严重度、证据路径、源头修复、验证和关闭提交。目标输入改变时，只允许明确标注“不影响审阅范围”，否则重审。公开仓库只保留适合长期维护的结论和规则，不提交本地会话、提示词或私有审阅转录。
+从受影响调用链追踪完整 operation lifetime，而不只看修改行：readiness 判定及其真实消费者、每个 suspension 后回到 Main 的消费者、取消/retirement 与已 admitted completion 的归属、一次性 intent 的消费时点、实际存储 key 及读写/恢复路径。涉及 fixture/呈现时核对确定性的 immutable input，并区分 mounted/displayed/raw observable 与 retained/decorated 状态；局部值正确不证明下游可见结果正确。复用受影响 original tests 和 production seam 评估覆盖，不新建第二套审阅模板或验证产品。
+
+在实现中发现这些生命周期或下游风险时，先做对应的有界 source review，再继续依赖它的宽范围验证；最终独立技术评审仍须针对完整候选输入。Source review 是只读推理，不计作编译、runtime 或人工批准。
+
+每个 finding 必须记录严重度、证据路径、源头修复、验证及关闭时的候选输入/已有提交引用；未获准提交的 worktree 用固定 snapshot/diff 标识，不为关闭 finding 自动创建提交。目标输入改变时，只允许明确标注“不影响审阅范围”，否则重审。公开仓库只保留适合长期维护的结论和规则，不提交本地会话、提示词或私有审阅转录。
 
 ### G4.5. PR admission and merge authorization
 
@@ -97,13 +106,15 @@ PR 创建后及最终功能变更后，必须对 PR head 再进行独立技术�
 
 验证分三层。三层复用同一 Change Packet、Git 边界和 affected-path 计划；Android Studio/Android CLI 只缩短反馈，不建立第二套 proof system。
 
+每条证据注明 immutable source/artifact/fixture 输入、原始入口、精确命令、process identity/context、执行顺序、结果与限制。Source review、compile、isolated test、多个独立运行的 retained union、原始 same-process/order、production runtime、human approval、merge 和 publication 是不同结论，不能互相替代或凭较多局部 pass 自动升级。保留/装饰后的汇总也不能冒充原始 mounted/displayed/raw 观察。只有 owning claim 和获准 admission 要求原始 same-process/order 时才执行该上下文；focused pass 或独立分段并集不能替代它。可复用仍适用于当前输入和上下文的已有证据，避免为同一 claim 制作第二套产品/runner/helper；helper 调查不是新增 release prerequisite。
+
 #### Assistant local execution authorization
 
-For configured assistant execution, the maintainer's latest explicit direction takes precedence over automatic scope selected by a planner, `UI-R1`, profile policy, resource mode or inherited workflow. This section owns local execution authorization; it does not waive Phase, contract, CI or human approval requirements.
+For configured assistant execution, the maintainer's latest explicit direction takes precedence over automatic scope selected by a planner, `UI-R1`, profile policy, resource mode or inherited workflow. This section owns local execution authorization; it does not waive Phase, contract, CI or human approval requirements. Repository instructions and client hooks are not a runtime sandbox for direct shell/eval/subprocess access; report only enforcement actually provided by the active mechanism.
 
-- Default to `LOW` and the smallest changed/directly coupled proof on the actual production app and one explicitly designated AVD. Docs/workflow-only work does not authorize production builds or device operations.
-- Before execution, record the exact mapping: changed path/symbol → contract claim and production route/state/action → reason for any direct coupling → lowest existing evidence seam and exact command → source/build and APK SHA-256 (including installed APK identity for device evidence) → AVD name, bound serial, profile, ownership and preserved state. Record observed results and remaining CI/human obligations against that mapping.
-- Obtain direct maintainer confirmation before adding/extending tests or expanding execution to an adjacent sequence, broader class/module/suite or profile/matrix, or creating an additional differently numbered AVD beyond the designated existing device. Test existence, a selected node/profile or cold-start/full-restoration selection is never that authorization. Choosing `HIGH` for the same checks is a resource decision, not a new permission request or automatic admission gate. Starting an existing designated AVD, installing on its working app and checking the result do not each need confirmation. Stop at a genuine expansion boundary and request that specific increase.
+- Default to `LOW` and the smallest changed/directly coupled proof at the existing production seam; when device evidence is needed, use the actual production app and one explicitly designated AVD. Docs/workflow-only or plugin-only work does not inherit Android suites, production builds or device operations.
+- Before execution, record the exact mapping: changed path/symbol → contract claim and production route/state/action → reason for any direct coupling → lowest existing evidence seam, immutable inputs, original entrypoint and exact command/process/order → source/build and APK SHA-256 where applicable (including installed APK identity for device evidence) → AVD name, bound serial, profile, ownership and preserved state only for device work. Record observed results and remaining CI/human obligations against that mapping; mark inapplicable runtime/device fields rather than provisioning them.
+- Obtain direct maintainer confirmation before adding/extending tests or expanding execution to an adjacent sequence, broader class/module/suite or profile/matrix, or creating an additional differently numbered AVD beyond the designated existing device. Test existence, a selected node/profile or cold-start/full-restoration selection is never that authorization. Choosing `HIGH` for the same checks is a resource decision, not a new permission request or automatic admission gate. Starting an existing designated AVD, installing on its working app and checking the result do not each need confirmation. An explicit continuous grant covers ordinary corrected in-scope attempts and the corresponding changed candidate; tool/command correction or an in-scope failure does not expire it. Changed inputs still require applicable evidence and affected approvals to be renewed. Ask only at a genuine scope expansion, a consumed explicitly one-shot authorization or a new side effect outside the grant; preserve frozen-human and device-ownership boundaries below.
 - Required evidence outside the authorized local scope remains `PENDING`, not passed or silently waived. Apply the Constitution's current E-ink pause and major-UI trigger before functional evidence selection; historical initial-restoration authorization is not an execution exception. Retained complete graph/state/device/physical-human restoration exits are deferred and unpassed, not prerequisites for separately authorized Standard/local-reading execution. Targeted local success cannot close full restoration, physical-panel quality or a Phase gate. Only genuinely inapplicable incremental evidence under its owning contract/policy may be recorded as not required; this never passes retained acceptance/readiness exits.
 - Record preexisting AVDs and ownership before device work; report unexpected extra devices. Do not stop/delete another owner's AVD without owner confirmation. Preserve persistent/canonical APK signing, app data, display state and dedicated-account sessions. Routine in-scope deployment to the designated working AVD is permitted without per-install approval; once a candidate is frozen for human review, do not replace its APK or mutate its state until that review boundary is explicitly lifted.
 - Every authorized task-owned temporary AVD must be stopped **and deleted** on success, failure or cancellation; record cleanup outcomes and any blocker. A pending human review is not permission to retain a temporary automation AVD. Any retained review candidate needs explicit ownership/designation, not silent promotion of a disposable device.
@@ -121,18 +132,18 @@ For configured assistant execution, the maintainer's latest explicit direction t
 2. `tools/android_ci_plan.py` 将 changed paths 映射为精确 build、lint、JVM、screenshot、instrumentation 与 dependency-lock tasks。已知 module 不得自动扩张到全 Android；未知 Android source 或无有效 Git base 才使用保守全集计划，该 fallback 不授予 assistant 本地全量执行权限。
 3. Gradle 一次构建受影响 production target；普通验证和 CI admission 不得使用 `--write-locks`。只有 dependency input 改变时才在独立的本地 maintenance 步骤更新 lock，再以干净 worktree 运行一次普通 strict verification 证明提交结果。CI 直接验证提交中的 lock；先重写 lock 再重复构建既掩盖输入事实，也浪费 admission 时间。
 4. 运行真实证明：Bug 先复现后消失；UI 用 production semantics/layout/behavior、受影响 screenshot assertion 和必要 AVD interaction；持久化/安全覆盖 API 下界、重建、隔离、删除和错误；协议使用 valid/invalid fixtures 与 conformance。
-5. Runtime change 只在授权 mapping 指定的 AVD 上验证真实 production app，每个获准设备只部署一次。Android CLI 拥有 delta install、exact activity launch、layout diff 和 PNG；一个 observable claim 只指定一个 evidence owner。截图不替代 gesture/state-transition proof，也不自动增加另一轮测试。
+5. Runtime change 只在授权 mapping 指定的 AVD 上验证真实 production app，复用当前适用部署/证据，必要的 corrected candidate deployment 仍在持续授权范围内。Android CLI 拥有 delta install、exact activity launch、layout diff 和 PNG；一个 observable claim 只指定一个 evidence owner。截图不替代 gesture/state-transition proof，也不自动增加另一轮测试；冻结 human candidate 的限制不变。
 
 #### Bounded failure escalation
 
 - Before running Gradle or a device Journey, apply the [assistant local authorization boundary](#assistant-local-execution-authorization) and its exact change-to-evidence mapping. A test merely existing in the same class or module never expands scope.
 - 选择适合当前主机的资源配置。仓库保留的 `Run-Gradle-High.bat` / `Run-Gradle-Low.bat` 是 Windows 本地包装器，不是跨平台要求；HIGH 使用全部逻辑处理器、Gradle daemon 复用及增量/build/configuration cache 编译，设备 instrumentation 仍串行，同一 checkout 不得并发启动 Gradle。LOW 是不运行本地 CI 的默认模式；资源模式不改变验证授权。普通贡献者可依赖托管 CI，不需配置 OMP 或专用工作站；其他主机可用原生工具执行获准任务，但不宣称与 Windows 环境或性能等价。
-- Start at the smallest failing reproduction. Execute an adjacent state sequence only when its direct coupling is demonstrated and that sequence is explicitly authorized; there is no automatic focused → Journey group → full class/suite ladder. A late suite failure returns to the smallest failing seam, not an immediate rerun of the same suite.
-- The same failure signature appearing in two independent Journeys is a shared harness/lifecycle/synchronization incident until disproved. Stop broad reruns, inspect the common helper and state owner, and do not change production behavior merely to make the harness idle.
-- A focused pass followed by a class-order failure is evidence of leaked state, lifecycle ownership, or synchronization—not permission to widen product scope. Test-only helper changes invalidate only the seams they touch; a full-class rerun still needs explicit authorization for that gate after the affected group is stable.
-- HIGH planner-selected full local preflight remains available only for a **separately, explicitly authorized admission task** on the named Change Packet. If that admission task needs failure diagnosis, prove the focused failure and authorized adjacent sequence before running the stable planner-selected full gate once; diagnostic-only authorization does not authorize the full gate. Do not infer this obligation or permission from UI-R1, impact selection, Phase work or HIGH alone. LOW wrappers remain bounded interactive development, not local CI. Hosted protected checks and applicable project evidence independently remain required.
+- Start at the smallest failing reproduction through the original entrypoint. Classify the blocker at the lowest existing seam as environment, input, fixture, oracle or product; reuse the owning command/test/helper and preserve immutable inputs and raw outputs. A new helper is not a parallel verification product or release prerequisite. Execute an adjacent state sequence only when its direct coupling is demonstrated and that sequence is explicitly authorized; there is no automatic focused → Journey group → full class/suite ladder. A late suite failure returns to the smallest failing seam, not an immediate rerun of the same suite.
+- The same failure signature appearing in two independent Journeys suggests inspecting a common helper, lifecycle/synchronization path and state owner; it does not prove a harness cause. Stop broad reruns and discriminate environment/fixture/oracle defects from product defects before repairing the actual blocker. Do not change production behavior merely to make the harness idle, suppress the error or rewrite immutable input/golden to manufacture a pass.
+- A focused pass followed by a class-order failure is a context discrepancy to diagnose, not proof of leaked state or permission to widen product scope. Trace readiness, persisted state, cancellation and the original same-process/order consumers. Test-only helper changes require renewed evidence at affected seams and, when already authorized admission requires it, the corresponding original-context gate; an isolated pass or union of retained runs does not close that gate. A broader run outside the grant still needs explicit authorization.
+- HIGH planner-selected full local preflight remains available only for a **separately, explicitly authorized admission task** on the named Change Packet. Diagnostic-only authorization does not authorize it; do not infer obligation or permission from UI-R1, impact selection, Phase work or HIGH alone. When full admission is authorized, retain its original command/process/order and corresponding local-first admission for the changed candidate before hosted publication; ordinary in-scope corrections stay within a continuous grant, not a one-attempt limit. Stop a failed dependent sequence, preserve raw failure results and do not dispatch its downstream steps as if prerequisites passed. Diagnose and repair the actual blocker within scope, then renew the affected original-context proof; request only a genuine expansion, consumed explicit one-shot or additional ungranted side effect. LOW wrappers remain bounded interactive development, not local CI. Hosted protected checks and applicable project evidence independently remain required.
 - Resolve `activeProfiles` and `deferredProfiles` before selecting evidence. Frozen-profile routine instrumentation/screenshot registration remains disabled/ignored. A direct deferred-profile change uses only its policy-named minimal exception within the authorized mapping; profile restoration needs an explicit policy change and its own execution authorization.
-- After the first repeated failure signature, class-order-only failure, environment/tool blocker, or proposed scope expansion, report the completed proof, current blocker, stopped commands, and next bounded experiment immediately. Do not allow a long-running gate to conceal that the task has changed from product verification to harness debugging.
+- After the first repeated failure signature, class-order-only failure, environment/tool blocker, or proposed scope expansion, report the completed proof, evidence level/context, current blocker, stopped dependent commands, and next bounded experiment immediately in the current Change Packet summary. Keep raw receipts/history separate from that active snapshot; do not let a long-running gate conceal a switch from product verification to diagnosis or imply admission from a debugging pass.
 
 #### Tier 3 — CI admission
 

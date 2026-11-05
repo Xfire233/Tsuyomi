@@ -299,14 +299,33 @@ class ControlledWebLoginSessionInstrumentedTest {
     }
 
     @Test
-    fun explicit_verified_page_binding_accepts_one_gestureless_redirect_after_request_settles() {
+    fun explicit_verified_page_binding_rejects_gestureless_nonredirect_after_request_settles() {
+        val tracker = VerifiedPageNavigationTracker()
+        val requestUrl = "https://allowed.example/search?query=fixture"
+        val laterPageUrl = "https://allowed.example/book/1234.htm"
+        tracker.start(requestUrl)
+        tracker.onPageStarted(requestUrl)
+        tracker.onPageFinished(requestUrl)
+        assertEquals(VerifiedPageNavigationBinding(requestUrl, requestUrl), tracker.bindingFor(requestUrl))
+
+        tracker.onMainFrameNavigation(laterPageUrl, isRedirect = false, hasGesture = false)
+        assertNull(tracker.bindingFor(requestUrl))
+        tracker.onPageStarted(laterPageUrl)
+        tracker.onPageFinished(laterPageUrl)
+
+        assertNull(tracker.bindingFor(laterPageUrl))
+        assertNull(tracker.bindingFor(requestUrl))
+    }
+
+    @Test
+    fun explicit_verified_page_binding_accepts_one_evidenced_redirect_after_request_settles() {
         val tracker = VerifiedPageNavigationTracker()
         val requestUrl = "https://allowed.example/search?query=fixture"
         val redirectedPageUrl = "https://allowed.example/book/1234.htm"
         tracker.start(requestUrl)
         tracker.onPageStarted(requestUrl)
         tracker.onPageFinished(requestUrl)
-        tracker.onMainFrameNavigation(redirectedPageUrl, isRedirect = false, hasGesture = false)
+        tracker.onMainFrameNavigation(redirectedPageUrl, isRedirect = true, hasGesture = false)
         tracker.onPageStarted(redirectedPageUrl)
         tracker.onPageFinished(redirectedPageUrl)
 
@@ -352,6 +371,28 @@ class ControlledWebLoginSessionInstrumentedTest {
             VerifiedPageNavigationBinding(requestUrl, requestUrl),
             tracker.bindingFor(requestUrl),
         )
+    }
+
+    @Test
+    fun explicit_verified_page_binding_survives_gestureless_reload_of_the_request_before_first_finish() {
+        val tracker = VerifiedPageNavigationTracker()
+        val requestUrl = "https://allowed.example/api?module=list&page=1"
+        tracker.start(requestUrl)
+        tracker.onPageStarted(requestUrl)
+        // A site check script reloads the exact request before the first document finishes.
+        tracker.onMainFrameNavigation(requestUrl, isRedirect = false, hasGesture = false)
+        tracker.onPageStarted(requestUrl)
+        tracker.onPageFinished(requestUrl)
+
+        assertEquals(VerifiedPageNavigationBinding(requestUrl, requestUrl), tracker.bindingFor(requestUrl))
+
+        val gesture = VerifiedPageNavigationTracker()
+        gesture.start(requestUrl)
+        gesture.onPageStarted(requestUrl)
+        gesture.onMainFrameNavigation(requestUrl, isRedirect = false, hasGesture = true)
+        gesture.onPageStarted(requestUrl)
+        gesture.onPageFinished(requestUrl)
+        assertNull(gesture.bindingFor(requestUrl))
     }
 
     @Test

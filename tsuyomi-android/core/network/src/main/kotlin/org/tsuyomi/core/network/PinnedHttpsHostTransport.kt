@@ -6,31 +6,47 @@ package org.tsuyomi.core.network
 
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InterruptedIOException
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
-import java.net.Socket
-import java.net.SocketTimeoutException
+import java.net.Proxy
+import java.net.ProxySelector
+import java.net.SocketAddress
 import java.net.URI
-import java.nio.charset.StandardCharsets
 import java.util.Locale
 import java.util.concurrent.CancellationException
-import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicReference
-import javax.net.ssl.HostnameVerifier
-import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SNIHostName
-import javax.net.ssl.SSLSocket
-import javax.net.ssl.SSLSocketFactory
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.InternalCoroutinesApi
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Authenticator
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.ConnectionPool
+import okhttp3.CookieJar
+import okhttp3.Dns
+import okhttp3.EventListener
+import okhttp3.Handshake
+import okhttp3.Headers
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.RequestBody
+import okhttp3.Response
+import okio.BufferedSink
 import org.tsuyomi.shared.sourcecontract.NetworkMethod
+
+/** Internal cancellation of transport-owned work, translated to TIMEOUT outside that child. */
+internal class HostRequestDeadlineExceeded : CancellationException("Pinned HTTPS request deadline exceeded")
 
 /** Conservative public-unicast policy shared by DNS answers and the pinned transport. */
 object PublicInternetAddressPolicy {
@@ -92,384 +108,459 @@ object PublicInternetAddressPolicy {
     }
 }
 
-/**
- * HTTPS-only transport which connects exclusively to caller-vetted numeric address pins. The
- * URL hostname is retained for SNI, default platform trust and explicit HTTPS hostname checks.
- * Redirects are deliberately returned to the resource owner and never followed here.
- */
+/** Admits logical origins and direct DNS; OkHttp owns configured routing, TLS, pooling and HTTP framing. */
 class PinnedHttpsHostTransport internal constructor(
-    private val createSocket: () -> Socket,
-    private val connectSocket: (Socket, InetAddress, Int, Int) -> Unit,
-    private val tlsSocketFactory: SSLSocketFactory,
-    private val hostnameVerifier: HostnameVerifier,
-) {
-    constructor() : this(
-        createSocket = { Socket() },
-        connectSocket = { socket, address, port, timeoutMs ->
-            socket.connect(InetSocketAddress(address, port), timeoutMs)
-        },
-        tlsSocketFactory = SSLSocketFactory.getDefault() as SSLSocketFactory,
-        hostnameVerifier = HttpsURLConnection.getDefaultHostnameVerifier(),
-    )
+    private val client: OkHttpClient,
+    private val resolveAddresses: (String) -> List<InetAddress> = { client.dns.lookup(it) },
+    private val nanoTime: () -> Long = System::nanoTime,
+) : HostNativeSingleHandoffTransport {
+    constructor() : this(DEFAULT_CLIENT)
 
-    @OptIn(InternalCoroutinesApi::class)
-    suspend fun execute(request: HostHttpRequest, vettedAddresses: List<InetAddress>): HostHttpResponse =
-        withContext(Dispatchers.IO) {
-            val target = validateRequest(request)
-            val pins = vettedAddresses
-                .asSequence()
-                .map { address ->
-                    if (!PublicInternetAddressPolicy.isPublicGlobalUnicast(address)) {
-                        throw HostNetworkException(HostNetworkError.DISALLOWED_ORIGIN)
-                    }
-                    // Discard any resolver-associated hostname; the socket address is numeric only.
-                    InetAddress.getByAddress(address.address)
-                }
-                .distinctBy { it.address.toList() }
-                .toList()
-            if (pins.isEmpty()) throw HostNetworkException(HostNetworkError.DISALLOWED_ORIGIN)
+    // Shared by native handoffs and synthetic pins, isolated from ordinary/media idle reuse.
+    private val nonReusingConnectionPool = ConnectionPool(0, 1, TimeUnit.NANOSECONDS)
 
-            val timeoutMs = minOf(request.timeoutMs, MAX_TOTAL_TIMEOUT_MS)
-            val startedAt = System.nanoTime()
-            val activeSocket = AtomicReference<Socket?>(null)
-            val job = currentCoroutineContext().job
-            val cancellationHandle = job.invokeOnCompletion(onCancelling = true, invokeImmediately = true) { cause ->
-                if (cause != null) activeSocket.getAndSet(null)?.let { runCatching { it.close() } }
-            }
-            val watchdog = DEADLINE_WATCHDOG.schedule(
-                { activeSocket.getAndSet(null)?.let { runCatching { it.close() } } },
-                timeoutMs.toLong(),
-                TimeUnit.MILLISECONDS,
-            )
-            try {
+    /** Honor the configured first choice without exposing alternate proxy/direct fallback routes. */
+    private val singleRouteProxySelector = object : ProxySelector() {
+        override fun select(uri: URI): List<Proxy> = client.proxySelector.select(uri).orEmpty().take(1)
+        override fun connectFailed(uri: URI, sa: SocketAddress, ioe: IOException) {
+            client.proxySelector.connectFailed(uri, sa, ioe)
+        }
+    }
+
+    /** Credential-free GET only, using the same configured routing and origin admission as source reads. */
+    suspend fun executePublicResource(request: HostHttpRequest): HostHttpResponse =
+        executeBounded(request, null, native = false, resource = true)
+
+    internal suspend fun execute(request: HostHttpRequest): HostHttpResponse =
+        executeBounded(request, null, native = false, resource = false)
+
+    suspend fun executeSingleHandoff(request: HostHttpRequest, vettedAddresses: List<InetAddress>): HostHttpResponse =
+        executeBounded(request, vettedAddresses, native = true, resource = false)
+
+    override suspend fun executeSingleHandoff(request: HostHttpRequest): HostHttpResponse =
+        executeBounded(request, null, native = true, resource = false)
+
+    private suspend fun executeBounded(request: HostHttpRequest, suppliedPins: List<InetAddress>?, native: Boolean,
+        resource: Boolean): HostHttpResponse {
+        val trace = SourceReadTrace.current()
+        try {
+            return withContext(Dispatchers.IO) {
                 currentCoroutineContext().ensureActive()
-                for (pin in pins) {
-                    currentCoroutineContext().ensureActive()
-                    val remainingMs = remainingMillis(startedAt, timeoutMs)
-                    if (remainingMs <= 0) throw HostNetworkException(HostNetworkError.TIMEOUT)
-                    var tcp: Socket? = null
+                trace?.begin(SourceReadTrace.Stage.NATIVE_VALIDATION)
+                val target = validateRequest(request, native, resource)
+                trace?.pass(SourceReadTrace.Stage.NATIVE_VALIDATION)
+                val timeout = minOf(request.timeoutMs, MAX_TOTAL_TIMEOUT_MS)
+                val started = nanoTime()
+                kotlinx.coroutines.coroutineScope {
+                    val deadlineJob = currentCoroutineContext().job
+                    val watchdog = launch {
+                        kotlinx.coroutines.delay(timeout.toLong())
+                        trace?.cancellation(SourceReadTrace.Reason.WATCHDOG)
+                        deadlineJob.cancel(HostRequestDeadlineExceeded())
+                    }
                     try {
-                        tcp = createSocket()
-                        activeSocket.set(tcp)
-                        connectSocket(tcp, pin, HTTPS_PORT, minOf(remainingMs, CONNECT_TIMEOUT_MS))
-                        tcp.soTimeout = minOf(remainingMillis(startedAt, timeoutMs), SOCKET_READ_TIMEOUT_MS).coerceAtLeast(1)
-                        return@withContext executeTls(request, target, tcp, activeSocket, startedAt, timeoutMs)
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (failure: HostNetworkException) {
-                        throw failure
-                    } catch (failure: SocketTimeoutException) {
-                        if (remainingMillis(startedAt, timeoutMs) <= 0) throw HostNetworkException(HostNetworkError.TIMEOUT)
-                    } catch (failure: IOException) {
-                        if (remainingMillis(startedAt, timeoutMs) <= 0) throw HostNetworkException(HostNetworkError.TIMEOUT)
-                    } finally {
-                        tcp?.let { socket ->
-                            activeSocket.compareAndSet(socket, null)
-                            runCatching { socket.close() }
+                        val pins = suppliedPins?.let { admitAddresses(target.host, target.isIpLiteral, it, trace) }
+                        ensureRequestCurrent(started, timeout)
+                        exchange(request, target, pins, native, started, timeout, trace)
+                    } finally { watchdog.cancel() }
+                }
+            }
+        } catch (_: HostRequestDeadlineExceeded) {
+            currentCoroutineContext().ensureActive()
+            trace?.failure(SourceReadTrace.Reason.TIMEOUT)
+            throw HostNetworkException(HostNetworkError.TIMEOUT)
+        } catch (failure: Throwable) {
+            trace?.failure(SourceReadTrace.reason(failure))
+            throw failure
+        }
+    }
+
+    private fun admitAddresses(host: String, literal: Boolean, answers: List<InetAddress>,
+        trace: SourceReadTrace.Handle?): Pins {
+        trace?.begin(SourceReadTrace.Stage.ADDRESS_ADMISSION)
+        if (answers.isEmpty()) throw HostNetworkException(HostNetworkError.DISALLOWED_ORIGIN)
+        var synthetic = false
+        for (address in answers) {
+            if (PublicInternetAddressPolicy.isPublicGlobalUnicast(address)) continue
+            if (!isSyntheticDnsAddress(address) || !synthetic && !isSyntheticDnsHostname(host, literal)) {
+                throw HostNetworkException(HostNetworkError.DISALLOWED_ORIGIN)
+            }
+            synthetic = true
+        }
+        val addresses = answers.map { InetAddress.getByAddress(it.address) }.distinct()
+        trace?.pass(SourceReadTrace.Stage.ADDRESS_ADMISSION, count = addresses.size)
+        return Pins(addresses, synthetic)
+    }
+
+    private suspend fun exchange(request: HostHttpRequest, target: Target, pins: Pins?, native: Boolean,
+        started: Long, timeout: Int, trace: SourceReadTrace.Handle?): HostHttpResponse {
+        val context = currentCoroutineContext()
+        var exchanges = 0
+        var originalHeaders: Headers? = null
+        var connects = 0
+        val dns = PinnedDns(target.host, target.isIpLiteral, pins?.addresses)
+        val builder = client.newBuilder()
+            .dns(dns)
+            .proxySelector(singleRouteProxySelector)
+            .protocols(listOf(Protocol.HTTP_1_1))
+            .retryOnConnectionFailure(false)
+            .fastFallback(false)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .authenticator(Authenticator.NONE)
+            .proxyAuthenticator(Authenticator.NONE)
+            .cookieJar(CookieJar.NO_COOKIES)
+            .cache(null)
+            .connectTimeout(minOf(timeout, CONNECT_TIMEOUT_MS).toLong(), TimeUnit.MILLISECONDS)
+            .readTimeout(timeout.toLong(), TimeUnit.MILLISECONDS)
+            .writeTimeout(timeout.toLong(), TimeUnit.MILLISECONDS)
+            .callTimeout(remainingMillis(started, timeout).coerceAtLeast(1).toLong(), TimeUnit.MILLISECONDS)
+        builder.interceptors().clear()
+        builder.networkInterceptors().clear()
+        if (native || pins?.synthetic == true) builder.connectionPool(nonReusingConnectionPool)
+        builder.addNetworkInterceptor { chain ->
+            try {
+                if (++exchanges != 1) throw HostNetworkException(HostNetworkError.TRANSPORT)
+                val connection = chain.connection() ?: throw HostNetworkException(HostNetworkError.TRANSPORT)
+                val route = connection.route()
+                if (connection.handshake() == null || route.address.url.host != target.host || route.address.url.port != target.port) {
+                    throw HostNetworkException(HostNetworkError.DISALLOWED_ORIGIN)
+                }
+                if (route.proxy.type() == Proxy.Type.DIRECT && pins?.addresses?.first()?.let { it != route.socketAddress.address } == true) {
+                    throw HostNetworkException(HostNetworkError.DISALLOWED_ORIGIN)
+                }
+                // Native calls cannot reuse idle connections; ordinary calls may reuse verified TLS.
+                // Runs after TLS validation, before CallServer can write any source HTTP byte.
+                runBlocking(context) {
+                    ensureRequestCurrent(started, timeout)
+                    if (native) {
+                        trace?.begin(SourceReadTrace.Stage.NATIVE_ACCEPTANCE)
+                        requireNotNull(request.nativeAcceptance).invoke()
+                        ensureRequestCurrent(started, timeout)
+                        trace?.pass(SourceReadTrace.Stage.NATIVE_ACCEPTANCE)
+                    }
+                }
+                val outgoing = chain.request().newBuilder()
+                // BridgeInterceptor must not invent a user agent absent from captured credentials.
+                if (request.headers.keys.none { it.equals("User-Agent", true) }) outgoing.removeHeader("User-Agent")
+                val response = chain.proceed(outgoing.build())
+                originalHeaders = response.headers
+                // A 503 Retry-After: 0 follow-up ignores retryOnConnectionFailure. Hide only its
+                // internal trigger; the host receives the original complete ordered fields.
+                if (response.code == 503) response.newBuilder().removeHeader("Retry-After").build() else response
+            } catch (failure: Throwable) { throw ExchangeFailure(failure) }
+        }
+        val wire = Request.Builder().url(target.url).headers(target.headers).header("Accept-Encoding", "identity")
+        if (pins?.synthetic == true) wire.header("Connection", "close")
+        request.referrer?.let { wire.header("Referer", it.toASCIIString()) }
+        if (target.accept != null && request.headers.keys.none { it.equals("Accept", true) }) wire.header("Accept", target.accept)
+        val body = if (request.method == NetworkMethod.POST) object : RequestBody() {
+            override fun contentType(): okhttp3.MediaType? = null
+            override fun contentLength(): Long = request.body?.size?.toLong() ?: 0L
+            override fun isOneShot(): Boolean = true
+            override fun writeTo(sink: BufferedSink) { request.body?.let { sink.write(it) } }
+        } else null
+        wire.method(request.method.name, body)
+        val call = builder.build().newCall(wire.build())
+        call.addEventListener(object : EventListener() {
+            override fun proxySelectEnd(call: Call, url: okhttp3.HttpUrl, proxies: List<Proxy>) {
+                val proxy = proxies.firstOrNull()
+                dns.proxyHost = if (proxy?.type() == Proxy.Type.HTTP) {
+                    (proxy.address() as? InetSocketAddress)?.hostString?.lowercase(Locale.ROOT)
+                } else null
+            }
+            override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) {
+                try {
+                    if (++connects != 1) throw HostNetworkException(HostNetworkError.TRANSPORT)
+                    if (proxy.type() == Proxy.Type.DIRECT) {
+                        val address = inetSocketAddress.address
+                        if (!PublicInternetAddressPolicy.isPublicGlobalUnicast(address) &&
+                            (!isSyntheticDnsAddress(address) || !isSyntheticDnsHostname(target.host, target.isIpLiteral))) {
+                            throw HostNetworkException(HostNetworkError.DISALLOWED_ORIGIN)
+                        }
+                        if (pins?.addresses?.first()?.let { it != inetSocketAddress.address } == true) {
+                            throw HostNetworkException(HostNetworkError.DISALLOWED_ORIGIN)
                         }
                     }
+                } catch (failure: Throwable) { throw ExchangeFailure(failure) }
+            }
+        })
+        if (trace != null) call.addEventListener(traceEvents(trace))
+        var completed = false
+        return try {
+            val result = suspendCancellableCoroutine<HostHttpResponse> { continuation ->
+                continuation.invokeOnCancellation {
+                    trace?.cancelled(SourceReadTrace.reason(it ?: CancellationException()), owned = true)
+                    call.cancel()
                 }
-                throw HostNetworkException(HostNetworkError.OFFLINE)
-            } finally {
-                watchdog.cancel(false)
-                cancellationHandle.dispose()
-                activeSocket.getAndSet(null)?.let { runCatching { it.close() } }
-            }
-        }
-
-    private fun executeTls(
-        request: HostHttpRequest,
-        target: Target,
-        tcp: Socket,
-        activeSocket: AtomicReference<Socket?>,
-        startedAt: Long,
-        timeoutMs: Int,
-    ): HostHttpResponse {
-        val tls = tlsSocketFactory.createSocket(tcp, target.host, HTTPS_PORT, true) as? SSLSocket
-            ?: throw HostNetworkException(HostNetworkError.TRANSPORT)
-        activeSocket.set(tls)
-        tls.soTimeout = minOf(remainingMillis(startedAt, timeoutMs), SOCKET_READ_TIMEOUT_MS).coerceAtLeast(1)
-        val parameters = tls.sslParameters
-        parameters.endpointIdentificationAlgorithm = "HTTPS"
-        if (!target.isIpLiteral) parameters.serverNames = listOf(SNIHostName(target.host))
-        tls.sslParameters = parameters
-        tls.startHandshake()
-        if (!hostnameVerifier.verify(target.host, tls.session)) {
-            throw HostNetworkException(HostNetworkError.TRANSPORT)
-        }
-        tls.soTimeout = minOf(remainingMillis(startedAt, timeoutMs), SOCKET_READ_TIMEOUT_MS).coerceAtLeast(1)
-        val output = tls.getOutputStream()
-        output.write(target.requestBytes())
-        output.flush()
-        tls.soTimeout = minOf(remainingMillis(startedAt, timeoutMs), SOCKET_READ_TIMEOUT_MS).coerceAtLeast(1)
-        val input = tls.getInputStream()
-        return readResponse(input, request, target.uri)
-    }
-
-    private fun validateRequest(request: HostHttpRequest): Target {
-        val uri = request.url
-        if (
-            request.method != NetworkMethod.GET || request.body != null || request.referrer != null ||
-            request.timeoutMs <= 0 || request.maxResponseBytes !in 1..MAX_RESPONSE_BODY_BYTES ||
-            uri.scheme?.equals("https", ignoreCase = true) != true || uri.isOpaque ||
-            uri.rawUserInfo != null || uri.rawFragment != null || (uri.port != -1 && uri.port != HTTPS_PORT)
-        ) throw HostNetworkException(HostNetworkError.INVALID_REQUEST)
-
-        val parsedHost = uri.host?.removeSurrounding("[", "]")
-            ?.takeIf { it.isNotBlank() && '%' !in it }
-            ?: throw HostNetworkException(HostNetworkError.INVALID_REQUEST)
-        val host = parsedHost.lowercase(Locale.ROOT)
-        val isIpLiteral = isStrictIpv4(host) || (':' in host && isStrictIpv6Literal(host))
-        if ((':' in host && !isIpLiteral) || (!isIpLiteral && host.all { it in '0'..'9' || it == '.' })) {
-            throw HostNetworkException(HostNetworkError.INVALID_REQUEST)
-        }
-        val path = uri.rawPath.ifEmpty { "/" }
-        val query = uri.rawQuery?.let { "?$it" }.orEmpty()
-        val target = path + query
-        if (target.length > MAX_REQUEST_TARGET_CHARS || target.any { it.code !in 0x21..0x7e }) {
-            throw HostNetworkException(HostNetworkError.INVALID_REQUEST)
-        }
-
-        val acceptHeaders = request.headers.entries.filter { it.key.equals("Accept", ignoreCase = true) }
-        if (request.headers.size != acceptHeaders.size || acceptHeaders.size > 1) {
-            throw HostNetworkException(HostNetworkError.HEADER_DISALLOWED)
-        }
-        val accept = acceptHeaders.singleOrNull()?.value ?: "*/*"
-        if (accept.isBlank() || accept.length > MAX_ACCEPT_LENGTH || accept.any { it <= '\u001f' || it == '\u007f' }) {
-            throw HostNetworkException(HostNetworkError.HEADER_DISALLOWED)
-        }
-        return Target(uri, host, isIpLiteral, target, accept)
-    }
-
-    internal fun readResponse(input: java.io.InputStream, request: HostHttpRequest, finalUrl: URI): HostHttpResponse {
-        val budget = HeaderBudget()
-        val statusLine = readLine(input, budget, MAX_RESPONSE_LINE_BYTES)
-            ?: throw HostNetworkException(HostNetworkError.TRANSPORT)
-        val statusMatch = STATUS_LINE.matchEntire(statusLine)
-            ?: throw HostNetworkException(HostNetworkError.TRANSPORT)
-        val status = statusMatch.groupValues[1].toInt()
-        if (status !in 200..599) throw HostNetworkException(HostNetworkError.TRANSPORT)
-
-        val entries = ArrayList<HostResponseHeaders.Entry>()
-        while (true) {
-            val line = readLine(input, budget, MAX_RESPONSE_LINE_BYTES)
-                ?: throw HostNetworkException(HostNetworkError.TRANSPORT)
-            if (line.isEmpty()) break
-            if (entries.size >= MAX_RESPONSE_HEADERS) throw HostNetworkException(HostNetworkError.RESPONSE_LIMIT)
-            val colon = line.indexOf(':')
-            if (colon <= 0 || line[0] == ' ' || line[0] == '\t') throw HostNetworkException(HostNetworkError.TRANSPORT)
-            val name = line.substring(0, colon)
-            if (!name.all(::isTokenCharacter)) throw HostNetworkException(HostNetworkError.TRANSPORT)
-            val value = line.substring(colon + 1).trim(' ', '\t')
-            if (value.any { it == '\u0000' || it == '\r' || it == '\n' || (it < ' ' && it != '\t') || it == '\u007f' }) {
-                throw HostNetworkException(HostNetworkError.TRANSPORT)
-            }
-            entries += HostResponseHeaders.Entry(name, value)
-        }
-
-        val contentLengths = entries.filter { it.name.equals("content-length", ignoreCase = true) }
-        val transferEncodings = entries.filter { it.name.equals("transfer-encoding", ignoreCase = true) }
-        if (contentLengths.size > 1 || (contentLengths.isNotEmpty() && transferEncodings.isNotEmpty())) {
-            throw HostNetworkException(HostNetworkError.TRANSPORT)
-        }
-        if (entries.any { it.name.equals("content-encoding", ignoreCase = true) && !it.value.equals("identity", true) }) {
-            throw HostNetworkException(HostNetworkError.TRANSPORT)
-        }
-        val declaredLength = contentLengths.singleOrNull()?.value?.let(::parseContentLength)
-        if (contentLengths.isNotEmpty() && declaredLength == null) throw HostNetworkException(HostNetworkError.TRANSPORT)
-        if (declaredLength != null && declaredLength > request.maxResponseBytes) {
-            throw HostNetworkException(HostNetworkError.RESPONSE_LIMIT)
-        }
-        val body = when {
-            status == 204 || status == 304 -> byteArrayOf()
-            transferEncodings.isNotEmpty() -> {
-                if (transferEncodings.size != 1 || !transferEncodings.single().value.equals("chunked", ignoreCase = true)) {
-                    throw HostNetworkException(HostNetworkError.TRANSPORT)
-                }
-                readChunked(input, request.maxResponseBytes, budget)
-            }
-            declaredLength != null -> readExactly(input, declaredLength.toInt())
-            else -> readUntilEof(input, request.maxResponseBytes)
-        }
-        return HostHttpResponse(
-            status = status,
-            finalUrl = finalUrl,
-            headers = HostResponseHeaders.fromHeaderFields(
-                linkedMapOf<String?, List<String>?>().apply {
-                    entries.groupBy { it.name }.forEach { (name, values) -> put(name, values.map { it.value }) }
-                },
-            ),
-            bytes = body,
-        )
-    }
-
-    private fun readChunked(input: java.io.InputStream, maxBytes: Int, headerBudget: HeaderBudget): ByteArray {
-        val output = ByteArrayOutputStream(minOf(maxBytes, 8 * 1024))
-        var chunks = 0
-        var framingBytes = 0
-        while (true) {
-            if (++chunks > MAX_CHUNKS) throw HostNetworkException(HostNetworkError.RESPONSE_LIMIT)
-            val line = readLine(input, headerBudget, MAX_RESPONSE_LINE_BYTES)
-                ?: throw HostNetworkException(HostNetworkError.TRANSPORT)
-            framingBytes += line.length + 2
-            if (framingBytes > MAX_CHUNK_FRAMING_BYTES) throw HostNetworkException(HostNetworkError.RESPONSE_LIMIT)
-            val sizeText = line.substringBefore(';')
-            if (sizeText.isEmpty() || sizeText.length > 16 || sizeText.any { it.digitToIntOrNull(16) == null }) {
-                throw HostNetworkException(HostNetworkError.TRANSPORT)
-            }
-            val size = sizeText.toLongOrNull(16) ?: throw HostNetworkException(HostNetworkError.RESPONSE_LIMIT)
-            if (size == 0L) {
-                var trailers = 0
-                while (true) {
-                    val trailer = readLine(input, headerBudget, MAX_RESPONSE_LINE_BYTES)
-                        ?: throw HostNetworkException(HostNetworkError.TRANSPORT)
-                    framingBytes += trailer.length + 2
-                    if (framingBytes > MAX_CHUNK_FRAMING_BYTES) throw HostNetworkException(HostNetworkError.RESPONSE_LIMIT)
-                    if (trailer.isEmpty()) return output.toByteArray()
-                    if (++trailers > MAX_RESPONSE_HEADERS || trailer.startsWith(' ') || trailer.startsWith('\t') || ':' !in trailer) {
-                        throw HostNetworkException(HostNetworkError.TRANSPORT)
+                call.enqueue(object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {
+                        val cause = if (e is ExchangeFailure) e.failure else e
+                        trace?.failure(SourceReadTrace.reason(cause))
+                        val failure = transportFailure(cause, native)
+                        continuation.resumeWith(Result.failure(failure))
                     }
-                    val name = trailer.substringBefore(':')
-                    if (!name.all(::isTokenCharacter) || name.equals("content-length", true) || name.equals("transfer-encoding", true)) {
-                        throw HostNetworkException(HostNetworkError.TRANSPORT)
+                    override fun onResponse(call: Call, response: Response) {
+                        val result = runCatching {
+                            context.ensureActive()
+                            readResponse(response, originalHeaders ?: response.headers, request, trace)
+                        }.recoverCatching { failure ->
+                            trace?.failure(SourceReadTrace.reason(failure))
+                            throw transportFailure(failure, native)
+                        }
+                        if (result.isFailure) call.cancel()
+                        response.close()
+                        continuation.resumeWith(result)
                     }
-                }
+                })
             }
-            if (size > maxBytes.toLong() - output.size()) throw HostNetworkException(HostNetworkError.RESPONSE_LIMIT)
-            val remaining = size.toInt()
-            val buffer = ByteArray(minOf(BODY_BUFFER_BYTES, remaining))
-            var left = remaining
-            while (left > 0) {
-                val count = input.read(buffer, 0, minOf(buffer.size, left))
-                if (count < 0) throw HostNetworkException(HostNetworkError.OFFLINE)
-                if (count == 0) continue
-                output.write(buffer, 0, count)
-                left -= count
-            }
-            expectCrlf(input)
-            framingBytes += 2
-            if (framingBytes > MAX_CHUNK_FRAMING_BYTES) throw HostNetworkException(HostNetworkError.RESPONSE_LIMIT)
+            ensureRequestCurrent(started, timeout)
+            trace?.pass(SourceReadTrace.Stage.RESPONSE_COMPLETE)
+            completed = true
+            result
+        } finally {
+            if (!completed) call.cancel()
+            // Zero idle retention is not proof every socket has closed at this trace point.
+            // Ordinary/media connections may remain pooled; socket state remains unknown.
+            trace?.cleanup(owned = true, open = null)
         }
     }
 
-    private fun readExactly(input: java.io.InputStream, count: Int): ByteArray {
-        val output = ByteArray(count)
-        var offset = 0
-        while (offset < count) {
-            val read = input.read(output, offset, count - offset)
-            if (read < 0) throw HostNetworkException(HostNetworkError.OFFLINE)
-            if (read > 0) offset += read
-        }
-        return output
+    private fun transportFailure(failure: Throwable, native: Boolean): Throwable = when (failure) {
+        is InterruptedIOException -> HostNetworkException(HostNetworkError.TIMEOUT)
+        is IOException -> HostNetworkException(if (native) HostNetworkError.TRANSPORT else HostNetworkError.OFFLINE)
+        else -> failure
     }
 
-    private fun readUntilEof(input: java.io.InputStream, maxBytes: Int): ByteArray {
-        val output = ByteArrayOutputStream(minOf(maxBytes, 8 * 1024))
+    private fun readResponse(response: Response, headers: Headers, request: HostHttpRequest,
+        trace: SourceReadTrace.Handle?): HostHttpResponse {
+        if (response.code !in 200..599 || headers["Upgrade"] != null ||
+            headers.values("Connection").any { value -> value.split(',').any { it.trim().equals("upgrade", true) } }) {
+            throw HostNetworkException(HostNetworkError.TRANSPORT)
+        }
+        if (response.message.length + 16 > MAX_RESPONSE_LINE_BYTES) throw HostNetworkException(HostNetworkError.RESPONSE_LIMIT)
+        val budget = HeaderBudget(response.message.length + 16)
+        budget.admit(headers)
+        val lengths = headers.values("Content-Length")
+        val encodings = headers.values("Transfer-Encoding")
+        if (lengths.size > 1 || lengths.isNotEmpty() && encodings.isNotEmpty() || encodings.size > 1 ||
+            encodings.any { !it.equals("chunked", true) } || headers.values("Content-Encoding").any { !it.equals("identity", true) }) {
+            throw HostNetworkException(HostNetworkError.TRANSPORT)
+        }
+        val length = lengths.singleOrNull()?.let { value ->
+            if (value.isEmpty() || value.any { it !in '0'..'9' }) throw HostNetworkException(HostNetworkError.TRANSPORT)
+            value.toLongOrNull() ?: throw HostNetworkException(HostNetworkError.TRANSPORT)
+        }
+        if (length != null && length > request.maxResponseBytes) throw HostNetworkException(HostNetworkError.RESPONSE_LIMIT)
+        trace?.pass(SourceReadTrace.Stage.HEADERS_READ, count = headers.size)
+        trace?.begin(SourceReadTrace.Stage.BODY_READ)
+        val output = ByteArrayOutputStream(minOf(request.maxResponseBytes, BODY_BUFFER_BYTES))
         val buffer = ByteArray(BODY_BUFFER_BYTES)
+        val input = response.body.byteStream()
         while (true) {
-            val count = input.read(buffer)
-            if (count < 0) return output.toByteArray()
-            if (output.size() > maxBytes - count) throw HostNetworkException(HostNetworkError.RESPONSE_LIMIT)
+            val count = input.read(buffer, 0, minOf(buffer.size, request.maxResponseBytes - output.size() + 1))
+            trace?.read(count)
+            if (count < 0) break
+            if (count > request.maxResponseBytes - output.size()) throw HostNetworkException(HostNetworkError.RESPONSE_LIMIT)
             output.write(buffer, 0, count)
         }
+        if (request.method != NetworkMethod.HEAD && response.code != 204 && response.code != 304 &&
+            length != null && output.size().toLong() != length) throw HostNetworkException(HostNetworkError.OFFLINE)
+        val trailers = response.trailers()
+        budget.admit(trailers)
+        if (trailers["Content-Length"] != null || trailers["Transfer-Encoding"] != null) throw HostNetworkException(HostNetworkError.TRANSPORT)
+        trace?.pass(SourceReadTrace.Stage.BODY_READ)
+        return HostHttpResponse(response.code, request.url, HostResponseHeaders.fromEntries(
+            List(headers.size) { index -> HostResponseHeaders.Entry(headers.name(index), headers.value(index)) },
+        ), output.toByteArray())
     }
 
-    private fun readLine(input: java.io.InputStream, budget: HeaderBudget, maxLineBytes: Int): String? {
-        val bytes = ByteArrayOutputStream()
-        var previous = -1
-        while (true) {
-            val next = input.read()
-            if (next < 0) {
-                if (bytes.size() == 0) return null
-                throw HostNetworkException(HostNetworkError.TRANSPORT)
+    private fun validateRequest(request: HostHttpRequest, native: Boolean, resource: Boolean): Target {
+        val uri = request.url
+        if (request.timeoutMs <= 0 || request.maxResponseBytes !in 1..MAX_RESPONSE_BODY_BYTES ||
+            uri.scheme?.equals("https", ignoreCase = true) != true || uri.isOpaque || uri.rawUserInfo != null || uri.rawFragment != null ||
+            resource && (request.method != NetworkMethod.GET || request.body != null || request.referrer != null || uri.port != -1 && uri.port != HTTPS_PORT) ||
+            native && (request.nativeAcceptance == null || request.method == NetworkMethod.HEAD) ||
+            request.method != NetworkMethod.POST && request.body != null || (request.body?.size ?: 0) > 65536) {
+            throw HostNetworkException(HostNetworkError.INVALID_REQUEST)
+        }
+        val host = uri.host?.removeSurrounding("[", "]")?.takeIf { it.isNotBlank() && '%' !in it }?.lowercase(Locale.ROOT)
+            ?: throw HostNetworkException(HostNetworkError.INVALID_REQUEST)
+        val port = if (uri.port == -1) HTTPS_PORT else uri.port
+        if (port !in 1..65535) throw HostNetworkException(HostNetworkError.INVALID_REQUEST)
+        val literal = isStrictIpv4(host) || ':' in host && isStrictIpv6Literal(host)
+        if (':' in host && !literal || !literal && host.all { it in '0'..'9' || it == '.' }) throw HostNetworkException(HostNetworkError.INVALID_REQUEST)
+        if (literal && !PublicInternetAddressPolicy.isPublicGlobalUnicast(InetAddress.getByName(host))) {
+            throw HostNetworkException(HostNetworkError.DISALLOWED_ORIGIN)
+        }
+        val authority = (if (':' in host) "[$host]" else host) + if (port == HTTPS_PORT) "" else ":$port"
+        if (native && (uri.scheme != "https" || uri.rawAuthority != authority)) throw HostNetworkException(HostNetworkError.INVALID_REQUEST)
+        val path = uri.rawPath.ifEmpty { "/" }
+        val target = path + uri.rawQuery?.let { "?$it" }.orEmpty()
+        if (target.length > (if (resource) MAX_REQUEST_TARGET_CHARS else 192 * 1024) || target.any { it.code !in 0x21..0x7e }) {
+            throw HostNetworkException(HostNetworkError.INVALID_REQUEST)
+        }
+        val url = uri.toASCIIString().toHttpUrlOrNull() ?: throw HostNetworkException(HostNetworkError.INVALID_REQUEST)
+        if (url.host != host || url.port != port || url.encodedPath != path || url.encodedQuery != uri.rawQuery) {
+            throw HostNetworkException(HostNetworkError.INVALID_REQUEST)
+        }
+        if (native) canonicalProtectedSegments(uri)
+        request.referrer?.let { referrer ->
+            if (referrer.scheme != "https" || referrer.host == null || referrer.rawUserInfo != null || referrer.rawFragment != null ||
+                referrer.toASCIIString().any { it.code !in 0x21..0x7e }) throw HostNetworkException(HostNetworkError.INVALID_REQUEST)
+            if (native) canonicalProtectedSegments(referrer)
+        }
+        var accept: String? = null
+        if (resource) {
+            val accepts = request.headers.entries.filter { it.key.equals("Accept", true) }
+            if (request.headers.size != accepts.size || accepts.size > 1) throw HostNetworkException(HostNetworkError.HEADER_DISALLOWED)
+            accept = accepts.singleOrNull()?.value ?: "*/*"
+            if (accept.isBlank() || accept.length > MAX_ACCEPT_LENGTH || accept.any { it <= '\u001f' || it == '\u007f' }) {
+                throw HostNetworkException(HostNetworkError.HEADER_DISALLOWED)
             }
-            budget.add(1)
-            if (budget.bytes > MAX_RESPONSE_HEADER_BYTES || bytes.size() >= maxLineBytes) {
-                throw HostNetworkException(HostNetworkError.RESPONSE_LIMIT)
+        }
+        val names = request.headers.keys.map { it.lowercase(Locale.ROOT) }
+        if (names.size > 32 || names.toSet().size != names.size || names.any { it in NATIVE_FORBIDDEN_HEADERS || it.startsWith("proxy-") || it.startsWith("sec-") } ||
+            request.headers.any { (name, value) -> name.isEmpty() || name.any { it.code !in 33..126 || !isTokenCharacter(it) } ||
+                value.any { it.code !in 32..126 } }) throw HostNetworkException(HostNetworkError.HEADER_DISALLOWED)
+        val representedHeaders = Headers.Builder().apply {
+            request.headers.forEach { (name, value) -> add(name, value) }
+        }.build()
+        // Never silently trim captured credentials or user agents to fit the client builder.
+        request.headers.entries.forEachIndexed { index, (name, value) ->
+            if (representedHeaders.name(index) != name || representedHeaders.value(index) != value) {
+                throw HostNetworkException(HostNetworkError.HEADER_DISALLOWED)
             }
-            if (previous == '\r'.code && next == '\n'.code) {
-                val line = bytes.toByteArray()
-                if (line.isEmpty() || line.last() != '\r'.toByte()) throw HostNetworkException(HostNetworkError.TRANSPORT)
-                return String(line, 0, line.size - 1, StandardCharsets.ISO_8859_1)
+        }
+        // Bound admitted fields without serializing a second copy of secret headers.
+        val headerBytes = target.length.toLong() + authority.length + 128 + request.headers.entries.sumOf { (name, value) ->
+            name.length.toLong() + value.length + 4
+        } + (request.referrer?.toASCIIString()?.length ?: 0)
+        if (headerBytes > 320 * 1024) throw HostNetworkException(HostNetworkError.HEADER_DISALLOWED)
+        return Target(url, host, literal, port, accept, representedHeaders)
+    }
+
+    private suspend fun ensureRequestCurrent(started: Long, timeout: Int) {
+        currentCoroutineContext().ensureActive()
+        if (remainingMillis(started, timeout) <= 0) throw HostNetworkException(HostNetworkError.TIMEOUT)
+    }
+
+    private fun remainingMillis(started: Long, timeout: Int): Int {
+        val remaining = timeout.toLong() * 1_000_000 - (nanoTime() - started)
+        return if (remaining <= 0) 0 else ((remaining + 999_999) / 1_000_000).toInt()
+    }
+
+    private fun isSyntheticDnsAddress(address: InetAddress): Boolean = address is Inet4Address &&
+        address.address[0] == 198.toByte() && (address.address[1].toInt() and 0xfe) == 18
+
+    private fun isSyntheticDnsHostname(host: String, literal: Boolean): Boolean = !literal && !host.endsWith('.') &&
+        runCatching { SNIHostName(host).asciiName == host }.getOrDefault(false)
+
+    private fun isStrictIpv4(host: String): Boolean = host.split('.').let { parts ->
+        parts.size == 4 && parts.all { part -> part.isNotEmpty() && (part == "0" || !part.startsWith('0')) &&
+            part.all { it in '0'..'9' } && part.toIntOrNull()?.let { it in 0..255 } == true }
+    }
+
+    private fun isStrictIpv6Literal(host: String): Boolean = host.contains(':') &&
+        host.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' } &&
+        runCatching { InetAddress.getByName(host) is Inet6Address }.getOrDefault(false)
+
+    private fun isTokenCharacter(char: Char): Boolean = char in 'a'..'z' || char in 'A'..'Z' || char in '0'..'9' || char in "!#$%&'*+-.^_`|~"
+
+    private data class Target(val url: okhttp3.HttpUrl, val host: String, val isIpLiteral: Boolean, val port: Int,
+        val accept: String?, val headers: Headers)
+    private data class Pins(val addresses: List<InetAddress>, val synthetic: Boolean)
+
+    /** Pooling keys retain no request context or credentials; next-hop DNS belongs to OkHttp routing. */
+    private inner class PinnedDns(val host: String, val literal: Boolean, val pins: List<InetAddress>?) : Dns {
+        private val resolver = resolveAddresses
+        var proxyHost: String? = null
+
+        override fun lookup(hostname: String): List<InetAddress> = try {
+            val origin = hostname == host && hostname != proxyHost
+            if (origin && pins != null) listOf(pins.first()) else {
+                val answers = try { resolver(hostname) } catch (_: Throwable) { throw HostNetworkException(HostNetworkError.OFFLINE) }
+                if (origin) admitAddresses(host, literal, answers, null).addresses.take(1) else answers.take(1)
             }
-            if (previous == '\r'.code || next == '\n'.code || next > 0x7e || next < 0x20 && next != '\r'.code) {
-                throw HostNetworkException(HostNetworkError.TRANSPORT)
+        } catch (failure: Throwable) { throw ExchangeFailure(failure) }
+
+        override fun equals(other: Any?): Boolean = other is PinnedDns &&
+            host == other.host && literal == other.literal && pins == other.pins && resolver == other.resolver
+        override fun hashCode(): Int = 31 * (31 * (31 * host.hashCode() + literal.hashCode()) + pins.hashCode()) + resolver.hashCode()
+    }
+
+    private class ExchangeFailure(val failure: Throwable) : IOException(null, failure)
+
+    private class HeaderBudget(var bytes: Int, var count: Int = 0) {
+        fun admit(headers: Headers) {
+            for (index in 0 until headers.size) {
+                val name = headers.name(index)
+                val value = headers.value(index)
+                if (name.isEmpty() || name.any { it.code !in 33..126 || !(it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it in "!#$%&'*+-.^_`|~") } ||
+                    value.any { it == '\u007f' || it < ' ' && it != '\t' || it.code > 255 }) throw HostNetworkException(HostNetworkError.TRANSPORT)
+                val lineBytes = name.length + value.length + 4
+                bytes += lineBytes
+                if (++count > MAX_RESPONSE_HEADERS || lineBytes > MAX_RESPONSE_LINE_BYTES || bytes > MAX_RESPONSE_HEADER_BYTES) {
+                    throw HostNetworkException(HostNetworkError.RESPONSE_LIMIT)
+                }
             }
-            bytes.write(next)
-            previous = next
+            bytes += 2
+            if (bytes > MAX_RESPONSE_HEADER_BYTES) throw HostNetworkException(HostNetworkError.RESPONSE_LIMIT)
         }
     }
 
-    private fun expectCrlf(input: java.io.InputStream) {
-        if (input.read() != '\r'.code || input.read() != '\n'.code) throw HostNetworkException(HostNetworkError.TRANSPORT)
-    }
-
-    private fun remainingMillis(startedAtNanos: Long, timeoutMs: Int): Int {
-        val elapsedNanos = System.nanoTime() - startedAtNanos
-        val remainingNanos = timeoutMs.toLong() * 1_000_000 - elapsedNanos
-        return if (remainingNanos <= 0) 0 else ((remainingNanos + 999_999) / 1_000_000).toInt()
-    }
-
-    private fun isStrictIpv4(host: String): Boolean {
-        val parts = host.split('.')
-        return parts.size == 4 && parts.all { part ->
-            part.isNotEmpty() && (part == "0" || !part.startsWith('0')) && part.all { it in '0'..'9' } &&
-                part.toIntOrNull()?.let { it in 0..255 } == true
+    private fun traceEvents(trace: SourceReadTrace.Handle): EventListener = object : EventListener() {
+        override fun dnsStart(call: Call, domainName: String) {
+            trace.begin(SourceReadTrace.Stage.DNS)
         }
-    }
-
-    private fun isStrictIpv6Literal(host: String): Boolean =
-        host.contains(':') && host.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' } &&
-            runCatching { InetAddress.getByName(host) is Inet6Address }.getOrDefault(false)
-
-    private fun parseContentLength(value: String): Long? =
-        if (value.isEmpty() || value.any { it !in '0'..'9' }) null else value.toLongOrNull()
-
-    private fun isTokenCharacter(char: Char): Boolean =
-        char.isLetterOrDigit() || char in "!#$%&'*+-.^_`|~"
-
-    private data class Target(
-        val uri: URI,
-        val host: String,
-        val isIpLiteral: Boolean,
-        val pathAndQuery: String,
-        val accept: String,
-    ) {
-        fun requestBytes(): ByteArray {
-            val hostField = if (':' in host) "[$host]" else host
-            return buildString {
-                append("GET ").append(pathAndQuery).append(" HTTP/1.1\r\n")
-                append("Host: ").append(hostField).append("\r\n")
-                append("Accept: ").append(accept).append("\r\n")
-                append("Accept-Encoding: identity\r\n")
-                append("Connection: close\r\n\r\n")
-            }.toByteArray(StandardCharsets.ISO_8859_1)
+        override fun dnsEnd(call: Call, domainName: String, inetAddressList: List<InetAddress>) {
+            trace.pass(SourceReadTrace.Stage.DNS, count = inetAddressList.size)
         }
-    }
-
-    private class HeaderBudget(var bytes: Int = 0) {
-        fun add(count: Int) {
-            bytes += count
+        override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) {
+            trace.begin(SourceReadTrace.Stage.TCP_CONNECT)
+        }
+        override fun secureConnectStart(call: Call) {
+            trace.pass(SourceReadTrace.Stage.TCP_CONNECT)
+            trace.begin(SourceReadTrace.Stage.TLS_HANDSHAKE)
+        }
+        override fun secureConnectEnd(call: Call, handshake: Handshake?) {
+            trace.pass(SourceReadTrace.Stage.TLS_HANDSHAKE)
+            trace.pass(SourceReadTrace.Stage.HOSTNAME_VERIFICATION)
+        }
+        override fun connectFailed(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy, protocol: Protocol?, ioe: IOException) {
+            trace.failure(SourceReadTrace.reason(ioe))
+        }
+        override fun requestHeadersStart(call: Call) {
+            trace.begin(SourceReadTrace.Stage.REQUEST_WRITE)
+        }
+        override fun requestHeadersEnd(call: Call, request: Request) {
+            trace.pass(SourceReadTrace.Stage.REQUEST_WRITE)
+        }
+        override fun responseHeadersStart(call: Call) {
+            trace.begin(SourceReadTrace.Stage.STATUS_READ)
+        }
+        override fun responseHeadersEnd(call: Call, response: Response) {
+            trace.status(response.code)
+            trace.pass(SourceReadTrace.Stage.STATUS_READ)
+            trace.begin(SourceReadTrace.Stage.HEADERS_READ)
+        }
+        override fun callFailed(call: Call, ioe: IOException) {
+            trace.failure(SourceReadTrace.reason(if (ioe is ExchangeFailure) ioe.failure else ioe))
         }
     }
 
     private companion object {
+        val DEFAULT_CLIENT by lazy { OkHttpClient() }
         const val HTTPS_PORT = 443
         const val CONNECT_TIMEOUT_MS = 5_000
-        const val SOCKET_READ_TIMEOUT_MS = 5_000
         const val MAX_TOTAL_TIMEOUT_MS = 20_000
         const val MAX_RESPONSE_HEADER_BYTES = 16 * 1024
         const val MAX_RESPONSE_LINE_BYTES = 8 * 1024
         const val MAX_RESPONSE_HEADERS = 128
         const val MAX_RESPONSE_BODY_BYTES = 16 * 1024 * 1024
-        const val MAX_CHUNKS = 4_096
-        const val MAX_CHUNK_FRAMING_BYTES = 16 * 1024
         const val BODY_BUFFER_BYTES = 4 * 1024
         const val MAX_ACCEPT_LENGTH = 512
         const val MAX_REQUEST_TARGET_CHARS = 4_096
-        val STATUS_LINE = Regex("HTTP/1\\.[01] ([2-5][0-9][0-9])(?: [^\\r\\n]*)?")
-        val DEADLINE_WATCHDOG = Executors.newSingleThreadScheduledExecutor { runnable ->
-            Thread(runnable, "tsuyomi-pinned-https-deadline").apply { isDaemon = true }
-        }
+        val NATIVE_FORBIDDEN_HEADERS = setOf("host", "content-length", "connection", "accept-encoding", "referer", "transfer-encoding", "te", "trailer", "upgrade", "expect")
     }
 }

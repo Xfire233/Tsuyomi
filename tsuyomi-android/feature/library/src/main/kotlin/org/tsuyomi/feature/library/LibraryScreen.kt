@@ -80,6 +80,7 @@ data class LibraryMirrorShortcut(
     val label: String,
     val count: Int,
     val frozen: Boolean,
+    val dropUnavailableReason: String? = null,
 )
 
 data class LibraryUiState(
@@ -190,6 +191,8 @@ fun LibraryScreen(
     onLongPressCollection: (String) -> Unit = {},
     onToggleCollectionSelection: (String) -> Unit = {},
     onDropBooks: (LibraryDragPayload, LibraryDropDestination) -> Unit = { _, _ -> },
+    onDropRejected: ((String) -> Unit)? = null,
+    onDismissRefreshFailure: ((String) -> Unit)? = null,
     reorderEnabled: Boolean = false,
     onDismissSelectionDialog: () -> Unit = {},
     onCreateCollectionFromSelection: (String) -> Unit = {},
@@ -250,6 +253,8 @@ fun LibraryScreen(
             onUndoUpdate = onUndoUpdate,
             onToggleCollectionSelection = onToggleCollectionSelection,
             onDropBooks = onDropBooks,
+            onDropRejected = onDropRejected,
+            onDismissRefreshFailure = onDismissRefreshFailure,
             reorderEnabled = reorderEnabled,
             onIgnoreUpdate = onIgnoreUpdate,
             onViewportChanged = onViewportChanged,

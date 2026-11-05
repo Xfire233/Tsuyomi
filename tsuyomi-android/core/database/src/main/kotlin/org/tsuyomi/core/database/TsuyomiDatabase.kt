@@ -59,6 +59,7 @@ import org.tsuyomi.core.database.room.UpdateUndoEntity
         RemoteMirrorBindingEntity::class,
         RemoteMirrorTargetEntity::class,
         RemoteMirrorItemEntity::class,
+        ProtectedSourceObservationEntity::class,
         BrowsingHistoryEntity::class,
         ImportSessionEntity::class,
         ImportWarningEntity::class,
@@ -74,7 +75,7 @@ import org.tsuyomi.core.database.room.UpdateUndoEntity
         UpdateSourceExclusionEntity::class,
         UpdateUndoEntity::class,
     ],
-    version = 14,
+    version = 17,
     exportSchema = true,
 )
 @TypeConverters(RoomConverters::class)
@@ -281,5 +282,33 @@ val MIGRATION_13_14 = object : Migration(13, 14) {
         db.execSQL("CREATE INDEX index_manual_collection_memberships_identity_key ON manual_collection_memberships(identity_key)")
         db.execSQL("CREATE INDEX index_local_book_tags_identity_key ON local_book_tags(identity_key)")
         db.execSQL("CREATE INDEX index_remote_mirror_items_source_id_remote_book_id ON remote_mirror_items(source_id,remote_book_id)")
+    }
+}
+
+/** Native source observation ownership is private and never part of portable transfer. */
+val MIGRATION_14_15 = object : Migration(14, 15) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS protected_source_observations (source_id TEXT NOT NULL, kind TEXT NOT NULL, package_sha256 TEXT NOT NULL, effective_grant TEXT NOT NULL, credential_hmac TEXT NOT NULL, credential_revision TEXT NOT NULL, owner_generation INTEGER NOT NULL, account_id TEXT, normalized_json TEXT NOT NULL, observed_at_epoch_milli INTEGER NOT NULL, PRIMARY KEY(source_id,kind))")
+    }
+}
+
+/** Captured native identity is private ledger state, never portable account data. */
+val MIGRATION_15_16 = object : Migration(15, 16) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE remote_library_reconciliation ADD COLUMN credential_authority TEXT")
+        db.execSQL("ALTER TABLE remote_library_reconciliation ADD COLUMN credential_storage_revision TEXT")
+        db.execSQL("ALTER TABLE remote_library_reconciliation ADD COLUMN account_id TEXT")
+        db.execSQL("ALTER TABLE remote_library_reconciliation ADD COLUMN write_identity_mode TEXT")
+        db.execSQL("ALTER TABLE remote_library_reconciliation ADD COLUMN captured_owner_generation INTEGER")
+    }
+}
+
+/** Source-use choices remain app-local and independent of website-write authorization. */
+val MIGRATION_16_17 = object : Migration(16, 17) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE source_remote_policy ADD COLUMN source_enabled INTEGER NOT NULL DEFAULT 1")
+        db.execSQL("ALTER TABLE source_remote_policy ADD COLUMN favorites_pull_enabled INTEGER NOT NULL DEFAULT 1")
+        db.execSQL("ALTER TABLE source_remote_policy ADD COLUMN source_enabled_revision INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE source_remote_policy ADD COLUMN favorites_pull_revision INTEGER NOT NULL DEFAULT 0")
     }
 }

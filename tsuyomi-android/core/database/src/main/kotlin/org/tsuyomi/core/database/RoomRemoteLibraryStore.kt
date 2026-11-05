@@ -52,6 +52,13 @@ data class RemoteMutationRequest(
     val capabilitySetFingerprint: String,
     val registryGeneration: Long,
     val startedAt: Instant,
+    /** Legacy website ADD also pins locally; native desired-state actions are website-only. */
+    val pinLocalBook: Boolean = true,
+    val credentialAuthority: String? = null,
+    val credentialStorageRevision: String? = null,
+    val accountId: String? = null,
+    val writeIdentityMode: String? = null,
+    val capturedOwnerGeneration: Long? = null,
 ) {
     init {
         require(book.identity is BookIdentity.Remote) { "Remote mutations cannot contain local publications" }
@@ -84,17 +91,31 @@ internal class RoomRemoteLibraryStore(
     suspend fun markMissingSourcesUnavailable(installedSourceIds: List<String>): Int =
         dao.markMissingSourcesUnavailable(installedSourceIds)
 
-    suspend fun sourceRemotePolicy(sourceId: String): SourceRemotePolicy? = dao.sourceRemotePolicy(sourceId)?.let {
-        SourceRemotePolicy(
-            it.sourceId,
-            it.trustedPublisherFingerprint,
-            it.capabilitySetFingerprint,
-            it.approvedOrigin,
-            it.addWritebackEnabled,
-            it.firstImportPromptDismissed,
-            it.removeWritebackEnabled,
-            it.moveWritebackEnabled,
-        )
+    suspend fun sourceRemotePolicy(sourceId: String): SourceRemotePolicy? = dao.sourceRemotePolicy(sourceId)?.toPolicy()
+
+    private fun SourceRemotePolicyEntity.toPolicy(): SourceRemotePolicy = SourceRemotePolicy(
+        sourceId,
+        trustedPublisherFingerprint,
+        capabilitySetFingerprint,
+        approvedOrigin,
+        addWritebackEnabled,
+        firstImportPromptDismissed,
+        removeWritebackEnabled,
+        moveWritebackEnabled,
+        sourceEnabled,
+        favoritesPullEnabled,
+        sourceEnabledRevision,
+        favoritesPullRevision,
+    )
+
+    suspend fun setSourceEnabled(sourceId: String, enabled: Boolean): SourceRemotePolicy? = database.withTransaction {
+        dao.setSourceEnabled(sourceId, enabled)
+        sourceRemotePolicy(sourceId)
+    }
+
+    suspend fun setFavoritesPullEnabled(sourceId: String, enabled: Boolean): SourceRemotePolicy? = database.withTransaction {
+        dao.setFavoritesPullEnabled(sourceId, enabled)
+        sourceRemotePolicy(sourceId)
     }
 
 
@@ -107,12 +128,20 @@ internal class RoomRemoteLibraryStore(
         expectedVersion: String,
         expectedGeneration: Long,
         expectedCapabilityFingerprint: String,
+        expectedSourceEnabledRevision: Long? = null,
+        expectedFavoritesPullRevision: Long? = null,
     ): Boolean = database.withTransaction {
         val availability = dao.sourceAvailability(request.sourceId) ?: return@withTransaction false
         val policy = dao.sourceRemotePolicy(request.sourceId) ?: return@withTransaction false
         if (!availability.available || availability.verifiedVersion != expectedVersion ||
             availability.generation != expectedGeneration ||
             policy.capabilitySetFingerprint != expectedCapabilityFingerprint
+        ) return@withTransaction false
+        if (expectedSourceEnabledRevision != null &&
+            (!policy.sourceEnabled || policy.sourceEnabledRevision != expectedSourceEnabledRevision)
+        ) return@withTransaction false
+        if (expectedFavoritesPullRevision != null &&
+            (!policy.favoritesPullEnabled || policy.favoritesPullRevision != expectedFavoritesPullRevision)
         ) return@withTransaction false
         replaceRemoteMirrorSnapshot(request)
         true
@@ -175,9 +204,13 @@ internal class RoomRemoteLibraryStore(
         RemoteMirrorBinding(it.sourceId, it.displayName, it.frozen, it.updatedAtEpochSecond)
     }
 
-    suspend fun remoteMirrorSnapshot(sourceId: String): RemoteMirrorSnapshot? {
-        val binding = dao.remoteMirrorBinding(sourceId) ?: return null
-        return RemoteMirrorSnapshot(
+    suspend fun remoteMirrorSnapshot(sourceId: String, authority: ProtectedSourceAuthority? = null): RemoteMirrorSnapshot? = database.withTransaction {
+        val owner = dao.protectedObservation(sourceId, "favorites")
+        if (authority != null) {
+            if (authority.sourceId != sourceId || owner == null || !owner.ownedBy(authority)) return@withTransaction null
+        } else if (owner != null) return@withTransaction null
+        val binding = dao.remoteMirrorBinding(sourceId) ?: return@withTransaction null
+        RemoteMirrorSnapshot(
             binding = RemoteMirrorBinding(binding.sourceId, binding.displayName, binding.frozen, binding.updatedAtEpochSecond),
             targets = dao.remoteMirrorTargets(sourceId).map {
                 RemoteMirrorTargetSnapshot(
@@ -254,7 +287,8 @@ internal class RoomRemoteLibraryStore(
     suspend fun setMoveWritebackEnabled(sourceId: String, capabilityFingerprint: String, enabled: Boolean): Boolean =
         dao.setMoveWritebackEnabled(sourceId, capabilityFingerprint, enabled) == 1
 
-    suspend fun saveSourceRemotePolicy(policy: SourceRemotePolicy) {
+    suspend fun saveSourceRemotePolicy(policy: SourceRemotePolicy) = database.withTransaction {
+        val current = dao.sourceRemotePolicy(policy.sourceId)
         dao.upsertSourceRemotePolicy(
             SourceRemotePolicyEntity(
                 policy.sourceId,
@@ -265,19 +299,53 @@ internal class RoomRemoteLibraryStore(
                 policy.firstImportPromptDismissed,
                 policy.removeWritebackEnabled,
                 policy.moveWritebackEnabled,
+                sourceEnabled = current?.sourceEnabled ?: policy.sourceEnabled,
+                favoritesPullEnabled = current?.favoritesPullEnabled ?: policy.favoritesPullEnabled,
+                sourceEnabledRevision = current?.sourceEnabledRevision ?: policy.sourceEnabledRevision,
+                favoritesPullRevision = current?.favoritesPullRevision ?: policy.favoritesPullRevision,
             ),
         )
     }
+
+    suspend fun synchronizeSourceRemotePolicy(
+        sourceId: String,
+        trustedPublisherFingerprint: String,
+        capabilitySetFingerprint: String,
+        approvedOrigin: String,
+        preserveWriteback: Boolean,
+    ): SourceRemotePolicy = database.withTransaction {
+        val current = dao.sourceRemotePolicy(sourceId)
+        val retained = current?.takeIf {
+            preserveWriteback && it.trustedPublisherFingerprint == trustedPublisherFingerprint &&
+                it.capabilitySetFingerprint == capabilitySetFingerprint
+        }
+        val synchronized = SourceRemotePolicyEntity(
+            sourceId = sourceId,
+            trustedPublisherFingerprint = trustedPublisherFingerprint,
+            capabilitySetFingerprint = capabilitySetFingerprint,
+            approvedOrigin = approvedOrigin,
+            addWritebackEnabled = retained?.addWritebackEnabled == true,
+            firstImportPromptDismissed = retained?.firstImportPromptDismissed == true,
+            removeWritebackEnabled = retained?.removeWritebackEnabled == true,
+            moveWritebackEnabled = retained?.moveWritebackEnabled == true,
+            sourceEnabled = current?.sourceEnabled ?: true,
+            favoritesPullEnabled = current?.favoritesPullEnabled ?: true,
+            sourceEnabledRevision = current?.sourceEnabledRevision ?: 0L,
+            favoritesPullRevision = current?.favoritesPullRevision ?: 0L,
+        )
+        dao.upsertSourceRemotePolicy(synchronized)
+        synchronized.toPolicy()
+    }
+
     suspend fun beginRemoteMutation(
         request: RemoteMutationRequest,
         retryingUnresolvedId: String? = null,
     ): String = database.withTransaction {
         val book = request.book
         val identity = book.identity.requireRemoteIdentity()
-        if (request.operation.equals("ADD", ignoreCase = true)) {
-            saveRemoteBook(book)
-            insertOrPinLibraryEntry(book, request.startedAt)
-        }
+        val isAdd = request.operation.equals("ADD", ignoreCase = true)
+        if (request.credentialAuthority != null || isAdd) saveRemoteBook(book)
+        if (isAdd && request.pinLocalBook) insertOrPinLibraryEntry(book, request.startedAt)
         val active = dao.activeReconciliation(identity.sourceId, identity.remoteBookId)
         if (retryingUnresolvedId == null) {
             check(active == null) { "Remote operation already active or unresolved for this book" }
@@ -305,6 +373,11 @@ internal class RoomRemoteLibraryStore(
                 operation = request.operation,
                 targetId = request.targetId,
                 targetName = request.targetName,
+                credentialAuthority = request.credentialAuthority,
+                credentialStorageRevision = request.credentialStorageRevision,
+                accountId = request.accountId,
+                writeIdentityMode = request.writeIdentityMode,
+                capturedOwnerGeneration = request.capturedOwnerGeneration,
             ),
         )
         id
@@ -319,14 +392,27 @@ internal class RoomRemoteLibraryStore(
         next: RemoteReconciliationState,
         now: Instant,
         diagnosticId: String? = null,
-    ): Boolean {
+        expectedSourceEnabledRevision: Long? = null,
+    ): Boolean = database.withTransaction {
         if (expected == RemoteReconciliationState.UNRESOLVED && next == RemoteReconciliationState.CANCELLED) {
             check(dao.reconciliation(id)?.operation?.uppercase() != "ADD") {
                 "Accepted remote ADD cannot be cancelled"
             }
         }
         require(next in expected.allowedNextStates()) { "Invalid reconciliation transition: $expected -> $next" }
-        return dao.transitionReconciliation(id, expected.name, next.name, now.epochSecond, diagnosticId) == 1
+        if (expectedSourceEnabledRevision != null) {
+            val row = dao.reconciliation(id) ?: return@withTransaction false
+            val policy = dao.sourceRemotePolicy(row.sourceId) ?: return@withTransaction false
+            if (!policy.sourceEnabled || policy.sourceEnabledRevision != expectedSourceEnabledRevision) return@withTransaction false
+            val writeAllowed = when (row.operation.uppercase()) {
+                "ADD" -> policy.addWritebackEnabled
+                "REMOVE" -> policy.removeWritebackEnabled
+                "MOVE" -> policy.moveWritebackEnabled
+                else -> false
+            }
+            if (!writeAllowed) return@withTransaction false
+        }
+        dao.transitionReconciliation(id, expected.name, next.name, now.epochSecond, diagnosticId) == 1
     }
 
     suspend fun transitionRemoteAdd(
@@ -335,7 +421,8 @@ internal class RoomRemoteLibraryStore(
         next: RemoteReconciliationState,
         now: Instant,
         diagnosticId: String? = null,
-    ): Boolean = transitionRemoteMutation(id, expected, next, now, diagnosticId)
+        expectedSourceEnabledRevision: Long? = null,
+    ): Boolean = transitionRemoteMutation(id, expected, next, now, diagnosticId, expectedSourceEnabledRevision)
 
     suspend fun confirmRemoteMutation(
         id: String,
@@ -448,6 +535,13 @@ internal fun RemoteLibraryReconciliationEntity.toDomain(): RemoteReconciliationR
     targetName = targetName,
     diagnosticId = diagnosticId,
     updatedAtEpochSecond = updatedAtEpochSecond,
+    packageDigest = packageDigest,
+    capabilitySetFingerprint = capabilitySetFingerprint,
+    credentialAuthority = credentialAuthority,
+    credentialStorageRevision = credentialStorageRevision,
+    accountId = accountId,
+    writeIdentityMode = writeIdentityMode,
+    capturedOwnerGeneration = capturedOwnerGeneration,
 )
 
 private fun BookIdentity.requireRemoteIdentity(): BookIdentity.Remote =

@@ -104,6 +104,14 @@ class QuickJsRuntimeLane(
         return output.decodeToString(throwOnInvalidSequence = true)
     }
 
+    /** Inspect own data-property functions without executing extension functions/accessors. */
+    suspend fun requireFunctions(names: Set<String>) {
+        // The complete authenticated SourcePolicyV1 union contains 23 distinct exports; keep JNI in sync.
+        require(names.size in 1..23 && names.all { it.matches(Regex("^[A-Za-z_$][A-Za-z0-9_$]{0,127}$")) })
+        submit { handle -> QuickJsNative.requireFunctions(handle, names.toTypedArray()) }
+    }
+
+
     private suspend fun <T> submit(operation: (Long) -> T): T = suspendCancellableCoroutine { continuation ->
         if (closed.get()) {
             resumeClosed(continuation)
@@ -308,6 +316,7 @@ private object QuickJsNative {
         source: ByteArray,
         filename: ByteArray,
     )
+    external fun requireFunctions(nativeHandle: Long, names: Array<String>)
     external fun callJson(
         nativeHandle: Long,
         functionName: ByteArray,

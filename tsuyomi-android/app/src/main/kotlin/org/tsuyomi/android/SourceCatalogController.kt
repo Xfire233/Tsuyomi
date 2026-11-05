@@ -19,6 +19,7 @@ import org.tsuyomi.feature.browse.BrowseCatalogState
 import org.tsuyomi.feature.browse.BrowseCatalogStatus
 import org.tsuyomi.feature.browse.BrowseRepository
 import org.tsuyomi.feature.browse.BrowseSubscriptionState
+import org.tsuyomi.source.extensionmanager.HxpArchiveVerifier
 import org.tsuyomi.source.extensionmanager.OfficialRepositoryClient
 import org.tsuyomi.source.extensionmanager.PublisherTrust
 import org.tsuyomi.source.extensionmanager.RepositoryCatalog
@@ -200,7 +201,7 @@ internal class SourceCatalogController(
                     language = entry.language, license = entry.license, sourceUrl = entry.sourceUrl,
                     sourceRevision = entry.sourceRevision,
                     publisherFingerprint = repository(id)?.publisherKeys?.resolve(entry.publisherKeyId)?.fingerprint.orEmpty(),
-                    compatible = entry.isCompatible(HOST_API), installedVersion = active?.manifest?.version?.original,
+                    compatible = entry.isCompatible(HxpArchiveVerifier.SUPPORTED_HOST_API_VERSION), installedVersion = active?.manifest?.version?.original,
                     updateAvailable = !identityConflict && active != null && SemanticVersion.parse(entry.version) > active.manifest.version,
                     identityConflict = identityConflict,
                     repositoryId = id, repositoryName = if (id == OFFICIAL_ID) context.getString(R.string.source_repository_official) else id,
@@ -244,6 +245,5 @@ internal class SourceCatalogController(
 
     private companion object {
         const val OFFICIAL_ID = "official"
-        val HOST_API = SemanticVersion.parse("1.2.0")
     }
 }

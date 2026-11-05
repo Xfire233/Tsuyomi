@@ -22,6 +22,8 @@ import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.sourcecontract.SourceUpdateChapter
 import org.tsuyomi.shared.sourcecontract.SourceUpdateOutcome
 import org.tsuyomi.shared.sourcecontract.SourceUpdateProbeResult
+import org.tsuyomi.shared.librarydomain.UpdatePublicationLease
+import org.tsuyomi.shared.librarydomain.SourceRemotePolicy
 
 @RunWith(AndroidJUnit4::class)
 class RoomUpdateStoreInstrumentedTest {
@@ -50,6 +52,7 @@ class RoomUpdateStoreInstrumentedTest {
                         chapters = listOf(SourceUpdateChapter("chapter-1", "第一章")),
                     ),
                     now,
+                    publication(candidate),
                 ),
             )
 
@@ -71,6 +74,7 @@ class RoomUpdateStoreInstrumentedTest {
                         newChapterIds = listOf("chapter-2"),
                     ),
                     now,
+                    publication(candidate),
                 ),
             )
 
@@ -96,6 +100,7 @@ class RoomUpdateStoreInstrumentedTest {
                         newChapterIds = listOf("chapter-3"),
                     ),
                     now,
+                    publication(candidate),
                 ),
             )
 
@@ -140,6 +145,7 @@ class RoomUpdateStoreInstrumentedTest {
                             newChapterIds = newIds,
                         ),
                         now,
+                        publication(candidate),
                     ),
                 )
                 now++
@@ -188,6 +194,7 @@ class RoomUpdateStoreInstrumentedTest {
                         chapters = listOf(SourceUpdateChapter("chapter-1", "第一章")),
                     ),
                     now,
+                    publication(first),
                 ),
             )
 
@@ -211,6 +218,7 @@ class RoomUpdateStoreInstrumentedTest {
                         chapters = listOf(SourceUpdateChapter("chapter-1", "第一章")),
                     ),
                     now,
+                    publication(second),
                 ),
             )
             assertEquals(UpdateSessionStates.COMPLETED, requireNotNull(store.snapshots.first().session).state)
@@ -295,7 +303,7 @@ class RoomUpdateStoreInstrumentedTest {
                 previousAnchor = null,
                 anchor = anchorOne,
                 chapters = listOf(SourceUpdateChapter("chapter-1", "第一章")),
-            ), now))
+            ), now, publication(candidate)))
             assertNull(store.previousAnchor(candidate.identity))
             assertEquals("SKIPPED", store.snapshots.first().sessionItems.single().state)
         } finally {
@@ -333,6 +341,67 @@ class RoomUpdateStoreInstrumentedTest {
         }
     }
 
+    @Test
+    fun retirement_after_final_staged_write_rolls_back_baseline_delta_and_item_completion() = runBlocking {
+        val now = 1_000L
+        val database = Room.inMemoryDatabaseBuilder(InstrumentationRegistry.getInstrumentation().targetContext,
+            TsuyomiDatabase::class.java).build()
+        try {
+            val store = RoomUpdateStore(database) { now }
+            val candidate = UpdateCandidate(BookIdentity.Remote("fixture.source", "commit-retirement"), "退休边界")
+            addLibraryBook(database, candidate)
+            val initial = requireNotNull(store.startSession("initial-publication", "manual", listOf(candidate), now, now + 1_000L))
+            assertTrue(store.recordProbe(initial, candidate, result(identity = candidate.identity,
+                outcome = SourceUpdateOutcome.UNCHANGED, previousAnchor = null, anchor = anchorOne,
+                chapters = listOf(SourceUpdateChapter("chapter-1", "第一章"))), now, publication(candidate)))
+            val updated = requireNotNull(store.startSession("retired-publication", "manual", listOf(candidate), now, now + 1_000L))
+            var admissions = 0
+            val retiring = UpdatePublicationLease(candidate.identity, "1", "a".repeat(64), 1L, "fixture-grant", { commit -> commit() }) {
+                assertTrue(database.inTransaction())
+                ++admissions < 3
+            }
+            assertFalse(store.recordProbe(updated, candidate, result(identity = candidate.identity,
+                outcome = SourceUpdateOutcome.UPDATED, previousAnchor = anchorOne, anchor = anchorTwo,
+                chapters = listOf(SourceUpdateChapter("chapter-1", "第一章"), SourceUpdateChapter("chapter-2", "第二章")),
+                newChapterIds = listOf("chapter-2")), now, retiring))
+            assertEquals(3, admissions)
+            assertEquals(anchorOne, store.previousAnchor(candidate.identity))
+            assertTrue(store.canProbe(updated, candidate, now))
+            val snapshot = store.snapshots.first()
+            assertTrue(snapshot.updates.isEmpty())
+            assertEquals(0, snapshot.session?.completed)
+        } finally {
+            database.close()
+        }
+    }
+
+    @Test
+    fun lease_expiry_while_waiting_for_publication_discards_checked_evidence() = runBlocking {
+        var now = 1_000L
+        val checkedAt = now
+        val database = Room.inMemoryDatabaseBuilder(InstrumentationRegistry.getInstrumentation().targetContext,
+            TsuyomiDatabase::class.java).build()
+        try {
+            val store = RoomUpdateStore(database) { now }
+            val candidate = UpdateCandidate(BookIdentity.Remote("fixture.source", "expired-publication"), "过期边界")
+            addLibraryBook(database, candidate)
+            val lease = requireNotNull(store.startSession("expired-publication", "manual", listOf(candidate), now, now + 1_000L))
+            var admissions = 0
+            val expired = UpdatePublicationLease(candidate.identity, "1", "a".repeat(64), 1L, "fixture-grant",
+                { commit -> now = 2_001L; commit() }) { admissions++; true }
+            assertFalse(store.recordProbe(lease, candidate, result(identity = candidate.identity,
+                outcome = SourceUpdateOutcome.UNCHANGED, previousAnchor = null, anchor = anchorOne,
+                chapters = listOf(SourceUpdateChapter("chapter-1", "第一章"))), checkedAt, expired))
+            assertEquals(0, admissions)
+            assertNull(store.previousAnchor(candidate.identity))
+            val snapshot = store.snapshots.first()
+            assertTrue(snapshot.updates.isEmpty())
+            assertEquals(0, snapshot.session?.completed)
+        } finally {
+            database.close()
+        }
+    }
+
     private suspend fun addLibraryBook(database: TsuyomiDatabase, candidate: UpdateCandidate) {
         RoomLibraryRepository(database).addToLibrary(org.tsuyomi.shared.librarydomain.LibraryBook(
             identity = candidate.identity,
@@ -340,7 +409,14 @@ class RoomUpdateStoreInstrumentedTest {
             addedAt = Instant.EPOCH,
             metadataUpdatedAt = Instant.EPOCH,
         ))
+        val repository = RoomLibraryRepository(database)
+        repository.setSourceAvailability(candidate.identity.sourceId, "1", true, 1L)
+        repository.saveSourceRemotePolicy(SourceRemotePolicy(candidate.identity.sourceId, "fixture-publisher",
+            "fixture-grant", "https://source.example", false, false))
     }
+    private fun publication(candidate: UpdateCandidate) = UpdatePublicationLease(candidate.identity, "1", "a".repeat(64),
+        1L, "fixture-grant", { commit -> commit() }) { true }
+
     private fun addCompletedChapter(
         database: TsuyomiDatabase,
         identity: BookIdentity.Remote,

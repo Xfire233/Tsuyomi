@@ -50,8 +50,12 @@ import org.tsuyomi.core.ui.components.TsuyomiSelectableRow
 import org.tsuyomi.core.ui.icons.TsuyomiIcons
 import org.tsuyomi.feature.library.LibraryLayout
 import org.tsuyomi.feature.library.RemoteMirrorBookSurface
+import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.sourcecontract.RemoteTarget
 import org.tsuyomi.shared.sourcecontract.SourceBookSummary
+
+/** L042-M25: one targeted metadata refresh re-reads at most this many selected books. */
+const val RemoteMetadataRefreshLimit = 20
 
 data class JitWritebackPrompt(
     val operation: String,
@@ -118,6 +122,12 @@ fun RemoteLibraryScreen(
     onDismissJitPrompt: () -> Unit = {},
     onRequestRemoveBook: (SourceBookSummary) -> Unit = {},
     onRequestMoveBook: (SourceBookSummary) -> Unit = {},
+    websiteRemovalAvailable: Boolean = true,
+    metadataChangedBooks: Set<BookIdentity> = emptySet(),
+    /** Null when the source cannot refresh mirrored metadata. */
+    onRefreshSelectedMetadata: ((List<SourceBookSummary>) -> Unit)? = null,
+    /** Host-owned contextual recovery, including refresh failures with retained books. */
+    failureRecovery: (@Composable () -> Unit)? = null,
 ) {
 
     val contentStateHolder = rememberSaveableStateHolder()
@@ -146,7 +156,15 @@ fun RemoteLibraryScreen(
             }
         }
     } else {
-        emptyList()
+        val selectedBooks = books.filter { remoteLibrarySelectionId(it) in selectedIds }
+        listOfNotNull(onRefreshSelectedMetadata?.let { refresh ->
+            val withinLimit = selectedBooks.size in 1..RemoteMetadataRefreshLimit
+            TsuyomiOverflowAction(
+                label = if (withinLimit) "刷新所选书目信息" else "刷新所选书目信息（最多 $RemoteMetadataRefreshLimit 本）",
+                onClick = { refresh(selectedBooks) },
+                enabled = withinLimit,
+            )
+        })
     }
     val selectionActions = if (selectedCount == 0) {
         emptyList()
@@ -167,7 +185,7 @@ fun RemoteLibraryScreen(
                 if (groupingEnabled) {
                     add(TsuyomiTopBarAction(TsuyomiIcons.MoveToFolder, "移至网站分类", onClick = { onRequestMoveBook(selectedBook) }))
                 }
-                add(TsuyomiTopBarAction(TsuyomiIcons.Delete, "从网站收藏移除", onClick = { onRequestRemoveBook(selectedBook) }))
+                if (websiteRemovalAvailable) add(TsuyomiTopBarAction(TsuyomiIcons.Delete, "从网站收藏移除", onClick = { onRequestRemoveBook(selectedBook) }))
             }
         }
     }
@@ -183,7 +201,7 @@ fun RemoteLibraryScreen(
                     targets.firstOrNull { it.targetId == selectedTargetId }?.displayName ?: sourceName
                 },
                 subtitle = if (selectedCount != 0) {
-                    "批量复制；网站移动/移除仅限单本"
+                    if (websiteRemovalAvailable) "批量复制；网站移动/移除仅限单本" else "复制到本地书架"
                 } else if (!groupingEnabled && selectedTargetId == null && sourceName.isNotBlank()) {
                     "$sourceName · ${books.size} 本"
                 } else {
@@ -280,6 +298,8 @@ fun RemoteLibraryScreen(
                         onRequestMoveBook(book)
                     },
                     onRemoveFromWebsite = onRequestRemoveBook,
+                    websiteRemovalAvailable = websiteRemovalAvailable,
+                    metadataChangedBooks = metadataChangedBooks,
                     coverState = coverState,
                     onCoverVisibility = onCoverVisibility,
                     modifier = Modifier.fillMaxSize(),
@@ -289,7 +309,7 @@ fun RemoteLibraryScreen(
         }
         if (LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK) {
             val showMessage = message != null && state != RemoteLibraryViewState.ERROR
-            TsuyomiMeasuredPager(itemCount = if (showMessage) 2 else 1, itemKey = { "mirror-surface:$it" },
+            TsuyomiMeasuredPager(itemCount = 1 + (if (showMessage) 1 else 0) + (if (failureRecovery != null) 1 else 0), itemKey = { "mirror-surface:$it" },
                 modifier = Modifier.fillMaxSize().padding(padding).testTag("remote-library-surface"),
                 state = surfacePagerState,
                 itemContent = { index ->
@@ -299,6 +319,8 @@ fun RemoteLibraryScreen(
                                 if (statusIndex == 0) TsuyomiMeasuredTextPager(message.orEmpty(), fillViewport = false, alwaysShowPageControls = false)
                                 else TsuyomiButton(stringResource(R.string.remote_library_retry), onRefresh)
                             })
+                    } else if (failureRecovery != null && index == (if (showMessage) 1 else 0)) {
+                        failureRecovery()
                     } else mirrorContent()
                 })
         } else {
@@ -310,6 +332,7 @@ fun RemoteLibraryScreen(
                         if (refreshFailure) TsuyomiButton(stringResource(R.string.remote_library_retry), onRefresh, style = TsuyomiButtonStyle.TEXT)
                     }
                 }
+                failureRecovery?.invoke()
                 mirrorContent()
             }
         }

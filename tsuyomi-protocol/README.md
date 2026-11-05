@@ -9,9 +9,15 @@ Platform-neutral contracts shared by Tsuyomi hosts and source tooling:
 - reading locators and progress merge rules;
 - `.hxp` extension manifests and package integrity;
 - signed read-only `hxp-update-check-v2` requests, normalized complete chapter evidence, and append-only admission fixtures;
+- versioned [source search v1](docs/source-search-v1.md) descriptors, typed intent/page/error arms, bounded two-step GET execution and exact paused-step recovery (Host API 1.3);
+- authenticated [source-policy-v1](docs/source-policy-v1.md) companion admission and native desired-state favorite operations; separately versioned [Home-v2, account/history/favorites/forum-v1 and negotiated forum page V2](docs/source-projections-v1.md) projections (Host API 1.4), including credential-owned read-only nullable account IDs, bounded two-GET post resolution and same-response typed selected catalogue provenance, retaining every earlier closed contract;
 - deterministic fixtures and conformance suites.
 
 The protocol contains no Android, iOS, Compose, SwiftUI, or database-specific API. `hikari_novel_backup` is a legacy Flutter import format, not a Tsuyomi output format.
+
+Protocol package metadata is independently versioned at **0.4.0**; Host API **1.4.0** is a compatibility floor, not the protocol package version. The companion is the exact authenticated `assets/source-policy-v1.json` asset on existing signed-v1 or manually imported local-unsigned-v2 HXP packages. Its publication does not grant website writes: dedicated-account current-site evidence and host verifier/install/trust/activation/transport admission are required. Synthetic fixtures declare no ESJZone/Yamibo write policy or live compatibility.
+The companion can also declare [host-only public book URL recognition](docs/source-policy-v1.md#host-only-public-book-url-recognition): a closed numeric path/query grammar prevents private browser URLs from reaching JavaScript before the unchanged BOOK_URL lookup proves source/book identity. It creates no GET, browser or ordinary transport grant.
+
 
 The current transfer shape is [`tsuyomi-transfer-v6.schema.json`](schemas/tsuyomi-transfer-v6.schema.json). It replaces implicit remote book IDs with explicit `remote` or `local` identities. Local records preserve a portable publication UUID, format, original size/SHA-256, optional cover resource ID and TXT normalization choices; they never carry original bytes, provider paths, URI grants or network permission. Bookmark documents must belong to their enclosing book. A metadata-only restore without independently verified original bytes is a missing, re-associable publication, not an offline-ready book.
 

@@ -55,6 +55,11 @@ internal fun signedFixture(
     updateCheck: JsonObject? = null,
     publisherKeyId: String = "tsuyomi-fixture-key",
     publisherPrivateKey: ByteArray = ByteArray(32) { (it + 1).toByte() },
+    indexedAssets: Map<String, ByteArray> = emptyMap(),
+    hostApiMinInclusive: String = "1.0.0",
+    sourceId: String = "org.tsuyomi.wenku8",
+    networkOrigin: String = "https://www.wenku8.net",
+    networkOrigins: List<String> = listOf(networkOrigin),
 ): SignedFixture {
     val privateKey = Ed25519PrivateKeyParameters(publisherPrivateKey, 0)
     val publisher = PublisherKey(
@@ -62,9 +67,10 @@ internal fun signedFixture(
         publicKey = privateKey.generatePublicKey().encoded,
         trust = PublisherTrust.BUILT_IN_TEST,
     )
-    val files = JsonObject(mapOf(ENTRY_PATH to JsonPrimitive(sha256(ENTRY_BYTES))))
+    val files = JsonObject(mapOf(ENTRY_PATH to JsonPrimitive(sha256(ENTRY_BYTES))) + indexedAssets.mapValues { JsonPrimitive(sha256(it.value)) })
     val contentDigest = sha256(JsonCanonicalizer(files.toString()).encodedUTF8)
-    val manifest = manifest(contentDigest, files, version, limits, remoteLibrary, home, updateCheck, publisherKeyId)
+    val manifest = manifest(contentDigest, files, version, limits, remoteLibrary, home, updateCheck, publisherKeyId,
+        hostApiMinInclusive, sourceId, networkOrigin, networkOrigins)
     val canonicalManifest = JsonCanonicalizer(manifest).encodedUTF8
     val message = ByteArrayOutputStream().use { output ->
         output.write("tsuyomi-hxp-v1\u0000".toByteArray(StandardCharsets.US_ASCII))
@@ -82,7 +88,7 @@ internal fun signedFixture(
             "manifest.json" to manifest.toByteArray(StandardCharsets.UTF_8),
             ENTRY_PATH to payloadInArchive,
             "signature.ed25519" to signature,
-        ),
+        ) + indexedAssets,
     )
     return SignedFixture(publisher, archive, version)
 }
@@ -101,13 +107,17 @@ internal fun unsignedFixture(
     indexedPayload: ByteArray = payload,
     signing: JsonObject = JsonObject(mapOf("algorithm" to JsonPrimitive("none"))),
     extraEntries: Map<String, ByteArray> = emptyMap(),
+    indexedAssets: Map<String, ByteArray> = emptyMap(),
+    hostApiMinInclusive: String = "1.0.0",
+    sourceId: String = "org.tsuyomi.wenku8",
+    networkOrigin: String = "https://www.wenku8.net",
 ): UnsignedFixture {
-    val files = JsonObject(mapOf(ENTRY_PATH to JsonPrimitive(sha256(indexedPayload))))
+    val files = JsonObject(mapOf(ENTRY_PATH to JsonPrimitive(sha256(indexedPayload))) + indexedAssets.mapValues { JsonPrimitive(sha256(it.value)) })
     val contentDigest = sha256(JsonCanonicalizer(files.toString()).encodedUTF8)
     val signedManifest = Json.parseToJsonElement(
         manifest(contentDigest, files, version, FixtureLimits(), JsonObject(
             mapOf("read" to JsonPrimitive(false), "writeOperations" to JsonArray(emptyList())),
-        ), null, null, "tsuyomi-fixture-key"),
+        ), null, null, "tsuyomi-fixture-key", hostApiMinInclusive, sourceId, networkOrigin),
     ) as JsonObject
     val unsignedManifest = JsonObject(signedManifest.toMutableMap().apply {
         put("manifestVersion", JsonPrimitive(2))
@@ -116,7 +126,7 @@ internal fun unsignedFixture(
     return UnsignedFixture(zip(linkedMapOf(
         "manifest.json" to unsignedManifest.toString().toByteArray(StandardCharsets.UTF_8),
         ENTRY_PATH to payload,
-    ) + extraEntries))
+    ) + indexedAssets + extraEntries))
 }
 
 internal fun newInstaller(
@@ -166,14 +176,18 @@ private fun manifest(
     home: JsonObject?,
     updateCheck: JsonObject?,
     publisherKeyId: String,
+    hostApiMinInclusive: String = "1.0.0",
+    sourceId: String = "org.tsuyomi.wenku8",
+    networkOrigin: String = "https://www.wenku8.net",
+    networkOrigins: List<String> = listOf(networkOrigin),
 ): String = JsonObject(
     linkedMapOf(
         "format" to JsonPrimitive("tsuyomi-hxp"),
         "manifestVersion" to JsonPrimitive(1),
-        "id" to JsonPrimitive("org.tsuyomi.wenku8"),
+        "id" to JsonPrimitive(sourceId),
         "version" to JsonPrimitive(version),
         "display" to JsonObject(mapOf("name" to JsonPrimitive("Wenku8"), "summary" to JsonPrimitive("Test fixture"))),
-        "hostApi" to JsonObject(mapOf("minInclusive" to JsonPrimitive("1.0.0"), "maxExclusive" to JsonPrimitive("2.0.0"))),
+        "hostApi" to JsonObject(mapOf("minInclusive" to JsonPrimitive(hostApiMinInclusive), "maxExclusive" to JsonPrimitive("2.0.0"))),
         "entry" to JsonPrimitive(ENTRY_PATH),
         "integrity" to JsonObject(
             mapOf(
@@ -195,7 +209,7 @@ private fun manifest(
                     "network",
                     JsonObject(
                         mapOf(
-                            "origins" to JsonArray(listOf(JsonPrimitive("https://www.wenku8.net"))),
+                            "origins" to JsonArray(networkOrigins.map(::JsonPrimitive)),
                             "maxConcurrentRequests" to JsonPrimitive(limits.maxConcurrentRequests),
                             "requestTimeoutMs" to JsonPrimitive(limits.requestTimeoutMs),
                             "maxResponseBytes" to JsonPrimitive(limits.maxResponseBytes),
@@ -207,7 +221,7 @@ private fun manifest(
                     JsonObject(
                         mapOf(
                             "mode" to JsonPrimitive("sourceScoped"),
-                            "origins" to JsonArray(listOf(JsonPrimitive("https://www.wenku8.net"))),
+                            "origins" to JsonArray(listOf(JsonPrimitive(networkOrigin))),
                         ),
                     ),
                 )
@@ -216,7 +230,7 @@ private fun manifest(
                     JsonObject(
                         mapOf(
                             "enabled" to JsonPrimitive(true),
-                            "origins" to JsonArray(listOf(JsonPrimitive("https://www.wenku8.net"))),
+                            "origins" to JsonArray(listOf(JsonPrimitive(networkOrigin))),
                         ),
                     ),
                 )

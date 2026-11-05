@@ -1232,7 +1232,7 @@ private fun readBoundedFile(file: File, maximumBytes: Int): ByteArray = FileInpu
 
 
 /** Strict JSON preflight: Kotlin serialization otherwise accepts a duplicate object's last value. */
-private class StrictJson(private val text: String) {
+internal class StrictJson(private val text: String, private val maxDepth: Int = MAX_JSON_NESTING) {
     private var index = 0
     private var nesting = 0
 
@@ -1258,7 +1258,7 @@ private class StrictJson(private val text: String) {
     }
 
     private fun nested(parse: () -> Unit) {
-        if (++nesting > MAX_JSON_NESTING) malformed()
+        if (++nesting > maxDepth) malformed()
         try {
             parse()
         } finally {
@@ -1391,7 +1391,7 @@ private class StrictJson(private val text: String) {
     private fun malformed(): Nothing = throw IllegalArgumentException("Malformed JSON")
 
     companion object {
-        fun validate(text: String) = StrictJson(text).validate()
+        fun validate(text: String, maxDepth: Int = MAX_JSON_NESTING) = StrictJson(text, maxDepth).validate()
     }
 }
 

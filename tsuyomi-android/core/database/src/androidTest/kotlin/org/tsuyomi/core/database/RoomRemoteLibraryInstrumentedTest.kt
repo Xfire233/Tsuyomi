@@ -9,11 +9,15 @@ import org.tsuyomi.shared.librarydomain.LibraryBook
 import org.tsuyomi.shared.librarydomain.RemoteReconciliationState
 import org.tsuyomi.shared.librarydomain.RemoteMirrorTargetSnapshot
 import org.tsuyomi.shared.librarydomain.RemoteMirrorBookSnapshot
+import androidx.room.Room
+import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import java.time.Instant
+import java.util.UUID
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -26,6 +30,258 @@ class RoomRemoteLibraryInstrumentedTest {
 
     @After
     fun closeDatabase() = fixture.close()
+
+    @Test
+    fun durableAcceptanceRequiresCurrentOptionsAndWritePermissionButPreservesSettlement() = runBlocking {
+        listOf("add", "remove", "move", "native").forEach { kind ->
+            val sourceId = "fixture.options.$kind"
+            val policy = SourceRemotePolicy(sourceId, "publisher", "grant", "https://example.invalid", true, true,
+                removeWritebackEnabled = true, moveWritebackEnabled = true)
+            repository.saveSourceRemotePolicy(policy)
+            val identity = BookIdentity.Remote(sourceId, "pending")
+            val request = RemoteMutationRequest(
+                book = LibraryBook(identity, "Pending $kind", Instant.EPOCH, Instant.EPOCH),
+                operation = if (kind == "native") "ADD" else kind.uppercase(),
+                packageDigest = "package", packageVersion = "1", capabilitySetFingerprint = "grant", registryGeneration = 4,
+                startedAt = Instant.EPOCH, pinLocalBook = kind != "native",
+                credentialAuthority = if (kind == "native") "a".repeat(64) else null,
+            )
+            val id = if (kind == "add") repository.beginRemoteAdd(request) else repository.beginRemoteMutation(request)
+            suspend fun transition(expected: RemoteReconciliationState, next: RemoteReconciliationState, revision: Long? = null): Boolean =
+                when (kind) {
+                    "add" -> repository.transitionRemoteAdd(id, expected, next, Instant.ofEpochSecond(10),
+                        expectedSourceEnabledRevision = revision)
+                    "native" -> repository.transitionNativeFavoriteMutation(id, expected, next, Instant.ofEpochSecond(10),
+                        expectedSourceEnabledRevision = revision) {}
+                    else -> repository.transitionRemoteMutation(id, expected, next, Instant.ofEpochSecond(10),
+                        expectedSourceEnabledRevision = revision)
+                }
+            suspend fun setApplicablePermission(enabled: Boolean): Boolean = when (kind) {
+                "remove" -> repository.setRemoveWritebackEnabled(sourceId, "grant", enabled)
+                "move" -> repository.setMoveWritebackEnabled(sourceId, "grant", enabled)
+                else -> repository.setAddWritebackEnabled(sourceId, "grant", enabled)
+            }
+
+            assertTrue(setApplicablePermission(false))
+            assertTrue(!transition(RemoteReconciliationState.PENDING_USER_ACTION, RemoteReconciliationState.IN_FLIGHT, 0))
+            assertEquals(RemoteReconciliationState.PENDING_USER_ACTION, repository.bookReconciliation(sourceId, identity.remoteBookId)?.state)
+            assertTrue(setApplicablePermission(true))
+
+            repository.setSourceEnabled(sourceId, false)
+            assertTrue(!transition(RemoteReconciliationState.PENDING_USER_ACTION, RemoteReconciliationState.IN_FLIGHT, 0))
+            assertEquals(RemoteReconciliationState.PENDING_USER_ACTION, repository.bookReconciliation(sourceId, identity.remoteBookId)?.state)
+            repository.setSourceEnabled(sourceId, true)
+            assertTrue(!transition(RemoteReconciliationState.PENDING_USER_ACTION, RemoteReconciliationState.IN_FLIGHT, 0))
+            assertEquals(RemoteReconciliationState.PENDING_USER_ACTION, repository.bookReconciliation(sourceId, identity.remoteBookId)?.state)
+            repository.setFavoritesPullEnabled(sourceId, false)
+            assertTrue(transition(RemoteReconciliationState.PENDING_USER_ACTION, RemoteReconciliationState.IN_FLIGHT, 2))
+            repository.setSourceEnabled(sourceId, false)
+            assertTrue(setApplicablePermission(false))
+            val stoppedPolicy = requireNotNull(repository.sourceRemotePolicy(sourceId))
+            assertTrue(transition(RemoteReconciliationState.IN_FLIGHT, RemoteReconciliationState.UNRESOLVED))
+            assertEquals(RemoteReconciliationState.UNRESOLVED, repository.bookReconciliation(sourceId, identity.remoteBookId)?.state)
+            assertEquals(stoppedPolicy, repository.sourceRemotePolicy(sourceId))
+            assertTrue(!stoppedPolicy.sourceEnabled && !stoppedPolicy.favoritesPullEnabled)
+            assertEquals(3L, stoppedPolicy.sourceEnabledRevision)
+            assertEquals(1L, stoppedPolicy.favoritesPullRevision)
+        }
+    }
+
+    @Test
+    fun sourceOptionsDefaultOnAndUnknownSettersDoNotCreatePolicies() = runBlocking {
+        assertNull(repository.setSourceEnabled("missing", false))
+        assertNull(repository.setFavoritesPullEnabled("missing", false))
+        assertNull(repository.sourceRemotePolicy("missing"))
+        val policy = SourceRemotePolicy("fixture.options", "publisher", "grant", "https://example.invalid", false, false)
+        repository.saveSourceRemotePolicy(policy)
+        assertEquals(policy, repository.sourceRemotePolicy(policy.sourceId))
+        assertTrue(policy.sourceEnabled)
+        assertTrue(policy.favoritesPullEnabled)
+        assertEquals(0L, policy.sourceEnabledRevision)
+        assertEquals(0L, policy.favoritesPullRevision)
+    }
+
+    @Test
+    fun sourceOptionRevisionsChangeIndependentlyOnlyOnValueTransitions() = runBlocking {
+        val initial = SourceRemotePolicy("fixture.options", "publisher", "grant", "https://example.invalid", true, true,
+            removeWritebackEnabled = true, moveWritebackEnabled = true)
+        repository.saveSourceRemotePolicy(initial)
+        assertEquals(initial, repository.setSourceEnabled(initial.sourceId, true))
+        assertEquals(initial, repository.setFavoritesPullEnabled(initial.sourceId, true))
+        val sourceOff = initial.copy(sourceEnabled = false, sourceEnabledRevision = 1)
+        assertEquals(sourceOff, repository.setSourceEnabled(initial.sourceId, false))
+        assertEquals(sourceOff, repository.setSourceEnabled(initial.sourceId, false))
+        val bothOff = sourceOff.copy(favoritesPullEnabled = false, favoritesPullRevision = 1)
+        assertEquals(bothOff, repository.setFavoritesPullEnabled(initial.sourceId, false))
+        assertEquals(bothOff, repository.setFavoritesPullEnabled(initial.sourceId, false))
+        val sourceOn = bothOff.copy(sourceEnabled = true, sourceEnabledRevision = 2)
+        assertEquals(sourceOn, repository.setSourceEnabled(initial.sourceId, true))
+        val bothOn = sourceOn.copy(favoritesPullEnabled = true, favoritesPullRevision = 2)
+        assertEquals(bothOn, repository.setFavoritesPullEnabled(initial.sourceId, true))
+        assertEquals(bothOn, repository.sourceRemotePolicy(initial.sourceId))
+    }
+
+    @Test
+    fun staleFullPolicyAndConcurrentOptionWritesPreserveLatestUserChoices() = runBlocking {
+        val initial = SourceRemotePolicy("fixture.options", "publisher", "grant", "https://example.invalid", false, false)
+        val other = initial.copy(sourceId = "fixture.other")
+        repository.saveSourceRemotePolicy(initial)
+        repository.saveSourceRemotePolicy(other)
+        val updatedWritePolicy = initial.copy(addWritebackEnabled = true, removeWritebackEnabled = true,
+            moveWritebackEnabled = true, firstImportPromptDismissed = true)
+        concurrently(
+            { repository.setSourceEnabled(initial.sourceId, false) },
+            { repository.setFavoritesPullEnabled(initial.sourceId, false) },
+            { repository.saveSourceRemotePolicy(updatedWritePolicy) },
+        )
+        val disabled = updatedWritePolicy.copy(sourceEnabled = false, favoritesPullEnabled = false,
+            sourceEnabledRevision = 1, favoritesPullRevision = 1)
+        assertEquals(disabled, repository.sourceRemotePolicy(initial.sourceId))
+        assertEquals(other, repository.sourceRemotePolicy(other.sourceId))
+
+        repository.setSourceEnabled(initial.sourceId, true)
+        repository.setFavoritesPullEnabled(initial.sourceId, true)
+        val replacementPackage = initial.copy(trustedPublisherFingerprint = "new-publisher",
+            capabilitySetFingerprint = "replacement-grant", approvedOrigin = "https://replacement.invalid")
+        repository.saveSourceRemotePolicy(replacementPackage)
+        val reenabled = replacementPackage.copy(sourceEnabledRevision = 2, favoritesPullRevision = 2)
+        assertEquals(reenabled, repository.sourceRemotePolicy(initial.sourceId))
+        assertTrue(repository.setAddWritebackEnabled(initial.sourceId, replacementPackage.capabilitySetFingerprint, true))
+        assertEquals(reenabled.copy(addWritebackEnabled = true), repository.sourceRemotePolicy(initial.sourceId))
+    }
+
+    @Test
+    fun sourceSynchronizationRetainsOnlyCurrentReceiptsAndSourceOptions() = runBlocking {
+        val initial = SourceRemotePolicy("fixture.sync", "publisher", "complete-grant", "https://example.invalid", false, false)
+        val fresh = repository.synchronizeSourceRemotePolicy(initial.sourceId, initial.trustedPublisherFingerprint,
+            initial.capabilitySetFingerprint, initial.approvedOrigin, preserveWriteback = true)
+        assertEquals(initial, fresh)
+        assertEquals(fresh, repository.sourceRemotePolicy(initial.sourceId))
+        val other = initial.copy(sourceId = "fixture.other", addWritebackEnabled = true)
+        repository.saveSourceRemotePolicy(other)
+        assertTrue(repository.setAddWritebackEnabled(initial.sourceId, initial.capabilitySetFingerprint, true))
+        assertTrue(repository.setRemoveWritebackEnabled(initial.sourceId, initial.capabilitySetFingerprint, true))
+        assertTrue(repository.setMoveWritebackEnabled(initial.sourceId, initial.capabilitySetFingerprint, true))
+        assertTrue(repository.dismissFirstRemoteImportPrompt(initial.sourceId, initial.capabilitySetFingerprint))
+        repository.setSourceEnabled(initial.sourceId, false)
+        repository.setSourceEnabled(initial.sourceId, true)
+        repository.setSourceEnabled(initial.sourceId, false)
+        repository.setFavoritesPullEnabled(initial.sourceId, false)
+        assertTrue(repository.setAddWritebackEnabled(initial.sourceId, initial.capabilitySetFingerprint, false))
+        val expected = initial.copy(firstImportPromptDismissed = true, removeWritebackEnabled = true,
+            moveWritebackEnabled = true, sourceEnabled = false, favoritesPullEnabled = false,
+            sourceEnabledRevision = 3, favoritesPullRevision = 1)
+        val synchronized = repository.synchronizeSourceRemotePolicy(initial.sourceId, initial.trustedPublisherFingerprint,
+            initial.capabilitySetFingerprint, initial.approvedOrigin, preserveWriteback = true)
+        assertEquals(expected, synchronized)
+        assertEquals(expected, repository.sourceRemotePolicy(initial.sourceId))
+        assertEquals(other, repository.sourceRemotePolicy(other.sourceId))
+
+        assertTrue(repository.setRemoveWritebackEnabled(initial.sourceId, initial.capabilitySetFingerprint, false))
+        val revoked = expected.copy(removeWritebackEnabled = false)
+        assertEquals(revoked, repository.sourceRemotePolicy(initial.sourceId))
+        // A returned projection describes its own transaction, not a later revocation.
+        assertEquals(expected, synchronized)
+        assertEquals(revoked, repository.synchronizeSourceRemotePolicy(initial.sourceId, initial.trustedPublisherFingerprint,
+            initial.capabilitySetFingerprint, initial.approvedOrigin, preserveWriteback = true))
+        assertEquals(revoked, repository.sourceRemotePolicy(initial.sourceId))
+    }
+
+    @Test
+    fun sourceSynchronizationClearsReceiptsForChangedAuthorityAndDowngrade() = runBlocking {
+        val initial = SourceRemotePolicy("fixture.sync", "publisher", "complete-grant", "https://example.invalid", true, true,
+            removeWritebackEnabled = true, moveWritebackEnabled = true, sourceEnabled = false,
+            favoritesPullEnabled = false, sourceEnabledRevision = 2, favoritesPullRevision = 4)
+        for ((publisher, grant, preserveWriteback) in listOf(
+            Triple("replacement-publisher", initial.capabilitySetFingerprint, true),
+            Triple(initial.trustedPublisherFingerprint, "replacement-complete-grant", true),
+            Triple(initial.trustedPublisherFingerprint, initial.capabilitySetFingerprint, false),
+        )) {
+            // Explicit generic replacement remains distinct from package synchronization.
+            repository.saveSourceRemotePolicy(initial)
+            assertEquals(initial, repository.sourceRemotePolicy(initial.sourceId))
+            val expected = initial.copy(trustedPublisherFingerprint = publisher, capabilitySetFingerprint = grant,
+                addWritebackEnabled = false, removeWritebackEnabled = false, moveWritebackEnabled = false,
+                firstImportPromptDismissed = false)
+            val synchronized = repository.synchronizeSourceRemotePolicy(initial.sourceId, publisher, grant,
+                initial.approvedOrigin, preserveWriteback)
+            assertEquals(expected, synchronized)
+            assertEquals(expected, repository.sourceRemotePolicy(initial.sourceId))
+        }
+    }
+
+
+    @Test
+    fun sourceOptionsSurviveDatabaseRecreationWithoutChangingLocalDataOrGrants() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val databaseName = "source-options-${UUID.randomUUID()}"
+        val policy = SourceRemotePolicy("fixture.options", "publisher", "grant", "https://example.invalid", true, true,
+            removeWritebackEnabled = true, moveWritebackEnabled = true)
+        val book = LibraryBook(BookIdentity.Remote(policy.sourceId, "retained"), "Retained", Instant.EPOCH, Instant.EPOCH)
+        val reading = progress(book.identity, "chapter-1", 7, 0.5, Instant.ofEpochSecond(10))
+        var opened: TsuyomiDatabase? = null
+        try {
+            val initial = Room.databaseBuilder(context, TsuyomiDatabase::class.java, databaseName).build()
+            opened = initial
+            RoomLibraryRepository(initial).apply {
+                saveSourceRemotePolicy(policy)
+                saveSourceRemotePolicy(policy.copy(sourceId = "fixture.other"))
+                setSourceAvailability(policy.sourceId, "1", true, 4)
+                addToLibrary(book)
+                saveProgress(reading)
+                saveRemoteMirrorSnapshot(RemoteMirrorReplaceRequest(policy.sourceId, "Retained source",
+                    listOf(RemoteMirrorBookSnapshot(book, null)), emptyList(), Instant.ofEpochSecond(20)))
+                setSourceEnabled(policy.sourceId, false)
+                setFavoritesPullEnabled(policy.sourceId, false)
+            }
+            initial.close()
+            opened = null
+            val recreated = Room.databaseBuilder(context, TsuyomiDatabase::class.java, databaseName).build()
+            opened = recreated
+            val restored = RoomLibraryRepository(recreated)
+            assertEquals(policy.copy(sourceEnabled = false, favoritesPullEnabled = false,
+                sourceEnabledRevision = 1, favoritesPullRevision = 1), restored.sourceRemotePolicy(policy.sourceId))
+            assertEquals(policy.copy(sourceId = "fixture.other"), restored.sourceRemotePolicy("fixture.other"))
+            assertTrue(requireNotNull(restored.sourceAvailability(policy.sourceId)).available)
+            assertEquals(4L, restored.sourceAvailability(policy.sourceId)?.generation)
+            assertTrue(requireNotNull(restored.libraryEntry(book.identity)).localMembership)
+            assertEquals(reading, restored.progress(book.identity))
+            assertEquals(listOf(book.identity), restored.remoteMirrorSnapshot(policy.sourceId)?.books?.map { it.book.identity })
+        } finally {
+            opened?.close()
+            context.deleteDatabase(databaseName)
+        }
+    }
+
+    @Test
+    fun mirrorPublicationChecksCapturedOptionsAtomicallyWithoutFencingWriteSettlement() = runBlocking {
+        val policy = SourceRemotePolicy("fixture.options", "publisher", "grant", "https://example.invalid", true, false)
+        repository.saveSourceRemotePolicy(policy)
+        repository.setSourceAvailability(policy.sourceId, "1", true, 4)
+        val retained = LibraryBook(BookIdentity.Remote(policy.sourceId, "retained"), "Retained", Instant.EPOCH, Instant.EPOCH)
+        val late = retained.copy(identity = BookIdentity.Remote(policy.sourceId, "late"), title = "Late")
+        val initial = RemoteMirrorReplaceRequest(policy.sourceId, "Source", listOf(RemoteMirrorBookSnapshot(retained, null)), emptyList(), Instant.EPOCH)
+        repository.saveRemoteMirrorSnapshot(initial)
+        val replacement = initial.copy(books = listOf(RemoteMirrorBookSnapshot(late, null)))
+        suspend fun publish(sourceRevision: Long?, pullRevision: Long?) = repository.saveRemoteMirrorSnapshotIfSourceCurrent(
+            replacement, "1", 4, "grant", sourceRevision, pullRevision)
+        repository.setFavoritesPullEnabled(policy.sourceId, false)
+        assertTrue(!publish(0, 0))
+        repository.setFavoritesPullEnabled(policy.sourceId, true)
+        assertTrue(!publish(0, 0))
+        assertEquals(listOf(retained.identity), repository.remoteMirrorSnapshot(policy.sourceId)?.books?.map { it.book.identity })
+        assertNull(repository.book(late.identity))
+        repository.setFavoritesPullEnabled(policy.sourceId, false)
+        assertTrue(publish(0, null))
+        repository.setSourceEnabled(policy.sourceId, false)
+        assertTrue(!publish(0, null))
+        repository.setSourceEnabled(policy.sourceId, true)
+        assertTrue(!publish(0, null))
+        assertTrue(publish(2, null))
+        repository.setSourceEnabled(policy.sourceId, false)
+        assertTrue(publish(null, null))
+    }
+
     @Test
     fun remoteLibraryMergeRejectsStaleOrUnavailableLeaseWithoutPartialRows() = runBlocking {
         val sourceId = "org.tsuyomi.wenku8"
@@ -251,5 +507,65 @@ class RoomRemoteLibraryInstrumentedTest {
         assertTrue(requireNotNull(repository.remoteMirrorSnapshot(sourceId)).books.isEmpty())
         assertEquals(RemoteReconciliationState.UNRESOLVED, repository.bookReconciliation(sourceId, (book.identity as BookIdentity.Remote).remoteBookId)?.state)
         assertEquals(RemoteReconciliationState.UNRESOLVED, repository.libraryEntry(book.identity)?.reconciliation)
+    }
+
+    @Test
+    fun nativeWebsiteOnlyAddCapturesNullableIdentityWithoutPinningOrMirrorMembership() = runBlocking {
+        val identity = BookIdentity.Remote("fixture.native", "website-only")
+        val id = repository.beginRemoteMutation(RemoteMutationRequest(
+            book = LibraryBook(identity, "Website only", Instant.EPOCH, Instant.EPOCH),
+            packageDigest = "package", packageVersion = "1", capabilitySetFingerprint = "grant", registryGeneration = 4,
+            startedAt = Instant.EPOCH, pinLocalBook = false, credentialAuthority = "a".repeat(64),
+            credentialStorageRevision = "opaque-revision", accountId = null, writeIdentityMode = "credential-bound", capturedOwnerGeneration = 4,
+        ))
+        val record = requireNotNull(repository.bookReconciliation(identity.sourceId, identity.remoteBookId))
+        assertEquals(id, record.id)
+        assertEquals("a".repeat(64), record.credentialAuthority)
+        assertEquals("opaque-revision", record.credentialStorageRevision)
+        assertEquals(null, record.accountId)
+        assertEquals("credential-bound", record.writeIdentityMode)
+        assertEquals(4L, record.capturedOwnerGeneration)
+        assertEquals("package", record.packageDigest)
+        assertEquals("grant", record.capabilitySetFingerprint)
+        assertEquals("Website only", repository.book(identity)?.title)
+        assertTrue(repository.libraryEntries().none { it.book.identity == identity })
+        assertEquals(null, repository.remoteMirrorSnapshot(identity.sourceId))
+    }
+
+    @Test
+    fun nativeConfirmationRollsBackAfterRetirementAndCapturedAcceptanceCanSettleUnresolved() = runBlocking {
+        val identity = BookIdentity.Remote("fixture.native", "retired")
+        val id = repository.beginRemoteMutation(RemoteMutationRequest(
+            book = LibraryBook(identity, "Retired", Instant.EPOCH, Instant.EPOCH),
+            packageDigest = "package", packageVersion = "1", capabilitySetFingerprint = "grant", registryGeneration = 4,
+            startedAt = Instant.EPOCH, pinLocalBook = false, credentialAuthority = "a".repeat(64),
+            credentialStorageRevision = "opaque-revision", accountId = "42", writeIdentityMode = "stable-site-account", capturedOwnerGeneration = 4,
+        ))
+        assertTrue(repository.transitionNativeFavoriteMutation(id, RemoteReconciliationState.PENDING_USER_ACTION, RemoteReconciliationState.IN_FLIGHT, Instant.EPOCH) {})
+        var admissions = 0
+        val denied = runCatching {
+            repository.confirmNativeFavoriteMutation(id, identity, "ADD", true, Instant.EPOCH.plusSeconds(1)) {
+                check(++admissions == 1) { "Captured authority retired before commit" }
+            }
+        }
+        assertTrue(denied.isFailure)
+        assertEquals(RemoteReconciliationState.IN_FLIGHT, repository.bookReconciliation(identity.sourceId, identity.remoteBookId)?.state)
+        assertTrue(repository.transitionRemoteMutation(id, RemoteReconciliationState.IN_FLIGHT, RemoteReconciliationState.UNRESOLVED, Instant.EPOCH.plusSeconds(2)))
+        assertEquals("42", repository.bookReconciliation(identity.sourceId, identity.remoteBookId)?.accountId)
+        assertTrue(repository.libraryEntries().none { it.book.identity == identity })
+    }
+
+    @Test
+    fun nativeNoChangeConfirmationUsesAllowedPendingInFlightConfirmedTransitions() = runBlocking {
+        val identity = BookIdentity.Remote("fixture.native", "already-present")
+        val id = repository.beginRemoteMutation(RemoteMutationRequest(
+            book = LibraryBook(identity, "Already present", Instant.EPOCH, Instant.EPOCH),
+            packageDigest = "package", packageVersion = "1", capabilitySetFingerprint = "grant", registryGeneration = 4,
+            startedAt = Instant.EPOCH, pinLocalBook = false, credentialAuthority = "a".repeat(64),
+            credentialStorageRevision = "opaque-revision", writeIdentityMode = "credential-bound", capturedOwnerGeneration = 4,
+        ))
+        assertTrue(repository.confirmNativeFavoriteMutation(id, identity, "ADD", false, Instant.EPOCH.plusSeconds(1)) {})
+        assertEquals(RemoteReconciliationState.CONFIRMED, repository.bookReconciliation(identity.sourceId, identity.remoteBookId)?.state)
+        assertTrue(repository.libraryEntries().none { it.book.identity == identity })
     }
 }

@@ -7,7 +7,7 @@ package org.tsuyomi.android
 import android.content.Context
 import org.tsuyomi.core.network.DirectActionTokenRegistry
 import org.tsuyomi.core.network.HostNetworkGateway
-import org.tsuyomi.core.network.UrlConnectionHostHttpTransport
+import org.tsuyomi.core.network.OkHttpHostHttpTransport
 import org.tsuyomi.core.webview.CapturedVerifiedPage
 import org.tsuyomi.core.webview.VerifiedBrowserGetTransport
 import org.tsuyomi.source.extensionmanager.VerifiedHxpPackage
@@ -30,7 +30,7 @@ internal object Phase2SourceGateway {
         return SourceGatewayFactory.createSessionGateways(
             context = context,
             packageInfo = packageInfo,
-            nativeTransport = UrlConnectionHostHttpTransport(),
+            nativeTransport = OkHttpHostHttpTransport(),
             verifiedGetTransport = VerifiedBrowserGetTransport(
                 context = context,
                 sourceId = packageInfo.manifest.sourceId.value,

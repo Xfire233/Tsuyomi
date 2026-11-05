@@ -29,6 +29,7 @@ import org.tsuyomi.shared.sourcecontract.ReaderDocument
 import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.sourcecontract.ReaderReadingDirection
 import org.tsuyomi.shared.sourcecontract.ReaderDocumentPresentation
+import org.tsuyomi.shared.sourcecontract.ForumPostPresentation
 
 @Immutable
 internal data class ReaderPageSegment(
@@ -55,6 +56,7 @@ internal data class ReaderPage(
     val startBlockIndex: Int,
     val startCodePointOffset: Int,
     val positionIsExact: Boolean = true,
+    val hasCanonicalContent: Boolean = true,
 )
 
 @Immutable
@@ -65,6 +67,64 @@ internal class ReaderPageLayout(
     val rightToLeft: Boolean = false,
     val pairArtwork: Boolean = false,
 ) {
+    // Prepared items retain source-root order, including ruby/table continuations and decorations.
+    // Resolve only the requested canonical body, never rescan every admitted reply on a drag update.
+    private val firstCanonicalByRoot = IntArray((items.lastOrNull()?.rootBlockIndex ?: -1) + 1) { -1 }
+    private val rootEndExclusive = IntArray(firstCanonicalByRoot.size)
+    private val nextCanonicalByRoot = IntArray(firstCanonicalByRoot.size + 1) { items.lastIndex.coerceAtLeast(0) }
+
+    init {
+        items.forEachIndexed { index, item ->
+            rootEndExclusive[item.rootBlockIndex] = index + 1
+            if (item.canonical && firstCanonicalByRoot[item.rootBlockIndex] < 0) {
+                firstCanonicalByRoot[item.rootBlockIndex] = index
+            }
+        }
+        for (root in firstCanonicalByRoot.indices.reversed()) {
+            nextCanonicalByRoot[root] = firstCanonicalByRoot[root].takeIf { it >= 0 } ?: nextCanonicalByRoot[root + 1]
+        }
+    }
+
+    fun itemIndexFor(blockIndex: Int, codePointOffset: Int, includeLeadingDecoration: Boolean = false): Int {
+        val first = firstCanonicalByRoot.getOrNull(blockIndex) ?: -1
+        var match = if (first >= 0) canonicalItemIndexFor(blockIndex, codePointOffset, first)
+            else nextCanonicalByRoot[blockIndex.coerceIn(0, firstCanonicalByRoot.size)]
+        if (includeLeadingDecoration && codePointOffset == 0) {
+            while (match > 0) {
+                val previous = items[match - 1]
+                if (previous.canonical || previous.rootBlockIndex != blockIndex || previous.rootCodePointStart != 0) break
+                match--
+            }
+        }
+        return match
+    }
+
+    private fun canonicalItemIndexFor(blockIndex: Int, codePointOffset: Int, first: Int): Int {
+        var candidate = -1
+        var candidateStart = -1
+        for (index in first until rootEndExclusive[blockIndex]) {
+            val item = items[index]
+            if (!item.canonical) continue
+            val local = codePointOffset - item.rootCodePointStart
+            val start = item.rootCodePointStart + (item.richText?.codePointOffsetAt(0) ?: 0)
+            if (start == codePointOffset && item.kind != ReaderLayoutItemKind.TABLE_ROW) return index
+            if (item.kind == ReaderLayoutItemKind.CONTENT && item.richText?.containsCodePointOffset(local) == true) return index
+            if (item.kind == ReaderLayoutItemKind.TABLE_ROW) {
+                var cellOffset = 0
+                for (cell in item.tableCells.orEmpty()) {
+                    if (cellOffset + cell.codePointOffsetAt(0) == local && cell.displayText.isNotEmpty()) return index
+                    if (cell.containsCodePointOffset(local - cellOffset)) return index
+                    cellOffset += cell.sourceCodePointLength + 1
+                }
+            }
+            if (start <= codePointOffset && (candidate < 0 || start > candidateStart)) {
+                candidate = index
+                candidateStart = start
+            }
+        }
+        return if (candidate >= 0) candidate else first
+    }
+
     private val tableSegmentsByRoot = buildMap<Int, MutableList<Pair<Int, ReaderPageSegment>>> {
         pages.forEachIndexed { pageIndex, page ->
             page.segments.forEach { segment ->
@@ -113,6 +173,14 @@ internal class ReaderPageLayout(
         ) {
             match--
         }
+        if (!pages[match].hasCanonicalContent) {
+            var next = match + 1
+            while (next < pages.size && pages[next].startBlockIndex == blockIndex && pages[next].startCodePointOffset <= codePointOffset) {
+                if (pages[next].hasCanonicalContent) return next
+                next++
+            }
+            while (match > 0 && !pages[match].hasCanonicalContent) match--
+        }
         return match
     }
 
@@ -122,8 +190,14 @@ internal class ReaderPageLayout(
 }
 
 @Composable
-internal fun rememberReaderLayoutItems(document: ReaderDocument): List<ReaderLayoutItem> =
-    remember(document) { readerLayoutItems(document.blocks) }
+internal fun rememberReaderLayoutItems(document: ReaderDocument, showPostHeaders: Boolean = true,
+    postPresentation: List<ForumPostPresentation> = emptyList()): List<ReaderLayoutItem> {
+    val avatarLabel = androidx.compose.ui.res.stringResource(R.string.reader_post_avatar)
+    val signatureLabel = androidx.compose.ui.res.stringResource(R.string.reader_post_signature)
+    return remember(document, showPostHeaders, postPresentation, avatarLabel, signatureLabel) {
+        readerLayoutItems(document.blocks, showPostHeaders, postPresentation, avatarLabel, signatureLabel)
+    }
+}
 
 @Composable
 internal fun rememberReaderPageLayout(
@@ -156,12 +230,27 @@ internal fun rememberReaderPageLayout(
         availableWidth
     }
     val pageHeight = (viewportSize.height - verticalMarginPx * 2).coerceAtLeast(0)
-    // Artwork always occupies the viewport; decoding changes pixels, never its page geometry.
-    val paginationImageSizes = if (artworkOnly) emptyMap() else imageSizesPx
+    val preparedItems = remember(items, bodyStyle, headingStyle, columnWidth, pageHeight, density.density, density.fontScale) {
+        if (columnWidth > 0 && pageHeight > 0 && items.any { it.richText?.rubies?.isNotEmpty() == true ||
+                it.tableCells.orEmpty().any { cell -> cell.rubies.isNotEmpty() } }) {
+            prepareReaderRubyItems(items, bodyStyle, headingStyle, textMeasurer, density, columnWidth, pageHeight)
+        } else items
+    }
+    // SCROLL has a live measured list, not an image-sized page plan. Artwork and 48dp avatars
+    // also have fixed geometry: pixel readiness must not retire their mounted body/seek owner.
+    val paginationImageSizes = if (!enabled || artworkOnly) emptyMap() else remember(items, imageSizesPx) {
+        buildMap {
+            for (item in items) {
+                if (item.block is ReaderBlock.Image && !item.avatar) {
+                    imageSizesPx[item.block.blockId]?.let { put(item.block.blockId, it) }
+                }
+            }
+        }
+    }
     return remember(
         enabled,
         document,
-        items,
+        preparedItems,
         paginationImageSizes,
         bodyStyle,
         headingStyle,
@@ -174,10 +263,6 @@ internal fun rememberReaderPageLayout(
         density.fontScale,
     ) {
         if (columnWidth == 0 || pageHeight == 0) return@remember ReaderPageLayout.Empty
-        val preparedItems = if (items.any { it.richText?.rubies?.isNotEmpty() == true ||
-                it.tableCells.orEmpty().any { cell -> cell.rubies.isNotEmpty() } }) {
-            prepareReaderRubyItems(items, bodyStyle, headingStyle, textMeasurer, density, columnWidth, pageHeight)
-        } else items
         if (!enabled) return@remember ReaderPageLayout(preparedItems, emptyList())
         if (artworkOnly) {
             ReaderPageLayout(items, items.mapIndexed { index, item ->
@@ -283,7 +368,9 @@ private fun paginateReaderDocument(
                     force = forceFirst,
                 )
                 ReaderLayoutItemKind.CONTENT -> when (val block = item.block) {
-                    is ReaderBlock.Image -> measureImageSegment(
+                    is ReaderBlock.Image -> if (item.avatar) measureFixedSegment(item, itemIndex,
+                        with(density) { 48.dp.roundToPx() }.coerceAtMost(pageHeightPx), availableHeight, forceFirst)
+                    else measureImageSegment(
                         item = item,
                         itemIndex = itemIndex,
                         imageSize = imageSizesPx[block.blockId],
@@ -363,13 +450,15 @@ private fun paginateReaderDocument(
             }
         }
         check(segments.isNotEmpty()) { "Reader pagination made no progress" }
-        val first = segments.first()
+        val canonical = segments.firstOrNull { items[it.itemIndex].canonical }
+        val first = canonical ?: segments.first()
         val firstItem = items[first.itemIndex]
         pages += ReaderPage(
             segments = segments,
             startBlockIndex = firstItem.rootBlockIndex,
-            startCodePointOffset = first.startCodePointOffset,
-            positionIsExact = first.positionIsExact,
+            startCodePointOffset = if (canonical == null) firstItem.rootCodePointStart else first.startCodePointOffset,
+            positionIsExact = canonical != null && first.positionIsExact,
+            hasCanonicalContent = canonical != null,
         )
     }
     return ReaderPageLayout(items, pages, rightToLeft = rightToLeft)

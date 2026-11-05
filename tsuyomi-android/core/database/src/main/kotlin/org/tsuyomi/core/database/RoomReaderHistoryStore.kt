@@ -7,6 +7,8 @@ package org.tsuyomi.core.database
 
 import androidx.room.withTransaction
 import java.time.Instant
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import org.tsuyomi.core.database.room.LibraryDao
 import org.tsuyomi.core.database.room.ReaderHistoryEntity
 import org.tsuyomi.shared.model.BookIdentity
@@ -16,7 +18,9 @@ internal class RoomReaderHistoryStore(
     private val database: TsuyomiDatabase,
     private val dao: LibraryDao,
 ) {
-    suspend fun recordReaderVisit(identity: BookIdentity, visitedAt: Instant) = database.withTransaction {
+    suspend fun recordReaderVisit(identity: BookIdentity, visitedAt: Instant, admission: (() -> Unit)? = null) = database.withTransaction {
+        currentCoroutineContext().ensureActive()
+        admission?.invoke()
         check(dao.bookByIdentityKey(identity.storageKey) != null) { "Reader history requires retained book metadata" }
         val remote = identity as? BookIdentity.Remote
         val visit = ReaderHistoryEntity(
@@ -29,5 +33,7 @@ internal class RoomReaderHistoryStore(
         if (dao.insertReaderHistoryIfAbsentByIdentityKey(visit) == -1L) {
             dao.updateReaderHistoryIfNewerByIdentityKey(identity.storageKey, visitedAt.epochSecond, visitedAt.nano)
         }
+        currentCoroutineContext().ensureActive()
+        admission?.invoke()
     }
 }

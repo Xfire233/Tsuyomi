@@ -33,6 +33,7 @@ FULL_BUILD_TASKS = (
     ":core:preferences:testDebugUnitTest",
     ":core:publication:testDebugUnitTest",
     ":feature:library:testDebugUnitTest",
+    ":feature:reader:testDebugUnitTest",
     ":source:extension-manager:testDebugUnitTest",
     ":source:extension-testkit:testDebugUnitTest",
     ":core:ui:validateDebugScreenshotTest",
@@ -55,6 +56,7 @@ FULL_INSTRUMENTATION_TASKS = (
     ":core:database:connectedDebugAndroidTest",
     ":core:publication:connectedDebugAndroidTest",
     ":core:webview:connectedDebugAndroidTest",
+    ":source:extension-manager:connectedDebugAndroidTest",
     ":source:quickjs-runtime:connectedDebugAndroidTest",
 )
 JVM_TASKS = {
@@ -73,6 +75,7 @@ JVM_TASKS = {
     ":core:network": ":core:network:testDebugUnitTest",
     ":core:publication": ":core:publication:testDebugUnitTest",
     ":feature:library": ":feature:library:testDebugUnitTest",
+    ":feature:reader": ":feature:reader:testDebugUnitTest",
     ":source:extension-manager": ":source:extension-manager:testDebugUnitTest",
     ":source:extension-testkit": ":source:extension-testkit:testDebugUnitTest",
 }
@@ -97,6 +100,7 @@ INSTRUMENTED_MODULES = {
     ":core:database",
     ":core:publication",
     ":core:webview",
+    ":source:extension-manager",
     ":source:quickjs-runtime",
 }
 GLOBAL_ANDROID_INPUTS = {

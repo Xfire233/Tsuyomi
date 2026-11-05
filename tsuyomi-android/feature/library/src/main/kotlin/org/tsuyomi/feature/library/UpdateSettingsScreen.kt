@@ -357,13 +357,18 @@ internal fun updateReasonLabelRes(code: String): Int = when {
         "source-unavailable",
         "source-unverified",
         "source-credentials-unavailable",
+        "source-access-denied",
+        "source-execution-not-approved",
+        "source-maintenance",
+        "source-server-unavailable",
+        "source-rate-limited",
         "source-lease-unavailable",
         "source-extension-cancelled",
     ) -> R.string.updates_reason_source_unavailable
     code.startsWith("source-network-") -> R.string.updates_reason_network
-    code == "source-session-required" || code == "source-verification-required" ->
+    code in setOf("source-session-required", "source-login-required", "source-session-expired", "source-verification-required") ->
         R.string.updates_reason_verification
-    code == "updates-not-supported" -> R.string.updates_reason_unsupported
+    code in setOf("updates-not-supported", "source-unsupported", "source-upgrade-required") -> R.string.updates_reason_unsupported
     code == "stale-source-lease" || code == "source-evidence-mismatch" ->
         R.string.updates_reason_source_changed
     code == "prior-anchor-invalid" || code == "prior-anchor-not-prefix" ->

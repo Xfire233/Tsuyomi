@@ -9,6 +9,7 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -32,6 +33,7 @@ import org.tsuyomi.core.display.DisplayProfile
 import org.tsuyomi.core.display.LocalDisplayEnvironment
 import org.tsuyomi.core.media.api.CoverUiState
 import org.tsuyomi.core.ui.components.StateView
+import org.tsuyomi.core.ui.components.InfoBanner
 import org.tsuyomi.core.ui.components.TsuyomiSnackbarHost
 import org.tsuyomi.core.ui.components.TsuyomiSnackbarResult
 import org.tsuyomi.core.ui.components.TsuyomiStateKind
@@ -40,6 +42,7 @@ import org.tsuyomi.core.ui.components.TsuyomiTextTabRow
 import org.tsuyomi.core.ui.components.TsuyomiTextTabPagerDefaults
 import org.tsuyomi.core.ui.components.rememberTsuyomiSnackbarState
 import org.tsuyomi.core.ui.theme.instantMotion
+import org.tsuyomi.core.ui.theme.TsuyomiSpacing
 import org.tsuyomi.core.ui.theme.rememberSystemReducedMotion
 import org.tsuyomi.shared.librarydomain.LibraryCollection
 import org.tsuyomi.shared.librarydomain.LibraryEntry
@@ -69,6 +72,8 @@ internal fun LibraryPresentation(
     onLongPressCollection: (String) -> Unit,
     onToggleCollectionSelection: (String) -> Unit,
     onDropBooks: (LibraryDragPayload, LibraryDropDestination) -> Unit,
+    onDropRejected: ((String) -> Unit)?,
+    onDismissRefreshFailure: ((String) -> Unit)?,
     onIgnoreUpdate: suspend (org.tsuyomi.shared.librarydomain.UnresolvedUpdate) -> org.tsuyomi.shared.librarydomain.UpdateUndo?,
     onUndoUpdate: suspend (org.tsuyomi.shared.librarydomain.UpdateUndo) -> Unit,
     onViewportChanged: (LibraryViewport) -> Unit,
@@ -93,36 +98,40 @@ internal fun LibraryPresentation(
     }
     if (!showNavigationNodes) {
         val dragCoordinator = remember { LibraryDragCoordinator() }
-        Box(modifier.fillMaxSize()) {
-            einkPageStateHolder.SaveableStateProvider(
-                "library-child:${currentCollectionId ?: state.filter.name}:${state.updateFilter}:${state.sortMode}:${state.sortDescending}:${state.layout}:${if (eink) "EINK" else "STANDARD"}",
-            ) {
-            LibraryPrimaryTabPage(
-                state = state,
-                collections = collections,
-                currentCollectionId = currentCollectionId,
-                isEink = eink,
-                onImportLocalBooks = onImportLocalBooks,
-                active = true,
-                dragCoordinator = dragCoordinator,
-                onOpenCollection = onOpenCollection,
-                onOpenBook = onOpenBook,
-                onOpenMirror = onOpenMirror,
-                onRetry = onRetry,
-                coverState = coverState,
-                onCoverVisibility = onCoverVisibility,
-                onLongPressBook = onLongPressBook,
-                onToggleBookSelection = onToggleBookSelection,
-                onLongPressCollection = onLongPressCollection,
-                onToggleCollectionSelection = onToggleCollectionSelection,
-                onDropBooks = onDropBooks,
-                onIgnoreUpdate = ignoreUpdate,
-                onViewportChanged = onViewportChanged,
-                onViewportSettled = onViewportSettled,
-                reorderEnabled = reorderEnabled,
-            )
+        Column(modifier.fillMaxSize()) {
+            LibraryRefreshFailure(state.refreshFailure, onDismissRefreshFailure)
+            Box(Modifier.weight(1f)) {
+                einkPageStateHolder.SaveableStateProvider(
+                    "library-child:${currentCollectionId ?: state.filter.name}:${state.updateFilter}:${state.sortMode}:${state.sortDescending}:${state.layout}:${if (eink) "EINK" else "STANDARD"}",
+                ) {
+                    LibraryPrimaryTabPage(
+                        state = state,
+                        collections = collections,
+                        currentCollectionId = currentCollectionId,
+                        isEink = eink,
+                        onImportLocalBooks = onImportLocalBooks,
+                        active = true,
+                        dragCoordinator = dragCoordinator,
+                        onOpenCollection = onOpenCollection,
+                        onOpenBook = onOpenBook,
+                        onOpenMirror = onOpenMirror,
+                        onRetry = onRetry,
+                        coverState = coverState,
+                        onCoverVisibility = onCoverVisibility,
+                        onLongPressBook = onLongPressBook,
+                        onToggleBookSelection = onToggleBookSelection,
+                        onLongPressCollection = onLongPressCollection,
+                        onToggleCollectionSelection = onToggleCollectionSelection,
+                        onDropBooks = onDropBooks,
+                        onDropRejected = onDropRejected,
+                        onIgnoreUpdate = ignoreUpdate,
+                        onViewportChanged = onViewportChanged,
+                        onViewportSettled = onViewportSettled,
+                        reorderEnabled = reorderEnabled,
+                    )
+                }
+                TsuyomiSnackbarHost(snackbarHostState, modifier = Modifier.align(Alignment.BottomCenter))
             }
-            TsuyomiSnackbarHost(snackbarHostState, modifier = Modifier.align(Alignment.BottomCenter))
         }
         return
     }
@@ -216,6 +225,7 @@ internal fun LibraryPresentation(
                     modifier = Modifier.testTag("library-primary-tabs"),
                 )
             }
+            LibraryRefreshFailure(state.refreshFailure, onDismissRefreshFailure)
             if (showNavigationNodes && state.isRootProjection && state.updateFilter == LibraryUpdateFilter.UPDATES_ONLY) {
                 LibraryFilterSummary(
                     count = state.projectedEntries().size,
@@ -268,6 +278,7 @@ internal fun LibraryPresentation(
                         onLongPressCollection = onLongPressCollection,
                         onToggleCollectionSelection = onToggleCollectionSelection,
                         onDropBooks = onDropBooks,
+                        onDropRejected = onDropRejected,
                         onIgnoreUpdate = ignoreUpdate,
                         onViewportChanged = onViewportChanged,
                         onViewportSettled = onViewportSettled,
@@ -298,6 +309,7 @@ internal fun LibraryPresentation(
                         onLongPressCollection = onLongPressCollection,
                         onToggleCollectionSelection = onToggleCollectionSelection,
                         onDropBooks = onDropBooks,
+                        onDropRejected = onDropRejected,
                         onIgnoreUpdate = ignoreUpdate,
                         onViewportChanged = onViewportChanged,
                         onViewportSettled = onViewportSettled,
@@ -323,6 +335,17 @@ internal fun LibraryPresentation(
 }
 
 @Composable
+private fun LibraryRefreshFailure(message: String?, onDismiss: ((String) -> Unit)?) {
+    if (message == null) return
+    InfoBanner(
+        title = message,
+        dismissLabel = if (onDismiss != null) stringResource(R.string.updates_dismiss) else null,
+        onDismiss = if (onDismiss != null) ({ onDismiss(message) }) else null,
+        modifier = Modifier.padding(horizontal = TsuyomiSpacing.Md, vertical = TsuyomiSpacing.Xs),
+    )
+}
+
+@Composable
 private fun LibraryPrimaryTabPage(
     state: LibraryUiState,
     collections: List<LibraryCollection>,
@@ -342,6 +365,7 @@ private fun LibraryPrimaryTabPage(
     onLongPressCollection: (String) -> Unit,
     onToggleCollectionSelection: (String) -> Unit,
     onDropBooks: (LibraryDragPayload, LibraryDropDestination) -> Unit,
+    onDropRejected: ((String) -> Unit)?,
     onIgnoreUpdate: (org.tsuyomi.shared.librarydomain.UnresolvedUpdate) -> Unit,
     onViewportChanged: (LibraryViewport) -> Unit,
     onViewportSettled: suspend (Int, Int) -> Unit,
@@ -349,6 +373,7 @@ private fun LibraryPrimaryTabPage(
 ) {
     dragCoordinator.onLongPress = onLongPressBook
     dragCoordinator.onDrop = onDropBooks
+    dragCoordinator.onDropRejected = onDropRejected
     val filtered = state.projectedEntries()
     val structuralCollections = collections.filter { it.parentCollectionId == null }
     val rootItems = if (state.isRootProjection) {

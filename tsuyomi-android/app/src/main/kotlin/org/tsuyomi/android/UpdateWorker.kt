@@ -77,6 +77,14 @@ internal class UpdateWorker(
         } catch (error: CancellationException) {
             // The coordinator relinquishes this lease; explicit user cancellation was already durable.
             throw error
+        } catch (unavailable: UpdateSourcePrerequisiteException) {
+            val failure = workDataOf(
+                ProgressStateKey to ProgressFailed,
+                SourceIdKey to unavailable.sourceId,
+                SourceReasonKey to unavailable.status.reason,
+            )
+            setProgress(failure)
+            Result.failure(failure)
         } catch (_: Throwable) {
             setProgress(workDataOf(ProgressStateKey to ProgressFailed))
             Result.failure()
@@ -160,6 +168,8 @@ internal class UpdateWorker(
         const val ProgressCompleted = "completed"
         const val ProgressFailed = "failed"
         const val ForegroundReasonKey = "foreground-reason"
+        const val SourceIdKey = "update-source-id"
+        const val SourceReasonKey = "update-source-reason"
         const val NotificationChannelId = "updates-running"
     }
 }

@@ -18,6 +18,7 @@ dependencies {
     implementation(project(":shared:model"))
     implementation(project(":shared:locator"))
     implementation(project(":source:quickjs-runtime"))
+    implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.bouncycastle.provider)
     implementation(libs.json.canonicalization)

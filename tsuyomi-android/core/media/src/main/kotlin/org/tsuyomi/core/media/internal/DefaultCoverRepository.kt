@@ -36,9 +36,14 @@ internal class DefaultCoverRepository(
     private val closed = AtomicBoolean(false)
 
     override fun cached(request: CoverRequest): CoverUiState.Ready? {
+        return cachedOwned(request, mediaFetcher?.prepare(request))
+    }
+
+    private fun cachedOwned(request: CoverRequest, fetcher: CoverMediaFetcher?): CoverUiState.Ready? {
         if (closed.get() || request.sourceId != sourceId || request.packageRevision != packageRevision ||
             request.credentialRevision != credentialRevision
         ) return null
+        fetcher?.checkCurrent()
         return try {
             loader.cached(request.transportUrl, request.targetWidthPx, request.targetHeightPx, request.mediaKind)
                 ?.let(CoverUiState::Ready)
@@ -46,6 +51,36 @@ internal class DefaultCoverRepository(
             reportCoverFailure("cache", request.transportUrl, error.failure.name)
             null
         }
+    }
+
+    private fun requirePartition(request: CoverRequest) {
+        if (closed.get() || request.sourceId != sourceId || request.packageRevision != packageRevision ||
+            request.credentialRevision != credentialRevision) throw CancellationException("media-cache-partition-retired")
+    }
+
+    override suspend fun cacheForOffline(request: CoverRequest, commit: suspend (suspend () -> Unit) -> Unit) {
+        requirePartition(request)
+        val fetcher = mediaFetcher?.prepare(request)
+        fetcher?.admit()
+        loader.cacheForOffline(request.transportUrl, request.referrerUrl, request.targetWidthPx, request.targetHeightPx,
+            request.mediaKind, sourceFetcher = fetcher) { action ->
+            requirePartition(request)
+            commit { requirePartition(request); action() }
+        }
+        requirePartition(request)
+        fetcher?.admit()
+    }
+
+    override suspend fun readOffline(request: CoverRequest, admission: () -> Unit): CoverUiState.Ready? {
+        requirePartition(request)
+        val fetcher = mediaFetcher?.prepare(request)
+        fetcher?.admit()
+        admission()
+        val bitmap = loader.readOffline(request.transportUrl, request.targetWidthPx, request.targetHeightPx, request.mediaKind, fetcher)
+        requirePartition(request)
+        admission()
+        fetcher?.admit()
+        return bitmap?.let(CoverUiState::Ready)
     }
 
     private fun reportCoverFailure(stage: String, url: String, reason: String) {
@@ -67,8 +102,18 @@ internal class DefaultCoverRepository(
             emit(CoverUiState.Failed(CoverFailureReason.INVALID_REFERENCE, request.fallback))
             return@flow
         }
-        cached(request)?.let {
-            emit(it)
+        var fetcher: CoverMediaFetcher? = null
+        val cachedState: CoverUiState? = try {
+            fetcher = mediaFetcher?.prepare(request)
+            fetcher?.admit()
+            cachedOwned(request, fetcher)
+        } catch (error: Throwable) {
+            mediaFailureState(request, error)
+        }
+        if (cachedState != null) {
+            if (cachedState is CoverUiState.Ready) fetcher?.admit() else mediaFetcher?.admit()
+            requirePartition(request)
+            emit(cachedState)
             return@flow
         }
         emit(CoverUiState.Loading(request.fallback))
@@ -80,22 +125,29 @@ internal class DefaultCoverRepository(
                     request.targetWidthPx,
                     request.targetHeightPx,
                     request.mediaKind,
+                    fetcher,
                 ),
             )
-        } catch (error: MediaLoadException) {
-            reportCoverFailure("fetch", request.transportUrl, error.failure.name)
-            CoverUiState.Failed(error.failure.toPublicReason(), request.fallback)
-        } catch (error: CancellationException) {
-            throw error
-        } catch (error: SecurityException) {
-            throw error
-        } catch (error: Error) {
-            throw error
-        } catch (_: Throwable) {
-            reportCoverFailure("fetch", request.transportUrl, CoverFailureReason.NETWORK.name)
-            CoverUiState.Failed(CoverFailureReason.NETWORK, request.fallback)
+        } catch (error: Throwable) {
+            mediaFailureState(request, error)
         }
+        if (state is CoverUiState.Ready) fetcher?.admit() else mediaFetcher?.admit()
+        requirePartition(request)
         emit(state)
+    }
+
+    private fun mediaFailureState(request: CoverRequest, error: Throwable): CoverUiState.Failed {
+        val reason = when (error) {
+            is MediaLoadException -> error.failure.toPublicReason()
+            is IllegalArgumentException -> CoverFailureReason.INVALID_REFERENCE
+            is CancellationException -> throw error
+            is SecurityException -> throw error
+            is Error -> throw error
+            else -> CoverFailureReason.NETWORK
+        }
+        val stage = if (error is IllegalArgumentException) "reference" else "fetch"
+        reportCoverFailure(stage, request.transportUrl, if (error is MediaLoadException) error.failure.name else reason.name)
+        return CoverUiState.Failed(reason, request.fallback)
     }
 
     override fun close() {

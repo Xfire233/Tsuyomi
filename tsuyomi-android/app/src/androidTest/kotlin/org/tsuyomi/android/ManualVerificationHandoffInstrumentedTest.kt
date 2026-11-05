@@ -8,6 +8,7 @@ import android.content.pm.ActivityInfo
 import android.net.Uri
 import android.webkit.CookieManager
 import android.webkit.WebResourceRequest
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceResponse
 import android.view.View
 import android.view.ViewGroup
@@ -51,6 +52,14 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.assertIsNotDisplayed
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipe
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.text.TextRange
+import android.content.Context
+import android.graphics.Rect
+import android.view.inputmethod.InputMethodManager
+import org.tsuyomi.core.ui.components.TSUYOMI_NAVIGATION_TAG_PREFIX
 import androidx.compose.ui.test.performTextInput
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
@@ -104,6 +113,253 @@ class ManualVerificationHandoffInstrumentedTest {
     }
 
     @Test
+    fun standard_root_navigation_returns_to_native_bottom_after_real_ime_and_search_sheet() {
+        cleanSessionState()
+        Phase2SourceGateway.resetOperationCounts()
+        val activity = composeRule.activity
+        val window = activity.window
+        val displayController = (activity.application as TsuyomiApplication).displayController
+        val previousDisplay = runBlocking { displayController.preferences.first().displayPreference }
+        val tolerance = activity.resources.displayMetrics.density * 2f
+        val ime = activity.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        data class NativeViewport(
+            val width: Int,
+            val height: Int,
+            val content: Rect,
+            val visible: Rect,
+            val safeBottom: Int,
+            val imeVisible: Boolean,
+            val imeBottom: Int,
+            val softInputMode: Int,
+        )
+        fun nativeViewport(): NativeViewport = composeRule.runOnUiThread {
+            val decor = window.decorView
+            val insets = requireNotNull(ViewCompat.getRootWindowInsets(decor))
+            val content = activity.findViewById<View>(android.R.id.content)
+            val location = IntArray(2)
+            content.getLocationInWindow(location)
+            NativeViewport(
+                decor.width,
+                decor.height,
+                Rect(location[0], location[1], location[0] + content.width, location[1] + content.height),
+                Rect().also(decor::getWindowVisibleDisplayFrame),
+                decor.height - insets.getInsets(
+                    WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout(),
+                ).bottom,
+                insets.isVisible(WindowInsetsCompat.Type.ime()),
+                insets.getInsets(WindowInsetsCompat.Type.ime()).bottom,
+                window.attributes.softInputMode,
+            )
+        }
+        fun navigationBounds() = composeRule.onNode(
+            hasText("浏览") and hasClickAction() and hasAnyAncestor(
+                hasTestTag("${TSUYOMI_NAVIGATION_TAG_PREFIX}bottom_bar") or
+                    hasTestTag("${TSUYOMI_NAVIGATION_TAG_PREFIX}compact_bottom_bar"),
+            ),
+        ).assertIsDisplayed().fetchSemanticsNode().boundsInWindow
+        fun query() = composeRule.onNode(hasSetTextAction())
+        fun waitForComposeText(text: String, present: Boolean = true) {
+            composeRule.waitUntil(15_000) {
+                composeRule.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty() == present
+            }
+        }
+        fun assertQueryRetained(expectedSearchRequests: Int = 0, checkIdleState: Boolean = true) {
+            val config = query().fetchSemanticsNode().config
+            assertEquals("雨狐", config[SemanticsProperties.EditableText].text)
+            assertEquals("The middle caret must survive IME and modal return", TextRange(1), config[SemanticsProperties.TextSelectionRange])
+            if (checkIdleState && expectedSearchRequests == 0) composeRule.onNodeWithText("输入查询后搜索").assertExists()
+            assertEquals("Only the explicit fixture submission may dispatch a search", expectedSearchRequests, Phase2SourceGateway.searchRequestCount())
+            assertEquals("The regression must never use external transport", 0, Phase2SourceGateway.liveTransportRequestCount())
+            assertEquals(0, Phase2SourceGateway.websiteMutationCount())
+        }
+        try {
+            runBlocking { displayController.setDisplayPreference(DisplayPreference.STANDARD) }
+            waitForComposeText("书架")
+            composeRule.onNodeWithText("浏览").performClick()
+            composeRule.onNodeWithContentDescription("聚合搜索").performClick()
+            waitForComposeText("输入查询后搜索")
+            waitForComposeText("全部可用来源（1）")
+            composeRule.waitUntil(10_000) { !nativeViewport().imeVisible }
+            val baseline = nativeViewport()
+            val baselineRoot = composeRule.onRoot(useUnmergedTree = true).fetchSemanticsNode().boundsInWindow
+            val baselineNavigation = navigationBounds()
+            assertEquals("Native edge-to-edge root must start full-height", Rect(0, 0, baseline.width, baseline.height), baseline.content)
+            assertEquals(0f, baselineRoot.left, tolerance)
+            assertEquals(baseline.width.toFloat(), baselineRoot.right, tolerance)
+            assertEquals(0f, baselineRoot.top, tolerance)
+            assertEquals(baseline.height.toFloat(), baselineRoot.bottom, tolerance)
+            assertTrue(
+                "Navigation baseline must sit immediately above the native system bar: $baselineNavigation, $baseline",
+                baselineNavigation.bottom <= baseline.safeBottom + tolerance &&
+                    baseline.safeBottom - baselineNavigation.bottom <= baselineNavigation.height / 4f,
+            )
+
+            // A real focused Compose text editor and InputMethodManager, not synthetic IME insets.
+            query().performTouchInput { click() }
+            query().performTextReplacement("雨狐")
+            query().performSemanticsAction(SemanticsActions.SetSelection) { it(1, 1, false) }
+            composeRule.runOnUiThread {
+                val editor = requireNotNull(activity.currentFocus) { "Search query has no native focused editor" }
+                ime.showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT)
+            }
+            composeRule.waitUntil(10_000) {
+                val native = nativeViewport()
+                native.imeVisible && native.imeBottom > native.height - native.safeBottom &&
+                    native.visible.bottom < baseline.visible.bottom - tolerance
+            }
+            var shown = nativeViewport()
+            assertTrue("The native IME must actually be shown: $shown", shown.imeVisible)
+            assertQueryRetained(checkIdleState = false)
+
+            // Check each return independently: opening a sheet must not repair a failed IME return.
+            // Check the clickable item, not the padded outer bar which still reaches the bottom.
+            var beforeStatusGeometry: String? = null
+            var beforeStatusDone: NativeViewport? = null
+            var firstStatusDoneReturn: String? = null
+            fun assertViewportRestored(checkpoint: String, expectedSearchRequests: Int = 0) {
+                var stableSince = 0L
+                try {
+                    composeRule.waitUntil(10_000) {
+                        val native = nativeViewport()
+                        val root = composeRule.onRoot(useUnmergedTree = true).fetchSemanticsNode().boundsInWindow
+                        val navigation = navigationBounds()
+                        val restored = !native.imeVisible && native.width == baseline.width && native.height == baseline.height &&
+                            native.content == baseline.content && abs(root.top - baselineRoot.top) <= tolerance &&
+                            abs(root.bottom - baselineRoot.bottom) <= tolerance &&
+                            abs(root.left - baselineRoot.left) <= tolerance && abs(root.right - baselineRoot.right) <= tolerance &&
+                            abs(native.safeBottom - baseline.safeBottom) <= tolerance &&
+                            abs((native.safeBottom - navigation.bottom) - (baseline.safeBottom - baselineNavigation.bottom)) <= tolerance &&
+                            abs(navigation.center.y - baselineNavigation.center.y) <= tolerance &&
+                            abs(native.visible.bottom - baseline.visible.bottom) <= tolerance
+                        if (!restored) stableSince = 0L
+                        else if (stableSince == 0L) stableSince = SystemClock.uptimeMillis()
+                        restored && SystemClock.uptimeMillis() - stableSince >= 300L
+                    }
+                } catch (failure: ComposeTimeoutException) {
+                    val returned = nativeViewport()
+                    val discriminator = if (returned.imeVisible) {
+                        "Native IME is still shown at $checkpoint; this is not the hidden-IME root-gap discriminator. "
+                    } else {
+                        "Native IME is hidden but root/navigation geometry was not restored at $checkpoint. "
+                    }
+                    throw AssertionError(
+                        discriminator +
+                            "baseline=$baseline nav=$baselineNavigation root=$baselineRoot; " +
+                            "shown=$shown; beforeStatus=$beforeStatusGeometry; beforeDone=$beforeStatusDone; " +
+                            "firstDoneReturn=$firstStatusDoneReturn; returned=$returned nav=${navigationBounds()} " +
+                            "root=${composeRule.onRoot(useUnmergedTree = true).fetchSemanticsNode().boundsInWindow}",
+                        failure,
+                    )
+                }
+                assertTrue("The original root Activity and Window must remain mounted at $checkpoint", composeRule.activity === activity && composeRule.activity.window === window)
+                assertQueryRetained(expectedSearchRequests)
+            }
+
+            // Native Back must restore the original viewport before any modal interaction.
+            pressBack()
+            assertViewportRestored("native keyboard Back, before opening any sheet")
+            composeRule.onNodeWithText("条件").performClick()
+            waitForComposeText("查询方式")
+            pressBack()
+            waitForComposeText("查询方式", present = false)
+            assertViewportRestored("Conditions sheet Back")
+            composeRule.onNodeWithText("输入查询后搜索").assertIsDisplayed()
+
+            // Repeat on an applied result, not just the idle/Conditions negative control above.
+            // The sole installed synthetic V1 source maps this keyword to search.html (two books).
+            query().performTouchInput { click() }
+            query().performSemanticsAction(SemanticsActions.SetSelection) { it(1, 1, false) }
+            composeRule.runOnUiThread {
+                ime.showSoftInput(requireNotNull(activity.currentFocus), 0)
+            }
+            composeRule.waitUntil(10_000) {
+                val native = nativeViewport()
+                native.imeVisible && native.imeBottom > native.height - native.safeBottom &&
+                    native.visible.bottom < baseline.visible.bottom - tolerance
+            }
+            shown = nativeViewport()
+            assertQueryRetained(checkIdleState = false)
+            composeRule.onNodeWithContentDescription("提交搜索").assertIsEnabled().performTouchInput { click() }
+            waitForComposeText("搜索完成")
+            composeRule.onNodeWithText("搜索完成").assertIsDisplayed()
+            val results = composeRule.onNodeWithTag("search-results-scroll")
+            val fixtureTitles = listOf("雾港纪事", "星环邮差")
+            val appliedSearchRequests = Phase2SourceGateway.searchRequestCount()
+            assertEquals("One keyword submission to the sole fixture source must issue exactly one search", 1, appliedSearchRequests)
+            assertQueryRetained(appliedSearchRequests)
+            beforeStatusGeometry = "native=${nativeViewport()} nav=${navigationBounds()} " +
+                "root=${composeRule.onRoot(useUnmergedTree = true).fetchSemanticsNode().boundsInWindow}"
+            assertTrue("Status must be opened while the real keyboard remains shown: $beforeStatusGeometry", nativeViewport().imeVisible)
+            // No Back, hide request or result-list scroll may precede this first Status/Done return.
+            composeRule.onNodeWithText("搜索完成").assertIsDisplayed().performTouchInput { click() }
+            waitForComposeText("来源状态")
+            composeRule.onNodeWithText("Wenku8 搜索测试：已加载 2 项").assertIsDisplayed()
+            val appliedSourceCount = composeRule.onAllNodesWithText("：已加载", substring = true).fetchSemanticsNodes().size
+            assertEquals("The applied status sheet must describe the one installed fixture source", 1, appliedSourceCount)
+            assertEquals(appliedSearchRequests, Phase2SourceGateway.searchRequestCount())
+            beforeStatusDone = nativeViewport()
+            composeRule.onNodeWithText("完成").assertIsDisplayed().performTouchInput { click() }
+            waitForComposeText("来源状态", present = false)
+            firstStatusDoneReturn = "native=${nativeViewport()} nav=${navigationBounds()} " +
+                "root=${composeRule.onRoot(useUnmergedTree = true).fetchSemanticsNode().boundsInWindow}"
+            // Observe the unmodified first return before even a semantic list scroll can repair it.
+            // If Done leaves the IME shown, the oracle reports that distinct outcome; it never hides it.
+            assertViewportRestored("applied SourceStatus visible Done, without prior keyboard Back or hide", appliedSearchRequests)
+
+            fun assertAppliedResultsRetained() {
+                fixtureTitles.forEach { title ->
+                    results.performScrollToNode(hasText(title))
+                    composeRule.onNodeWithText(title).assertIsDisplayed()
+                    assertEquals(1, composeRule.onAllNodesWithText(title).fetchSemanticsNodes().size)
+                }
+                val retainedSourceCountLabel = "全部可用来源（$appliedSourceCount）"
+                results.performScrollToNode(hasText(retainedSourceCountLabel))
+                composeRule.onNodeWithText(retainedSourceCountLabel).assertIsDisplayed()
+                assertQueryRetained(appliedSearchRequests)
+            }
+            assertAppliedResultsRetained()
+
+            // Keep the independent applied-query Back control, after the untouched Done checkpoint.
+            query().performTouchInput { click() }
+            query().performSemanticsAction(SemanticsActions.SetSelection) { it(1, 1, false) }
+            composeRule.runOnUiThread {
+                ime.showSoftInput(requireNotNull(activity.currentFocus), InputMethodManager.SHOW_IMPLICIT)
+            }
+            composeRule.waitUntil(10_000) {
+                val native = nativeViewport()
+                native.imeVisible && native.imeBottom > native.height - native.safeBottom &&
+                    native.visible.bottom < baseline.visible.bottom - tolerance
+            }
+            shown = nativeViewport()
+            assertQueryRetained(appliedSearchRequests)
+            pressBack()
+            assertViewportRestored("applied query native keyboard Back, before reopening Status", appliedSearchRequests)
+            assertAppliedResultsRetained()
+
+            // Retain the original already-hidden-IME Status/Back negative control as well.
+            results.performScrollToNode(hasText("搜索完成"))
+            composeRule.onNodeWithText("搜索完成").performClick()
+            waitForComposeText("来源状态")
+            composeRule.onNodeWithText("Wenku8 搜索测试：已加载 2 项").assertIsDisplayed()
+            assertEquals(appliedSearchRequests, Phase2SourceGateway.searchRequestCount())
+            pressBack()
+            waitForComposeText("来源状态", present = false)
+            assertViewportRestored("applied SourceStatus sheet Back", appliedSearchRequests)
+            assertAppliedResultsRetained()
+        } finally {
+            try {
+                composeRule.runOnUiThread {
+                    activity.currentFocus?.clearFocus()
+                    ime.hideSoftInputFromWindow(window.decorView.windowToken, 0)
+                }
+                composeRule.waitUntil(10_000) { !nativeViewport().imeVisible }
+            } finally {
+                runBlocking { displayController.setDisplayPreference(previousDisplay) }
+            }
+        }
+    }
+
+    @Test
     fun standard_settings_dialogs_restore_with_their_route_and_dismiss_without_popping_it() {
         cleanSessionState()
         runBlocking {
@@ -149,11 +405,13 @@ class ManualVerificationHandoffInstrumentedTest {
         performPlatformClick("浏览")
         waitForText("聚合搜索")
         performPlatformClick("聚合搜索")
-        waitForText("输入关键词后搜索")
+        waitForText("输入查询后搜索")
         composeRule.onNode(hasSetTextAction()).performTextInput("login")
         waitForText("login")
         performPlatformClick("提交搜索")
-        waitForText("此来源需要用户手动登录。")
+        waitForText("来源请求未完成")
+        performPlatformClick("来源请求未完成")
+        waitForText("来源需要登录")
         assertEquals(1, Phase2SourceGateway.searchRequestCount())
 
         performPlatformClick("手动登录或验证")
@@ -171,9 +429,18 @@ class ManualVerificationHandoffInstrumentedTest {
             .assertIsDisplayed()
             .fetchSemanticsNode()
             .boundsInWindow
-        val windowHeight = composeRule.runOnUiThread { composeRule.activity.window.decorView.height.toFloat() }
+        val safeBounds = composeRule.runOnUiThread {
+            val view = composeRule.activity.window.decorView
+            val insets = requireNotNull(ViewCompat.getRootWindowInsets(view)).getInsets(
+                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime(),
+            )
+            android.graphics.Rect(insets.left, insets.top, view.width - insets.right, view.height - insets.bottom)
+        }
         val windowWidth = composeRule.runOnUiThread { composeRule.activity.window.decorView.width.toFloat() }
-        assertTrue("Verification WebView is not full-window: $webViewBounds", webViewBounds.height >= windowHeight * 0.95f)
+        assertTrue("Verification WebView overlaps the status/cutout area: $webViewBounds", webViewBounds.top >= safeBounds.top)
+        assertTrue("Verification WebView overlaps the left unsafe area: $webViewBounds", webViewBounds.left >= safeBounds.left)
+        assertTrue("Verification WebView overlaps the right unsafe area: $webViewBounds", webViewBounds.right <= safeBounds.right)
+        assertTrue("Verification WebView overlaps navigation or the IME: $webViewBounds", webViewBounds.bottom <= safeBounds.bottom)
         assertTrue(
             "Verification host identity should stay away from common left-aligned site titles: $identityBounds",
             identityBounds.center.x > windowWidth * 0.5f,
@@ -243,7 +510,7 @@ class ManualVerificationHandoffInstrumentedTest {
     }
 
     @Test
-    fun e_ink_search_consumes_explicit_verified_page_without_replaying_native_search() {
+    fun e_ink_search_consumes_exact_second_step_without_replaying_native_search() {
         cleanSessionState()
         Phase2SourceGateway.resetOperationCounts()
         runBlocking {
@@ -253,10 +520,12 @@ class ManualVerificationHandoffInstrumentedTest {
         waitForText("书架")
         performPlatformClick("浏览")
         performPlatformClick("聚合搜索")
-        composeRule.onNode(hasSetTextAction()).performTextInput("login")
+        composeRule.onNode(hasSetTextAction()).performTextInput("two-step")
         performPlatformClick("提交搜索")
-        waitForText("此来源需要用户手动登录。")
-        assertEquals(1, Phase2SourceGateway.searchRequestCount())
+        waitForText("来源请求未完成")
+        performPlatformClick("来源请求未完成")
+        waitForText("来源需要登录")
+        assertEquals(2, Phase2SourceGateway.searchRequestCount())
         performPlatformClick("手动登录或验证")
         waitForWebViewSettled()
 
@@ -275,7 +544,7 @@ class ManualVerificationHandoffInstrumentedTest {
         assertTrue(cookieAccepted.get())
         val searchHtml = targetContext.assets.open("search.html").bufferedReader().use { it.readText() }
         val searchUrl =
-            "https://www.wenku8.net/modules/article/search.php?searchtype=articlename&searchkey=login&page=1"
+            "https://www.wenku8.net/modules/article/search.php?searchtype=articlename&searchkey=fixture-login-session&page=1"
         val searchRequested = installVerifiedPageFixture(searchUrl, searchHtml)
         composeRule.onNodeWithContentDescription("打开对应搜索页面").assertIsDisplayed().performClick()
         assertTrue(searchRequested.await(15, TimeUnit.SECONDS))
@@ -285,13 +554,19 @@ class ManualVerificationHandoffInstrumentedTest {
             successText = "雾港纪事",
             unboundText = targetContext.getString(R.string.verification_snapshot_unbound),
         )
-        composeRule.onNode(hasSetTextAction()).assertTextContains("login")
-        assertEquals(1, Phase2SourceGateway.searchRequestCount())
+        composeRule.onNode(hasSetTextAction()).assertTextContains("two-step")
+        assertEquals(2, Phase2SourceGateway.searchRequestCount())
         assertEquals(0, Phase2SourceGateway.websiteMutationCount())
         val session = requireNotNull(VerifiedBrowserSessionStore(targetContext).getSnapshot(
             SourceCredentialPartition(WENKU8_SOURCE_ID, WENKU8_ORIGIN),
         )).session
         assertTrue(session.requestCookies.contains("fixture_session=accepted"))
+        // Saving changed cookies retires only this original search lease. Snapshot metadata is
+        // still visible, but fresh native search must be explicit and its step budget starts anew.
+        waitForText("续页或验证会话已失效，请重新搜索")
+        performPlatformClick("重新搜索")
+        waitForText("雾港纪事")
+        assertEquals(4, Phase2SourceGateway.searchRequestCount())
         performPlatformClick("雾港纪事")
         waitForText("书籍详情")
         waitForDirectoryChapterIndex()
@@ -299,7 +574,7 @@ class ManualVerificationHandoffInstrumentedTest {
         assertEquals(1, Phase2SourceGateway.directoryRequestCount())
         pressBack()
         waitForText("雾港纪事")
-        assertEquals(1, Phase2SourceGateway.searchRequestCount())
+        assertEquals(4, Phase2SourceGateway.searchRequestCount())
     }
 
     @Test
@@ -313,7 +588,7 @@ class ManualVerificationHandoffInstrumentedTest {
         performPlatformClick("浏览")
         waitForText("聚合搜索")
         performPlatformClick("聚合搜索")
-        waitForText("输入关键词后搜索")
+        waitForText("输入查询后搜索")
         composeRule.onNode(hasSetTextAction()).performTextInput("fixture")
         waitForText("fixture")
         performPlatformClick("提交搜索")
@@ -373,7 +648,7 @@ class ManualVerificationHandoffInstrumentedTest {
         performPlatformClick("浏览")
         waitForText("聚合搜索")
         performPlatformClick("聚合搜索")
-        waitForText("输入关键词后搜索")
+        waitForText("输入查询后搜索")
         composeRule.onNode(hasSetTextAction()).performTextInput("fixture")
         waitForText("fixture")
         performPlatformClick("提交搜索")
@@ -386,7 +661,7 @@ class ManualVerificationHandoffInstrumentedTest {
         Phase2SourceGateway.resetOperationCounts()
 
         composeRule.onNodeWithTag("detail-author").performClick()
-        waitForText("搜索作者")
+        waitForText("聚合搜索")
         waitForText("雾港纪事")
         composeRule.onNode(hasSetTextAction()).assertTextContains("林川")
         composeRule.onNodeWithText("星环邮差").assertDoesNotExist()
@@ -396,7 +671,7 @@ class ManualVerificationHandoffInstrumentedTest {
         waitForText("上次更新：2026-02-03")
         pressBack()
         try {
-            waitForText("搜索作者")
+            waitForText("聚合搜索")
         } catch (failure: androidx.compose.ui.test.ComposeTimeoutException) {
             System.err.println(composeRule.onRoot(useUnmergedTree = true).printToString())
             throw failure
@@ -405,9 +680,13 @@ class ManualVerificationHandoffInstrumentedTest {
         composeRule.onNodeWithText("星环邮差").assertDoesNotExist()
         assertEquals(1, Phase2SourceGateway.searchRequestCount())
         composeRule.activityRule.scenario.recreate()
-        waitForText("搜索作者")
+        waitForText("聚合搜索")
         composeRule.onNodeWithText("雾港纪事").assertIsDisplayed()
         assertEquals(1, Phase2SourceGateway.searchRequestCount())
+        performPlatformClick("条件")
+        waitForText("查询方式")
+        performPlatformClick("关键词")
+        performPlatformClick("完成")
         composeRule.onNode(hasSetTextAction()).performTextReplacement("fixture")
         waitForText("fixture")
         performPlatformClick("提交搜索")
@@ -428,7 +707,7 @@ class ManualVerificationHandoffInstrumentedTest {
         performPlatformClick("浏览")
         waitForText("聚合搜索")
         performPlatformClick("聚合搜索")
-        waitForText("输入关键词后搜索")
+        waitForText("输入查询后搜索")
         composeRule.onNode(hasSetTextAction()).performTextInput("fixture")
         waitForText("fixture")
         performPlatformClick("提交搜索")
@@ -481,7 +760,7 @@ class ManualVerificationHandoffInstrumentedTest {
         performPlatformClick("浏览")
         waitForText("聚合搜索")
         performPlatformClick("聚合搜索")
-        waitForText("输入关键词后搜索")
+        waitForText("输入查询后搜索")
         composeRule.onNode(hasSetTextAction()).performTextInput("fixture")
         waitForText("fixture")
         performPlatformClick("提交搜索")
@@ -525,6 +804,121 @@ class ManualVerificationHandoffInstrumentedTest {
     }
 
     @Test
+    fun standard_verification_identity_leaves_top_controls_and_same_origin_login_usable() {
+        cleanSessionState()
+        Phase2SourceGateway.resetOperationCounts()
+        val displayController = (composeRule.activity.application as TsuyomiApplication).displayController
+        runBlocking { displayController.setDisplayPreference(DisplayPreference.STANDARD) }
+        waitForText("书架")
+        performPlatformClick("浏览")
+        performPlatformClick("聚合搜索")
+        composeRule.onNode(hasSetTextAction()).performTextInput("challenge")
+        performPlatformClick("提交搜索")
+        waitForText("来源请求未完成")
+        performPlatformClick("来源请求未完成")
+        performPlatformClick("手动登录或验证")
+        waitForWebViewSettled()
+
+        val homeUrl = "${WENKU8_ORIGIN.canonical}/fixture-verification-home.php"
+        val loginUrl = "${WENKU8_ORIGIN.canonical}/fixture-verification-login.php"
+        val homeHtml = """
+            <!doctype html><html><head>
+            <meta name="viewport" content="width=device-width,initial-scale=1">
+            <style>body{margin:0}#target{position:fixed;top:0;left:16px;width:56px;height:80px}
+            #target.open{left:auto;right:16px}#login{position:fixed;top:96px;right:16px;
+            display:block;padding:16px;font-size:18px}</style></head><body>
+            <button id="target" type="button" data-clicks="0" aria-label="Fixture menu"
+            onclick="this.dataset.clicks=String(Number(this.dataset.clicks)+1);this.classList.toggle('open');document.getElementById('menu').hidden=!this.classList.contains('open')">Menu</button>
+            <nav id="menu" hidden><a id="login" href="$loginUrl">Login</a></nav>
+            <input id="draft" type="hidden" value="homepage">
+            </body></html>
+        """.trimIndent()
+        val loginHtml = """
+            <!doctype html><html><head>
+            <meta name="viewport" content="width=device-width,initial-scale=1">
+            <style>body{margin:0}#draft{position:absolute;left:24px;top:120px;
+            width:220px;height:48px;font-size:18px}</style></head><body>
+            <label for="draft">Fixture username</label><input id="draft" value="" autocomplete="off">
+            <button id="target" type="button" data-clicks="0">Continue</button>
+            </body></html>
+        """.trimIndent()
+        val requested = installVerifiedPageFixture(homeUrl, homeHtml, mapOf(loginUrl to loginHtml))
+        val originalWebView = composeRule.runOnUiThread {
+            requireNotNull(findWebView(composeRule.activity.window.decorView)).also { it.loadUrl(homeUrl) }
+        }
+        assertTrue("The homepage fixture was not requested", requested.await(15, TimeUnit.SECONDS))
+        waitForWebViewSettled(homeUrl, homeHtml)
+        waitForWebViewVisualState()
+
+        fun assertIdentityOutsideWebViewport() {
+            val identity = composeRule.onNodeWithTag("verification-host-identity")
+                .assertIsDisplayed().fetchSemanticsNode()
+            assertTrue("Trusted source identity must not offer a click action", !identity.config.contains(SemanticsActions.OnClick))
+            composeRule.onNodeWithText(targetContext.getString(R.string.verification_host_identity, "Wenku8 搜索测试"))
+                .assertIsDisplayed()
+            val bounds = identity.boundsInWindow
+            composeRule.runOnUiThread {
+                val view = requireNotNull(findWebView(composeRule.activity.window.decorView))
+                assertTrue("Reflow must keep the existing controlled WebView", view === originalWebView)
+                assertEquals(ViewGroup.LayoutParams.MATCH_PARENT, view.layoutParams.width)
+                assertEquals(ViewGroup.LayoutParams.MATCH_PARENT, view.layoutParams.height)
+                val location = IntArray(2).also(view::getLocationInWindow)
+                val density = view.resources.displayMetrics.density
+                val spacing = org.tsuyomi.core.ui.theme.TsuyomiSpacing.Sm.value * density
+                val tolerance = density * 2f
+                val safeTop = requireNotNull(ViewCompat.getRootWindowInsets(view)).getInsets(
+                    WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout(),
+                ).top
+                assertEquals("Safe top must be applied only once to the host strip", safeTop + spacing, bounds.top, tolerance)
+                assertTrue("Host identity must not overlap the native website viewport", bounds.bottom <= location[1] + tolerance)
+                assertEquals("No second safe-top padding belongs inside the WebView", bounds.bottom + spacing, location[1].toFloat(), tolerance)
+            }
+        }
+        assertIdentityOutsideWebViewport()
+        tapWebViewProbe(readWebViewTouchProbe(), "target")
+        composeRule.waitUntil(5_000) { readWebViewTouchProbe().getInt("clicks") == 1 }
+        waitForWebViewVisualState()
+        // The open menu moves its real close control to the top right, underneath the old overlay.
+        tapWebViewProbe(readWebViewTouchProbe(), "target")
+        composeRule.waitUntil(5_000) { readWebViewTouchProbe().getInt("clicks") == 2 }
+        waitForWebViewVisualState()
+        tapWebViewProbe(readWebViewTouchProbe(), "target")
+        composeRule.waitUntil(5_000) { readWebViewTouchProbe().getInt("clicks") == 3 }
+        waitForWebViewVisualState()
+        tapWebViewProbe(readWebViewTouchProbe(targetId = "login"), "target")
+        waitForWebViewSettled(loginUrl, loginHtml)
+        waitForWebViewVisualState()
+        assertIdentityOutsideWebViewport()
+        composeRule.onNodeWithTag("verification-feedback").assertDoesNotExist()
+        tapWebViewProbe(readWebViewTouchProbe(), "draft")
+        composeRule.waitUntil(5_000) { readWebViewTouchProbe().getString("focused") == "draft" }
+        InstrumentationRegistry.getInstrumentation().sendStringSync("fixture-user")
+        composeRule.waitUntil(5_000) { readWebViewTouchProbe().getString("draft") == "fixture-user" }
+        val ime = composeRule.activity.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        composeRule.runOnUiThread { ime.showSoftInput(originalWebView, InputMethodManager.SHOW_IMPLICIT) }
+        composeRule.waitUntil(10_000) {
+            composeRule.runOnUiThread {
+                ViewCompat.getRootWindowInsets(originalWebView)?.isVisible(WindowInsetsCompat.Type.ime()) == true
+            }
+        }
+        composeRule.onNodeWithTag("verification-action-dock").assertIsDisplayed()
+        assertIdentityOutsideWebViewport()
+        assertEquals("fixture-user", readWebViewTouchProbe().getString("draft"))
+        pressBack()
+        composeRule.waitUntil(10_000) {
+            composeRule.runOnUiThread {
+                ViewCompat.getRootWindowInsets(originalWebView)?.isVisible(WindowInsetsCompat.Type.ime()) == false
+            }
+        }
+        assertIdentityOutsideWebViewport()
+        assertEquals("fixture-user", readWebViewTouchProbe().getString("draft"))
+        performPlatformClick(targetContext.getString(R.string.verification_cancel_action))
+        waitForText("challenge")
+        assertEquals(0, Phase2SourceGateway.liveTransportRequestCount())
+        assertEquals(0, Phase2SourceGateway.websiteMutationCount())
+    }
+
+    @Test
     fun e_ink_webview_pixels_match_native_taps_and_profile_switch_preserves_form() {
         cleanSessionState()
         val displayController = (composeRule.activity.application as TsuyomiApplication).displayController
@@ -534,6 +928,8 @@ class ManualVerificationHandoffInstrumentedTest {
         performPlatformClick("聚合搜索")
         composeRule.onNode(hasSetTextAction()).performTextInput("challenge")
         performPlatformClick("提交搜索")
+        waitForText("来源请求未完成")
+        performPlatformClick("来源请求未完成")
         performPlatformClick("手动登录或验证")
         waitForWebViewSettled()
         val url = "https://www.wenku8.net/login.php"
@@ -659,7 +1055,7 @@ class ManualVerificationHandoffInstrumentedTest {
         composeRule.waitForIdle()
     }
 
-    private fun readWebViewTouchProbe(): JSONObject {
+    private fun readWebViewTouchProbe(targetId: String = "target"): JSONObject {
         val completed = CountDownLatch(1)
         var result: JSONObject? = null
         composeRule.runOnUiThread {
@@ -670,7 +1066,7 @@ class ManualVerificationHandoffInstrumentedTest {
                 function point(id){var r=document.getElementById(id).getBoundingClientRect();
                 return {x:${location[0]}+(r.left+r.width/2-v.offsetLeft)*s,
                 y:${location[1]}+(r.top+r.height/2-v.offsetTop)*s};}
-                return JSON.stringify({target:point('target'),draftPoint:point('draft'),
+                return JSON.stringify({target:point(${JSONObject.quote(targetId)}),draftPoint:point('draft'),
                 clicks:Number(document.getElementById('target').dataset.clicks),
                 draft:document.getElementById('draft').value,focused:document.activeElement.id});})()
             """.trimIndent()) { value ->
@@ -745,13 +1141,15 @@ class ManualVerificationHandoffInstrumentedTest {
         performPlatformClick("浏览")
         waitForText("聚合搜索")
         performPlatformClick("聚合搜索")
-        waitForText("输入关键词后搜索")
-        waitForQuickJsLaneCount(1)
+        waitForText("输入查询后搜索")
+        waitForText("全部可用来源（1）")
+        waitForQuickJsLaneCount(0)
 
         composeRule.activityRule.scenario.recreate()
 
-        waitForText("输入关键词后搜索")
-        waitForQuickJsLaneCount(1)
+        waitForText("输入查询后搜索")
+        waitForText("全部可用来源（1）")
+        waitForQuickJsLaneCount(0)
         composeRule.onNode(hasSetTextAction()).performTextInput("fixture")
         waitForText("fixture")
         performPlatformClick("提交搜索")
@@ -773,7 +1171,7 @@ class ManualVerificationHandoffInstrumentedTest {
         performPlatformClick("浏览")
         waitForText("聚合搜索")
         performPlatformClick("聚合搜索")
-        waitForText("输入关键词后搜索")
+        waitForText("输入查询后搜索")
         composeRule.onNode(hasSetTextAction()).performTextInput("fixture")
         waitForText("fixture")
         performPlatformClick("提交搜索")
@@ -805,7 +1203,7 @@ class ManualVerificationHandoffInstrumentedTest {
         performPlatformClick("浏览")
         waitForText("聚合搜索")
         performPlatformClick("聚合搜索")
-        waitForText("输入关键词后搜索")
+        waitForText("输入查询后搜索")
         composeRule.onNode(hasSetTextAction()).performTextInput("fixture")
         waitForText("fixture")
         performPlatformClick("提交搜索")
@@ -908,7 +1306,7 @@ class ManualVerificationHandoffInstrumentedTest {
         performPlatformClick("浏览")
         waitForText("聚合搜索")
         performPlatformClick("聚合搜索")
-        waitForText("输入关键词后搜索")
+        waitForText("输入查询后搜索")
         composeRule.onNode(hasSetTextAction()).performTextInput("fixture")
         waitForText("fixture")
         performPlatformClick("提交搜索")
@@ -974,7 +1372,7 @@ class ManualVerificationHandoffInstrumentedTest {
             performPlatformClick("浏览")
             waitForText("聚合搜索")
             performPlatformClick("聚合搜索")
-            waitForText("输入关键词后搜索")
+            waitForText("输入查询后搜索")
             composeRule.onNode(hasSetTextAction()).performTextInput("fixture")
             performPlatformClick("提交搜索")
             waitForText("雾港纪事")
@@ -1079,7 +1477,7 @@ class ManualVerificationHandoffInstrumentedTest {
         performPlatformClick("浏览")
         waitForText("聚合搜索")
         performPlatformClick("聚合搜索")
-        waitForText("输入关键词后搜索")
+        waitForText("输入查询后搜索")
         composeRule.onNode(hasSetTextAction()).performTextInput("fixture")
         waitForText("fixture")
         performPlatformClick("提交搜索")
@@ -1482,8 +1880,87 @@ class ManualVerificationHandoffInstrumentedTest {
     }
 
 
+    @Test
+    fun renderer_loss_returns_failure_preserves_saved_sessions_and_requires_explicit_reentry() {
+        cleanSessionState()
+        Phase2SourceGateway.resetOperationCounts()
+        runBlocking {
+            (composeRule.activity.application as TsuyomiApplication).displayController
+                .setDisplayPreference(DisplayPreference.STANDARD)
+        }
+        val partition = SourceCredentialPartition(WENKU8_SOURCE_ID, WENKU8_ORIGIN)
+        val otherPartition = SourceCredentialPartition("fixture.other.renderer", WENKU8_ORIGIN)
+        val store = VerifiedBrowserSessionStore(targetContext)
+        val saved = VerifiedBrowserSession("fixture_session=accepted", "fixture-renderer/1")
+        val otherSaved = VerifiedBrowserSession("other=retained", "fixture-other/1")
+        store.put(partition, saved)
+        store.put(otherPartition, otherSaved)
+        waitForText("书架")
+        performPlatformClick("浏览")
+        composeRule.waitUntil(15_000) {
+            composeRule.onAllNodesWithTag("browse-source-identity-$WENKU8_SOURCE_ID").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeRule.onNodeWithTag("browse-source-identity-$WENKU8_SOURCE_ID").performClick()
+        waitForText("Wenku8 书库")
+        composeRule.onNodeWithContentDescription("更多操作").performClick()
+        composeRule.onNodeWithText("登录验证").performClick()
+        waitForWebViewSettled()
+        val pageUrl = "https://www.wenku8.net/index.php"
+        val html = "<html><body>Renderer lifecycle fixture</body></html>"
+        val requested = installVerifiedPageFixture(pageUrl, html)
+        composeRule.runOnUiThread {
+            requireNotNull(findWebView(composeRule.activity.window.decorView)).loadUrl(pageUrl)
+        }
+        assertTrue(requested.await(15, TimeUnit.SECONDS))
+        waitForWebViewSettled(pageUrl, html)
+        val changed = CountDownLatch(1)
+        composeRule.runOnUiThread {
+            CookieManager.getInstance().setCookie(
+                WENKU8_ORIGIN.canonical,
+                "fixture_session=incomplete; Path=/; Secure",
+            ) { accepted ->
+                assertTrue(accepted)
+                changed.countDown()
+            }
+        }
+        assertTrue(changed.await(5, TimeUnit.SECONDS))
+        val deadView = composeRule.runOnUiThread {
+            val view = requireNotNull(findWebView(composeRule.activity.window.decorView))
+            assertTrue(requireNotNull(view.webViewRenderProcess).terminate())
+            view
+        }
+        waitForText(targetContext.getString(R.string.verification_start_failed))
+        composeRule.runOnUiThread {
+            assertTrue(findWebView(composeRule.activity.window.decorView) == null)
+            assertTrue(deadView.parent == null)
+        }
+        assertEquals(saved, requireNotNull(store.getSnapshot(partition)).session)
+        assertEquals(otherSaved, requireNotNull(store.getSnapshot(otherPartition)).session)
+        composeRule.onNodeWithText(targetContext.getString(R.string.verification_complete_action))
+            .assertDoesNotExist()
+        composeRule.onNodeWithText(targetContext.getString(R.string.verification_back)).performClick()
+        waitForText("Wenku8 书库")
+        composeRule.runOnUiThread { assertTrue(findWebView(composeRule.activity.window.decorView) == null) }
+        composeRule.onNodeWithContentDescription("更多操作").performClick()
+        composeRule.onNodeWithText("登录验证").performClick()
+        composeRule.waitUntil(15_000) {
+            composeRule.runOnUiThread {
+                val view = findWebView(composeRule.activity.window.decorView)
+                val cookies = CookieManager.getInstance().getCookie(WENKU8_ORIGIN.canonical).orEmpty()
+                view != null && view !== deadView && view.settings.userAgentString == saved.userAgent &&
+                    cookies.contains("fixture_session=accepted") && !cookies.contains("incomplete")
+            }
+        }
+        performPlatformClick(targetContext.getString(R.string.verification_cancel_action))
+        assertEquals(saved, requireNotNull(store.getSnapshot(partition)).session)
+        assertEquals(otherSaved, requireNotNull(store.getSnapshot(otherPartition)).session)
+        assertEquals(0, Phase2SourceGateway.websiteMutationCount())
+        assertEquals(0, Phase2SourceGateway.liveTransportRequestCount())
+    }
+
     private fun exerciseVerificationHandoff(profile: DisplayPreference) {
         cleanSessionState()
+        Phase2SourceGateway.resetOperationCounts()
         runBlocking {
             (composeRule.activity.application as TsuyomiApplication).displayController
                 .setDisplayPreference(profile)
@@ -1514,6 +1991,8 @@ class ManualVerificationHandoffInstrumentedTest {
         composeRule.onNode(hasSetTextAction()).performTextInput("challenge")
         waitForText("challenge")
         composeRule.onNodeWithContentDescription("提交搜索").performClick()
+        waitForText("来源请求未完成")
+        performPlatformClick("来源请求未完成")
         performPlatformClick("手动登录或验证")
         val searchRequestsBeforeLogin = Phase2SourceGateway.searchRequestCount()
         val completionLabel = targetContext.getString(
@@ -1555,7 +2034,10 @@ class ManualVerificationHandoffInstrumentedTest {
         assertTrue(storedSession.requestCookies.contains("fixture_session=accepted"))
         assertTrue(storedSession.userAgent.isNotBlank())
         waitForText("challenge")
-        composeRule.onNodeWithContentDescription("提交搜索").performClick()
+        performPlatformClick("来源请求未完成")
+        waitForText("登录已返回，请重试此来源")
+        performPlatformClick("重试此来源")
+        performPlatformClick("完成")
         waitForText("雾港纪事")
         assertEquals(searchRequestsBeforeLogin + 1, Phase2SourceGateway.searchRequestCount())
         if (profile == DisplayPreference.STANDARD) {
@@ -1639,33 +2121,47 @@ class ManualVerificationHandoffInstrumentedTest {
     }
 
 
-    private fun installVerifiedPageFixture(url: String, html: String): CountDownLatch {
+    private fun installVerifiedPageFixture(
+        url: String,
+        html: String,
+        additionalPages: Map<String, String> = emptyMap(),
+    ): CountDownLatch {
+        val pages = mapOf(url to html) + additionalPages
         val fixtureRequested = CountDownLatch(1)
         composeRule.runOnUiThread {
             val webView = requireNotNull(findWebView(composeRule.activity.window.decorView))
             val delegate = webView.webViewClient
             webView.webViewClient = object : WebViewClient() {
+                override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean =
+                    delegate.onRenderProcessGone(view, detail)
+
+                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
+                    delegate.shouldOverrideUrlLoading(view, request)
+
                 override fun shouldInterceptRequest(
                     view: WebView,
                     request: WebResourceRequest,
-                ): WebResourceResponse? = when {
-                    request.isForMainFrame && request.url.toString() == url -> {
-                        fixtureRequested.countDown()
-                        WebResourceResponse(
-                            "text/html",
+                ): WebResourceResponse? {
+                    val page = pages[request.url.toString()].takeIf { request.isForMainFrame }
+                    return when {
+                        page != null -> {
+                            if (request.url.toString() == url) fixtureRequested.countDown()
+                            WebResourceResponse(
+                                "text/html",
+                                "utf-8",
+                                200,
+                                "OK",
+                                emptyMap(),
+                                ByteArrayInputStream(page.encodeToByteArray()),
+                            )
+                        }
+                        request.url.host == "www.wenku8.net" -> WebResourceResponse(
+                            "text/plain",
                             "utf-8",
-                            200,
-                            "OK",
-                            emptyMap(),
-                            ByteArrayInputStream(html.encodeToByteArray()),
+                            ByteArrayInputStream(ByteArray(0)),
                         )
+                        else -> delegate.shouldInterceptRequest(view, request)
                     }
-                    request.url.host == "www.wenku8.net" -> WebResourceResponse(
-                        "text/plain",
-                        "utf-8",
-                        ByteArrayInputStream(ByteArray(0)),
-                    )
-                    else -> delegate.shouldInterceptRequest(view, request)
                 }
 
                 override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
@@ -1726,17 +2222,24 @@ class ManualVerificationHandoffInstrumentedTest {
     }
 
     private fun waitForDirectoryChapterIndex() {
+        // For this directory-backed fixture, both profiles expose this non-lazy control after chapters load.
         composeRule.waitUntil(timeoutMillis = 15_000) {
-            composeRule.onAllNodesWithText("2章", useUnmergedTree = true)
-                .fetchSemanticsNodes().isNotEmpty()
+            composeRule.onAllNodesWithTag("detail-reading-fab").fetchSemanticsNodes().isNotEmpty()
         }
+        val firstChapter = composeRule.onNodeWithTag("detail-chapter-10001")
         if (composeRule.onAllNodesWithTag("book-detail-scroll").fetchSemanticsNodes().isNotEmpty()) {
-            composeRule.onNodeWithTag("book-detail-scroll").performScrollToNode(hasText("第一章 雾中的灯塔"))
+            composeRule.onNodeWithTag("book-detail-scroll").performScrollToNode(hasTestTag("detail-chapter-10001"))
         } else {
-            while (!composeRule.onNodeWithText("第一章 雾中的灯塔").isDisplayed()) {
-                composeRule.onNodeWithText("下一页").assertIsEnabled().performClick()
+            composeRule.waitUntil(timeoutMillis = 15_000) {
+                if (firstChapter.isDisplayed()) {
+                    true
+                } else {
+                    composeRule.onNodeWithText("下一页").assertIsEnabled().performClick()
+                    firstChapter.isDisplayed()
+                }
             }
         }
+        firstChapter.assertTextContains("第一章 雾中的灯塔").assertIsDisplayed()
     }
 
     private fun rootDiagnostics(): String = runBlocking {
@@ -1948,25 +2451,23 @@ class ManualVerificationHandoffInstrumentedTest {
     }
 
     companion object {
-        private const val WENKU8_SOURCE_ID = "org.tsuyomi.wenku8"
+        private const val WENKU8_SOURCE_ID = AggregateSearchFixtureArchive.SourceId
         private val WENKU8_ORIGIN = HttpsOrigin("https://www.wenku8.net")
         private val targetContext
             get() = InstrumentationRegistry.getInstrumentation().targetContext
 
         @BeforeClass
         @JvmStatic
-        fun installFixtureSource() = runBlocking {
+        fun installFixtureSource(): Unit = runBlocking {
             cleanPrivateState()
-            val fixture = File(targetContext.cacheDir, "wenku8-fixture.hxp")
-            targetContext.assets.open("wenku8-fixture.hxp").use { input ->
-                fixture.outputStream().use(input::copyTo)
-            }
+            val fixture = AggregateSearchFixtureArchive.assemble(targetContext)
             val application = targetContext.applicationContext as TsuyomiApplication
             val controller = SourceInstallController(targetContext, application.libraryRepository)
             controller.prepare(Uri.fromFile(fixture), targetContext.contentResolver)
             check(controller.state is BrowseUiState.Approval) { "Fixture source was not prepared" }
-            controller.approve(allowDowngrade = false)
+            controller.approve(allowDowngrade = false, allowUnsignedRisk = true)
             check(controller.state is BrowseUiState.Installed) { "Fixture source was not installed" }
+            fixture.delete()
         }
 
         @AfterClass
@@ -1982,6 +2483,8 @@ class ManualVerificationHandoffInstrumentedTest {
             File(targetContext.noBackupFilesDir, "normalized-source-content").deleteRecursively()
             File(targetContext.noBackupFilesDir, "source-credentials").deleteRecursively()
             File(targetContext.cacheDir, "source-network-cache").deleteRecursively()
+            File(targetContext.cacheDir, "normalized-aggregate-search").deleteRecursively()
+            File(targetContext.noBackupFilesDir, "aggregate-search-history").deleteRecursively()
         }
 
         private fun cleanPrivateState() {

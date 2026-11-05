@@ -7,6 +7,10 @@ package org.tsuyomi.source.extensionmanager
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.util.UUID
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonObject
 import org.tsuyomi.shared.sourcecontract.SourceId
 
 class ExtensionInstaller(
@@ -43,7 +47,12 @@ class ExtensionInstaller(
         val active = if (repositoryBinding == null) readReplaceableActive(candidate.manifest.sourceId) else readRepositoryActive(candidate.manifest.sourceId)
         val isLegacyMigration = if (repositoryBinding == null) {
             if (active != null) {
-                if (candidate.manifest.version == active.manifest.version) {
+                if (candidate.manifest.version == active.manifest.version && (
+                    candidate.publisherIdentity != HxpPublisherIdentity.LocalUnsigned ||
+                        active.publisherIdentity != HxpPublisherIdentity.LocalUnsigned ||
+                        candidate.packageSha256 == active.packageSha256
+                    )
+                ) {
                     throw ExtensionInstallException(ExtensionInstallError.REPLAY_REJECTED)
                 }
                 if (candidate.publisherIdentity != active.publisherIdentity) {
@@ -73,8 +82,10 @@ class ExtensionInstaller(
         if (requiresPublisherTransition && store.readActive(candidate.manifest.sourceId) != null) {
             throw ExtensionInstallException(ExtensionInstallError.KEY_ROTATION_NOT_AUTHORIZED)
         }
-        val addedCapabilities = addedCapabilities(candidate.manifest, active?.manifest)
-        val resourceLimitIncreases = resourceLimitIncreases(candidate.manifest, active?.manifest)
+        val addedCapabilities = addedCapabilities(candidate.manifest, active?.manifest) +
+            (candidate.effectiveCapabilities - active?.effectiveCapabilities.orEmpty())
+        val resourceLimitIncreases = resourceLimitIncreases(candidate.manifest, active?.manifest) +
+            policyResourceLimitIncreases(candidate.sourcePolicy, active?.sourcePolicy)
         return PreparedExtensionInstall(
             candidate = candidate,
             active = active,
@@ -87,6 +98,9 @@ class ExtensionInstaller(
             requiresPublisherTransition = requiresPublisherTransition,
             localFileImport = repositoryBinding == null,
             repositoryBinding = repositoryBinding,
+            effectiveCapabilities = candidate.effectiveCapabilities.sorted(),
+            changedOperationScopes = changedOperationScopes(candidate, active),
+            policyChanged = candidate.sourcePolicy?.canonicalJson != active?.sourcePolicy?.canonicalJson,
         )
     }
 
@@ -111,6 +125,7 @@ class ExtensionInstaller(
             if (reverified.packageSha256 != prepared.candidate.packageSha256 ||
                 reverified.publisherIdentity != prepared.candidate.publisherIdentity ||
                 reverified.manifest != prepared.candidate.manifest
+                || reverified.effectiveGrantFingerprint != prepared.candidate.effectiveGrantFingerprint
             ) throw ExtensionInstallException(ExtensionInstallError.APPROVAL_MISMATCH)
             packageExecutionTrust.requireExecutable(reverified)
             packageExecutionTrust.requireActivation(prepared)
@@ -167,7 +182,54 @@ class ExtensionInstaller(
     }
 
     fun remoteCapabilitySetFingerprint(packageInfo: VerifiedHxpPackage): String =
-        remoteCapabilitySetFingerprint(packageInfo.manifest, packageInfo.publisherFingerprint ?: "local-unsigned:${packageInfo.packageSha256}")
+        packageInfo.effectiveGrantFingerprint ?: remoteCapabilitySetFingerprint(
+            packageInfo.manifest, packageInfo.publisherFingerprint ?: "local-unsigned:${packageInfo.packageSha256}",
+        )
+
+    private fun changedOperationScopes(candidate: VerifiedHxpPackage, active: VerifiedHxpPackage?): List<String> {
+        if (candidate.sourcePolicy == null && active?.sourcePolicy == null) return emptyList()
+        fun sections(policy: SourcePolicyV1?): JsonObject? = policy?.let { Json.parseToJsonElement(it.canonicalJson) as JsonObject }
+        val next = sections(candidate.sourcePolicy)
+        val previous = sections(active?.sourcePolicy)
+        val scopes = mapOf(
+            "home" to listOf("source-home:read"), "account" to listOf("source-account:read"),
+            "history" to listOf("source-history:read"),
+            "favorites" to listOf("remote-library:read:flat", "remote-library:write:add", "remote-library:write:remove"),
+            "forum" to listOf("source-forum:read"),
+        )
+        val changed = scopes.filter { (section, _) -> next?.get(section) != previous?.get(section) }
+            .values.flatten().filter { it in candidate.effectiveCapabilities || it in active?.effectiveCapabilities.orEmpty() }
+        val nativeScopes = mapOf(
+            "source-home:read" to setOf("home.read"),
+            "source-forum:read" to setOf("forum.page", "forum.resolve"),
+            "source-content:read" to setOf("detail.read", "directory.read", "chapter.read"),
+            "source-update:read" to setOf("update.check"),
+        )
+        fun nativeRoutes(sections: JsonObject?, operations: Set<String>) =
+            ((sections?.get("nativeReads") as? JsonObject)?.get("routes") as? JsonArray).orEmpty()
+                .withIndex().filter { (_, route) ->
+                    ((route as JsonObject)["operation"] as JsonPrimitive).content in operations
+                }
+        val nativeChanged = nativeScopes.filter { (_, operations) ->
+            nativeRoutes(next, operations) != nativeRoutes(previous, operations)
+        }.keys
+        // Content is a review scope, not an additional runtime capability or an ordinary transport grant.
+        val recognitionChanged = if (next?.get("recognizedBookUrls") != previous?.get("recognizedBookUrls")) listOf("source-content:read") else emptyList()
+        return (changed + nativeChanged + recognitionChanged).distinct().sorted()
+    }
+
+    private fun policyResourceLimitIncreases(candidate: SourcePolicyV1?, active: SourcePolicyV1?): List<ResourceLimitIncrease> {
+        val next = candidate?.forum?.limits ?: return emptyList()
+        val previous = active?.forum?.limits
+        return listOf(
+            ResourceLimitIncrease(ResourceLimit.FORUM_MAX_CANDIDATES, previous?.maxCandidates?.toLong() ?: 0L, next.maxCandidates.toLong()),
+            ResourceLimitIncrease(ResourceLimit.FORUM_MAX_DISTINCT_PAGES_PER_BUILD, previous?.maxDistinctPagesPerBuild?.toLong() ?: 0L, next.maxDistinctPagesPerBuild.toLong()),
+            ResourceLimitIncrease(ResourceLimit.FORUM_MAX_PHYSICAL_PAGES_PER_SPAN, previous?.maxPhysicalPagesPerSpan?.toLong() ?: 0L, next.maxPhysicalPagesPerSpan.toLong()),
+            ResourceLimitIncrease(ResourceLimit.FORUM_MAX_POSTS_PER_OPERATION, previous?.maxPostsPerOperation?.toLong() ?: 0L, next.maxPostsPerOperation.toLong()),
+            ResourceLimitIncrease(ResourceLimit.FORUM_MAX_NORMALIZED_BYTES_PER_OPERATION, previous?.maxNormalizedBytesPerOperation?.toLong() ?: 0L, next.maxNormalizedBytesPerOperation.toLong()),
+            ResourceLimitIncrease(ResourceLimit.FORUM_DEADLINE_MS, previous?.deadlineMs?.toLong() ?: 0L, next.deadlineMs.toLong()),
+        ).filter { it.candidateValue > it.activeValue }
+    }
 
     private fun addedCapabilities(candidate: HxpManifest, active: HxpManifest?): Set<String> = buildSet {
         val activeCapabilities = active?.capabilities
@@ -290,6 +352,7 @@ class ExtensionInstaller(
         buildString {
             append(candidate.packageSha256)
             append('\u0000')
+            candidate.effectiveGrantFingerprint?.let { append("effective-grant:").append(it).append('\n') }
             addedCapabilities.sorted().forEach { append("capability:").append(it).append('\n') }
             resourceLimitIncreases.forEach { increase ->
                 append("resource:").append(increase.limit.name).append(':').append(increase.activeValue).append(':').append(increase.candidateValue).append('\n')
@@ -323,6 +386,9 @@ data class PreparedExtensionInstall(
     val requiresPublisherTransition: Boolean = false,
     internal val localFileImport: Boolean = false,
     internal val repositoryBinding: RepositoryInstallBinding? = null,
+    val effectiveCapabilities: List<String> = candidate.effectiveCapabilities.sorted(),
+    val changedOperationScopes: List<String> = emptyList(),
+    val policyChanged: Boolean = false,
 )
 
 enum class ResourceLimit {
@@ -332,6 +398,12 @@ enum class ResourceLimit {
     NETWORK_CONCURRENT_REQUESTS,
     NETWORK_REQUEST_TIMEOUT_MS,
     NETWORK_RESPONSE_BYTES,
+    FORUM_MAX_CANDIDATES,
+    FORUM_MAX_DISTINCT_PAGES_PER_BUILD,
+    FORUM_MAX_PHYSICAL_PAGES_PER_SPAN,
+    FORUM_MAX_POSTS_PER_OPERATION,
+    FORUM_MAX_NORMALIZED_BYTES_PER_OPERATION,
+    FORUM_DEADLINE_MS,
 }
 
 data class ResourceLimitIncrease(

@@ -609,7 +609,10 @@ internal fun LibraryEntry.readingStatusLabel(): String? = progress?.let { readin
     if (bounded >= 1.0) "已读完" else "读至 ${(bounded * 100).toInt()}%"
 }
 
-internal fun LibraryEntry.libraryStatusLabel(): String = readingStatusLabel()
+internal const val SourceMetadataChangedLabel = "元数据有变化"
+
+internal fun LibraryEntry.libraryStatusLabel(): String = SourceMetadataChangedLabel.takeIf { sourceMetadataChanged }
+    ?: readingStatusLabel()
     ?: when {
         readLater -> "稍后再读"
         book.identity is BookIdentity.Remote && !sourceAvailable -> "来源未安装"
@@ -831,7 +834,8 @@ internal fun LibraryCompactBookRow(
     ListItem(
         headlineContent = { Text(entry.book.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
         supportingContent = {
-            val supporting = entry.readingStatusLabel() ?: entry.book.authors.joinToString("、")
+            val supporting = SourceMetadataChangedLabel.takeIf { entry.sourceMetadataChanged }
+                ?: entry.readingStatusLabel() ?: entry.book.authors.joinToString("、")
             if (supporting.isNotBlank()) Text(supporting, maxLines = 1, overflow = TextOverflow.Ellipsis)
         },
         trailingContent = when {
@@ -870,7 +874,7 @@ internal fun ProductionBookCover(
     modifier: Modifier,
 ) {
     val visible = LocalTsuyomiPagerItemVisible.current
-    DisposableEffect(entryKey(entry), visible) {
+    DisposableEffect(entryKey(entry), entry.book.coverUrl, entry.book.canonicalUrl, visible) {
         if (visible) onCoverVisibility(entry, true)
         onDispose { if (visible) onCoverVisibility(entry, false) }
     }

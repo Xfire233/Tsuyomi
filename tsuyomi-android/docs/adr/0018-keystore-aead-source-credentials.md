@@ -32,4 +32,4 @@ Android automatic backup excludes all credential storage and Keystore key materi
 
 - Unit tests cover AAD binding, IV uniqueness, record/source/origin swap rejection, rotation, partial rotation recovery, and redacted failures.
 - Instrumented tests cover keystore invalidation behavior, lock/unlock continuity, app data clear, backup exclusion, uninstall/reinstall, source uninstall, and no plaintext in Room/DataStore/log fixtures.
-- A controlled WebView test confirms only user-approved declared-origin request cookies are admitted to the partition and that clear/flush runs on every terminal path.
+- A controlled WebView test confirms only declared-origin request cookies from user-approved or ADR 0017 foreground automatic-renewal completion are admitted to the partition and that clear/flush runs on every terminal path.

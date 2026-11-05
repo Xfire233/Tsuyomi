@@ -72,10 +72,12 @@ fun RemoteMirrorBookSurface(
     coverState: @Composable (SourceBookSummary) -> CoverUiState,
     onCoverVisibility: (SourceBookSummary, Boolean) -> Unit,
     modifier: Modifier = Modifier,
+    websiteRemovalAvailable: Boolean = true,
+    metadataChangedBooks: Set<BookIdentity> = emptySet(),
 ) {
     val eink = LocalDisplayEnvironment.current.effectiveProfile == org.tsuyomi.core.display.DisplayProfile.EINK
     val summariesByIdentity = remember(books) { books.associateBy { it.identity } }
-    val entries = remember(books, unresolvedBookOperations) {
+    val entries = remember(books, unresolvedBookOperations, metadataChangedBooks) {
         books.map { summary ->
             LibraryEntry(
                 book = LibraryBook(
@@ -97,6 +99,7 @@ fun RemoteMirrorBookSurface(
                     null
                 },
                 reconciliationOperation = unresolvedBookOperations[summary.identity.remoteBookId],
+                sourceMetadataChanged = summary.identity in metadataChangedBooks,
             )
         }
     }
@@ -115,7 +118,7 @@ fun RemoteMirrorBookSurface(
                 LibraryDropDestination.LocalCopy -> onCopyToLocal(dragged)
                 LibraryDropDestination.RemoteRemove,
                 LibraryDropDestination.Remove,
-                -> onRemoveFromWebsite(dragged)
+                -> if (websiteRemovalAvailable) onRemoveFromWebsite(dragged)
                 LibraryDropDestination.CreateCollection,
                 is LibraryDropDestination.Book,
                 is LibraryDropDestination.Collection,
@@ -187,6 +190,7 @@ fun RemoteMirrorBookSurface(
                         groupingEnabled = groupingEnabled,
                         coordinator = coordinator,
                         onOpenTarget = onOpenTarget,
+                        websiteRemovalAvailable = websiteRemovalAvailable,
                     )
                 },
                 viewportScopeKey = viewportScopeKey,
@@ -254,6 +258,7 @@ private fun RemoteMirrorDestinationHeader(
     groupingEnabled: Boolean,
     coordinator: LibraryDragCoordinator,
     onOpenTarget: (RemoteTarget) -> Unit,
+    websiteRemovalAvailable: Boolean,
 ) {
     val draggingBooks = coordinator.activeBookIds.isNotEmpty()
     if (!groupingEnabled && !draggingBooks) return
@@ -261,7 +266,7 @@ private fun RemoteMirrorDestinationHeader(
         Modifier.fillMaxWidth().libraryShelfDropTarget(coordinator).padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        if (coordinator.activeBookIds.size > 1) {
+        if (websiteRemovalAvailable && coordinator.activeBookIds.size > 1) {
             Text(
                 "网站操作仅支持单本",
                 color = MaterialTheme.colorScheme.error,
@@ -280,7 +285,7 @@ private fun RemoteMirrorDestinationHeader(
                     coordinator = coordinator,
                     modifier = Modifier.weight(1f),
                 )
-                RemoteDropAction(
+                if (websiteRemovalAvailable) RemoteDropAction(
                     label = "从网站收藏移除",
                     supporting = "本地书籍与数据保留",
                     icon = TsuyomiIcons.Delete,

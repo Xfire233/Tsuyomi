@@ -82,6 +82,7 @@ import org.tsuyomi.core.ui.components.TsuyomiAnimatedContent
 import org.tsuyomi.core.ui.components.TsuyomiButton
 import org.tsuyomi.core.ui.components.TsuyomiButtonStyle
 import org.tsuyomi.core.ui.components.TsuyomiCoverGridCard
+import org.tsuyomi.core.ui.components.TsuyomiCoverListRow
 import org.tsuyomi.core.ui.components.TsuyomiCollapsibleChrome
 import org.tsuyomi.core.ui.components.TsuyomiEnterAlwaysChromeState
 import org.tsuyomi.core.ui.components.rememberTsuyomiEnterAlwaysChromeState
@@ -386,7 +387,7 @@ internal fun SourceHomeEinkContent(
                                     repeat(columns) { column ->
                                         Box(Modifier.weight(1f)) {
                                             section.items.getOrNull(first + column)?.let { book ->
-                                                SourceHomeBookCard(book, true, coverState, onCoverVisibility, onOpenBook)
+                                                SourceHomeBookCard(book, true, coverState, onCoverVisibility, onOpenBook = onOpenBook)
                                             }
                                         }
                                     }
@@ -509,17 +510,29 @@ private fun SourceHomeEinkFilters(
 }
 
 @Composable
-private fun SourceHomeBookCard(
+fun SourceHomeBookCard(
     book: SourceBookSummary,
     active: Boolean,
     coverState: @Composable (SourceBookSummary) -> CoverUiState,
     onCoverVisibility: (SourceBookSummary, Boolean) -> Unit,
+    supportingContent: (@Composable () -> Unit)? = null,
+    list: Boolean = false,
     onOpenBook: (SourceBookSummary) -> Unit,
 ) {
     val visible = active && LocalTsuyomiPagerItemVisible.current
     DisposableEffect(book.identity, book.coverUrl, book.canonicalUrl, visible) {
         if (visible) onCoverVisibility(book, true)
         onDispose { if (visible) onCoverVisibility(book, false) }
+    }
+    if (list) {
+        TsuyomiCoverListRow(
+            title = book.title,
+            onClick = { onOpenBook(book) },
+            cover = { CoverImage(coverState(book), Modifier.fillMaxSize()) },
+            modifier = Modifier.testTag("source-home-book-${book.identity.remoteBookId}"),
+            supportingContent = supportingContent,
+        )
+        return
     }
     TsuyomiCoverGridCard(
         title = book.title,
@@ -528,6 +541,7 @@ private fun SourceHomeBookCard(
         cover = { CoverImage(coverState(book), Modifier.fillMaxSize()) },
         modifier = Modifier.testTag("source-home-book-${book.identity.remoteBookId}"),
         titleInsideCover = true,
+        supportingContent = supportingContent,
     )
 }
 
@@ -684,7 +698,7 @@ private fun SourceHomeCatalogPage(
                         items = section.items,
                         key = { book -> "${section.id}:${book.identity.sourceId}:${book.identity.remoteBookId}" },
                     ) { book ->
-                        SourceHomeBookCard(book, active, coverState, onCoverVisibility, onOpenBook)
+                        SourceHomeBookCard(book, active, coverState, onCoverVisibility, onOpenBook = onOpenBook)
                     }
                 }
                 page.features.forEach { feature ->
