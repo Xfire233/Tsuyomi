@@ -49,6 +49,7 @@ data class SourceNetworkGrant(
     val protectedSurfaces: List<ProtectedSourceSurface> = emptyList(),
     val protectedReadRootReferrers: Set<String> = emptySet(),
     val protectedNativeRules: List<ProtectedSourceNativeRule> = emptyList(),
+    val protectedMutationRules: List<ProtectedSourceMutationRule> = emptyList(),
 ) {
     init {
         require(sourceId.isNotBlank() && extensionVersion.isNotBlank())
@@ -176,15 +177,20 @@ fun interface HostHttpTransport {
  * never retry/replay (including alternate address pins), promptly abort I/O on coroutine cancellation,
  * and use only the gateway's captured credentials/identity. No browser, cache or ordinary fallback.
  * Ordinary HostHttpTransport implementations do NOT implicitly satisfy this contract.
- * Native calls MUST NOT reuse an earlier call's idle connection or share ordinary/media idle pools.
- * New TCP/TLS connection work consumes the same request deadline; a fresh connection can still fail
- * and MUST NOT authorize retry/replay. Zero idle retention is not proof of synchronous socket closure.
+ * A verified connection may be reused; route/TLS and captured request admission still apply to each call.
+ * The transport never infers replay safety from GET/POST. Recovery belongs to the semantic read owner,
+ * with one shared budget across native and verification attempts, not an OkHttp follow-up.
  * Invoke request.nativeAcceptance exactly once AFTER route admission and original-host TLS/hostname
  * validation, immediately BEFORE the first source HTTP byte (not proxy CONNECT control bytes).
  * A response without that acceptance is rejected by the gateway.
  */
 fun interface HostNativeSingleHandoffTransport {
     suspend fun executeSingleHandoff(request: HostHttpRequest): HostHttpResponse
+}
+
+/** Anonymous inert-resource GET with public-address and original-host TLS checks on every call. */
+fun interface HostPublicResourceTransport {
+    suspend fun executePublicResource(request: HostHttpRequest): HostHttpResponse
 }
 
 class HostNativeTransportUnavailableException : Exception("Native single-handoff transport unavailable")
@@ -225,6 +231,7 @@ class HostNetworkGateway(
     private val directActionTokens: DirectActionTokenRegistry = DirectActionTokenRegistry(),
     private val nativeSingleHandoff: HostNativeSingleHandoffTransport? = null,
     private val nativeCookieAuthorityKey: javax.crypto.SecretKey? = null,
+    private val publicResourceTransport: HostPublicResourceTransport? = transport as? HostPublicResourceTransport,
 ) {
     private val cookieJar = SourceCookieJar()
     val hasNativeSingleHandoffTransport: Boolean get() = nativeSingleHandoff != null
@@ -294,6 +301,45 @@ class HostNetworkGateway(
         return ProtectedSourceMediaReferrer(this, grant, context)
     }
 
+    /** Public images never consult or mutate source cookies and never fall back to authenticated I/O. */
+    suspend fun fetchPublicMedia(grant: SourceNetworkGrant, url: String, admission: suspend () -> Unit): HostMediaResponse {
+        val publicTransport = publicResourceTransport ?: throw HostNetworkException(HostNetworkError.TRANSPORT)
+        fun target(value: String): URI {
+            val uri = runCatching { URI(value) }.getOrNull() ?: throw HostNetworkException(HostNetworkError.INVALID_REQUEST)
+            if (!uri.scheme.equals("https", true) || uri.host.isNullOrBlank() || uri.userInfo != null ||
+                uri.fragment != null || uri.port !in -1..65535 || uri.port == 0 || value.length > 8192)
+                throw HostNetworkException(HostNetworkError.INVALID_REQUEST)
+            return uri
+        }
+        var current = target(url)
+        repeat(MAX_REDIRECTS + 1) { redirects ->
+            admission()
+            val response = try {
+                publicTransport.executePublicResource(HostHttpRequest(current, NetworkMethod.GET,
+                    mapOf("Accept" to "image/jpeg,image/png;q=0.9,image/webp;q=0.9"), DecodeMode.AUTO,
+                    null, null, grant.requestTimeoutMs, grant.maxResponseBytes))
+            } catch (failure: HostNetworkException) { throw failure }
+            catch (failure: Throwable) { throwTransportFailure(failure) }
+            admission()
+            if (response.finalUrl != current) throw HostNetworkException(HostNetworkError.REDIRECT_DISALLOWED)
+            if (response.status in 300..399) {
+                if (redirects == MAX_REDIRECTS) throw HostNetworkException(HostNetworkError.REDIRECT_LIMIT)
+                val locations = mutableListOf<String>()
+                response.headers.forEachValue("location", locations::add)
+                if (locations.size != 1) throw HostNetworkException(HostNetworkError.REDIRECT_DISALLOWED)
+                current = target(current.resolve(locations.single()).toString())
+                return@repeat
+            }
+            if (response.status !in 200..299) throw HostNetworkException(HostNetworkError.TRANSPORT)
+            if (response.bytes.size > grant.maxResponseBytes) throw HostNetworkException(HostNetworkError.RESPONSE_LIMIT)
+            val type = response.headers.first("content-type")?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT)
+            if (type !in setOf("image/jpeg", "image/png", "image/webp")) throw HostNetworkException(HostNetworkError.DECODE)
+            admission()
+            return HostMediaResponse(response.bytes, requireNotNull(type))
+        }
+        throw HostNetworkException(HostNetworkError.REDIRECT_LIMIT)
+    }
+
     /**
      * Fetches one display image through the same source-scoped cookie and verified-identity transport
      * as source documents. Callers provide only a manifest-granted HTTPS URL and canonical referrer.
@@ -310,6 +356,7 @@ class HostNetworkGateway(
         referrerProof: ProtectedSourceMediaReferrer?, admission: suspend () -> Unit): HostMediaResponse {
         admission()
         var current = parseAllowedUri(url, grant)
+        val credentialOrigin = current.asHttpsOrigin()
         val referrer = referrerUrl?.let { parseAllowedUri(it, grant) }
         fun validateReferrer() {
             if (referrerProof == null) {
@@ -332,7 +379,7 @@ class HostNetworkGateway(
                         headers = mapOf("Accept" to "image/jpeg,image/png;q=0.9,image/webp;q=0.9") + cookieJar.requestHeader(grant, current),
                         decode = DecodeMode.AUTO,
                         body = null,
-                        referrer = referrer,
+                        referrer = referrer?.takeIf { it.asHttpsOrigin() == current.asHttpsOrigin() },
                         timeoutMs = grant.requestTimeoutMs,
                         maxResponseBytes = grant.maxResponseBytes,
                     ),
@@ -350,6 +397,7 @@ class HostNetworkGateway(
                 val location = response.headers.first("location")
                     ?: throw HostNetworkException(HostNetworkError.REDIRECT_DISALLOWED)
                 current = parseAllowedUri(current.resolve(location).toString(), grant)
+                if (current.asHttpsOrigin() != credentialOrigin) throw HostNetworkException(HostNetworkError.REDIRECT_DISALLOWED)
                 denyProtectedSurface(grant, current)
                 validateReferrer()
                 return@repeat
@@ -377,7 +425,14 @@ class HostNetworkGateway(
         cookieCustody?.admit()
         var mutated = false
         val session = ProtectedSourceTransaction { rule, target, suppliedHeaders, suppliedBody, contentType, decodeMode, referrerUrl, redirectUrls, acceptance ->
-            if (grant.protectedNativeRules.none { it === rule }) throw HostNetworkException(HostNetworkError.INVALID_REQUEST)
+            val declaredMutation = rule.mutation && rule.redirects.isEmpty() &&
+                (rule.referrer == null || rule.referrer.origin.canonical == rule.initial.origin.canonical) &&
+                grant.protectedMutationRules.any {
+                    it.origin.canonical == rule.initial.origin.canonical && it.method == rule.method
+                }
+            if (!declaredMutation && grant.protectedNativeRules.none { it === rule }) {
+                throw HostNetworkException(HostNetworkError.INVALID_REQUEST)
+            }
             var url = parseAllowedUri(target, grant)
             canonicalProtectedSegments(url)
             if (!rule.initial.matches(url)) throw HostNetworkException(HostNetworkError.INVALID_REQUEST)

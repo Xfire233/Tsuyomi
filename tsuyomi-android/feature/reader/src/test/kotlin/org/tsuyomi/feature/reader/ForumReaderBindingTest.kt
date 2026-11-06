@@ -78,7 +78,7 @@ class ForumReaderBindingTest {
         assertTrue(actions.isEmpty())
     }
 
-    @Test fun evidencedStoryEndExposesExactlyOneStableTailRowAndAccessibleConfirmationIntent() {
+    @Test fun evidencedStoryEndExposesExactlyOneStableTailRowAndAccessibleDirectIntent() {
         val f = Fixture()
         val boundary = ForumStoryBoundary(f.lease, "9001", 1, ForumStoryBoundaryKind.EXPLICIT_END)
         val actions = mutableListOf<ForumReaderAction>()
@@ -94,13 +94,13 @@ class ForumReaderBindingTest {
         assertEquals(listOf("Physical pages", "Physical pages"), rows.take(2).map { it.sectionTitle })
     }
 
-    @Test fun scrollContinuationRequiresTheMountedConfirmedTailAndSettledForumState() {
+    @Test fun scrollContinuationRequiresMountedTailAndSettledForumState() {
         val f = Fixture()
         val boundary = ForumStoryBoundary(f.lease, "9001", 1, ForumStoryBoundaryKind.EXPLICIT_END)
         val document = f.document.copy(identity = f.document.identity.copy(contentId = forumRepliesContentId(f.lease.threadId)),
             title = "后续回复")
         val confirmed = f.physical.copy(document = document, unit = ForumReadingUnit.TrailingReplies(1, boundary),
-            storyBoundary = boundary, tailConfirmed = true, repliesEnabled = true)
+            storyBoundary = boundary, repliesEnabled = true)
         val actions = mutableListOf<ForumReaderAction>()
         val navigation = ForumReaderBinding(confirmed, actions::add).adjacentNavigation()
         assertTrue(navigation.scrollContinuationEnabled)
@@ -112,7 +112,6 @@ class ForumReaderBindingTest {
         assertEquals(listOf(ForumReaderAction.Adjacent(true), ForumReaderAction.Adjacent(false, true)), actions)
         assertEquals(ReaderDocumentKind.THREAD_PAGE, document.kind)
         for (state in listOf(
-            confirmed.copy(tailConfirmed = false),
             confirmed.copy(repliesEnabled = false),
             confirmed.copy(lease = f.lease.copy(ownerId = "replacement-owner")),
             confirmed.copy(document = document.copy(kind = ReaderDocumentKind.UNKNOWN)),
@@ -127,7 +126,6 @@ class ForumReaderBindingTest {
             confirmed.copy(loading = true),
             confirmed.copy(retired = true),
             confirmed.copy(controlsVisible = true),
-            confirmed.copy(repliesOffer = org.tsuyomi.reader.engine.ForumRepliesOffer("offer", boundary, 0, 0)),
             confirmed.copy(adoptionOffer = org.tsuyomi.reader.engine.ForumAdoptionOffer("offer", f.catalogue.fingerprint, 0, 0, "a", "Chapter A")),
             confirmed.copy(failure = org.tsuyomi.reader.engine.ForumReaderFailure(org.tsuyomi.reader.engine.ForumFailureKind.TRANSIENT, "cancelled")),
         )) {
@@ -138,6 +136,38 @@ class ForumReaderBindingTest {
         }
         assertTrue(!ForumReaderBinding(confirmed.copy(unit = ForumReadingUnit.TrailingReplies(2, boundary)), actions::add)
             .adjacentNavigation().nextAvailable)
+    }
+
+    @Test fun ownerDirectionUsesProducerPointersWhileDirectoryKeepsAuthoredOrder() {
+        val f = Fixture()
+        for ((id, previous, next) in listOf(Triple("a", false, true), Triple("b", true, false))) {
+            val entry = f.catalogue.entries.single { it.candidate.entryId == id }
+            val span = VerifiedForumSpan(f.lease, f.catalogue.fingerprint, id, entry.candidate.startPid,
+                entry.candidate.nextStartPid, listOf(entry.candidate.startPid), emptyList(), f.document, emptyList())
+            val binding = ForumReaderBinding(f.physical.copy(unit = ForumReadingUnit.OwnerChapter(id, span))) {}
+            assertEquals(previous, binding.adjacentNavigation().previousAvailable)
+            assertEquals(next, binding.adjacentNavigation().nextAvailable)
+            assertEquals(listOf(forumOwnerContentId("b"), forumOwnerContentId("a")),
+                binding.navigationTargets().drop(2).map { it.contentId })
+        }
+    }
+
+    @Test fun unverifiedNaturalEndChapterRemainsNavigableWithoutChapterCompletion() {
+        val f = Fixture()
+        assertTrue(ForumReaderBinding(f.physical) {}.chapterContentComplete())
+        assertTrue(!ForumReaderBinding(f.physical.copy(rootOnly = true)) {}.chapterContentComplete())
+        for (kind in listOf(ReaderDocumentKind.CHAPTER, ReaderDocumentKind.THREAD_PAGE)) {
+            val document = f.document.copy(kind = kind)
+            val span = VerifiedForumSpan(f.lease, f.catalogue.fingerprint, "a", "9001",
+                if (kind == ReaderDocumentKind.CHAPTER) "9002" else null, listOf("9001"), emptyList(), document, emptyList())
+            val actions = mutableListOf<ForumReaderAction>()
+            val binding = ForumReaderBinding(f.physical.copy(document = document, unit = ForumReadingUnit.OwnerChapter("a", span)), actions::add)
+            assertEquals(kind == ReaderDocumentKind.CHAPTER, binding.chapterContentComplete())
+            assertTrue(binding.adjacentNavigation().nextAvailable)
+            binding.select(binding.navigationTargets().single { it.contentId == forumOwnerContentId("b") })
+            assertEquals(listOf(ForumReaderAction.SelectOwner("b")), actions)
+            assertNull(binding.state.failure)
+        }
     }
 
     private class Fixture {
@@ -152,7 +182,7 @@ class ForumReaderBindingTest {
         ))
         val catalogue = VerifiedForumCatalogue(lease, "b".repeat(64), Instant.EPOCH, listOf(
             VerifiedForumEntry(ForumCatalogueCandidate("b", "Chapter B", "9002", "9001", 0), 2, "physical-2", 0),
-            VerifiedForumEntry(ForumCatalogueCandidate("a", "Chapter A", "9001", "9001", 1), 1, "physical-1", 0),
+            VerifiedForumEntry(ForumCatalogueCandidate("a", "Chapter A", "9001", "9001", 1, "9002"), 1, "physical-1", 0),
         ), listOf(
             ForumPageDependency(1, "physical-1", "page-body-1", "c".repeat(64)),
             ForumPageDependency(2, "physical-2", "page-body-2", "d".repeat(64)),

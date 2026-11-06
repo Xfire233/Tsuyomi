@@ -14,6 +14,17 @@ import org.tsuyomi.shared.sourcecontract.ReaderDocument
 import org.tsuyomi.shared.model.BookIdentity
 class ReaderDocumentSessionTest {
     @Test
+    fun canonicalBodyDigestDistinguishesPublicAndSourceAuthenticatedMediaAtTheSameUrl() {
+        val url = "https://images.example.org/illustration.png"
+        val publicImage = ReaderBlock.Image("image", org.tsuyomi.shared.sourcecontract.ReaderResourceRef.RemoteHttps(
+            url, org.tsuyomi.shared.sourcecontract.MediaPurpose.PUBLIC))
+        val authenticatedImage = publicImage.copy(resource = org.tsuyomi.shared.sourcecontract.ReaderResourceRef.RemoteHttps(
+            url, org.tsuyomi.shared.sourcecontract.MediaPurpose.SOURCE_AUTHENTICATED))
+        org.junit.Assert.assertNotEquals(readerBodyDigest(listOf(publicImage)), readerBodyDigest(listOf(authenticatedImage)))
+        assertEquals(readerBodyDigest(listOf(publicImage)), readerBodyDigest(listOf(publicImage.copy())))
+    }
+
+    @Test
     fun presentations_share_one_semantic_locator() {
         val session = ReaderDocumentSession(document(), null, ReaderPresentation.SCROLL)
         session.navigateToBlock(1, 3)

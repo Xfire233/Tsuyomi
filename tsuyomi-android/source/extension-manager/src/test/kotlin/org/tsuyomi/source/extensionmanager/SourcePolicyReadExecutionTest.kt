@@ -4,7 +4,6 @@
  */
 package org.tsuyomi.source.extensionmanager
 
-import java.io.File
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.*
 import org.junit.Assert.*
@@ -24,7 +23,7 @@ class SourcePolicyReadExecutionTest {
         assertTrue(sourcePolicyProtectedSurfaces(readPolicy).any { it.matches(java.net.URI(origin.canonical + "/")) })
         val favorite = requireNotNull(base.favorites); val add = requireNotNull(favorite.add); val preflight = requireNotNull(add.preflight)
         val onlyPreflightRoot = SourcePolicyFavoriteSequence(referrer(add.stateRead, null), referrer(add.verifyRead, null),
-            SourcePolicyPreflight(referrer(preflight.request, root), preflight.response), referrer(add.mutate, null))
+            SourcePolicyPreflight(referrer(preflight.request, root)), add.mutate)
         val writeRoleOnly = SourcePolicyV1(base.sourceId, null, null, null,
             SourcePolicyFavorites(referrer(favorite.read, null), onlyPreflightRoot, null), null, "{}")
         assertTrue(sourcePolicyProtectedRootReferrers(writeRoleOnly).isEmpty())
@@ -98,97 +97,6 @@ class SourcePolicyReadExecutionTest {
         malformed { execution.builtContext(SourcePolicyNativeReadOperation.HOME, built, inputs, mapOf("board" to "50", "type" to "8")) }
         malformed { execution.builtContext(SourcePolicyNativeReadOperation.HOME, built, inputs, mapOf("board" to "50", "type" to "7", "producerSlot" to "x")) }
     }
-    @Test fun chapterPageComesOnlyFromInverseExactCapturedDirectoryUrl() {
-        val chapter = SourcePolicyNativeReadRoute(SourcePolicyNativeReadOperation.CHAPTER, read(field("module", literal("viewthread")), field("tid", binding(SourcePolicyBindingName.BOOK_ID)), field("page", binding(SourcePolicyBindingName.PAGE, SourcePolicyBindingType.POSITIVE_INTEGER))), emptyList())
-        val execution = execution(listOf(chapter))
-        val captured = "https://source.example/api?module=viewthread&tid=book&page=8"
-        val inputs = execution.chapterInputs(captured, "book", "opaque-chapter-not-a-page")
-        assertEquals("8", inputs[SourcePolicyBindingName.PAGE])
-        assertNotNull(execution.builtContext(SourcePolicyNativeReadOperation.CHAPTER, request(captured), inputs))
-        malformed { execution.builtContext(SourcePolicyNativeReadOperation.CHAPTER, request(captured.replace("page=8", "page=9")), inputs) }
-        assertThrows(IllegalArgumentException::class.java) { execution.chapterInputs(captured.replace("tid=book", "tid=other"), "book", "chapter") }
-        assertThrows(IllegalArgumentException::class.java) { execution.chapterInputs(captured.replace("page=8", "page=08"), "book", "chapter") }
-    }
-
-    private fun decoratedPolicyValue(name: String = "esj-decorated-native-reading"): JsonObject {
-        val path = "tsuyomi-protocol/fixtures/source/policy-cases.json"
-        val file = generateSequence(File(System.getProperty("user.dir"))) { it.parentFile }.map { File(it, path) }.first { it.isFile }
-        return Json.parseToJsonElement(file.readText()).jsonObject.getValue("cases").jsonArray
-            .first { it.jsonObject.getValue("name").jsonPrimitive.content == name }.jsonObject.getValue("value").jsonObject
-    }
-    private fun decoratedPolicy(value: JsonObject = decoratedPolicyValue()): SourcePolicyV1 {
-        val archive = signedFixture(sourceId = "org.tsuyomi.fixture", networkOrigin = origin.canonical, hostApiMinInclusive = "1.4.0",
-            home = JsonObject(mapOf("enabled" to JsonPrimitive(true))), indexedAssets = mapOf(SourcePolicyV1.ASSET_PATH to value.toString().encodeToByteArray()))
-        return requireNotNull(HxpArchiveVerifier(InMemoryPublisherKeyStore(listOf(archive.publisher)), SemanticVersion.parse("1.4.0"))
-            .verify(archive.bytes).sourcePolicy)
-    }
-    private fun htmlRequest(path: String) = SourceNetworkRequest(origin.canonical + path, NetworkMethod.GET,
-        headers = mapOf("Accept" to "text/html,application/xhtml+xml"), decode = DecodeMode.AUTO,
-        cache = NetworkCacheMode.NETWORK_ONLY, referrerUrl = origin.canonical + "/")
-
-    @Test fun signedEsjDecorationsConsumeCapturedFiltersAndBookChapterIdentityWithoutAliases() {
-        assertNotNull(decoratedPolicy(decoratedPolicyValue("esj-bounded-full-unicode-label")))
-        val value = decoratedPolicyValue()
-        val native = value.getValue("nativeReads").jsonObject
-        val routes = native.getValue("routes").jsonArray
-        val first = routes[0].jsonObject
-        val read = first.getValue("read").jsonObject
-        val path = read.getValue("path").jsonArray
-        val uncertainSegment = buildJsonObject {
-            put("kind", "template")
-            putJsonArray("parts") {
-                add(buildJsonObject { put("kind", "literal"); put("value", "det") })
-                add(buildJsonObject { put("kind", "filterValue"); put("id", "type"); put("defaultValue", "0") })
-                add(buildJsonObject { put("kind", "literal"); put("value", "ail") })
-            }
-        }
-        val collision = JsonObject(first + ("read" to JsonObject(read + ("path" to JsonArray(listOf(uncertainSegment) + path.drop(1))))))
-        val collidingPolicy = JsonObject(value + ("nativeReads" to JsonObject(native + ("routes" to JsonArray(listOf(collision) + routes.drop(1))))))
-        assertThrows(HxpVerificationException::class.java) { decoratedPolicy(collidingPolicy) }
-        val execution = SourcePolicyReadExecution(decoratedPolicy())
-        val home = htmlRequest("/list-01/2.html")
-        assertNotNull(execution.builtContext(SourcePolicyNativeReadOperation.HOME, home,
-            mapOf(SourcePolicyBindingName.PAGE to "2"), mapOf("type" to "0", "sort" to "1", "tag" to "all")))
-        val tag = htmlRequest("/tags-01/%E7%95%B0%E4%B8%96%E7%95%8C/2.html")
-        assertNotNull(execution.builtContext(SourcePolicyNativeReadOperation.HOME, tag,
-            mapOf(SourcePolicyBindingName.PAGE to "2"), mapOf("tag" to "tag-0")))
-        for (operation in listOf(SourcePolicyNativeReadOperation.DETAIL, SourcePolicyNativeReadOperation.DIRECTORY)) {
-            val book = htmlRequest("/detail/1571234567.html")
-            assertNotNull(execution.builtContext(operation, book, mapOf(SourcePolicyBindingName.BOOK_ID to "1571234567")))
-            malformed { execution.builtContext(operation, book.copy(url = book.url.replace("1571234567", "999")), mapOf(SourcePolicyBindingName.BOOK_ID to "1571234567")) }
-            malformed { execution.builtContext(operation, book.copy(url = book.url.replace(".html", "%2Ehtml")), mapOf(SourcePolicyBindingName.BOOK_ID to "1571234567")) }
-        }
-        val chapter = htmlRequest("/forum/1571234567/125789.html").copy(referrerUrl = origin.canonical + "/detail/1571234567.html")
-        val inputs = execution.chapterInputs(chapter.url, "1571234567", "125789")
-        assertNotNull(execution.builtContext(SourcePolicyNativeReadOperation.CHAPTER, chapter, inputs))
-        malformed { execution.builtContext(SourcePolicyNativeReadOperation.CHAPTER, chapter.copy(referrerUrl = origin.canonical + "/detail/999.html"), inputs) }
-        malformed { execution.builtContext(SourcePolicyNativeReadOperation.HOME, tag.copy(url = tag.url.replace("%E7", "%e7")), mapOf(SourcePolicyBindingName.PAGE to "2"), mapOf("tag" to "tag-0")) }
-        malformed { execution.builtContext(SourcePolicyNativeReadOperation.HOME, home, mapOf(SourcePolicyBindingName.PAGE to "02")) }
-        assertTrue(execution.surfaces.any { it.matches(java.net.URI(origin.canonical + "/list-999/foreign.html?escape=1")) })
-        assertTrue(execution.surfaces.any { it.matches(java.net.URI(origin.canonical + "/detail/foreign.html")) })
-    }
-
-    @Test fun nativeUpdateUsesIndependentExactDirectoryRuleIdentityAndRetainsCustody() {
-        val policy = decoratedPolicy()
-        val directory = requireNotNull(policy.nativeReads).routes.single { it.operation == SourcePolicyNativeReadOperation.DIRECTORY }
-        val update = SourcePolicyNativeReadRoute(SourcePolicyNativeReadOperation.UPDATE_CHECK, directory.read, emptyList())
-        val execution = execution(listOf(directory, update))
-        val built = htmlRequest("/detail/24680.html")
-        val inputs = mapOf(SourcePolicyBindingName.BOOK_ID to "24680")
-        val directoryContext = requireNotNull(execution.builtContext(SourcePolicyNativeReadOperation.DIRECTORY, built, inputs))
-        val updateContext = requireNotNull(execution.builtContext(SourcePolicyNativeReadOperation.UPDATE_CHECK, built, inputs))
-        assertNotSame(directoryContext.rule, updateContext.rule)
-        assertSame(directory.read, execution.publicResponseRule(updateContext))
-        assertEquals(built, updateContext.request)
-        assertTrue(updateContext.redirects.isEmpty())
-        malformed { execution.builtContext(SourcePolicyNativeReadOperation.UPDATE_CHECK, built, inputs + (SourcePolicyBindingName.BOOK_ID to "999")) }
-        for (request in listOf(built.copy(url = built.url + "?bookId=24680"), built.copy(headers = emptyMap()),
-            built.copy(url = built.url.replace(".html", "%2Ehtml")), built.copy(cache = NetworkCacheMode.DEFAULT),
-            built.copy(referrerUrl = origin.canonical + "/detail/24680.html"))) {
-            malformed { execution.builtContext(SourcePolicyNativeReadOperation.UPDATE_CHECK, request, inputs) }
-        }
-        assertTrue(execution.surfaces.any { it.matches(java.net.URI(origin.canonical + "/detail/foreign.html?escape=1")) })
-    }
 
     @Test fun nativeAuthorSearchAcceptsNeutralDefaultsAndRetainsExactCapturedAuthorFilterLineage() = runBlocking {
         val route = SourcePolicyNativeReadRoute(SourcePolicyNativeReadOperation.SEARCH_AUTHOR,
@@ -240,38 +148,18 @@ class SourcePolicyReadExecutionTest {
         }
     }
 
-    @Test fun finiteNativeSearchUsesRawQueryAndRetainedOpaqueCursorOrdinalNotProducerPage() = runBlocking {
-        val execution = SourcePolicyReadExecution(decoratedPolicy())
-        var retired = false
-        val lease = SourceReadLease("org.tsuyomi.fixture", "a".repeat(64), "grant", 3, 7, "private-owner") {
-            if (retired) throw SourceProjectionException(SourceFailureCodeV1.CANCELLED)
+    @Test fun semanticReadPostRetainsExactMethodBodyAndGeneratedContentType() {
+        val template = read()
+        for (encoding in SourcePolicyBodyEncoding.entries) {
+            val signed = SourcePolicyRequest(template.destination, NetworkMethod.POST,
+                SourcePolicyBody(encoding, listOf(SourcePolicyBodyField("book", binding(SourcePolicyBindingName.BOOK_ID)))),
+                emptyList(), DecodeMode.UTF8, null, emptyList())
+            val execution = execution(listOf(SourcePolicyNativeReadRoute(SourcePolicyNativeReadOperation.DETAIL, signed, emptyList())))
+            val inputs = mapOf(SourcePolicyBindingName.BOOK_ID to "book")
+            val built = signed.expandNative(inputs)
+            assertNotNull(execution.builtContext(SourcePolicyNativeReadOperation.DETAIL, built, inputs))
+            malformed { execution.builtContext(SourcePolicyNativeReadOperation.DETAIL, built.copy(method = NetworkMethod.GET, form = null, utf8Body = null), inputs) }
+            malformed { execution.builtContext(SourcePolicyNativeReadOperation.DETAIL, built.copy(url = built.url + "?other=1"), inputs) }
         }
-        fun filter(id: String, default: String) = SourceSearchFilter(id, id, SourceSearchFilterScope.SOURCE,
-            listOf(SourceSearchFilterOption(default, default)), default)
-        val descriptor = SourceSearchDescriptor(sourceId = "org.tsuyomi.fixture", queryKinds = listOf(SourceSearchKind.KEYWORD, SourceSearchKind.TAG),
-            filters = listOf(filter("type", "0"), filter("sort", "1")), authorRequiresId = false, directoryAvailable = true)
-        val request = SourceSearchRequest("org.tsuyomi.fixture", "search:1", SourceSearchKind.KEYWORD, "\uFEFF 異世界\u00A0")
-        val traversal = requireNotNull(execution.beginSearch(request, descriptor, lease) { it.admission() })
-        val first = htmlRequest("/tags-01/%E7%95%B0%E4%B8%96%E7%95%8C/1.html")
-        assertEquals(first, execution.searchContext(traversal, first, lease).request)
-        val summary = SourceBookSummary(BookIdentity.Remote("org.tsuyomi.fixture", "1571234567"), "Fixture", author = null,
-            coverUrl = null, canonicalUrl = origin.canonical + "/detail/1571234567.html")
-        val response = SourceNetworkResponse(200, first.url, emptyMap(), "Offline page", null, DecodeMode.UTF8,
-            NetworkCacheState.BYPASSED, "fixture-diagnostic")
-        execution.observeSearchPage(traversal, SourceSearchPage("org.tsuyomi.fixture", "search:1", listOf(summary), "opaque-not-a-number"), response, lease)
-        try { execution.continueSearch(traversal, request.copy(requestId = "search:2", cursor = "fabricated-page-999"), lease); fail("Unknown cursor admitted") }
-            catch (_: IllegalArgumentException) { }
-        try { execution.continueSearch(traversal, request.copy(requestId = "search:2", value = "異世界", cursor = "opaque-not-a-number"), lease); fail("Raw query identity changed") }
-            catch (_: IllegalArgumentException) { }
-        execution.continueSearch(traversal, request.copy(requestId = "search:2", cursor = "opaque-not-a-number"), lease)
-        val second = first.copy(url = first.url.replace("/1.html", "/2.html"))
-        assertEquals(second, execution.searchContext(traversal, second, lease).request)
-        try { execution.searchContext(traversal, first.copy(url = first.url.replace("/1.html", "/999.html")), lease); fail("Producer page jump admitted") }
-            catch (_: SourceProjectionException) { }
-        assertNull(execution.beginSearch(request.copy(requestId = "search:ordinary", value = " A/航线? "), descriptor, lease) { it.admission() })
-        retired = true
-        try { execution.searchContext(traversal, second, lease); fail("Retired lineage admitted") }
-            catch (failure: SourceProjectionException) { assertEquals(SourceFailureCodeV1.CANCELLED, failure.code) }
-        malformed { execution.builtContext(SourcePolicyNativeReadOperation.SEARCH, first, mapOf(SourcePolicyBindingName.PAGE to "1")) }
     }
 }

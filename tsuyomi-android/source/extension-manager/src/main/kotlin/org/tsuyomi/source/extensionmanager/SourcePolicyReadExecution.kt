@@ -35,18 +35,6 @@ internal class SourcePolicyReadExecution(policy: SourcePolicyV1?) {
     private val native = policy?.nativeReads?.routes.orEmpty().map {
         it to it.read.rule(it.operation.wireValue, observeRedirect = it.operation == SourcePolicyNativeReadOperation.FORUM_RESOLVE)
     }
-    private val directoryNativeOrigin = native.singleOrNull { it.first.directoryChapterFamily == "esjzone" }?.first?.read?.destination?.origin?.canonical
-    private val externalDirectoryChapters = native.any { it.first.directoryChapterFamily == "wenku8" }
-    private val responseRules = java.util.IdentityHashMap<ProtectedSourceReadRule, SourcePolicyRequest>().apply {
-        reads.forEach { (name, read) -> put(requireNotNull(rules[name]), read) }
-        native.forEach { (route, rule) -> put(rule, route.read) }
-    }
-
-    /** Response custody selects only this executor's retained authenticated rule identity. */
-    fun publicResponseRule(context: ProtectedSourceRequestContext?): SourcePolicyRequest? {
-        if (context == null) return null
-        return responseRules[context.rule] ?: throw SourceProjectionException(SourceFailureCodeV1.MALFORMED)
-    }
 
     val homeFilterDefaults: Map<String, String> = java.util.Collections.unmodifiableMap(buildMap {
         native.filter { it.first.operation == SourcePolicyNativeReadOperation.HOME }.forEach { (route, _) ->
@@ -56,7 +44,7 @@ internal class SourcePolicyReadExecution(policy: SourcePolicyV1?) {
             }
         }
     })
-    val grantedRules = rules.values.toList() + native.map { it.second }
+    val grantedRules = rules.values.toList() + native.filter { it.first.operation != SourcePolicyNativeReadOperation.CHAPTER }.map { it.second }
     val rootReferrers: Set<String> = buildSet {
         (reads.values + native.map { it.first.read }).forEach { read ->
             read.referrer?.let { referrer ->
@@ -70,9 +58,9 @@ internal class SourcePolicyReadExecution(policy: SourcePolicyV1?) {
         fun reserve(read: SourcePolicyRequest) {
             add(read.destination.surface()); read.referrer?.let { add(it.surface()) }; read.redirects.forEach { add(it.surface()) }
         }
-        reads.values.forEach(::reserve); native.forEach { reserve(it.first.read) }
+        reads.values.forEach(::reserve); native.filter { it.first.operation != SourcePolicyNativeReadOperation.CHAPTER }.forEach { reserve(it.first.read) }
         listOfNotNull(policy?.favorites?.add, policy?.favorites?.remove).forEach { sequence ->
-            reserve(sequence.stateRead); reserve(sequence.verifyRead); reserve(sequence.mutate); sequence.preflight?.let { reserve(it.request) }
+            reserve(sequence.stateRead); reserve(sequence.verifyRead); sequence.preflight?.let { reserve(it.request) }
         }
     }
     fun context(operation: String, cursor: String?, page: Int): ProtectedSourceRequestContext {
@@ -91,7 +79,6 @@ internal class SourcePolicyReadExecution(policy: SourcePolicyV1?) {
         val routes = native.filter { it.first.operation == operation }
         if (routes.isEmpty()) return null
         val matches = routes.mapNotNull { (route, rule) ->
-            if (route.directoryChapter) return@mapNotNull null // No ordinary host/producer map may expand external identity.
             if (route.operation == SourcePolicyNativeReadOperation.SEARCH && (search == null || search.kind !in route.searchKinds ||
                     trimSourcePolicySearchValue(search.value) != route.searchValue)) return@mapNotNull null
             if (route.operation == SourcePolicyNativeReadOperation.SEARCH_AUTHOR && (search == null || search.kind != org.tsuyomi.shared.sourcecontract.SourceSearchKind.AUTHOR ||
@@ -100,11 +87,17 @@ internal class SourcePolicyReadExecution(policy: SourcePolicyV1?) {
             val consumed = route.filters.map { it.id }.toMutableSet()
             route.read.uris().forEach { uri -> uri.values().filterIsInstance<SourcePolicyValue.FilterValue>().forEach { consumed.add(it.id) } }
             if (!consumed.containsAll(selections.keys)) return@mapNotNull null
-            val context = try { route.read.context(rule, inputs, selections) } catch (_: IllegalArgumentException) { return@mapNotNull null }
-            val canonicalHeaders = when {
-                built.headers.isEmpty() -> emptyMap()
-                built.headers.size == 1 && built.headers.keys.single().equals("Accept", ignoreCase = true) -> mapOf("Accept" to built.headers.values.single())
-                else -> return@mapNotNull null
+            val boundary = if (route.read.body?.encoding == SourcePolicyBodyEncoding.MULTIPART_UTF8) {
+                val contentType = built.headers.entries.singleOrNull { it.key.equals("Content-Type", true) }?.value ?: return@mapNotNull null
+                val prefix = "multipart/form-data; boundary="
+                if (!contentType.startsWith(prefix)) return@mapNotNull null
+                contentType.removePrefix(prefix)
+            } else null
+            val context = try { route.read.context(rule, inputs, selections, boundary) } catch (_: IllegalArgumentException) { return@mapNotNull null }
+            val canonicalHeaders = linkedMapOf<String, String>()
+            for ((name, value) in built.headers) {
+                val canonical = when { name.equals("Accept", true) -> "Accept"; name.equals("Content-Type", true) -> "Content-Type"; else -> return@mapNotNull null }
+                if (canonicalHeaders.put(canonical, value) != null) return@mapNotNull null
             }
             context.takeIf { it.request == built.copy(headers = canonicalHeaders) }
         }
@@ -114,19 +107,9 @@ internal class SourcePolicyReadExecution(policy: SourcePolicyV1?) {
 
     fun hasNative(operation: SourcePolicyNativeReadOperation): Boolean = native.any { it.first.operation == operation }
 
-    fun hasDirectoryChapters(): Boolean = native.any { it.first.directoryChapter }
+    fun hasDirectoryChapters(): Boolean = hasNative(SourcePolicyNativeReadOperation.CHAPTER)
 
-    fun requiresDirectoryChapter(chapter: SourceChapter): Boolean = directoryNativeOrigin != null ||
-        externalDirectoryChapters && SourcePolicyWenku8.isExternal(chapter.url, chapter.chapterId)
-
-    private fun directoryTarget(chapterUrl: String, bookId: String, chapterId: String): SourcePolicyDirectoryTarget =
-        if (SourcePolicyWenku8.isExternal(chapterUrl, chapterId)) SourcePolicyWenku8.extract(chapterUrl, chapterId)
-        else {
-            val match = requireNotNull(directoryNativeChapterUrl.matchEntire(chapterUrl))
-            require(chapterId == match.groupValues[3])
-            SourcePolicyDirectoryTarget(match.groupValues[1], mapOf(SourcePolicyBindingName.BOOK_ID to bookId,
-                SourcePolicyBindingName.DIRECTORY_BOOK_ID to match.groupValues[2], SourcePolicyBindingName.CHAPTER_ID to chapterId))
-        }
+    fun requiresDirectoryChapter(chapter: SourceChapter): Boolean = hasDirectoryChapters()
 
     /** Select only the closed author route or an existing finite protected Home collision. */
     fun nativeSearchOperation(request: SourceSearchRequest): SourcePolicyNativeReadOperation? {
@@ -205,36 +188,23 @@ internal class SourcePolicyReadExecution(policy: SourcePolicyV1?) {
         traversal.admission(traversal.lease); traversal.admission(lease)
     }
 
-    /**
-     * Called only after an independently executed complete DIRECTORY GET and same-book parser admission.
-     * The context/response must be the actual native transport observation, not a parser-built URL.
-     * Keep only validated membership and opaque live authority: never HTML, response headers or credentials.
-     */
+    /** The trusted parser owns site syntax; retain only complete normalized same-book membership. */
     suspend fun admitDirectory(bookId: String, directory: SourceDirectory, context: ProtectedSourceRequestContext,
         response: SourceNetworkResponse, lease: SourceReadLease,
         admission: suspend (SourceReadLease) -> Unit): SourcePolicyDirectoryEvidence {
         admission(lease)
         require(lease.sourceId == sourceId && directory.bookIdentity == BookIdentity.Remote(requireNotNull(sourceId), bookId))
-        val route = native.singleOrNull { it.first.operation == SourcePolicyNativeReadOperation.DIRECTORY && it.second === context.rule }
-        requireNotNull(route) { "Directory lacks independent native transport authority" }
-        val expected = route.first.read.context(route.second, mapOf(SourcePolicyBindingName.BOOK_ID to bookId), emptyMap())
-        require(context.request == expected.request && context.redirects == expected.redirects)
-        require(route.first.read.redirects.all { uri -> uri.values().any { it is SourcePolicyValue.Binding && it.name == SourcePolicyBindingName.BOOK_ID } })
-        require(response.cacheState == org.tsuyomi.shared.sourcecontract.NetworkCacheState.BYPASSED && response.status in 200..299 &&
+        val route = native.singleOrNull { it.first.operation == SourcePolicyNativeReadOperation.DIRECTORY && it.second.initial === context.rule.initial }
+        requireNotNull(route)
+        require(response.cacheState == org.tsuyomi.shared.sourcecontract.NetworkCacheState.BYPASSED && response.status in 200..299 && response.status != 206 &&
             response.finalUrl == (context.redirects.lastOrNull() ?: context.request.url))
         require(directory.chapters.size <= 20_000)
-        val observed = SourcePolicyDirectoryLinks.chapterUrls(requireNotNull(response.text), response.finalUrl, bookId, directoryNativeOrigin)
-        val parsed = linkedSetOf<String>()
+        val chapterOrigins = native.filter { it.first.operation == SourcePolicyNativeReadOperation.CHAPTER }.map { it.first.read.destination.origin }.toSet()
         val chapters = directory.chapters.associate { chapter ->
-            if (requiresDirectoryChapter(chapter)) {
-                val target = directoryTarget(chapter.url, bookId, chapter.chapterId)
-                require(native.count { it.first.directoryChapter && it.first.read.destination.origin.canonical == target.origin } == 1)
-                require(parsed.add(chapter.url)) { "Duplicate directory chapter URL" }
-            } else chapterInputs(chapter.url, bookId, chapter.chapterId)
+            SourceSearchJsonCodec.admitUrl(chapter.url, chapterOrigins)
             chapter.chapterId to chapter.url
         }
         require(chapters.size == directory.chapters.size)
-        require(parsed == observed) { "Producer directory does not equal independently observed chapterList links" }
         admission(lease)
         return SourcePolicyDirectoryEvidence(this, bookId, java.util.Collections.unmodifiableMap(chapters), lease, admission)
     }
@@ -244,12 +214,7 @@ internal class SourcePolicyReadExecution(policy: SourcePolicyV1?) {
         evidence: SourcePolicyDirectoryEvidence, lease: SourceReadLease): Boolean {
         admitDirectoryChapter(evidence, lease)
         if (history.chapterId != chapter.chapterId || evidence.bookId != bookId || evidence.chapters[chapter.chapterId] != chapter.url) return false
-        val matches = if (directoryNativeOrigin != null && !SourcePolicyWenku8.isExternal(chapter.url, chapter.chapterId)) {
-            try {
-                directoryTarget(history.canonicalUrl, bookId, history.chapterId).origin == directoryNativeOrigin &&
-                    directoryTarget(chapter.url, bookId, chapter.chapterId).origin == directoryNativeOrigin
-            } catch (_: IllegalArgumentException) { false }
-        } else history.canonicalUrl == chapter.url
+        val matches = history.canonicalUrl == chapter.url
         admitDirectoryChapter(evidence, lease)
         return matches
     }
@@ -277,14 +242,18 @@ internal class SourcePolicyReadExecution(policy: SourcePolicyV1?) {
         admitDirectoryChapter(evidence, lease)
         if (evidence.bookId != bookId || evidence.chapters[chapter.chapterId] != chapter.url)
             throw SourceProjectionException(SourceFailureCodeV1.MALFORMED)
-        val target = try { directoryTarget(chapter.url, bookId, chapter.chapterId) }
-            catch (_: IllegalArgumentException) { throw SourceProjectionException(SourceFailureCodeV1.MALFORMED) }
-        val route = native.singleOrNull { it.first.directoryChapter && it.first.read.destination.origin.canonical == target.origin }
+        require(built.url == chapter.url && built.cache == NetworkCacheMode.NETWORK_ONLY && built.semanticCacheKey == null)
+        val uri = URI(built.url)
+        val route = native.singleOrNull { it.first.operation == SourcePolicyNativeReadOperation.CHAPTER &&
+            it.first.read.destination.origin.canonical == httpsOrigin(uri).canonical && it.first.read.method == built.method }
             ?: throw SourceProjectionException(SourceFailureCodeV1.MALFORMED)
-        val context = route.first.read.context(route.second, target.inputs, emptyMap())
-        val headers = if (built.headers.size == 1 && built.headers.keys.single().equals("Accept", ignoreCase = true))
-            mapOf("Accept" to built.headers.values.single()) else built.headers
-        if (context.request != built.copy(headers = headers)) throw SourceProjectionException(SourceFailureCodeV1.MALFORMED)
+        require(built.decode == route.first.read.decode)
+        built.referrerUrl?.let { require(httpsOrigin(URI(it)) == httpsOrigin(uri)) }
+        val rule = ProtectedSourceReadRule("chapter.read", exactSurface(uri), emptyList(), built.referrerUrl?.let { exactSurface(URI(it)) },
+            built.headers.entries.singleOrNull { it.key.equals("Accept", true) }?.value, method = built.method,
+            contentType = built.headers.entries.singleOrNull { it.key.equals("Content-Type", true) }?.value)
+        val context = ProtectedSourceRequestContext(rule, built, emptyList())
+        evidence.contexts[chapter.chapterId] = context
         evidence.admission(lease)
         return context
     }
@@ -293,18 +262,20 @@ internal class SourcePolicyReadExecution(policy: SourcePolicyV1?) {
     suspend fun mediaReferrerContext(bookId: String, chapter: SourceChapter?, referrer: String,
         lease: SourceReadLease, evidence: SourcePolicyDirectoryEvidence?): ProtectedSourceRequestContext? {
         val uri = URI(referrer)
+        if (chapter != null) {
+            val captured = evidence ?: throw SourceProjectionException(SourceFailureCodeV1.INCOMPLETE)
+            admitDirectoryChapter(captured, lease)
+            require(captured.bookId == bookId && captured.chapters[chapter.chapterId] == chapter.url && chapter.url == referrer)
+            return captured.contexts[chapter.chapterId] ?: throw SourceProjectionException(SourceFailureCodeV1.INCOMPLETE)
+        }
         if (surfaces.none { it.matches(uri) }) return null
-        val inputs = if (chapter == null) mapOf(SourcePolicyBindingName.BOOK_ID to bookId)
-            else if (requiresDirectoryChapter(chapter)) directoryTarget(chapter.url, bookId, chapter.chapterId).inputs
-            else chapterInputs(chapter.url, bookId, chapter.chapterId)
+        val inputs = mapOf(SourcePolicyBindingName.BOOK_ID to bookId)
         for ((route, rule) in native) {
             if (chapter == null) {
                 if (route.operation != SourcePolicyNativeReadOperation.DETAIL && route.operation != SourcePolicyNativeReadOperation.DIRECTORY) continue
             } else if (route.operation != SourcePolicyNativeReadOperation.CHAPTER) continue
             val context = try { route.read.context(rule, inputs, emptyMap()) } catch (_: IllegalArgumentException) { continue }
             if (context.request.url != referrer) continue
-            if (route.directoryChapter) return directoryChapterContext(bookId, requireNotNull(chapter), context.request,
-                evidence ?: throw SourceProjectionException(SourceFailureCodeV1.INCOMPLETE), lease)
             return context
         }
         throw SourceProjectionException(SourceFailureCodeV1.INVALID_INPUT)
@@ -322,14 +293,9 @@ internal class SourcePolicyReadExecution(policy: SourcePolicyV1?) {
         admitDirectoryChapter(evidence, lease)
         val entry = evidence.chapters.entries.singleOrNull { it.value == context.request.url }
         requireNotNull(entry)
-        val target = directoryTarget(entry.value, evidence.bookId, entry.key)
-        val route = native.singleOrNull { it.first.directoryChapter && it.second === context.rule }
-        requireNotNull(route)
-        val expected = route.first.read.context(route.second, target.inputs, emptyMap())
-        require(context.request == expected.request && context.redirects.isEmpty())
+        require(evidence.contexts[entry.key] === context)
         require(response.cacheState == org.tsuyomi.shared.sourcecontract.NetworkCacheState.BYPASSED &&
-            response.finalUrl == entry.value && (route.first.read.decode == org.tsuyomi.shared.sourcecontract.DecodeMode.AUTO ||
-                response.decodeUsed == route.first.read.decode))
+            response.finalUrl == entry.value)
         admitDirectoryChapter(evidence, lease)
     }
 
@@ -340,90 +306,40 @@ internal class SourcePolicyReadExecution(policy: SourcePolicyV1?) {
         SourceProjectionJsonCodec.httpFailure(response.status)?.let { throw SourceProjectionException(it) }
     }
 
-    /** Inverse PAGE extraction is from a captured admitted chapter URL, never a producer request. */
-    fun chapterInputs(chapterUrl: String, bookId: String, chapterId: String): Map<SourcePolicyBindingName, String?> {
-        val fixed = mapOf(SourcePolicyBindingName.BOOK_ID to bookId, SourcePolicyBindingName.CHAPTER_ID to chapterId)
-        val uri = URI(chapterUrl)
-        val candidates = native.filter { it.first.operation == SourcePolicyNativeReadOperation.CHAPTER && !it.first.directoryChapter }.mapNotNull { (route, _) ->
-            try {
-                val values = mutableListOf<String>()
-                val segments = uri.path.removePrefix("/").split('/')
-                route.read.destination.path.forEachIndexed { index, value ->
-                    val segment = segments.getOrElse(index) { error("Missing page") }
-                    when (value) {
-                        is SourcePolicyValue.Binding -> if (value.name == SourcePolicyBindingName.PAGE) values.add(segment)
-                        is SourcePolicyValue.Template -> {
-                            val pageParts = value.parts.withIndex().filter { it.value is SourcePolicyValue.Binding &&
-                                (it.value as SourcePolicyValue.Binding).name == SourcePolicyBindingName.PAGE }
-                            if (pageParts.isNotEmpty()) {
-                                require(pageParts.size == 1 && value.parts.withIndex().all { it.index == pageParts.single().index ||
-                                    it.value is SourcePolicyValue.Literal })
-                                val prefix = value.parts.take(pageParts.single().index).joinToString("") { (it as SourcePolicyValue.Literal).value }
-                                val suffix = value.parts.drop(pageParts.single().index + 1).joinToString("") { (it as SourcePolicyValue.Literal).value }
-                                require(segment.startsWith(prefix) && segment.endsWith(suffix) && segment.length > prefix.length + suffix.length)
-                                values.add(segment.substring(prefix.length, segment.length - suffix.length))
-                            }
-                        }
-                        else -> Unit
-                    }
-                }
-                val query = linkedMapOf<String, String>()
-                uri.rawQuery?.split('&')?.forEach { pair ->
-                    val separator = pair.indexOf('='); require(separator > 0)
-                    val charset = route.read.destination.queryEncoding.charset()
-                    val key = URLDecoder.decode(pair.substring(0, separator), charset.name())
-                    require(key !in query); query[key] = URLDecoder.decode(pair.substring(separator + 1), charset.name())
-                }
-                route.read.destination.query.forEach { field ->
-                    val value = field.value
-                    if (value is SourcePolicyValue.Binding && value.name == SourcePolicyBindingName.PAGE) values.add(requireNotNull(query[field.name]))
-                }
-                require(values.isEmpty() || values.toSet().size == 1)
-                val captured = fixed + (SourcePolicyBindingName.PAGE to values.firstOrNull())
-                if (route.read.destination.expand(captured, emptyMap()) == chapterUrl) captured else null
-            } catch (_: IllegalArgumentException) { null } catch (_: IllegalStateException) { null }
-        }
-        require(candidates.size == 1) { "Unadmitted chapter URL" }
-        return candidates.single()
-    }
 }
 
 private fun SourcePolicyRequest.rule(operation: String, observeRedirect: Boolean = false): ProtectedSourceReadRule {
-    require(method == NetworkMethod.GET && body == null && headers.isEmpty())
-    return ProtectedSourceReadRule(operation, destination.surface(), redirects.map { it.surface() }, referrer?.surface(), accept, observeRedirect)
+    require(headers.isEmpty())
+    return ProtectedSourceReadRule(operation, destination.surface(), redirects.map { it.surface() }, referrer?.surface(), accept, observeRedirect, method)
 }
 private fun SourcePolicyRequest.uris(): List<SourcePolicyUri> = listOf(destination) + listOfNotNull(referrer) + redirects
 private fun SourcePolicyUri.values(): List<SourcePolicyValue> = path.flatMap {
     if (it is SourcePolicyValue.Template) it.parts else listOf(it)
 } + query.map { it.value }
 private fun SourcePolicyRequest.context(rule: ProtectedSourceReadRule, inputs: Map<SourcePolicyBindingName, String?>,
-    selections: Map<String, String>): ProtectedSourceRequestContext {
-    val request = SourceNetworkRequest(url = destination.expand(inputs, selections), method = NetworkMethod.GET,
-        headers = accept?.let { mapOf("Accept" to it) }.orEmpty(), decode = decode, cache = NetworkCacheMode.NETWORK_ONLY, referrerUrl = referrer?.expand(inputs, selections))
-    return ProtectedSourceRequestContext(rule, request, redirects.map { it.expand(inputs, selections) })
+    selections: Map<String, String>, multipartBoundary: String? = null): ProtectedSourceRequestContext {
+    val request = expandNative(inputs, selections, multipartBoundary)
+    val contentType = request.headers["Content-Type"]
+    val exactRule = if (contentType == null) rule else ProtectedSourceReadRule(rule.operation, rule.initial, rule.redirects,
+        rule.referrer, rule.accept, rule.observeRedirect, rule.method, contentType)
+    return ProtectedSourceRequestContext(exactRule, request, redirects.map { it.expand(inputs, selections) })
 }
 private fun SourcePolicyUri.surface() = ProtectedSourceSurface(origin, path.map {
     when (it) { is SourcePolicyValue.Literal -> it.value; is SourcePolicyValue.Binding, is SourcePolicyValue.FilterValue,
-        is SourcePolicyValue.Template -> null; is SourcePolicyValue.Secret -> error("Secret path") }
+        is SourcePolicyValue.Template -> null }
 })
 private fun SourcePolicyQueryEncoding.charset(): Charset = Charset.forName(when (this) {
     SourcePolicyQueryEncoding.UTF8 -> "UTF-8"; SourcePolicyQueryEncoding.GB18030 -> "GB18030"; SourcePolicyQueryEncoding.BIG5_HKSCS -> "Big5-HKSCS"
 })
-private fun SourcePolicyUri.expand(inputs: Map<SourcePolicyBindingName, String?>, selections: Map<String, String>): String {
+internal fun SourcePolicyUri.expand(inputs: Map<SourcePolicyBindingName, String?>, selections: Map<String, String> = emptyMap()): String {
     fun value(part: SourcePolicyValue, segment: Boolean): String {
         val raw = when (part) {
             is SourcePolicyValue.Literal -> part.value
-            is SourcePolicyValue.Secret -> error("Read secret")
             is SourcePolicyValue.FilterValue -> (selections[part.id] ?: part.defaultValue).also { selected ->
                 require(selected.length in 1..64 && selected.all { it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' || it in "._-" })
             }
             is SourcePolicyValue.Binding -> requireNotNull(inputs[part.name]).also {
                 if (part.type == SourcePolicyBindingType.POSITIVE_INTEGER) require(it.matches(Regex("[1-9][0-9]{0,9}")) && it.toLong() <= 1_000_000_000)
-                when (part.name) {
-                    SourcePolicyBindingName.DIRECTORY_GROUP -> require(it.length in 1..6 && it.all { char -> char in '0'..'9' })
-                    SourcePolicyBindingName.DIRECTORY_BOOK_ID, SourcePolicyBindingName.DIRECTORY_CHAPTER_ID -> require(it.length in 1..20 && it.all { char -> char in '0'..'9' })
-                    else -> Unit
-                }
                 if (part.type == SourcePolicyBindingType.ACTION) require(it == "add" || it == "remove")
             }
             is SourcePolicyValue.Template -> {
@@ -466,28 +382,14 @@ internal class SourcePolicyDirectoryEvidence internal constructor(
     internal val chapters: Map<String, String>,
     internal val lease: SourceReadLease,
     internal val admission: suspend (SourceReadLease) -> Unit,
+    internal val contexts: MutableMap<String, ProtectedSourceRequestContext> = mutableMapOf(),
 ) { override fun toString(): String = "SourcePolicyDirectoryEvidence(redacted)" }
 
-internal class SourcePolicyDirectoryTarget(val origin: String, val inputs: Map<SourcePolicyBindingName, String?>)
+private fun httpsOrigin(uri: URI) = org.tsuyomi.shared.sourcecontract.HttpsOrigin(
+    "https://${uri.host}${if (uri.port == -1 || uri.port == 443) "" else ":${uri.port}"}")
 
-private val directoryNativeChapterUrl = Regex("^(https://www\\.esjzone\\.one)/forum/([0-9]{1,20})/([0-9]{1,20})\\.html$")
-
-/** Not a URL permission: extraction is useful only AFTER independent directory membership admission. */
-internal object SourcePolicyWenku8 {
-    val origins = setOf("https://www.wenku8.net", "https://wenku8.net", "https://www.wenku8.cc", "https://wenku8.cc")
-    private val url = Regex("^(https://(?:www\\.)?wenku8\\.(?:net|cc))/novel/([0-9]{1,6})/([0-9]{1,20})/([0-9]{1,20})\\.htm$")
-    fun isExternal(chapterUrl: String, chapterId: String): Boolean = chapterId.startsWith("wenku8:") ||
-        runCatching { URI(chapterUrl).host?.lowercase()?.let { it == "wenku8.net" || it == "www.wenku8.net" || it == "wenku8.cc" || it == "www.wenku8.cc" } == true }.getOrDefault(false)
-    fun extract(chapterUrl: String, chapterId: String): SourcePolicyDirectoryTarget {
-        require(chapterUrl.length <= 128 && chapterUrl.all { it.code in 33..126 })
-        val match = requireNotNull(url.matchEntire(chapterUrl)) { "Noncanonical external chapter URL" }
-        // These URLs use only encodeURIComponent's unescaped ASCII set plus ':' and '/'.
-        val encoded = chapterUrl.replace(":", "%3A").replace("/", "%2F")
-        require(chapterId == "wenku8:$encoded") { "External chapter identity does not equal its exact directory URL" }
-        return SourcePolicyDirectoryTarget(match.groupValues[1], mapOf(SourcePolicyBindingName.DIRECTORY_GROUP to match.groupValues[2],
-            SourcePolicyBindingName.DIRECTORY_BOOK_ID to match.groupValues[3], SourcePolicyBindingName.DIRECTORY_CHAPTER_ID to match.groupValues[4]))
-    }
-}
+internal fun exactSurface(uri: URI): ProtectedSourceSurface = ProtectedSourceSurface(httpsOrigin(uri),
+    if (uri.path.isNullOrEmpty() || uri.path == "/") emptyList() else uri.path.removePrefix("/").split('/'))
 
 /** Opaque host lineage, retained only by its client. Calls are serialized by the existing search owner. */
 internal class SourcePolicySearchTraversal internal constructor(

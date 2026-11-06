@@ -343,7 +343,6 @@ internal class ForumReaderRouteOwner(
                 }
                 if (closed || !captured.isCurrent(lease)) throw CancellationException("Forum selection retired")
                 if (entryAdmissionPending) {
-                    if (engine.state.repliesOffer != null) return
                     throw SourceException(SourceErrorCode.MALFORMED_SOURCE_RESPONSE,
                         SourceDiagnostic("forum-entry-unavailable", "forum-reader", "entry-target-unavailable"))
                 }
@@ -359,7 +358,7 @@ internal class ForumReaderRouteOwner(
             if (progress != null) engine.resume(progress, offlineOnly = offline)
             else publishState(engine.state)
             if (!closed && !captured.isCurrent(lease)) throw CancellationException("Forum resume publication retired")
-            if (!closed && entryAdmissionPending && engine.state.failure == null && engine.state.repliesOffer == null)
+            if (!closed && entryAdmissionPending && engine.state.failure == null)
                 throw SourceException(SourceErrorCode.MALFORMED_SOURCE_RESPONSE,
                     SourceDiagnostic("forum-resume-unavailable", "forum-reader", "semantic-target-unavailable"))
         } catch (cancelled: CancellationException) {
@@ -408,11 +407,6 @@ internal class ForumReaderRouteOwner(
             ForumReaderAction.RequestTrailingReplies -> {
                 operation?.cancel()
                 operation = scope.launch { engine.selectTrailingReplies(offlineOnly) }
-            }
-            ForumReaderAction.DismissTrailingReplies -> if (!abortEntry()) engine.dismissTrailingReplies()
-            is ForumReaderAction.ConfirmTrailingReplies -> {
-                operation?.cancel()
-                operation = scope.launch { engine.confirmTrailingReplies(action.offer, offlineOnly) }
             }
             ForumReaderAction.DismissFailure -> dismissFailure()
             ForumReaderAction.Cancel -> if (!abortEntry()) { operation?.cancel(); engine.cancel() }
@@ -572,11 +566,12 @@ internal class ForumReaderRouteOwner(
         val captured = source ?: return
         if (cache.sourceId != summary.identity.sourceId || cache.packageRevision != captured.packageInfo.packageSha256 ||
             cache.credentialRevision != captured.credentialPartition) return
-        if (closed || !captured.isCurrent(snapshot.lease) || !captured.isMediaGranted((block.resource as? ReaderResourceRef.RemoteHttps)?.url ?: return)) return
+        val resource = block.resource as? ReaderResourceRef.RemoteHttps ?: return
+        if (closed || !captured.isCurrent(snapshot.lease) || !captured.isMediaGranted(resource.url, resource.purpose)) return
         val isBody = document.blocks.any { block in it.nestedBlocks() }
         val isDecoration = snapshot.postPresentation.any { p ->
             document.blocks.any { (it as? ReaderBlock.Post)?.postId == p.postId } &&
-                (block.blockId == forumDecorationImageId(p.postId) && (block.resource as? ReaderResourceRef.RemoteHttps)?.url == p.avatarUrl ||
+                (block.blockId == forumDecorationImageId(p.postId) && resource.url == p.avatarUrl && resource.purpose == p.avatarPurpose ||
                     p.signature?.any { root -> root.nestedBlocks().any { original -> original is ReaderBlock.Image &&
                         block.blockId == forumDecorationImageId(p.postId, original.blockId) && block.resource == original.resource } } == true)
         }
@@ -589,9 +584,9 @@ internal class ForumReaderRouteOwner(
         if (retry) { imageJobs.remove(block.blockId)?.cancel(); retainedImages.remove(block.blockId) }
         else if (retainedImages.contains(block.blockId) || imageJobs[block.blockId]?.isActive == true) return
         val repository = cache.repository ?: return
-        val resource = block.resource as ReaderResourceRef.RemoteHttps
         val request = CoverRequest(summary.identity.sourceId, cache.packageRevision ?: return, cache.credentialRevision ?: return,
             resource.url, summary.canonicalUrl, 1080, 2400, FallbackSpec(block.altText ?: document.title, null), mediaKind = MediaKind.READER_ILLUSTRATION,
+            purpose = resource.purpose,
             sourceReference = org.tsuyomi.core.media.api.SourceMediaReference.Forum(summary.identity.sourceId, summary.identity.remoteBookId, block, summary.canonicalUrl) {
                 if (closed || !captured.isCurrent(snapshot.lease) || imageGeneration != expectedImageGeneration)
                     throw CancellationException("Forum image owner retired")

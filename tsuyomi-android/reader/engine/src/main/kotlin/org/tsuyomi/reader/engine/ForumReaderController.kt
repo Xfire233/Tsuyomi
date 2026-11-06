@@ -63,16 +63,16 @@ interface ForumReaderStore {
 data class ForumPageDependency(val physicalPage: Int, val contentId: String, val revision: String, val digest: String)
 data class VerifiedForumEntry(
     val candidate: ForumCatalogueCandidate,
-    val physicalPage: Int,
-    val contentId: String,
-    val postIndex: Int,
+    val physicalPage: Int? = null,
+    val contentId: String? = null,
+    val postIndex: Int? = null,
 )
 
 data class VerifiedForumCatalogue(
     val lease: ForumSourceLease,
     val fingerprint: String,
     val verifiedAt: Instant,
-    /** Authored display order; chronology is derived separately from admitted page/post order. */
+    /** Authored display order; the producer supplies chronological next-start links separately. */
     val entries: List<VerifiedForumEntry>,
     val dependencies: List<ForumPageDependency>,
 )
@@ -89,7 +89,7 @@ data class VerifiedForumSpan(
     val postPresentation: List<ForumPostPresentation>,
 )
 
-enum class ForumFailureKind { TRANSIENT, STRUCTURAL, INCOMPLETE, CAPPED, OFFLINE_MISSING, STALE }
+enum class ForumFailureKind { TRANSIENT, STRUCTURAL, INCOMPLETE, CAPPED, OFFLINE_MISSING, STALE, UPGRADE_REQUIRED }
 data class ForumReaderFailure(val kind: ForumFailureKind, val reason: String, val sourceFailure: SourceException? = null)
 sealed interface ForumCatalogueState {
     data object Disabled : ForumCatalogueState
@@ -113,9 +113,6 @@ data class ForumAdoptionOffer(
     val label: String,
 )
 
-data class ForumRepliesOffer(val token: String, val boundary: ForumStoryBoundary, val documentGeneration: Long,
-    val displayGeneration: Long, val physicalEntryId: String? = null, val targetPid: String? = null,
-    val targetPhysicalPage: Int? = null)
 
 fun forumRepliesContentId(threadId: String): String = "forum-replies:$threadId"
 
@@ -146,8 +143,6 @@ data class ForumReaderState(
     val boundaryFailure: ForumReaderFailure? = null,
     val rootOnly: Boolean = false,
     val storyEnded: Boolean = false,
-    val repliesOffer: ForumRepliesOffer? = null,
-    val tailConfirmed: Boolean = false,
     val tailResumePending: Boolean = false,
     val retired: Boolean = false,
 )
@@ -199,7 +194,7 @@ class ForumReaderController(
     }
 
     private inner class Operation(val generation: Long, val pageLimit: Int, val network: ForumReaderOperation?, val started: Long = nanoTime(),
-        val preloadCurrent: (() -> Boolean)? = null, val offlineOnly: Boolean = false) {
+        val preloadCurrent: (() -> Boolean)? = null, val offlineOnly: Boolean = false, val tailTarget: Boolean = false) {
         val stagedPages = if (preloadCurrent != null) LinkedHashMap<Int, ForumPageResult>() else null
         val mountedDocumentGeneration = state.documentGeneration
         var bytes = 0L
@@ -267,14 +262,14 @@ class ForumReaderController(
         onState(state)
     }
     private suspend fun begin(pageLimit: Int, offlineOnly: Boolean = mountedOfflineOnly,
-        captured: ForumReaderOperation? = null): Operation {
+        captured: ForumReaderOperation? = null, tailTarget: Boolean = false): Operation {
         check(!closed)
         val network = if (offlineOnly) null else (captured ?: source.captureOperation())
         cancelPrefetch()
         generation++
         preparedAdoption = null
-        publish(state.copy(generation = generation, loading = true, failure = null, adoptionOffer = null, repliesOffer = null))
-        return Operation(generation, pageLimit, network, offlineOnly = offlineOnly)
+        publish(state.copy(generation = generation, loading = true, failure = null, adoptionOffer = null))
+        return Operation(generation, pageLimit, network, offlineOnly = offlineOnly, tailTarget = tailTarget)
     }
 
     /** Cancels pending work without replacing physical content, progress or accepted catalogue evidence. */
@@ -286,7 +281,7 @@ class ForumReaderController(
         val catalogue = if (state.catalogue is ForumCatalogueState.Building) {
             state.acceptedCatalogue?.let { ForumCatalogueState.Complete(it, true) } ?: ForumCatalogueState.Disabled
         } else state.catalogue
-        publish(state.copy(generation = generation, loading = false, adoptionOffer = null, repliesOffer = null, catalogue = catalogue))
+        publish(state.copy(generation = generation, loading = false, adoptionOffer = null, catalogue = catalogue))
     }
     fun close() {
         if (closed) return
@@ -297,7 +292,7 @@ class ForumReaderController(
         prefetchedSpan = null
         publish(state.copy(retired = true, controlsVisible = false, acceptedCatalogue = null,
             cachedOwnerEntries = emptySet(), catalogue = ForumCatalogueState.Disabled, adoptionOffer = null,
-            storyBoundary = null, storyEnded = false, repliesOffer = null, tailConfirmed = false))
+            storyBoundary = null, storyEnded = false))
     }
 
     /** Consumes the exact initial SDK response without issuing a second page-1 request. */
@@ -387,13 +382,9 @@ class ForumReaderController(
             }
             if (state.storyBoundary?.let { knownPage != null && knownPage > it.physicalPage } == true) {
                 val direct = selected ?: if (resume == null) state.navigation?.canonical(requireNotNull(knownPage)) else null
-                if (state.tailConfirmed && direct != null) {
-                    loadTrailingReplies(pageNumber = direct.physicalPage, targetPid = direct.postId,
-                        offlineOnly = offlineOnly, landAtEnd = landAtEnd)
-                    return@execute
-                }
-                requestTrailingReplies(direct?.entryId)
-                publish(state.copy(loading = false)); return@execute
+                loadTrailingReplies(pageNumber = direct?.physicalPage ?: knownPage, targetPid = direct?.postId ?: resumePid,
+                    offlineOnly = offlineOnly, landAtEnd = landAtEnd, resume = resume)
+                return@execute
             }
             val page = fetch(operation, target, offlineOnly)
             if (selected != null && page.physicalPage != selected.physicalPage) reject(ForumFailureKind.STRUCTURAL, "direct-route-page")
@@ -404,13 +395,8 @@ class ForumReaderController(
                     reject(ForumFailureKind.STALE, "story-boundary-pid-missing")
                 }
                 if (page.document.blocks.indexOfFirst { (it as ReaderBlock.Post).postId == selectedPostId } > endIndex) {
-                    if (state.tailConfirmed) {
-                        loadTrailingReplies(pageNumber = page.physicalPage, targetPid = selectedPostId,
-                            offlineOnly = offlineOnly, landAtEnd = landAtEnd)
-                    } else {
-                        requestTrailingReplies(selected.entryId)
-                        publish(state.copy(loading = false))
-                    }
+                    loadTrailingReplies(pageNumber = page.physicalPage, targetPid = selectedPostId,
+                        offlineOnly = offlineOnly, landAtEnd = landAtEnd)
                     return@execute
                 }
             }
@@ -460,8 +446,7 @@ class ForumReaderController(
                 source.resolvePostPage(pid, operation.remainingMillis(), requireNotNull(operation.network)) else null
             operation.check()
             if (boundary != null && targetPage != null && targetPage > boundary.physicalPage) {
-                if (state.tailConfirmed) loadTrailingReplies(targetPage, targetPid = pid, offlineOnly = offlineOnly)
-                else { requestTrailingReplies(targetPid = pid, targetPhysicalPage = targetPage); publish(state.copy(loading = false)) }
+                loadTrailingReplies(targetPage, targetPid = pid, offlineOnly = offlineOnly)
                 return@execute
             }
             val page = fetch(operation, targetPage?.let { ForumPageTarget.PhysicalPage(it) } ?: ForumPageTarget.Post(pid), offlineOnly)
@@ -470,8 +455,7 @@ class ForumReaderController(
                 val end = page.document.blocks.indexOfFirst { (it as ReaderBlock.Post).postId == boundary.endPid }
                 if (end < 0 || (page.document.blocks[end] as ReaderBlock.Post).authorId != lease.ownerId) reject(ForumFailureKind.STALE, "story-boundary-pid-missing")
                 if (page.document.blocks.indexOfFirst { (it as ReaderBlock.Post).postId == pid } > end) {
-                    if (state.tailConfirmed) loadTrailingReplies(page.physicalPage, targetPid = pid, offlineOnly = offlineOnly)
-                    else { requestTrailingReplies(targetPid = pid, targetPhysicalPage = page.physicalPage); publish(state.copy(loading = false)) }
+                    loadTrailingReplies(page.physicalPage, targetPid = pid, offlineOnly = offlineOnly)
                     return@execute
                 }
             }
@@ -490,7 +474,7 @@ class ForumReaderController(
      */
     suspend fun prefetchAdjacent(offlineOnly: Boolean = false, isCurrent: () -> Boolean = { true }) {
         if (offlineOnly || mountedOfflineOnly || closed || state.loading || state.failure != null || state.document == null ||
-            state.storyEnded || state.repliesOffer != null || adjacentPreload != null || !currentLease() || !isCurrent()) return
+            state.storyEnded || adjacentPreload != null || !currentLease() || !isCurrent()) return
         // A background request must never discover/verify the story boundary itself.
         val boundary = state.storyBoundary ?: return
         val physical = state.unit as? ForumReadingUnit.Physical
@@ -498,12 +482,12 @@ class ForumReaderController(
         val route = physical?.let { state.navigation?.adjacent(it.selectedEntryId, true) }
         val catalogue = state.acceptedCatalogue
         val targetOwner = if (owner != null && catalogue != null) {
-            val index = catalogue.entries.indexOfFirst { it.candidate.entryId == owner.entryId }
-            if (index < 0) null else catalogue.entries.getOrNull(index + 1)
+            val nextPid = catalogue.entries.firstOrNull { it.candidate.entryId == owner.entryId }?.candidate?.nextStartPid
+            catalogue.entries.firstOrNull { it.candidate.startPid == nextPid }?.let { knownEntry(it) }
         } else null
         if (physical != null) {
             if (route == null || route.physicalPage > boundary.physicalPage || pages.containsKey(route.physicalPage)) return
-        } else if (targetOwner == null || targetOwner.physicalPage > boundary.physicalPage ||
+        } else if (targetOwner?.physicalPage == null || targetOwner.physicalPage > boundary.physicalPage ||
             prefetchedSpan?.entryId == targetOwner.candidate.entryId) return
         val operation = Operation(generation, if (physical != null) 1 else limits.spanPages, source.captureOperation(), preloadCurrent = isCurrent)
         adjacentPreload = operation
@@ -545,7 +529,8 @@ class ForumReaderController(
             while (true) {
                 operation.check()
                 if (state.storyBoundary?.let { nextRoute.physicalPage > it.physicalPage } == true) {
-                    requestTrailingReplies(); publish(state.copy(loading = false)); return@execute
+                    loadTrailingReplies(nextRoute.physicalPage, targetPid = nextRoute.postId, offlineOnly = offlineOnly, landAtEnd = landAtEnd)
+                    return@execute
                 }
                 if (operation.distinctPages.size >= operation.pageLimit) reject(ForumFailureKind.CAPPED, "operation-budget")
                 val page = fetch(operation, ForumPageTarget.PhysicalPage(nextRoute.physicalPage), offlineOnly)
@@ -612,14 +597,13 @@ class ForumReaderController(
         }
     }
 
-    /** User initiation only. All candidates must verify before the result is a cache success. */
+    /** User initiation only: admit discovery once; resolve selected chapter endpoints on demand. */
     suspend fun buildCatalogue(offlineOnly: Boolean = false) {
         val operation = begin(limits.cataloguePages, offlineOnly)
         publish(state.copy(catalogueEnabled = true, catalogue = ForumCatalogueState.Building(0, 0)))
         execute(operation, catalogueBuild = true) {
             if (!state.capabilities.ownerCatalogue) reject(ForumFailureKind.STRUCTURAL, "catalogue-not-granted")
-            val first = fetch(operation, ForumPageTarget.PhysicalPage(1), offlineOnly, refresh = true)
-            ensureBoundary(operation, offlineOnly)
+            val first = fetch(operation, ForumPageTarget.PhysicalPage(1), offlineOnly, refresh = true, requireBoundary = false)
             if (!first.candidatesComplete) reject(ForumFailureKind.INCOMPLETE, "candidate-discovery")
             verifyCatalogueProvenance(first)
             val candidates = first.candidates.sortedBy { it.displayOrder }
@@ -629,26 +613,11 @@ class ForumReaderController(
                 }
                 return@execute
             }
-            if (candidates.size < 2) reject(ForumFailureKind.STRUCTURAL, "fewer-than-two-starts")
+            if (!first.catalogueBoundariesAvailable) reject(ForumFailureKind.UPGRADE_REQUIRED, "catalogue-upgrade-required")
             if (candidates.size > limits.candidateStarts) reject(ForumFailureKind.CAPPED, "candidate-budget")
-            val entries = ArrayList<VerifiedForumEntry>(candidates.size)
-            val dependencies = LinkedHashMap<Int, ForumPageDependency>()
-            dependencies[first.physicalPage] = dependency(first)
-            for (candidate in candidates) {
-                operation.check()
-                publish(state.copy(catalogue = ForumCatalogueState.Building(entries.size, candidates.size)))
-                val page = fetch(operation, ForumPageTarget.Post(candidate.startPid), offlineOnly, refresh = true)
-                val index = page.document.blocks.indexOfFirst { (it as ReaderBlock.Post).postId == candidate.startPid }
-                val post = page.document.blocks.getOrNull(index) as? ReaderBlock.Post
-                    ?: reject(ForumFailureKind.STRUCTURAL, "missing-start-pid")
-                if (post.authorId != lease.ownerId || !post.blocks.any(::hasBody)) reject(ForumFailureKind.STRUCTURAL, "invalid-owner-start")
-                val evidence = dependency(page)
-                val previous = dependencies.put(page.physicalPage, evidence)
-                if (previous != null && previous != evidence) reject(ForumFailureKind.STRUCTURAL, "conflicting-page")
-                entries += VerifiedForumEntry(candidate, page.physicalPage, page.document.identity.contentId, index)
-                publish(state.copy(catalogue = ForumCatalogueState.Building(entries.size, candidates.size)))
-            }
-            val catalogue = VerifiedForumCatalogue(lease, catalogueFingerprint(entries, dependencies.values.toList()), Instant.now(), entries, dependencies.values.toList())
+            val entries = candidates.map { VerifiedForumEntry(it) }
+            val dependencies = listOf(dependency(first))
+            val catalogue = VerifiedForumCatalogue(lease, catalogueFingerprint(entries, dependencies), Instant.now(), entries, dependencies)
             verifyCatalogueShape(catalogue)
             operation.check()
             store.writeCatalogue(lease, catalogue, operation.cacheFence())
@@ -688,13 +657,17 @@ class ForumReaderController(
             if (stored == null) reject(ForumFailureKind.OFFLINE_MISSING, "catalogue-cache-miss")
             verifyCatalogueShape(stored)
             for (expected in stored.dependencies) {
-                val page = fetch(operation, ForumPageTarget.PhysicalPage(expected.physicalPage), true)
+                val page = fetch(operation, ForumPageTarget.PhysicalPage(expected.physicalPage), true, requireBoundary = false)
                 if (dependency(page) != expected) reject(ForumFailureKind.STALE, "catalogue-dependency")
             }
-            for (entry in stored.entries) verifyEntry(entry)
             val first = pages[1] ?: reject(ForumFailureKind.OFFLINE_MISSING, "discovery-cache-miss")
             verifyCatalogueProvenance(first)
-            if (!first.candidatesComplete || first.candidates.sortedBy { it.displayOrder } != stored.entries.map { it.candidate }) {
+            val discovered = first.candidates.sortedBy { it.displayOrder }
+            val expected = stored.entries.map { it.candidate }
+            val sameDiscovery = if (first.catalogueBoundariesAvailable) discovered == expected
+                else stored.entries.all { it.physicalPage != null && it.postIndex != null && it.contentId != null } &&
+                    discovered.map { it.copy(nextStartPid = null) } == expected.map { it.copy(nextStartPid = null) }
+            if (!first.candidatesComplete || !sameDiscovery) {
                 reject(ForumFailureKind.STALE, "catalogue-discovery-changed")
             }
             operation.commit {
@@ -727,16 +700,16 @@ class ForumReaderController(
     suspend fun navigateOwner(forward: Boolean, offlineOnly: Boolean = false, landAtEnd: Boolean = false) {
         val unit = state.unit as? ForumReadingUnit.OwnerChapter ?: return
         if (forward && state.storyEnded) { selectTrailingReplies(offlineOnly); return }
-        val entries = state.acceptedCatalogue?.entries ?: return
+        val entries = state.acceptedCatalogue?.let(::chronology) ?: return
         val index = entries.indexOfFirst { it.candidate.entryId == unit.entryId }
         val target = entries.getOrNull(index + if (forward) 1 else -1) ?: run {
-            if (forward && state.storyEnded) requestTrailingReplies()
+            if (forward && state.storyEnded) selectTrailingReplies(offlineOnly)
             return
         }
         selectOwner(target.candidate.entryId, offlineOnly, landAtEnd = landAtEnd)
     }
 
-    private suspend fun ensureBoundary(operation: Operation, offlineOnly: Boolean) {
+    private suspend fun ensureBoundary(operation: Operation, offlineOnly: Boolean, allowMissing: Boolean = false) {
         if (state.storyBoundary != null || boundaryAttempted && !offlineOnly) return
         operation.check()
         val stored = if (offlineOnly) try {
@@ -755,7 +728,10 @@ class ForumReaderController(
             }
         operation.check()
         if (boundary == null) {
-            if (offlineOnly) reject(ForumFailureKind.OFFLINE_MISSING, "story-boundary-cache-miss")
+            if (offlineOnly) {
+                if (allowMissing) return
+                reject(ForumFailureKind.OFFLINE_MISSING, "story-boundary-cache-miss")
+            }
             boundaryAttempted = true
             return
         }
@@ -767,37 +743,16 @@ class ForumReaderController(
         operation.commit { publish(state.copy(storyBoundary = boundary, boundaryFailure = null)) }
     }
 
-    /** Preparing/dismissing confirmation changes no document, locator or network state. */
-    fun requestTrailingReplies(physicalEntryId: String? = null, targetPid: String? = null, targetPhysicalPage: Int? = null) {
-        val boundary = state.storyBoundary ?: return
-        if (closed || !currentLease() || !state.capabilities.repliesMode || state.unit is ForumReadingUnit.TrailingReplies) return
-        if (state.repliesOffer != null) return
-        storyOrigin = state.unit
-        publish(state.copy(controlsVisible = false, repliesOffer = ForumRepliesOffer(UUID.randomUUID().toString(), boundary,
-            state.documentGeneration, displayGeneration, physicalEntryId, targetPid, targetPhysicalPage)))
-    }
-
-    fun dismissTrailingReplies() { if (!closed) publish(state.copy(repliesOffer = null)) }
-
-    suspend fun confirmTrailingReplies(offer: ForumRepliesOffer, offlineOnly: Boolean = false) {
-        if (closed || !currentLease() || state.repliesOffer != offer || state.storyBoundary != offer.boundary ||
-            offer.documentGeneration != state.documentGeneration || offer.displayGeneration != displayGeneration) return
-        val direct = offer.physicalEntryId?.let { state.navigation?.entry(it) ?: return }
-        publish(state.copy(repliesOffer = null, tailConfirmed = true))
-        loadTrailingReplies(pageNumber = direct?.physicalPage ?: offer.targetPhysicalPage,
-            targetPid = direct?.postId ?: offer.targetPid, offlineOnly = offlineOnly,
-            resume = pendingTailResume.takeIf { direct == null && offer.targetPid == null })
-    }
-
+    /** Explicit navigation enters the exact tail directly; restored metadata never starts a load by itself. */
     suspend fun selectTrailingReplies(offlineOnly: Boolean = false) {
-        if (state.tailConfirmed) loadTrailingReplies(offlineOnly = offlineOnly, resume = pendingTailResume)
-        else requestTrailingReplies()
+        loadTrailingReplies(offlineOnly = offlineOnly, resume = pendingTailResume)
     }
 
     private suspend fun loadTrailingReplies(pageNumber: Int? = null, targetPid: String? = null, offlineOnly: Boolean = false,
         resume: ReaderLocator? = null, landAtEnd: Boolean = false) {
-        if (!state.tailConfirmed) { requestTrailingReplies(); return }
-        val operation = begin(limits.spanPages, offlineOnly)
+        if (closed || !currentLease() || !state.capabilities.repliesMode) return
+        if (state.unit !is ForumReadingUnit.TrailingReplies) storyOrigin = state.unit
+        val operation = begin(limits.spanPages, offlineOnly, tailTarget = true)
         execute(operation) {
             val boundary = state.storyBoundary ?: reject(ForumFailureKind.INCOMPLETE, "story-boundary-unresolved")
             if (boundary.lease != lease) reject(ForumFailureKind.STALE, "tail-boundary-retired")
@@ -859,7 +814,6 @@ class ForumReaderController(
         if (locator.document.contentId == forumRepliesContentId(lease.threadId)) {
             pendingTailResume = locator
             publish(state.copy(tailResumePending = true))
-            if (!state.tailConfirmed) { requestTrailingReplies(); return }
             loadTrailingReplies(offlineOnly = offlineOnly, resume = locator)
             return
         }
@@ -924,7 +878,7 @@ class ForumReaderController(
             preparedAdoption = null
             displayed = document
             displayedLocator = locator.takeIf { precision == LocatorPrecision.EXACT }
-            publish(state.copy(locator = locator, locationPrecision = precision, adoptionOffer = null, repliesOffer = null))
+            publish(state.copy(locator = locator, locationPrecision = precision, adoptionOffer = null))
         }
     }
 
@@ -964,9 +918,25 @@ class ForumReaderController(
         if (postIndex < 0) return null
         var target: VerifiedForumEntry? = null
         for (entry in catalogue.entries) {
-            if (compareLocation(entry.physicalPage, entry.postIndex, physical.page, postIndex) > 0) continue
-            val previous = target
-            if (previous == null || compareLocation(entry.physicalPage, entry.postIndex, previous.physicalPage, previous.postIndex) > 0) target = entry
+            val resolved = knownEntry(entry) ?: continue
+            val startPage = resolved.physicalPage ?: continue
+            val startIndex = resolved.postIndex ?: continue
+            if (compareLocation(startPage, startIndex, physical.page, postIndex) > 0) continue
+            if (startPage == physical.page && startIndex == postIndex) return entry
+            val next = entry.candidate.nextStartPid?.let { pid -> catalogue.entries.firstOrNull { it.candidate.startPid == pid } }
+                ?.let { knownEntry(it, requireOwnerBody = false) }
+            val inside = if (next != null) {
+                val nextPage = next.physicalPage ?: continue
+                val nextIndex = next.postIndex ?: continue
+                compareLocation(startPage, startIndex, nextPage, nextIndex) < 0 &&
+                    compareLocation(physical.page, postIndex, nextPage, nextIndex) < 0
+            } else {
+                val boundary = candidate.storyBoundary ?: continue
+                val terminal = pages[boundary.physicalPage] ?: continue
+                val endIndex = terminal.document.blocks.indexOfFirst { (it as ReaderBlock.Post).postId == boundary.endPid }
+                endIndex >= 0 && compareLocation(physical.page, postIndex, boundary.physicalPage, endIndex) <= 0
+            }
+            if (inside) { if (target != null) return null; target = entry }
         }
         return target
     }
@@ -1051,13 +1021,14 @@ class ForumReaderController(
             verifyCachedDependencies(operation, span.dependencies)
             store.verifyResources(lease, images, operation.remainingMillis(), operation.cacheFence())
             operation.check()
-            val cached = linkedSetOf(entryId)
+            val cached = linkedSetOf<String>()
+            if (span.document.kind == ReaderDocumentKind.CHAPTER) cached += entryId
             for (previousId in previouslyCached) {
                 if (previousId == entryId) continue
                 try {
                     val previous = store.readSpan(lease, catalogue.fingerprint, previousId)
                     operation.check()
-                    if (previous == null) continue
+                    if (previous == null || previous.document.kind != ReaderDocumentKind.CHAPTER) continue
                     verifyCachedDependencies(operation, previous.dependencies)
                     store.verifyResources(lease, cacheImages(previous.document, previous.postPresentation), operation.remainingMillis(), operation.cacheFence())
                     operation.check()
@@ -1120,18 +1091,19 @@ class ForumReaderController(
         }
         document.blocks.forEach { collect(it) }
         for (post in presentation) {
-            post.avatarUrl?.let { images += ReaderBlock.Image(forumDecorationImageId(post.postId), ReaderResourceRef.RemoteHttps(it)) }
+            post.avatarUrl?.let { images += ReaderBlock.Image(forumDecorationImageId(post.postId), ReaderResourceRef.RemoteHttps(it, post.avatarPurpose)) }
             post.signature?.forEach { collect(it, post.postId) }
         }
         return images
     }
 
-    private suspend fun fetch(operation: Operation, target: ForumPageTarget, offlineOnly: Boolean, refresh: Boolean = false): ForumPageResult {
+    private suspend fun fetch(operation: Operation, target: ForumPageTarget, offlineOnly: Boolean, refresh: Boolean = false,
+        requireBoundary: Boolean = true): ForumPageResult {
         operation.check()
         if (operation.stagedPages != null && (target !is ForumPageTarget.PhysicalPage ||
                 state.storyBoundary?.let { target.page > it.physicalPage } != false))
             reject(ForumFailureKind.INCOMPLETE, "preload-outside-story")
-        if (!state.tailConfirmed) ensureBoundary(operation, offlineOnly)
+        if (!operation.tailTarget && requireBoundary) ensureBoundary(operation, offlineOnly)
         val cachedPage = when (target) {
             is ForumPageTarget.PhysicalPage -> target.page
             is ForumPageTarget.Post -> pages.values.firstOrNull { page -> page.document.blocks.any { (it as ReaderBlock.Post).postId == target.pid } }?.physicalPage
@@ -1141,12 +1113,12 @@ class ForumReaderController(
         }
         operation.check()
         var requiredPage = cachedPage
-        if (!state.tailConfirmed && state.storyBoundary != null && target is ForumPageTarget.Post && requiredPage == null && !offlineOnly) {
+        if (!operation.tailTarget && state.storyBoundary != null && target is ForumPageTarget.Post && requiredPage == null && !offlineOnly) {
             requiredPage = source.resolvePostPage(target.pid, operation.remainingMillis(), requireNotNull(operation.network))
             operation.check()
         }
-        if (!state.tailConfirmed && state.storyBoundary?.let { requiredPage != null && requiredPage > it.physicalPage } == true) {
-            reject(ForumFailureKind.INCOMPLETE, "unconfirmed-tail-target")
+        if (!operation.tailTarget && state.storyBoundary?.let { requiredPage != null && requiredPage > it.physicalPage } == true) {
+            reject(ForumFailureKind.INCOMPLETE, "outside-story-target")
         }
         if (!offlineOnly && cachedPage != null && (!refresh || cachedPage in operation.refreshedPages)) {
             pages[cachedPage]?.let { cached ->
@@ -1192,7 +1164,7 @@ class ForumReaderController(
                 found ?: reject(ForumFailureKind.OFFLINE_MISSING, "span-post-cache-miss")
             }
         } else {
-            if (!state.tailConfirmed && state.storyBoundary == null) {
+            if (!operation.tailTarget && requireBoundary && state.storyBoundary == null) {
                 // Navigation/PID metadata alone cannot prove that a new body belongs to the story.
                 val admittedStory = requiredPage?.let { pages[it] }
                 if (admittedStory == null || admittedStory.document.blocks.none {
@@ -1261,7 +1233,7 @@ class ForumReaderController(
             when (block) {
                 is ReaderBlock.Image -> {
                     val resource = block.resource
-                    if (resource !is ReaderResourceRef.RemoteHttps || !source.isMediaGranted(resource.url)) {
+                    if (resource !is ReaderResourceRef.RemoteHttps || !source.isMediaGranted(resource.url, resource.purpose)) {
                         reject(ForumFailureKind.STRUCTURAL, "ungranted-body-image")
                     }
                     if (signaturePostId != null && !ids.add(forumDecorationImageId(signaturePostId, block.blockId))) {
@@ -1280,7 +1252,7 @@ class ForumReaderController(
         page.document.blocks.forEach { walk(it, 1) }
         for (presentation in page.postPresentation) {
             if (posts.none { it.postId == presentation.postId }) reject(ForumFailureKind.STRUCTURAL, "decoration-post")
-            if (presentation.avatarUrl?.let { !source.isMediaGranted(it) } == true) reject(ForumFailureKind.STRUCTURAL, "ungranted-avatar")
+            if (presentation.avatarUrl?.let { !source.isMediaGranted(it, presentation.avatarPurpose) } == true) reject(ForumFailureKind.STRUCTURAL, "ungranted-avatar")
             presentation.signature?.forEach { block ->
                 if (block is ReaderBlock.Post) reject(ForumFailureKind.STRUCTURAL, "signature-post")
                 walk(block, 1, presentation.postId)
@@ -1292,7 +1264,7 @@ class ForumReaderController(
         when (val cover = page.coverEvidence) {
             is ForumCoverEvidence.Present -> {
                 val owner = posts.singleOrNull { it.postId == cover.postId && it.authorId == lease.ownerId }
-                if (!source.isMediaGranted(cover.url) || owner?.blocks?.any { containsImage(it, cover.url) } != true) {
+                if (!source.isMediaGranted(cover.url, cover.purpose) || owner?.blocks?.any { containsImage(it, cover.url, cover.purpose) } != true) {
                     reject(ForumFailureKind.STRUCTURAL, "unevidenced-cover")
                 }
             }
@@ -1323,7 +1295,7 @@ class ForumReaderController(
 
     private fun verifyCatalogueShape(catalogue: VerifiedForumCatalogue) {
         if (!state.capabilities.ownerCatalogue || !state.capabilities.ownerMode) reject(ForumFailureKind.STRUCTURAL, "catalogue-not-granted")
-        if (catalogue.lease != lease || catalogue.entries.size !in 2..limits.candidateStarts ||
+        if (catalogue.lease != lease || catalogue.entries.size !in 1..limits.candidateStarts ||
             catalogue.dependencies.size !in 1..limits.cataloguePages || catalogue.dependencies.none { it.physicalPage == 1 } ||
             catalogue.entries.map { it.candidate.entryId }.distinct().size != catalogue.entries.size ||
             catalogue.entries.map { it.candidate.startPid }.distinct().size != catalogue.entries.size ||
@@ -1333,18 +1305,9 @@ class ForumReaderController(
             catalogue.fingerprint != catalogueFingerprint(catalogue.entries, catalogue.dependencies)) {
             reject(ForumFailureKind.STRUCTURAL, "catalogue-evidence")
         }
-        val starts = chronology(catalogue)
-        if (starts.zipWithNext().any { (a, b) -> compareLocation(a.physicalPage, a.postIndex, b.physicalPage, b.postIndex) >= 0 }) {
-            reject(ForumFailureKind.STRUCTURAL, "duplicate-chronological-start")
-        }
+        chronology(catalogue)
     }
 
-    private fun verifyEntry(entry: VerifiedForumEntry) {
-        val page = pages[entry.physicalPage] ?: reject(ForumFailureKind.OFFLINE_MISSING, "start-page-missing")
-        val post = page.document.blocks.getOrNull(entry.postIndex) as? ReaderBlock.Post
-        if (page.document.identity.contentId != entry.contentId || post == null || post.postId != entry.candidate.startPid ||
-            post.authorId != lease.ownerId || !post.blocks.any(::hasBody)) reject(ForumFailureKind.STALE, "catalogue-start-changed")
-    }
 
     /** V2 scalars were admitted against the raw native page; normalization may omit that source post. */
     private fun verifyCatalogueProvenance(first: ForumPageResult) {
@@ -1395,28 +1358,31 @@ class ForumReaderController(
             return span
         }
         verifyCatalogueShape(catalogue)
-        val chronological = chronology(catalogue)
-        val index = chronological.indexOfFirst { it.candidate.entryId == entryId }
-        val start = chronological.getOrNull(index) ?: reject(ForumFailureKind.STRUCTURAL, "unknown-owner-entry")
-        val end = chronological.getOrNull(index + 1)
-        ensureBoundary(operation, offlineOnly)
+        val start = catalogue.entries.firstOrNull { it.candidate.entryId == entryId }
+            ?: reject(ForumFailureKind.STRUCTURAL, "unknown-owner-entry")
+        val end = start.candidate.nextStartPid?.let { pid -> catalogue.entries.single { it.candidate.startPid == pid } }
+        if (end == null) ensureBoundary(operation, offlineOnly)
+        else if (offlineOnly) ensureBoundary(operation, offlineOnly = true, allowMissing = true)
         val storyEnd = if (end == null) state.storyBoundary ?: reject(ForumFailureKind.INCOMPLETE, "story-boundary-unresolved") else null
+        val storyLimit = state.storyBoundary
         val stored = if (offlineOnly) store.readSpan(lease, catalogue.fingerprint, entryId) else null
         operation.check()
         if (offlineOnly && stored == null) reject(ForumFailureKind.OFFLINE_MISSING, "span-cache-miss")
+        val startPage = resolveStart(operation, start, offlineOnly, stored?.dependencies?.firstOrNull()?.physicalPage)
         val dependencies = ArrayList<ForumPageDependency>()
         val ownerPosts = ArrayList<ReaderBlock.Post>()
         val ownerPresentation = ArrayList<ForumPostPresentation>()
         val spanBlockIds = HashSet<String>()
         val seen = HashSet<String>()
         val spanAnchors = LinkedHashMap<String, ReaderAnchorTarget>()
-        var nextPage = start.physicalPage
+        var currentPage = startPage
         var foundStart = false
         var foundEnd = false
+        var declaredEndFound = false
         var terminal = false
         while (!foundEnd && !terminal) {
             if (dependencies.size >= limits.spanPages) reject(ForumFailureKind.CAPPED, "span-page-budget")
-            val page = fetch(operation, ForumPageTarget.PhysicalPage(nextPage), offlineOnly)
+            val page = currentPage
             val expectedStart = catalogue.dependencies.firstOrNull { it.physicalPage == page.physicalPage }
             if (expectedStart != null && dependency(page) != expectedStart) reject(ForumFailureKind.STALE, "span-boundary-dependency")
             dependencies += dependency(page)
@@ -1426,12 +1392,12 @@ class ForumReaderController(
                 val post = block as ReaderBlock.Post
                 if (!seen.add(post.postId)) reject(ForumFailureKind.STRUCTURAL, "repeated-pinned-pid")
                 if (post.postId == start.candidate.startPid) {
-                    if (foundStart || page.physicalPage != start.physicalPage || post.authorId != lease.ownerId) reject(ForumFailureKind.STRUCTURAL, "conflicting-start")
+                    if (foundStart || page.physicalPage != startPage.physicalPage || post.authorId != lease.ownerId) reject(ForumFailureKind.STRUCTURAL, "conflicting-start")
                     foundStart = true
                 }
-                if (end != null && post.postId == end.candidate.startPid) {
-                    if (!foundStart || page.physicalPage != end.physicalPage || post.authorId != lease.ownerId) reject(ForumFailureKind.STRUCTURAL, "conflicting-end")
+                if (foundStart && end != null && post.postId == end.candidate.startPid) {
                     foundEnd = true
+                    declaredEndFound = true
                     break
                 }
                 if (foundStart && post.authorId == lease.ownerId && post.blocks.any(::hasBody)) {
@@ -1439,8 +1405,8 @@ class ForumReaderController(
                     presentation[post.postId]?.let { ownerPresentation += it }
                     collectBlockIds(post, retainedOnPage)
                 }
-                if (storyEnd != null && post.postId == storyEnd.endPid) {
-                    if (!foundStart || page.physicalPage != storyEnd.physicalPage || post.authorId != lease.ownerId) reject(ForumFailureKind.STALE, "story-boundary-changed")
+                if (storyLimit != null && post.postId == storyLimit.endPid) {
+                    if (!foundStart || page.physicalPage != storyLimit.physicalPage || post.authorId != lease.ownerId) reject(ForumFailureKind.STALE, "story-boundary-changed")
                     foundEnd = true
                     break
                 }
@@ -1456,11 +1422,14 @@ class ForumReaderController(
             }
             if (!foundStart) reject(ForumFailureKind.STRUCTURAL, "missing-span-start")
             terminal = page.threadEnd
-            if (storyEnd != null && !foundEnd && (terminal || page.physicalPage >= storyEnd.physicalPage)) reject(ForumFailureKind.INCOMPLETE, "missing-story-boundary")
-            if (!foundEnd && end != null && (terminal || page.physicalPage >= end.physicalPage)) reject(ForumFailureKind.STRUCTURAL, "missing-span-end")
-            if (!foundEnd && !terminal) nextPage = page.nextPhysicalPage ?: reject(ForumFailureKind.INCOMPLETE, "unknown-next-page")
+            if (end == null && storyEnd != null && !foundEnd && (terminal || page.physicalPage >= storyEnd.physicalPage))
+                reject(ForumFailureKind.INCOMPLETE, "missing-story-boundary")
+            if (!foundEnd && !terminal) {
+                val nextPage = page.nextPhysicalPage ?: reject(ForumFailureKind.INCOMPLETE, "unknown-next-page")
+                currentPage = fetch(operation, ForumPageTarget.PhysicalPage(nextPage), offlineOnly, requireBoundary = end == null)
+            }
         }
-        if (!foundStart || ownerPosts.isEmpty() || !foundEnd) reject(ForumFailureKind.INCOMPLETE, "incomplete-span")
+        if (!foundStart || ownerPosts.isEmpty() || !foundEnd && !terminal) reject(ForumFailureKind.INCOMPLETE, "incomplete-span")
         for (presentation in ownerPresentation) {
             presentation.avatarUrl?.let {
                 if (!spanBlockIds.add(forumDecorationImageId(presentation.postId))) reject(ForumFailureKind.STRUCTURAL, "span-decoration-slot")
@@ -1475,15 +1444,39 @@ class ForumReaderController(
             }
             presentation.signature?.forEach(::checkImageSlots)
         }
-        val revision = hash(listOf(catalogue.fingerprint, entryId, storyEnd?.endPid.orEmpty(), storyEnd?.kind?.name.orEmpty()) + dependencies.map { it.digest })
+        val revision = stored?.document?.identity?.revision
+            ?: hash(listOf(catalogue.fingerprint, entryId, storyEnd?.endPid.orEmpty(), storyEnd?.kind?.name.orEmpty()) + dependencies.map { it.digest })
+        val complete = end == null || declaredEndFound
         val document = ReaderDocument(DocumentIdentity(lease.book, ownerContentId(entryId), revision), start.candidate.label,
-            ownerPosts, anchors = spanAnchors, kind = ReaderDocumentKind.CHAPTER)
-        val span = VerifiedForumSpan(lease, catalogue.fingerprint, entryId, start.candidate.startPid, end?.candidate?.startPid,
+            ownerPosts, anchors = spanAnchors, kind = if (complete) ReaderDocumentKind.CHAPTER else ReaderDocumentKind.THREAD_PAGE)
+        val span = VerifiedForumSpan(lease, catalogue.fingerprint, entryId, start.candidate.startPid,
+            end?.candidate?.startPid?.takeIf { declaredEndFound },
             ownerPosts.map { it.postId }, dependencies, document, ownerPresentation)
         if (stored != null && stored != span) reject(ForumFailureKind.STALE, "cached-span-dependencies")
         operation.check()
         if (!offlineOnly && operation.stagedPages == null) { store.writeSpan(lease, span, operation.cacheFence()); operation.check() }
         return span
+    }
+
+    private suspend fun resolveStart(operation: Operation, entry: VerifiedForumEntry, offlineOnly: Boolean, pageHint: Int?): ForumPageResult {
+        val hint = pageHint ?: knownEntry(entry)?.physicalPage ?: entry.physicalPage
+        val target = if (hint != null) ForumPageTarget.PhysicalPage(hint) else ForumPageTarget.Post(entry.candidate.startPid)
+        val page = fetch(operation, target, offlineOnly, requireBoundary = false)
+        val post = page.document.blocks.firstOrNull { (it as ReaderBlock.Post).postId == entry.candidate.startPid } as? ReaderBlock.Post
+        if (post == null || post.authorId != lease.ownerId || !post.blocks.any(::hasBody))
+            reject(ForumFailureKind.STRUCTURAL, "invalid-owner-start")
+        return page
+    }
+
+    private fun knownEntry(entry: VerifiedForumEntry, requireOwnerBody: Boolean = true): VerifiedForumEntry? {
+        for (page in pages.values) {
+            if (!page.pageComplete) continue
+            val index = page.document.blocks.indexOfFirst { (it as ReaderBlock.Post).postId == entry.candidate.startPid }
+            val post = page.document.blocks.getOrNull(index) as? ReaderBlock.Post ?: continue
+            if (requireOwnerBody && (post.authorId != lease.ownerId || !post.blocks.any(::hasBody))) return null
+            return entry.copy(physicalPage = page.physicalPage, contentId = page.document.identity.contentId, postIndex = index)
+        }
+        return null
     }
 
     /** Physical aliases already admitted under this lease stay selectable after another page mounts. */
@@ -1515,7 +1508,7 @@ class ForumReaderController(
             publish(state.copy(documentGeneration = state.documentGeneration + 1, document = document, locator = locator,
                 locationPrecision = LocatorPrecision.UNAVAILABLE, unit = unit,
                 rootOnly = rootOnly,
-                navigation = admittedNavigation, loading = false, failure = null, adoptionOffer = null, repliesOffer = null, cover = cover,
+                navigation = admittedNavigation, loading = false, failure = null, adoptionOffer = null, cover = cover,
                 storyEnded = unit !is ForumReadingUnit.TrailingReplies && state.storyBoundary?.let { boundary ->
                     document.blocks.any { (it as? ReaderBlock.Post)?.postId == boundary.endPid }
                 } == true,
@@ -1578,11 +1571,14 @@ class ForumReaderController(
             }
         }
         val retained = state.acceptedCatalogue.takeIf { current && (effective.kind == ForumFailureKind.TRANSIENT || effective.kind == ForumFailureKind.OFFLINE_MISSING) }
+        val invalidBoundary = !current || when (effective.reason) {
+            "story-boundary-identity", "story-boundary-pid-missing", "story-boundary-changed",
+            "tail-boundary-retired", "tail-boundary-changed" -> true
+            else -> false
+        }
         publish(state.copy(loading = false, failure = effective, adoptionOffer = null,
-            storyBoundary = state.storyBoundary.takeIf { current && effective.kind != ForumFailureKind.STALE && effective.kind != ForumFailureKind.STRUCTURAL },
-            storyEnded = state.storyEnded && current && effective.kind != ForumFailureKind.STALE && effective.kind != ForumFailureKind.STRUCTURAL,
-            tailConfirmed = state.tailConfirmed && current && effective.kind != ForumFailureKind.STALE && effective.kind != ForumFailureKind.STRUCTURAL,
-            repliesOffer = null,
+            storyBoundary = state.storyBoundary.takeUnless { invalidBoundary },
+            storyEnded = state.storyEnded && !invalidBoundary,
             acceptedCatalogue = if (!current || catalogueBuild) retained else state.acceptedCatalogue,
             cachedOwnerEntries = if (!current || catalogueBuild && retained == null) emptySet() else state.cachedOwnerEntries,
             catalogue = if (!current || catalogueBuild) ForumCatalogueState.Failed(effective, retained) else state.catalogue))
@@ -1605,56 +1601,61 @@ class ForumReaderController(
 
     private fun dependency(page: ForumPageResult): ForumPageDependency {
         if (pages[page.physicalPage] === page) pageDigests[page.physicalPage]?.let { return it }
-        val digest = ForumDigest()
-        digest.field(readerContentDigest(page.document))
-        digest.field(page.ownerId); digest.field(page.pageComplete.toString())
-        digest.field(page.nextPhysicalPage?.toString()); digest.field(page.threadEnd.toString())
-        digest.field(page.navigation.book.storageKey); digest.field(page.navigation.threadId); digest.field(page.navigation.revision)
-        digest.field(page.navigation.catalogueEntries.size.toString())
-        for (entry in page.navigation.catalogueEntries) {
-            digest.field(entry.entryId); digest.field(entry.label); digest.field(entry.contentId)
-            digest.field(entry.physicalPage.toString()); digest.field(entry.order.toString())
-            digest.field(entry.selectionRole.name); digest.field(entry.postId)
-        }
-        digest.field(page.candidates.size.toString())
-        for (candidate in page.candidates) digest.candidate(candidate)
-        digest.field(page.candidatesComplete.toString())
-        // Do not alter legacy-null digests: previously persisted V1 catalogues stay readable and scoped.
-        page.catalogueSource?.let { selected ->
-            digest.field("catalogue-source-v2"); digest.field(selected.kind.wireValue)
-            digest.field(selected.postId); digest.field(selected.authorId)
-            digest.field(selected.listedIndex.toString()); digest.field(selected.floor?.toString())
-        }
-        digest.field(page.postPresentation.size.toString())
-        for (presentation in page.postPresentation) {
-            digest.field(presentation.postId); digest.field(presentation.avatarUrl)
-            digest.field(presentation.signature?.let(::readerBodyDigest))
-        }
-        when (val cover = page.coverEvidence) {
-            is ForumCoverEvidence.Present -> { digest.field("present"); digest.field(cover.url); digest.field(cover.postId) }
-            ForumCoverEvidence.Absent -> digest.field("absent")
-            ForumCoverEvidence.Unresolved -> digest.field("unresolved")
-        }
-        return ForumPageDependency(page.physicalPage, page.document.identity.contentId, page.document.identity.revision!!, digest.finish())
+        return forumPageDependency(page)
     }
 
     private fun catalogueFingerprint(entries: List<VerifiedForumEntry>, dependencies: List<ForumPageDependency>): String {
-        val digest = ForumDigest()
-        digest.field(lease.book.storageKey); digest.field(lease.threadId); digest.field(lease.ownerId)
-        digest.field(lease.packageRevision); digest.field(lease.grantRevision); digest.field(lease.credentialRevision)
-        digest.field(lease.sourceFingerprint); digest.field(lease.navigationRevision); digest.field(lease.verifierVersion.toString())
-        digest.field(entries.size.toString())
-        for (entry in entries) {
-            digest.candidate(entry.candidate); digest.field(entry.physicalPage.toString())
-            digest.field(entry.contentId); digest.field(entry.postIndex.toString())
-        }
-        digest.field(dependencies.size.toString())
-        for (dependency in dependencies.sortedBy { it.physicalPage }) {
-            digest.field(dependency.physicalPage.toString()); digest.field(dependency.contentId)
-            digest.field(dependency.revision); digest.field(dependency.digest)
-        }
-        return digest.finish()
+        return forumCatalogueFingerprint(lease, entries, dependencies)
     }
+}
+
+/** One normalized page identity, shared with proven private-cache owner/schema migration. */
+fun forumPageDependency(page: ForumPageResult): ForumPageDependency {
+    val digest = ForumDigest()
+    digest.field(readerContentDigest(page.document))
+    digest.field(page.ownerId); digest.field(page.pageComplete.toString())
+    digest.field(page.nextPhysicalPage?.toString()); digest.field(page.threadEnd.toString())
+    digest.field(page.navigation.book.storageKey); digest.field(page.navigation.threadId); digest.field(page.navigation.revision)
+    digest.field(page.navigation.catalogueEntries.size.toString())
+    for (entry in page.navigation.catalogueEntries) {
+        digest.field(entry.entryId); digest.field(entry.label); digest.field(entry.contentId)
+        digest.field(entry.physicalPage.toString()); digest.field(entry.order.toString())
+        digest.field(entry.selectionRole.name); digest.field(entry.postId)
+    }
+    digest.field(page.candidates.size.toString())
+    for (candidate in page.candidates) digest.candidate(candidate)
+    digest.field(page.candidatesComplete.toString()); digest.field(page.catalogueBoundariesAvailable.toString())
+    page.catalogueSource?.let { selected ->
+        digest.field("catalogue-source-v2"); digest.field(selected.kind.wireValue)
+        digest.field(selected.postId); digest.field(selected.authorId)
+        digest.field(selected.listedIndex.toString()); digest.field(selected.floor?.toString())
+    }
+    digest.field(page.postPresentation.size.toString())
+    for (presentation in page.postPresentation) {
+        digest.field(presentation.postId); digest.field(presentation.avatarUrl); digest.field(presentation.avatarPurpose.name)
+        digest.field(presentation.signature?.let(::readerBodyDigest))
+    }
+    when (val cover = page.coverEvidence) {
+        is ForumCoverEvidence.Present -> { digest.field("present"); digest.field(cover.url); digest.field(cover.postId); digest.field(cover.purpose.name) }
+        ForumCoverEvidence.Absent -> digest.field("absent")
+        ForumCoverEvidence.Unresolved -> digest.field("unresolved")
+    }
+    return ForumPageDependency(page.physicalPage, page.document.identity.contentId, requireNotNull(page.document.identity.revision), digest.finish())
+}
+
+/** Package/grant and optional location hints retire live execution, not the durable discovery fact. */
+fun forumCatalogueFingerprint(lease: ForumSourceLease, entries: List<VerifiedForumEntry>, dependencies: List<ForumPageDependency>): String {
+    val digest = ForumDigest()
+    digest.field(lease.book.storageKey); digest.field(lease.threadId); digest.field(lease.ownerId)
+    digest.field(lease.credentialRevision); digest.field(lease.sourceFingerprint)
+    digest.field(lease.navigationRevision); digest.field(lease.verifierVersion.toString())
+    digest.field(entries.size.toString())
+    for (entry in entries) digest.candidate(entry.candidate)
+    dependencies.singleOrNull { it.physicalPage == 1 }?.let { dependency ->
+        digest.field(dependency.physicalPage.toString()); digest.field(dependency.contentId)
+        digest.field(dependency.revision); digest.field(dependency.digest)
+    }
+    return digest.finish()
 }
 
 private class ForumDigest {
@@ -1666,7 +1667,7 @@ private class ForumDigest {
     }
     fun candidate(candidate: ForumCatalogueCandidate) {
         field(candidate.entryId); field(candidate.label); field(candidate.startPid)
-        field(candidate.provenancePostId); field(candidate.displayOrder.toString())
+        field(candidate.provenancePostId); field(candidate.displayOrder.toString()); field(candidate.nextStartPid)
     }
     fun finish(): String = digest.digest().joinToString("") { "%02x".format(it) }
 }
@@ -1688,8 +1689,24 @@ private fun admittedForumBoundaryPage(lease: ForumSourceLease, pages: Collection
 }
 
 private fun reject(kind: ForumFailureKind, reason: String): Nothing = throw ForumRejected(ForumReaderFailure(kind, reason))
-private fun chronology(catalogue: VerifiedForumCatalogue): List<VerifiedForumEntry> = catalogue.entries.sortedWith(
-    compareBy<VerifiedForumEntry> { it.physicalPage }.thenBy { it.postIndex })
+private fun chronology(catalogue: VerifiedForumCatalogue): List<VerifiedForumEntry> {
+    val byStart = catalogue.entries.associateBy { it.candidate.startPid }
+    val incoming = HashSet<String>()
+    for (entry in catalogue.entries) entry.candidate.nextStartPid?.let { next ->
+        if (next !in byStart || !incoming.add(next)) reject(ForumFailureKind.STRUCTURAL, "catalogue-boundary-chain")
+    }
+    var current = catalogue.entries.singleOrNull { it.candidate.startPid !in incoming }
+        ?: reject(ForumFailureKind.STRUCTURAL, "catalogue-boundary-chain")
+    val ordered = ArrayList<VerifiedForumEntry>(catalogue.entries.size)
+    val seen = HashSet<String>()
+    while (true) {
+        if (!seen.add(current.candidate.startPid)) reject(ForumFailureKind.STRUCTURAL, "catalogue-boundary-cycle")
+        ordered += current
+        current = current.candidate.nextStartPid?.let { byStart.getValue(it) } ?: break
+    }
+    if (ordered.size != catalogue.entries.size) reject(ForumFailureKind.STRUCTURAL, "catalogue-boundary-chain")
+    return ordered
+}
 private fun compareLocation(page: Int, index: Int, otherPage: Int, otherIndex: Int): Int =
     page.compareTo(otherPage).takeIf { it != 0 } ?: index.compareTo(otherIndex)
 fun forumOwnerContentId(entryId: String): String = "forum-owner:${hash(listOf(entryId))}"
@@ -1710,11 +1727,11 @@ private fun hasBody(block: ReaderBlock): Boolean = when (block) {
     is ReaderBlock.Divider, is ReaderBlock.Unsupported -> false
     else -> block.canonicalAnchorText().isNotBlank()
 }
-private fun containsImage(block: ReaderBlock, url: String): Boolean = when (block) {
-    is ReaderBlock.Image -> (block.resource as? ReaderResourceRef.RemoteHttps)?.url == url
-    is ReaderBlock.Post -> block.blocks.any { containsImage(it, url) }
-    is ReaderBlock.Listing -> block.items.any { item -> item.blocks.any { containsImage(it, url) } }
-    is ReaderBlock.Note -> block.blocks.any { containsImage(it, url) }
+private fun containsImage(block: ReaderBlock, url: String, purpose: org.tsuyomi.shared.sourcecontract.MediaPurpose): Boolean = when (block) {
+    is ReaderBlock.Image -> block.resource == ReaderResourceRef.RemoteHttps(url, purpose)
+    is ReaderBlock.Post -> block.blocks.any { containsImage(it, url, purpose) }
+    is ReaderBlock.Listing -> block.items.any { item -> item.blocks.any { containsImage(it, url, purpose) } }
+    is ReaderBlock.Note -> block.blocks.any { containsImage(it, url, purpose) }
     else -> false
 }
 private fun locatorAtPost(document: ReaderDocument, pid: String): ReaderLocator? {

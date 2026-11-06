@@ -100,7 +100,7 @@
       ],
       "properties": {
         "summary": {
-          "$ref": "https://tsuyomi.org/schemas/source-search-v1.schema.json#/$defs/summary"
+          "$ref": "https://tsuyomi.org/schemas/source-search-v2.schema.json#/$defs/summary"
         },
         "thread": {
           "anyOf": [

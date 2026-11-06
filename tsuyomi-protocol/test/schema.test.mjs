@@ -434,3 +434,18 @@ test('hxp manifest v1 validates remove and move remote operation policies', asyn
   };
   assert.equal(validate(manifest), true, ajv.errorsText(validate.errors));
 });
+
+
+test('unreleased transfer-v6 preserves explicit cover purpose and legacy-private absence', async () => {
+  const validate = createAjv().compile(await loadJson('../schemas/tsuyomi-transfer-v6.schema.json'));
+  const value = await loadJson('../fixtures/transfer/valid-v6-cover-purpose.json');
+  assert.equal(validate(value), true);
+  assert.equal(validate(await loadJson('../fixtures/transfer/invalid-v6-cover-purpose.json')), false);
+  const legacy = structuredClone(value); delete legacy.library[0].coverPurpose;
+  assert.equal(validate(legacy), true); // Runtime default remains source-authenticated, never public.
+  const missingCover = structuredClone(value); delete missingCover.library[0].coverUrl;
+  assert.equal(validate(missingCover), false);
+  const explicitNull = structuredClone(value); explicitNull.library[0].coverPurpose = null;
+  assert.equal(validate(explicitNull), false);
+});
+

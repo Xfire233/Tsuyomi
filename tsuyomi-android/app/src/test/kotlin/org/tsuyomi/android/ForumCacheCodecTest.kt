@@ -25,9 +25,9 @@ class ForumCacheCodecTest {
     ), kind = ReaderDocumentKind.THREAD_PAGE)
     private val sidecar = listOf(ForumPostPresentation("post-a", "https://forum.example/avatar.png", listOf(
         ReaderBlock.Paragraph("signature-a", "Not canonical progress text"),
-        ReaderBlock.Image("signature-image", ReaderResourceRef.RemoteHttps("https://forum.example/signature.png"), width = 4, height = 6),
-    )))
-    private val candidates = listOf(ForumCatalogueCandidate("chapter-a", "First", "post-a", "post-a", 0),
+        ReaderBlock.Image("signature-image", ReaderResourceRef.RemoteHttps("https://forum.example/signature.png", MediaPurpose.PUBLIC), width = 4, height = 6),
+    ), MediaPurpose.PUBLIC))
+    private val candidates = listOf(ForumCatalogueCandidate("chapter-a", "First", "post-a", "post-a", 0, "post-c"),
         ForumCatalogueCandidate("chapter-b", "Second", "post-c", "post-a", 1))
 
     @Test fun historicalAndCurrentVerifierLeasesDecodeButKeepEveryCacheIdentityDistinct() {
@@ -54,7 +54,7 @@ class ForumCacheCodecTest {
             ForumNavigationEntry("page-2", "Page 2", "physical-2", 2, 2, ForumSelectionRole.CANONICAL),
         ))
         val page = ForumPageResult(book, "thread", 1, "owner", true, 2, false, document, navigation,
-            sidecar, candidates, true, null, ForumCoverEvidence.Present("https://forum.example/actual-cover.png", "post-a"), 1000)
+            sidecar, candidates, true, null, ForumCoverEvidence.Present("https://forum.example/actual-cover.png", "post-a", MediaPurpose.PUBLIC), 1000, catalogueBoundariesAvailable = true)
         val encoded = ForumCacheCodec.page(lease, page)
         val decoded = ForumCacheCodec.decodePage(encoded, lease)
         assertEquals(page, decoded)
@@ -66,6 +66,13 @@ class ForumCacheCodecTest {
         assertFalse(encoded.toString().contains("requestId"))
         assertFalse(encoded.toString().contains("rawHtml"))
         assertFalse(encoded.toString().contains("cookie"))
+        val legacy = JsonObject(encoded + mapOf(
+            "presentation" to JsonArray(encoded.getValue("presentation").jsonArray.map { JsonObject(it.jsonObject - "avatarPurpose") }),
+            "cover" to JsonObject(encoded.getValue("cover").jsonObject - "purpose")))
+        val old = ForumCacheCodec.decodePage(JsonObject(legacy - "catalogueBoundariesAvailable"), lease)
+        assertFalse(old.catalogueBoundariesAvailable)
+        assertEquals(MediaPurpose.SOURCE_AUTHENTICATED, old.postPresentation.single().avatarPurpose)
+        assertEquals(MediaPurpose.SOURCE_AUTHENTICATED, (old.coverEvidence as ForumCoverEvidence.Present).purpose)
     }
 
     @Test fun forgedCachedSourceOwnerRoleIndexFloorAndCandidateProvenanceAreRejectedWithoutLegacyFallback() {
@@ -111,13 +118,18 @@ class ForumCacheCodecTest {
         val dependency = ForumPageDependency(1, document.identity.contentId, "revision", "b".repeat(64))
         val dependencies = listOf(dependency, ForumPageDependency(2, "physical-2", "revision-2", "e".repeat(64)))
         val entries = candidates.mapIndexed { index, candidate -> VerifiedForumEntry(candidate, index + 1, "physical-${index + 1}", 0) }
-        val catalogue = VerifiedForumCatalogue(lease, "c".repeat(64), Instant.parse("2026-10-12T00:00:00Z"), entries, dependencies)
+        val catalogue = VerifiedForumCatalogue(lease, "c".repeat(64), Instant.parse("2026-10-12T00:00:00Z"), entries, listOf(dependency))
         assertEquals(catalogue, ForumCacheCodec.decodeCatalogue(ForumCacheCodec.catalogue(catalogue), lease))
         val owner = document.copy(identity = DocumentIdentity(book, "owner-chapter-a", "revision"), blocks = document.blocks.take(1))
         val span = VerifiedForumSpan(lease, catalogue.fingerprint, "chapter-a", "post-a", "post-c", listOf("post-a"), dependencies, owner, sidecar)
         val decoded = ForumCacheCodec.decodeSpan(ForumCacheCodec.span(span), lease)
         assertEquals(span, decoded)
         assertEquals(sidecar, decoded.postPresentation)
+        val unresolved = span.copy(endPidExclusive = null, document = owner.copy(kind = ReaderDocumentKind.THREAD_PAGE))
+        val unresolvedReadBack = ForumCacheCodec.decodeSpan(ForumCacheCodec.span(unresolved), lease)
+        assertEquals(unresolved, unresolvedReadBack)
+        assertNull(unresolvedReadBack.endPidExclusive)
+        assertEquals(ReaderDocumentKind.THREAD_PAGE, unresolvedReadBack.document.kind)
         assertEquals(lease, ForumCacheCodec.decodeLease(ForumCacheCodec.lease(lease)))
         listOf(lease.copy(packageRevision = "other-package"), lease.copy(grantRevision = "other-grant"),
             lease.copy(credentialRevision = "other-credential"), lease.copy(navigationRevision = "other-navigation"),
@@ -125,4 +137,54 @@ class ForumCacheCodecTest {
             assertNotEquals(ForumCacheCodec.lease(lease), ForumCacheCodec.lease(changed))
         }
     }
+    @Test fun lazyCatalogueRoundTripDoesNotInventPhysicalLocations() {
+        val dependency = ForumPageDependency(1, "physical-1", "revision", "b".repeat(64))
+        val entries = candidates.map { VerifiedForumEntry(it) }
+        val catalogue = VerifiedForumCatalogue(lease, org.tsuyomi.reader.engine.forumCatalogueFingerprint(lease, entries, listOf(dependency)),
+            Instant.parse("2026-10-12T00:00:00Z"), entries, listOf(dependency))
+        val decoded = ForumCacheCodec.decodeCatalogue(ForumCacheCodec.catalogue(catalogue), lease)
+        assertEquals(catalogue, decoded)
+        assertTrue(decoded.entries.all { it.physicalPage == null && it.contentId == null && it.postIndex == null })
+    }
+    @Test fun legacyCompleteLocationsMigrateChronologyWithoutChangingAuthoredDisplayOrder() {
+        val dependency = ForumPageDependency(1, "physical-1", "revision", "b".repeat(64))
+        val entries = listOf(VerifiedForumEntry(candidates[1].copy(displayOrder = 0), 3, "physical-3", 0),
+            VerifiedForumEntry(candidates[0].copy(displayOrder = 1), 1, "physical-1", 1))
+        val catalogue = VerifiedForumCatalogue(lease, "old-fingerprint", Instant.parse("2026-10-12T00:00:00Z"), entries, listOf(dependency))
+        val encoded = ForumCacheCodec.catalogue(catalogue)
+        val old = JsonObject((encoded - "catalogueFormat") + ("entries" to JsonArray(encoded.getValue("entries").jsonArray.map { value ->
+            val entry = value.jsonObject
+            JsonObject(entry + ("candidate" to JsonObject(entry.getValue("candidate").jsonObject - "nextStartPid")))
+        })))
+        val decoded = ForumCacheCodec.decodeCatalogue(old, lease)
+        assertEquals(listOf("chapter-b", "chapter-a"), decoded.entries.map { it.candidate.entryId })
+        assertNull(decoded.entries[0].candidate.nextStartPid)
+        assertEquals("post-c", decoded.entries[1].candidate.nextStartPid)
+        assertEquals(org.tsuyomi.reader.engine.forumCatalogueFingerprint(lease, decoded.entries, decoded.dependencies), decoded.fingerprint)
+    }
+    @Test fun knownCachedBoundaryRequiresExplicitPointerWhileLegacyMissingRemainsUnavailable() {
+        val encoded = ForumCacheCodec.page(lease, cachePage().copy(catalogueBoundariesAvailable = true))
+        val missing = JsonObject(encoded + ("candidates" to JsonArray(encoded.getValue("candidates").jsonArray.map {
+            JsonObject(it.jsonObject - "nextStartPid")
+        })))
+        assertTrue(runCatching { ForumCacheCodec.decodePage(missing, lease) }.isFailure)
+        val legacy = ForumCacheCodec.decodePage(JsonObject(missing - "catalogueBoundariesAvailable"), lease)
+        assertFalse(legacy.catalogueBoundariesAvailable)
+        assertTrue(legacy.candidates.all { it.nextStartPid == null })
+    }
+
+    @Test fun incompleteLegacyLocationsCannotInventChronology() {
+        val dependency = ForumPageDependency(1, "physical-1", "revision", "b".repeat(64))
+        val catalogue = VerifiedForumCatalogue(lease, "old-fingerprint", Instant.EPOCH, candidates.map { VerifiedForumEntry(it) }, listOf(dependency))
+        val old = JsonObject(ForumCacheCodec.catalogue(catalogue) - "catalogueFormat")
+        assertTrue(runCatching { ForumCacheCodec.decodeCatalogue(old, lease) }.isFailure)
+    }
+
+    @Test fun newCatalogueCannotSilentlyDiscardUnexpectedTargetDependencies() {
+        val dependencies = listOf(ForumPageDependency(1, "physical-1", "revision", "b".repeat(64)),
+            ForumPageDependency(3, "physical-3", "revision-3", "c".repeat(64)))
+        val catalogue = VerifiedForumCatalogue(lease, "fingerprint", Instant.EPOCH, candidates.map { VerifiedForumEntry(it) }, dependencies)
+        assertTrue(runCatching { ForumCacheCodec.decodeCatalogue(ForumCacheCodec.catalogue(catalogue), lease) }.isFailure)
+    }
+
 }

@@ -112,8 +112,8 @@ internal fun TransferRoute(
             }
         },
         onDismissResult = coordinator::dismissResult,
-        onRetryRecovery = { scope.launch { coordinator.retryRecovery() } },
-        onAbortRecovery = { scope.launch { coordinator.abortRecovery() } },
+        onRetryRecovery = coordinator::retryRecoveryFromUi,
+        onAbortRecovery = coordinator::abortRecoveryFromUi,
         onResetInterfacePreferences = { scope.launch { onResetInterfacePreferences() } },
     )
 }

@@ -48,7 +48,6 @@ import org.tsuyomi.feature.book.DetailCacheState
 import org.tsuyomi.feature.book.DetailChapterCachePhase
 import kotlinx.coroutines.flow.StateFlow
 import org.tsuyomi.feature.book.SourceBookState
-import org.tsuyomi.feature.library.JitWritebackPrompt
 import org.tsuyomi.feature.library.remoteLibrarySelectionId
 import org.tsuyomi.shared.locator.DocumentIdentity
 import org.tsuyomi.shared.locator.LocatorPrecision
@@ -173,6 +172,8 @@ internal class SourceDetailRouteOwner(
     private val admittedDetail: SourceBookDetail?
         get() = (state as? SourceBookState.Content)?.value
             ?.takeIf { it.summary.identity == selectedBook?.identity }
+    fun favoritePresence(packageInfo: VerifiedHxpPackage, identity: BookIdentity.Remote): Boolean? =
+        if (!disposed && selectedBook?.identity == identity) flow.modern.favoritePresence(packageInfo, identity) else null
     val localState: DetailLocalState
         get() {
             val entry = flow.remoteLibrary.selectedLibraryEntry
@@ -416,8 +417,9 @@ internal class SourceDetailRouteOwner(
 
     suspend fun addBookToWebsite(book: SourceBookSummary, directUserLease: org.tsuyomi.source.extensionmanager.SourceFavoriteWriteLease) {
         if (selectedBook?.identity != book.identity) return
-        mutateRemote(DetailMutationOperation.ADD_TO_REMOTE) {
-            flow.modern.setFavorite(book, true, directUserLease)
+        val selection = flow.favoriteSelectionOwner(book)
+        mutateRemote(DetailMutationOperation.ADD_TO_REMOTE, directUserLease.nativeCookieCustody) {
+            flow.modern.setFavorite(book, true, directUserLease) { !disposed && selection() }
         }
     }
 
@@ -438,8 +440,10 @@ internal class SourceDetailRouteOwner(
 
     suspend fun removeSelectedBookFromWebsite(directUserLease: org.tsuyomi.source.extensionmanager.SourceFavoriteWriteLease? = null) {
         val book = selectedBook ?: return
-        mutateRemote(DetailMutationOperation.REMOVE_FROM_REMOTE) {
-            if (directUserLease != null) flow.modern.setFavorite(book, false, directUserLease) else flow.removeBookFromWebsite(book)
+        val selection = flow.favoriteSelectionOwner(book)
+        mutateRemote(DetailMutationOperation.REMOVE_FROM_REMOTE, directUserLease?.nativeCookieCustody) {
+            if (directUserLease != null) flow.modern.setFavorite(book, false, directUserLease) { !disposed && selection() }
+            else flow.removeBookFromWebsite(book, displayOwner = { !disposed && selection() })
         }
     }
 
@@ -459,7 +463,7 @@ internal class SourceDetailRouteOwner(
             if (!flow.modern.canPublishFavoriteResult(book.identity)) return false
             flow.remoteLibrary.refreshSelection(book)
             if (flow.modern.canNotifyLocalPublication(book.identity.sourceId)) onLibraryChanged()
-            return result == RemoteMutationUiResult.Confirmed
+            return result == RemoteMutationUiResult.CurrentStateObserved || result == RemoteMutationUiResult.Confirmed
         }
         val result = flow.refreshRemoteLibrarySnapshot(packageInfo)
         if (result !is RemoteLibrarySnapshotRefreshResult.Success) return false
@@ -498,6 +502,7 @@ internal class SourceDetailRouteOwner(
     fun dispose() {
         requestGeneration++
         disposed = true
+        flow.modern.clearRetiredFavoriteTarget()
         clearFavoriteReadRecovery()
         mutation = null
         clearReadVerification()
@@ -710,6 +715,7 @@ internal class SourceDetailRouteOwner(
 
     private suspend fun mutateRemote(
         operation: DetailMutationOperation,
+        custody: org.tsuyomi.core.network.ProtectedSourceCookieCustody? = null,
         block: suspend () -> RemoteMutationUiResult,
     ) {
         if (mutation?.phase == DetailMutationPhase.WORKING) return
@@ -717,8 +723,15 @@ internal class SourceDetailRouteOwner(
         val packageInfo = flow.operationPackage ?: return
         val sourceOwner = flow.controlledBrowserOwner(packageInfo)
         val authority = flow.modern.authorityGeneration
-        val current = { !disposed && selectedBook?.identity == book.identity && sourceOwner() &&
-            (packageInfo.sourcePolicy == null || flow.modern.authorityGeneration == authority) }
+        val selection = flow.favoriteSelectionOwner(book)
+        val current = {
+            try {
+                custody?.admit()
+                !disposed && selection() && sourceOwner() &&
+                    (packageInfo.sourcePolicy == null || flow.modern.authorityGeneration == authority)
+            } catch (_: CancellationException) { false }
+            catch (_: org.tsuyomi.source.extensionmanager.SourceProjectionException) { false }
+        }
         if (!current()) return
         val publicationBefore = flow.modern.localPublicationGeneration
         retireLoadMutation()
@@ -728,8 +741,18 @@ internal class SourceDetailRouteOwner(
         var settled: RemoteMutationUiResult? = null
         fun complete(result: RemoteMutationUiResult) {
             if (mutationStatus !== working || mutationOwner !== current || !current()) return
+            if (result == RemoteMutationUiResult.Confirmed && packageInfo.sourcePolicy != null &&
+                flow.modern.confirmedFavoriteChanged(packageInfo, book.identity) == null) {
+                abandonMutation(working)
+                return
+            }
             mutation = when (result) {
-                RemoteMutationUiResult.Confirmed -> DetailMutationStatus(operation, DetailMutationPhase.SUCCESS)
+                RemoteMutationUiResult.Confirmed -> DetailMutationStatus(operation, DetailMutationPhase.SUCCESS,
+                    reason = if (packageInfo.sourcePolicy != null && flow.modern.confirmedFavoriteChanged(packageInfo, book.identity) == false) {
+                        if (operation == DetailMutationOperation.ADD_TO_REMOTE) org.tsuyomi.feature.book.DetailMutationReason.ALREADY_PRESENT
+                        else org.tsuyomi.feature.book.DetailMutationReason.ALREADY_ABSENT
+                    } else null)
+                RemoteMutationUiResult.CurrentStateObserved -> DetailMutationStatus(operation, DetailMutationPhase.SUCCESS, "current-state-observed-prior-outcome-unknown")
                 RemoteMutationUiResult.Unresolved ->
                     DetailMutationStatus(operation, DetailMutationPhase.ERROR, "remote-result-unresolved")
                 RemoteMutationUiResult.Cancelled ->
@@ -737,18 +760,21 @@ internal class SourceDetailRouteOwner(
                 is RemoteMutationUiResult.Failure ->
                     DetailMutationStatus(operation, DetailMutationPhase.ERROR, result.safeCode)
             }
-            mutationOwner = current
+            mutationOwner = if (result == RemoteMutationUiResult.Confirmed && packageInfo.sourcePolicy != null) {
+                { current() && flow.modern.confirmedFavoriteChanged(packageInfo, book.identity) != null }
+            } else current
         }
         try {
             val result = block()
             settled = result
             if (mutationStatus !== working || !current() ||
                 (packageInfo.sourcePolicy != null && !flow.modern.canPublishFavoriteResult(book.identity))) return
+            complete(result)
+            val completed = mutationStatus
             flow.remoteLibrary.refreshSelection(book)
-            if (mutationStatus !== working || !current()) return
+            if (mutationStatus !== completed || !current()) return
             if (packageInfo.sourcePolicy == null ||
                 (flow.modern.localPublicationGeneration != publicationBefore && flow.modern.canNotifyLocalPublication(book.identity.sourceId))) onLibraryChanged()
-            complete(result)
         } catch (cancelled: CancellationException) {
             // A cancelled local refresh cannot undo a remote result already returned by the write.
             settled?.let { complete(it) }
@@ -844,6 +870,7 @@ internal fun sourceReaderImageRequest(
     packageRevision = packageRevision,
     credentialRevision = credentialRevision,
     transportUrl = (block.resource as ReaderResourceRef.RemoteHttps).url,
+    purpose = (block.resource as ReaderResourceRef.RemoteHttps).purpose,
     referrerUrl = chapter.url,
     targetWidthPx = 1080,
     targetHeightPx = 2400,
@@ -1643,8 +1670,6 @@ internal class SourceRemoteLibraryRouteOwner(
         private set
     var selectedIds by mutableStateOf(savedState.get<List<String>>(SelectedIdsKey).orEmpty().toSet())
         private set
-    var copyConfirmationVisible by mutableStateOf(false)
-        private set
     var targets by mutableStateOf<List<RemoteTarget>>(emptyList())
         private set
     var selectedTargetId by mutableStateOf<String?>(null)
@@ -1655,9 +1680,6 @@ internal class SourceRemoteLibraryRouteOwner(
         private set
     var moveTargetSelectionBook by mutableStateOf<SourceBookSummary?>(null)
         private set
-    var jitPrompt by mutableStateOf<JitWritebackPrompt?>(null)
-        private set
-    private var pendingOperationBook: SourceBookSummary? = null
     private var requestGeneration = 0L
     private var mountedMirrorOwner: (() -> Boolean)? = null
     val visibleBooks: List<SourceBookSummary>
@@ -1696,6 +1718,7 @@ internal class SourceRemoteLibraryRouteOwner(
                 title = item.book.title,
                 author = item.book.author,
                 coverUrl = item.book.coverUrl,
+                coverPurpose = item.book.coverPurpose,
                 canonicalUrl = item.book.canonicalUrl.orEmpty(),
                 remoteTargetId = item.targetId,
             )
@@ -1778,35 +1801,15 @@ internal class SourceRemoteLibraryRouteOwner(
             status = RemoteLibraryRouteStatus.Failure("source-identity-mismatch")
             return null
         }
-        if (flow.localCopyConfirmationRequired(sourceId)) {
-            copyConfirmationVisible = true
-            return null
-        }
         return copySelectedBooks(selected)
     }
 
-    fun dismissCopy() {
-        copyConfirmationVisible = false
-    }
-
-    suspend fun confirmCopy(): RemoteLibraryCopyResult? {
-        val selected = selectedBooksForCopy()
-        if (selected.isEmpty()) return null
-        val sourceId = selected.first().identity.sourceId
-        if (!flow.acknowledgeLocalCopyConfirmation(sourceId)) {
-            copyConfirmationVisible = false
-            status = RemoteLibraryRouteStatus.Failure("copy-confirmation-receipt-failed")
-            return null
-        }
-        return copySelectedBooks(selected)
-    }
 
     private fun selectedBooksForCopy(): List<SourceBookSummary> =
         if (selectedIds.isEmpty()) visibleBooks else books.filter { remoteLibrarySelectionId(it) in selectedIds }
     private suspend fun copySelectedBooks(selected: List<SourceBookSummary>): RemoteLibraryCopyResult? {
         val packageInfo = packageProvider()?.takeIf { info -> selected.all { it.identity.sourceId == info.manifest.sourceId.value } }
         val result = packageInfo?.let { flow.copyRemoteLibraryToLocal(it, selected, mountedMirrorOwner) } ?: run {
-            copyConfirmationVisible = false
             if (mountedMirrorOwner?.invoke() == false) {
                 books = emptyList()
                 targets = emptyList()
@@ -1815,7 +1818,6 @@ internal class SourceRemoteLibraryRouteOwner(
             status = RemoteLibraryRouteStatus.Failure("mirror-owner-unavailable")
             return null
         }
-        copyConfirmationVisible = false
         status = RemoteLibraryRouteStatus.Copied(result.total, result.added)
         clearSelection()
         return result
@@ -1829,15 +1831,6 @@ internal class SourceRemoteLibraryRouteOwner(
         val packageInfo = packageProvider() ?: return
         val policy = packageInfo.manifest.capabilities.remoteLibrary.policies[RemoteOperation.REMOVE]
         if (policy == null) return
-        if (!flow.writebackAuthorized(book.identity.sourceId, "remove")) {
-            jitPrompt = JitWritebackPrompt(
-                operation = "remove",
-                sourceName = packageInfo.manifest.displayName,
-                bookTitle = book.title,
-            )
-            pendingOperationBook = book
-            return
-        }
         removeConfirmationBook = book
     }
 
@@ -1846,6 +1839,7 @@ internal class SourceRemoteLibraryRouteOwner(
     }
 
     suspend fun confirmRemove(book: SourceBookSummary): RemoteMutationUiResult {
+        if (removeConfirmationBook != book) return RemoteMutationUiResult.Failure("remove-confirmation-retired")
         removeConfirmationBook = null
         val result = flow.removeBookFromWebsite(book)
         if (result is RemoteMutationUiResult.Confirmed) {
@@ -1862,15 +1856,6 @@ internal class SourceRemoteLibraryRouteOwner(
         val packageInfo = packageProvider() ?: return
         val policy = packageInfo.manifest.capabilities.remoteLibrary.policies[RemoteOperation.MOVE]
         if (policy == null) return
-        if (!flow.writebackAuthorized(book.identity.sourceId, "move")) {
-            jitPrompt = JitWritebackPrompt(
-                operation = "move",
-                sourceName = packageInfo.manifest.displayName,
-                bookTitle = book.title,
-            )
-            pendingOperationBook = book
-            return
-        }
         moveTargetSelectionBook = book
     }
 
@@ -1889,27 +1874,6 @@ internal class SourceRemoteLibraryRouteOwner(
         return result
     }
 
-    suspend fun confirmJitPrompt() {
-        val prompt = jitPrompt ?: return
-        val packageInfo = packageProvider() ?: return
-        val sourceId = packageInfo.manifest.sourceId.value
-        flow.authorizeWriteback(sourceId, prompt.operation, true)
-        val book = pendingOperationBook
-        jitPrompt = null
-        pendingOperationBook = null
-        if (book != null) {
-            if (prompt.operation == "remove") {
-                removeConfirmationBook = book
-            } else if (prompt.operation == "move") {
-                moveTargetSelectionBook = book
-            }
-        }
-    }
-
-    fun dismissJitPrompt() {
-        jitPrompt = null
-        pendingOperationBook = null
-    }
 
     private suspend fun reloadUnresolved(sourceId: String) {
         unresolvedBookOperations = flow.unresolvedReconciliations()

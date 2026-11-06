@@ -57,11 +57,6 @@ import org.tsuyomi.shared.sourcecontract.SourceBookSummary
 /** L042-M25: one targeted metadata refresh re-reads at most this many selected books. */
 const val RemoteMetadataRefreshLimit = 20
 
-data class JitWritebackPrompt(
-    val operation: String,
-    val sourceName: String,
-    val bookTitle: String,
-)
 
 fun remoteLibrarySelectionId(book: SourceBookSummary): String =
     "${book.identity.sourceId.length}:${book.identity.sourceId}${book.identity.remoteBookId}"
@@ -86,14 +81,11 @@ fun RemoteLibraryScreen(
     selectedIds: Set<String>,
     state: RemoteLibraryViewState,
     message: String?,
-    copyConfirmationVisible: Boolean,
     onNavigateUp: () -> Unit,
     onRefresh: () -> Unit,
     onToggleSelection: (SourceBookSummary) -> Unit,
     onClearSelection: () -> Unit,
     onRequestCopy: () -> Unit,
-    onDismissCopy: () -> Unit,
-    onConfirmCopy: () -> Unit,
     onOpenVerification: () -> Unit,
     onOpenBook: (SourceBookSummary) -> Unit,
     modifier: Modifier = Modifier,
@@ -117,9 +109,6 @@ fun RemoteLibraryScreen(
     moveTargetSelectionBook: SourceBookSummary? = null,
     onDismissMoveSelection: () -> Unit = {},
     onConfirmMove: (SourceBookSummary, targetId: String, targetName: String) -> Unit = { _, _, _ -> },
-    jitPrompt: JitWritebackPrompt? = null,
-    onConfirmJitPrompt: () -> Unit = {},
-    onDismissJitPrompt: () -> Unit = {},
     onRequestRemoveBook: (SourceBookSummary) -> Unit = {},
     onRequestMoveBook: (SourceBookSummary) -> Unit = {},
     websiteRemovalAvailable: Boolean = true,
@@ -338,16 +327,6 @@ fun RemoteLibraryScreen(
         }
     }
 
-    if (copyConfirmationVisible) {
-        TsuyomiDialog(
-            onDismissRequest = onDismissCopy,
-            title = stringResource(R.string.remote_library_copy_dialog_title),
-            text = stringResource(R.string.remote_library_copy_dialog_message, if (selectedCount == 0) books.size else selectedCount),
-            confirmLabel = stringResource(R.string.remote_library_copy_confirm),
-            onConfirm = onConfirmCopy,
-            dismissLabel = stringResource(R.string.remote_library_copy_cancel),
-        )
-    }
 
     if (removeConfirmationBook != null) {
         TsuyomiDialog(
@@ -409,20 +388,5 @@ fun RemoteLibraryScreen(
         )
     }
 
-    if (jitPrompt != null) {
-        val opName = when (jitPrompt.operation) {
-            "add" -> "加入"
-            "remove" -> "移除"
-            else -> "移动"
-        }
-        TsuyomiDialog(
-            onDismissRequest = onDismissJitPrompt,
-            title = "允许修改网站收藏？",
-            text = "允许 Tsuyomi 在「${jitPrompt.sourceName}」的网站收藏中${opName}《${jitPrompt.bookTitle}》吗？",
-            confirmLabel = "允许并继续",
-            onConfirm = onConfirmJitPrompt,
-            dismissLabel = "取消",
-        )
-    }
 }
 

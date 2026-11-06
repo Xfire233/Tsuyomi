@@ -39,7 +39,6 @@ import kotlinx.coroutines.launch
 import org.tsuyomi.core.preferences.RequestedReaderFlow
 import org.tsuyomi.core.ui.components.StateView
 import org.tsuyomi.core.ui.components.TsuyomiButton
-import org.tsuyomi.core.ui.components.TsuyomiCheckboxRow
 import org.tsuyomi.core.ui.components.TsuyomiDialog
 import org.tsuyomi.core.ui.components.TsuyomiMeasuredPager
 import org.tsuyomi.core.ui.components.TsuyomiMeasuredTextPager
@@ -48,7 +47,6 @@ import org.tsuyomi.core.display.LocalDisplayEnvironment
 import org.tsuyomi.core.publication.PublicationDeleteStatus
 import org.tsuyomi.core.ui.components.TsuyomiOverflowAction
 import org.tsuyomi.core.ui.components.TsuyomiStateKind
-import org.tsuyomi.core.ui.components.TsuyomiTextField
 import org.tsuyomi.core.ui.components.TsuyomiTopBar
 import org.tsuyomi.feature.book.BookDetailContent
 import org.tsuyomi.feature.book.BookDetailScreen
@@ -156,9 +154,6 @@ internal fun LocalBookDetailRoute(
     var destinations by rememberSaveable(id) { mutableStateOf(false) }
     var selectedCollections by remember(id) { mutableStateOf<Set<String>>(emptySet()) }
     var pendingDelete by rememberSaveable(id) { mutableStateOf<Boolean?>(null) }
-    var resourceDialog by rememberSaveable(id) { mutableStateOf(false) }
-    var origins by rememberSaveable(id) { mutableStateOf("") }
-    var consent by rememberSaveable(id) { mutableStateOf(false) }
     var working by remember(id) { mutableStateOf(false) }
     var result by rememberSaveable(id) { mutableStateOf<String?>(null) }
     LaunchedEffect(id, flow.catalogGeneration) {
@@ -176,11 +171,6 @@ internal fun LocalBookDetailRoute(
                     pendingDelete = null
                     flow.removeFromLibrary(owner)
                 }))
-                if (flow.publication != null) add(TsuyomiOverflowAction(resources.getString(R.string.publication_resource_settings), {
-                    origins = flow.resourceOrigins.joinToString("\n")
-                    consent = false
-                    resourceDialog = true
-                }))
                 if (flow.book?.localPublication?.originalAvailable == true) {
                     add(TsuyomiOverflowAction(resources.getString(R.string.publication_remove_original), { pendingDelete = true }, destructive = true))
                 } else add(TsuyomiOverflowAction(resources.getString(R.string.publication_reassociate), imports::show))
@@ -190,8 +180,9 @@ internal fun LocalBookDetailRoute(
         result?.let { Text(it) }
         val book = flow.book
         val parsed = flow.publication
-        val compatibility = remember(parsed, resources.configuration) {
-            publicationCompatibilityMessages(resources, parsed?.compatibility?.findings.orEmpty())
+        val findings = parsed?.compatibility?.findings.orEmpty()
+        val compatibility = remember(findings, resources.configuration) {
+            publicationCompatibilityMessages(resources, findings)
         }
         val originalMissing = book?.localPublication?.originalAvailable == false
         val retryLabel = resources.getString(if (originalMissing) R.string.publication_reassociate else R.string.publication_retry)
@@ -288,71 +279,6 @@ internal fun LocalBookDetailRoute(
             },
         )
     }
-    if (resourceDialog) {
-        TsuyomiDialog(
-            title = stringResource(R.string.publication_resource_settings),
-            text = stringResource(R.string.publication_resource_scope),
-            onDismissRequest = { if (!working) resourceDialog = false },
-            dismissLabel = stringResource(R.string.publication_cancel),
-            body = {
-                val eInk = LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK
-                val hasRevoke = flow.resourceOrigins.isNotEmpty()
-                val itemCount = 2 + (if (hasRevoke) 1 else 0) + (if (result != null) 1 else 0)
-                val itemKey: (Int) -> String = { index ->
-                    when {
-                        index == 0 -> "origins"
-                        index == 1 -> "consent"
-                        index == 2 && hasRevoke -> "revoke"
-                        else -> "result"
-                    }
-                }
-                val resourceControl: @Composable (Int) -> Unit = { index ->
-                    when (itemKey(index)) {
-                        "origins" -> TsuyomiTextField(origins, { origins = it }, stringResource(R.string.publication_resource_origins), Modifier.fillMaxWidth())
-                        "consent" -> TsuyomiCheckboxRow(stringResource(R.string.publication_resource_allow), consent, { consent = it })
-                        "revoke" -> TsuyomiButton(stringResource(R.string.publication_resource_revoke), {
-                            scope.launch {
-                                val applied = flow.revokeResources(owner)
-                                result = resources.getString(if (applied) R.string.publication_resource_revoked else R.string.publication_mutation_failed)
-                                if (applied) resourceDialog = false
-                            }
-                        })
-                        else -> result?.let { message ->
-                            if (eInk) TsuyomiMeasuredTextPager(
-                                text = message,
-                                modifier = Modifier.fillMaxWidth(),
-                                fillViewport = false,
-                                alwaysShowPageControls = false,
-                            ) else Text(message)
-                        }
-                    }
-                }
-                if (eInk) {
-                    TsuyomiMeasuredPager(
-                        itemCount = itemCount,
-                        itemKey = itemKey,
-                        itemContent = resourceControl,
-                        fillViewport = false,
-                    )
-                } else {
-                    repeat(itemCount) { resourceControl(it) }
-                }
-            },
-            confirmLabel = stringResource(R.string.publication_resource_allow), confirmEnabled = consent && origins.isNotBlank() && !working,
-            onConfirm = {
-                working = true
-                scope.launch {
-                    try {
-                        val applied = flow.grantResources(origins.lineSequence().map(String::trim).filter(String::isNotEmpty).toSet(), owner)
-                        result = resources.getString(if (applied) R.string.publication_resource_saved else R.string.publication_mutation_failed)
-                        if (applied) resourceDialog = false
-                    } catch (cancelled: CancellationException) { throw cancelled }
-                    catch (_: Exception) { result = resources.getString(R.string.publication_resource_invalid) }
-                    finally { working = false }
-                }
-            },
-        )
-    }
 }
 
 @Composable
@@ -383,7 +309,6 @@ internal fun LocalBookReaderRoute(
     val requestedSectionStart by remember(entry) {
         entry.savedStateHandle.getStateFlow(LocalSectionStartKey, false)
     }.collectAsStateWithLifecycle()
-    var external by rememberSaveable(id) { mutableStateOf<String?>(null) }
     var linkFailure by rememberSaveable(id) { mutableStateOf<String?>(null) }
     LaunchedEffect(id, owner, flow.publication, requestedContent, requestedFragment, requestedSectionStart) {
         val hasRequestedTarget = requestedContent != null || requestedFragment != null || requestedSectionStart
@@ -410,6 +335,7 @@ internal fun LocalBookReaderRoute(
     }
     val requestedFlow by requestedFlowState.collectAsStateWithLifecycle(initialValue = null)
     val epoch = flow.documentGeneration
+    val mountedDocument = flow.document
     val imageEpoch = flow.imageGeneration
     LaunchedEffect(owner, flow.document, epoch, requestedFlow != null, flow.loading) {
         if (flow.document != null && !flow.loading && flow.failure == null && requestedFlow != null) flow.mounted(epoch, owner)
@@ -429,9 +355,9 @@ internal fun LocalBookReaderRoute(
         document = flow.document, bookIdentity = identity, loading = flow.loading || flow.document == null || requestedFlow == null,
         failure = null, restoredLocator = flow.restoredLocator, restorationGeneration = flow.restorationGeneration,
         navigationTargets = flow.navigationTargets, currentContentId = flow.document?.identity?.contentId.orEmpty(),
-        bookmarks = flow.bookmarks, onToggleBookmark = { scope.launch { flow.toggleBookmark(it, owner) } },
+        bookmarks = flow.bookmarks, onToggleBookmark = { scope.launch { flow.toggleBookmark(it, owner, epoch) } },
         onSelectBookmark = { flow.read(it.document.contentId, it, owner = owner) }, onReturnToOrigin = { flow.read(it.document.contentId, it, owner = owner) },
-        onRemoveBookmark = { scope.launch { flow.removeBookmark(it, owner) } },
+        onRemoveBookmark = { scope.launch { flow.removeBookmark(it, owner, epoch) } },
         requestedFlow = requestedFlow?.flow ?: preferences.flow ?: "scroll", hasFlowOverride = requestedFlow?.overridden == true,
         onFlowOverrideChanged = { value -> scope.launch { flow.setFlowOverride(value, owner) } },
         onSelectContent = { selected -> flow.read(selected.contentId, fragment = selected.fragment, sectionStart = true, owner = owner) },
@@ -439,14 +365,30 @@ internal fun LocalBookReaderRoute(
             sectionStart = !end, sectionEnd = end, adjacentBoundary = true, owner = owner) },
         onNavigateLink = { target -> when (target) {
             is ReaderLinkTarget.Internal -> flow.read(target.contentId, fragment = target.fragment, sectionStart = true, owner = owner)
-            is ReaderLinkTarget.ExternalHttps -> external = target.url
+            is ReaderLinkTarget.ExternalHttps -> try { uriHandler.openUri(target.url) }
+                catch (_: Exception) { linkFailure = resources.getString(R.string.publication_external_unavailable) }
         } },
         onNavigateUp = { navController.navigateUp() }, imageStates = flow.imageStates,
         imageVisibilityGeneration = imageEpoch,
+        adjacentNavigation = flow.adjacentSegments,
+        chapterContentComplete = flow.chapterContentComplete,
+        chapterCompletionEnabled = flow.chapterCompletionEnabled,
+        segmentedContent = flow.segmentedContent,
+        dualPageLeadingSkip = flow.dualPageLeadingSkip,
+        contentPositionLabel = if (flow.segmentedContent) ({ locator -> flow.contentPositionLabel(locator, owner, mountedDocument) }) else null,
+        onMountedLocator = { locator, precision -> scope.launch {
+            flow.saveProgress(locator, precision, epoch, owner)
+            flow.observeSegment(locator, owner, mountedDocument)
+        } },
         onImageVisible = { flow.loadImage(it, expectedGeneration = imageEpoch, owner = owner) },
         onImageHidden = { flow.releaseImage(it, imageEpoch) },
         onRetryImage = { flow.loadImage(it, retry = true, expectedGeneration = imageEpoch, owner = owner) },
-        onLocatorChanged = { locator, precision -> scope.launch { flow.saveProgress(locator, precision, epoch, owner) } },
+        onLocatorChanged = { locator, precision ->
+            scope.launch {
+                flow.saveProgress(locator, precision, epoch, owner)
+                flow.observeSegment(locator, owner, mountedDocument)
+            }
+        },
         onChapterCompleted = { scope.launch { flow.complete(it, epoch, owner) } }, preferences = preferences, onPreferencesChanged = onPreferencesChanged,
         onRetry = { flow.read(requestedContent, fragment = requestedFragment, sectionStart = requestedSectionStart, owner = owner) }, onUseOfflineCache = { flow.read(requestedContent, fragment = requestedFragment, sectionStart = requestedSectionStart, owner = owner) }, onOpenVerification = imports::show,
     )
@@ -458,17 +400,6 @@ internal fun LocalBookReaderRoute(
             dismissLabel = stringResource(R.string.publication_cancel),
             confirmLabel = stringResource(R.string.publication_retry),
             onConfirm = { flow.retryRead() },
-        )
-    }
-    external?.let { url ->
-        TsuyomiDialog(
-            title = stringResource(R.string.publication_external_link_title),
-            text = resources.getString(R.string.publication_external_link_scope) + "\n" + url,
-            onDismissRequest = { external = null }, dismissLabel = stringResource(R.string.publication_cancel),
-            confirmLabel = stringResource(R.string.publication_open_browser), onConfirm = {
-                try { uriHandler.openUri(url); external = null }
-                catch (_: Exception) { linkFailure = resources.getString(R.string.publication_external_unavailable); external = null }
-            },
         )
     }
     linkFailure?.let { message -> TsuyomiDialog(

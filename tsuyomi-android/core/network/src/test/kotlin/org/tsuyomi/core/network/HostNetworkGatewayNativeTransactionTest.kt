@@ -61,6 +61,34 @@ class HostNetworkGatewayNativeTransactionTest {
         }
         assertEquals(0, transports)
     }
+    @Test fun signedGetMutationAdmitsOneExactBuilderRequestButNotOtherOriginMethodOrReferrer() = runBlocking {
+        val declaration = ProtectedSourceMutationRule(origin, NetworkMethod.GET)
+        val scoped = grant.copy(protectedNativeRules = emptyList(), protectedMutationRules = listOf(declaration))
+        val exact = ProtectedSourceNativeRule(ProtectedSourceSurface(origin, listOf("favorites", "add")),
+            NetworkMethod.GET, null, emptyList(), emptySet(), true)
+        var calls = 0
+        val gateway = nativeGateway(HostHttpTransport { request ->
+            calls++
+            HostHttpResponse(200, request.url, HostResponseHeaders.empty(), byteArrayOf())
+        })
+        gateway.protectedTransaction(scoped, {}) { session ->
+            val otherOrigin = HttpsOrigin("https://other.example")
+            val invalid = listOf(
+                ProtectedSourceNativeRule(exact.initial, NetworkMethod.POST, null, emptyList(), emptySet(), true),
+                ProtectedSourceNativeRule(ProtectedSourceSurface(otherOrigin, listOf("add")), NetworkMethod.GET, null, emptyList(), emptySet(), true),
+                ProtectedSourceNativeRule(exact.initial, NetworkMethod.GET, ProtectedSourceSurface(otherOrigin, emptyList()), emptyList(), emptySet(), true),
+                ProtectedSourceNativeRule(exact.initial, NetworkMethod.GET, null, emptyList(), emptySet(), false),
+            )
+            for (rule in invalid) rejected {
+                session.request(rule, "https://source.example/favorites/add", emptyMap(), null, null, DecodeMode.UTF8, null, emptyList())
+            }
+            assertEquals(0, calls)
+            session.request(exact, "https://source.example/favorites/add?book=7", emptyMap(), null, null, DecodeMode.UTF8, null, emptyList())
+            rejected { session.request(exact, "https://source.example/favorites/add?book=7", emptyMap(), null, null, DecodeMode.UTF8, null, emptyList()) }
+        }
+        assertEquals(1, calls)
+    }
+
     @Test fun nativeHeadersRejectDuplicatesControlsAndExtraInsertions() = runBlocking {
         var transports = 0
         val gateway = nativeGateway(HostHttpTransport { request -> transports++; HostHttpResponse(200, request.url, HostResponseHeaders.empty(), byteArrayOf()) })

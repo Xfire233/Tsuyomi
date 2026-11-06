@@ -752,6 +752,51 @@ class SearchScreenInstrumentedTest {
     }
 
     @Test
+    fun loginReturnOffersIndividuallyNamedRetryWithoutSubmittingTheEditedDraft() {
+        val actions = mutableListOf<SearchAction>()
+        val sibling = aggregateBook()
+        val first = SearchSourceStatus("first", "第一来源", message = "登录已返回，请重试此来源", retryAvailable = true)
+        val second = SearchSourceStatus("second", "第二来源", message = "登录已返回，请重试此来源", retryAvailable = true)
+        val ui = mutableStateOf(SearchUiState(
+            draft = SearchDraft(query = "applied"),
+            items = listOf(sibling),
+            phase = SearchPhase.PARTIAL,
+            statuses = listOf(first, second),
+        ))
+        renderAggregate(ui) { action ->
+            actions += action
+            if (action is SearchAction.EditQuery) ui.value = ui.value.copy(
+                draft = ui.value.draft.copy(query = action.value), draftChanged = true)
+        }
+        composeRule.onNodeWithText("重试第一来源").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("重试第二来源").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("search-sheet-scroll").assertDoesNotExist()
+        composeRule.runOnIdle { assertTrue(actions.isEmpty()) }
+        composeRule.onNodeWithTag("search-query").performTextReplacement("unsubmitted draft")
+        composeRule.onNodeWithText("重试第一来源").performScrollTo().performClick()
+        composeRule.runOnIdle {
+            assertEquals(listOf(SearchAction.EditQuery("unsubmitted draft"), SearchAction.Retry("first")), actions)
+            assertEquals(listOf(sibling), ui.value.items)
+            ui.value = ui.value.copy(statuses = listOf(first.copy(retryAvailable = false, actionPending = true), second))
+        }
+        composeRule.onNodeWithText("重试第一来源").assertDoesNotExist()
+        composeRule.onNodeWithText("重试第二来源").performScrollTo().performClick()
+        composeRule.runOnIdle { assertEquals(SearchAction.Retry("second"), actions.last()) }
+        for (phase in listOf(SearchPhase.EXPIRED, SearchPhase.CAPPED, SearchPhase.CANCELLED)) {
+            composeRule.runOnIdle {
+                ui.value = ui.value.copy(phase = phase, statuses = listOf(
+                    first.copy(retryAvailable = false), second.copy(retryAvailable = false)))
+            }
+            composeRule.onNodeWithText("重试第一来源").assertDoesNotExist()
+            composeRule.onNodeWithText("重试第二来源").assertDoesNotExist()
+        }
+        composeRule.onNodeWithText(sibling.title).performScrollTo().assertIsDisplayed()
+        composeRule.runOnIdle {
+            assertEquals(listOf(SearchAction.EditQuery("unsubmitted draft"), SearchAction.Retry("first"), SearchAction.Retry("second")), actions)
+        }
+    }
+
+    @Test
     fun sourceFailureHintDisappearsOnRecoveryAndQueryReplacementWithoutMaskingEmptyResults() {
         val actions = mutableListOf<SearchAction>()
         val failure = SearchSourceStatus("limited", "受限来源", message = "来源限制请求，请稍后明确重试",

@@ -51,9 +51,10 @@ data class SourceSearchDescriptor(
     val filters: List<SourceSearchFilter>,
     val authorRequiresId: Boolean,
     val directoryAvailable: Boolean,
+    val automaticReadRecovery: Boolean = false,
 ) {
     init {
-        require(schemaVersion == 1) { "Unsupported search schema" }
+        require(schemaVersion in 1..2 && (schemaVersion == 2 || !automaticReadRecovery)) { "Unsupported search schema" }
         SourceId(sourceId)
         require(queryKinds.isNotEmpty() && queryKinds.distinct().size == queryKinds.size) { "Invalid query kinds" }
         require(filters.size <= 16 && filters.map { it.id }.distinct().size == filters.size) { "Invalid search filters" }
@@ -84,7 +85,7 @@ data class SourceSearchRequest(
     val schemaVersion: Int = 1,
 ) {
     init {
-        require(schemaVersion == 1) { "Unsupported search schema" }
+        require(schemaVersion in 1..2) { "Unsupported search schema" }
         SourceId(sourceId)
         require(SEARCH_OPAQUE_ID.matches(requestId)) { "Invalid search request ID" }
         require(value.isNotBlank() && value.codePointCount(0, value.length) in 1..512) { "Invalid search query" }
@@ -108,7 +109,7 @@ data class SourceSearchPage(
     val schemaVersion: Int = 1,
 ) {
     init {
-        require(schemaVersion == 1) { "Unsupported search schema" }
+        require(schemaVersion in 1..2) { "Unsupported search schema" }
         SourceId(sourceId)
         require(SEARCH_OPAQUE_ID.matches(requestId)) { "Invalid search request ID" }
         require(items.size <= 100 && items.all { it.identity.sourceId == sourceId }) { "Invalid search page identities" }

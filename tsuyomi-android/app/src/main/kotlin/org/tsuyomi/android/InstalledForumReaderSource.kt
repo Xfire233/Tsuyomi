@@ -47,9 +47,7 @@ internal class InstalledForumReaderSource(
             it.maxPostsPerOperation, it.maxNormalizedBytesPerOperation, it.deadlineMs.toLong())
     }
     val ownerGeneration: Long get() = readLease.ownerGeneration
-    val fingerprint = SourceSearchStore.digest(
-        "${book.sourceId}\u0000${packageInfo.packageSha256}\u0000${readLease.effectiveGrantFingerprint}\u0000$credentialPartition",
-    )
+    val fingerprint = SourceSearchStore.digest("${book.sourceId}\u0000$credentialPartition")
     @Volatile private var closed = false
     fun close() { closed = true }
     fun isCurrent(): Boolean = !closed && current()
@@ -58,6 +56,12 @@ internal class InstalledForumReaderSource(
         lease.packageRevision == packageInfo.packageSha256 &&
         lease.grantRevision == readLease.effectiveGrantFingerprint &&
         lease.credentialRevision == credentialPartition && lease.sourceFingerprint == fingerprint
+
+    /** Cached-content compatibility only. This does not admit an old request or SDK handle. */
+    fun rebindCachedLease(lease: ForumSourceLease): ForumSourceLease? = lease.takeIf {
+        it.verifierVersion == verifierVersion && it.book == book && it.threadId == book.remoteBookId &&
+            it.credentialRevision == credentialPartition && it.sourceFingerprint == fingerprint
+    }?.copy(packageRevision = packageInfo.packageSha256, grantRevision = readLease.effectiveGrantFingerprint)
 
     fun lease(page: ForumPageResult): ForumSourceLease {
         require(page.book == book && page.threadId == book.remoteBookId && page.physicalPage == 1)
@@ -215,11 +219,12 @@ internal class InstalledForumReaderSource(
         return SourceException(code, SourceDiagnostic(failure.diagnosticId, "forum-read", failure.error.name.lowercase()))
     }
 
-    override fun isMediaGranted(url: String): Boolean = runCatching {
+    override fun isMediaGranted(url: String, purpose: MediaPurpose): Boolean = runCatching {
         val uri = URI(url)
         uri.scheme == "https" && uri.userInfo == null && uri.host != null && uri.fragment == null &&
-            HttpsOrigin("https://${uri.host}${if (uri.port == -1 || uri.port == 443) "" else ":${uri.port}"}") in
-                packageInfo.manifest.capabilities.network.origins
+            (purpose == MediaPurpose.PUBLIC ||
+                HttpsOrigin("https://${uri.host}${if (uri.port == -1 || uri.port == 443) "" else ":${uri.port}"}") in
+                    packageInfo.manifest.capabilities.network.origins)
     }.getOrDefault(false)
 }
 
@@ -234,11 +239,11 @@ internal fun SourceForumPage.toReaderPage(expectedBook: BookIdentity.Remote): Fo
                     "alias" -> ForumSelectionRole.ALIAS
                     else -> error("Unknown admitted forum selection role")
                 }, it.postId)
-        }), postPresentation.map { ForumPostPresentation(it.postId, it.avatarUrl, it.signature) },
-        candidates.map { ForumCatalogueCandidate(it.entryId, it.label, it.startPid, it.provenancePostId, it.displayOrder) },
+        }), postPresentation.map { ForumPostPresentation(it.postId, it.avatarUrl, it.signature, it.avatarPurpose) },
+        candidates.map { ForumCatalogueCandidate(it.entryId, it.label, it.startPid, it.provenancePostId, it.displayOrder, it.nextStartPid) },
         candidatesComplete, catalogueSource, when (val cover = coverEvidence) {
-            is SourceForumCoverV1.Present -> ForumCoverEvidence.Present(cover.url, cover.postId)
+            is SourceForumCoverV1.Present -> ForumCoverEvidence.Present(cover.url, cover.postId, cover.purpose)
             SourceForumCoverV1.Absent -> ForumCoverEvidence.Absent
             SourceForumCoverV1.Unresolved -> ForumCoverEvidence.Unresolved
-        }, normalizedBytes)
+        }, normalizedBytes, catalogueBoundariesAvailable = schemaVersion == 2)
 }

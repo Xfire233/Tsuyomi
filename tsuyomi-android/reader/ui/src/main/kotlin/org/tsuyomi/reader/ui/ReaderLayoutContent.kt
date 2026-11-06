@@ -672,7 +672,7 @@ private class ReaderLayoutItemBuilder(
                 val avatarUrl = decoration?.avatarUrl
                 if (showPostHeaders && avatarUrl != null) {
                     val image = ReaderBlock.Image(forumDecorationImageId(block.postId),
-                        ReaderResourceRef.RemoteHttps(avatarUrl),
+                        ReaderResourceRef.RemoteHttps(avatarUrl, decoration.avatarPurpose),
                         altText = "$avatarLabel · ${block.authorName ?: block.authorId ?: block.postId}")
                     items += ReaderLayoutItem("${block.blockId}:avatar", rootBlockIndex, image, rootCodePointStart,
                         ReaderLayoutItemKind.CONTENT, null, canonical = false, avatar = true)

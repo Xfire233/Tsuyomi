@@ -276,7 +276,7 @@ class RoomReadingProgressInstrumentedTest {
     }
 
     @Test
-    fun importReplacesInvalidProgressAndDisablesEveryRemoteAddPolicy() = runBlocking {
+    fun importReplacesInvalidProgressWithoutChangingSourcePreferences() = runBlocking {
         val identity = BookIdentity.Remote("fixture.source", "import-progress")
         val invalidTimestamp = Instant.parse("2099-01-01T00:00:00Z")
         val importedAt = Instant.parse("2026-08-09T00:00:00Z")
@@ -299,7 +299,7 @@ class RoomReadingProgressInstrumentedTest {
         )
         listOf("fixture.source", "other.source").forEach { sourceId ->
             repository.saveSourceRemotePolicy(
-                SourceRemotePolicy(sourceId, "publisher", "capability-$sourceId", "https://example.invalid", true, false),
+                SourceRemotePolicy(sourceId, "publisher", "capability-$sourceId", "https://example.invalid"),
             )
         }
         val plan = ImportPlan(
@@ -328,7 +328,7 @@ class RoomReadingProgressInstrumentedTest {
         assertEquals(importedAt, stored.updatedAt)
         assertEquals(setOf("imported-chapter-2", "imported-chapter-5"), repository.completedChapterIds(identity))
         listOf("fixture.source", "other.source").forEach { sourceId ->
-            assertFalse(requireNotNull(repository.sourceRemotePolicy(sourceId)).addWritebackEnabled)
+            assertTrue(requireNotNull(repository.sourceRemotePolicy(sourceId)).sourceEnabled)
         }
     }
 

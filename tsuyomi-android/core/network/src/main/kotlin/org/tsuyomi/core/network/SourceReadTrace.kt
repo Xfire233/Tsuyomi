@@ -38,6 +38,7 @@ object SourceReadTrace {
         INCOMPLETE, CAPPED, ACCESS_DENIED, METHOD_REJECTED, SERVER_UNAVAILABLE, MAINTENANCE,
         INVALID_INPUT, UPGRADE_REQUIRED, RATE_LIMITED, EMPTY_CONTENT, CURSOR_EXPIRED,
     }
+    enum class Protocol { HTTP_1_1, HTTP_2 }
     data class Event(
         val operationId: Long, val readId: Long, val requestId: Long, val operation: Operation,
         val stage: Stage, val outcome: Outcome, val reason: Reason, val elapsedUs: Long,
@@ -45,6 +46,11 @@ object SourceReadTrace {
         val status: Int, val bytes: Int, val reads: Int, val count: Int,
         val owned: Boolean?, val open: Boolean?,
         val droppedEvents: Int = 0,
+        val host: String? = null,
+        val protocol: Protocol? = null,
+        val reusedConnection: Boolean? = null,
+        val exceptionClass: String? = null,
+        val frames: List<String> = emptyList(),
     )
     @Volatile private var sink: ((Event) -> Unit)? = null
     private val ids = AtomicLong()
@@ -94,6 +100,24 @@ object SourceReadTrace {
         private var nextProgress = 64 * 1024
         private var failed = false
         private var active = true
+        private var host: String? = null
+        private var protocol: Protocol? = null
+        private var reusedConnection: Boolean? = null
+        private var exceptionClass: String? = null
+        private var frames: List<String> = emptyList()
+        @Synchronized fun target(value: String) {
+            host = value.takeIf { it.length <= 253 && it.all { c -> c.isLetterOrDigit() && c.code < 128 || c in ".-:" } }
+        }
+        @Synchronized fun connection(value: Protocol, reused: Boolean) {
+            protocol = value; reusedConnection = reused
+        }
+        @Synchronized fun failure(error: Throwable) {
+            if (failed || !active) return
+            exceptionClass = error.javaClass.name.take(160)
+            frames = error.stackTrace.asSequence().filter { it.className.startsWith("org.tsuyomi.") }
+                .take(5).map { "${it.className.take(160)}.${it.methodName.take(80)}:${it.lineNumber}" }.toList()
+            failure(reason(error))
+        }
         @Synchronized fun begin(stage: Stage) { this.stage = stage; emit(stage, Outcome.BEGIN) }
         @Synchronized fun pass(stage: Stage, count: Int = 0) { this.stage = stage; emit(stage, Outcome.PASS, count = count) }
         @Synchronized fun physical(): Handle {
@@ -144,6 +168,10 @@ object SourceReadTrace {
             synchronized(physical) {
                 status = physical.status
                 bytes = physical.bytes; reads = physical.reads; stage = physical.stage
+                host = physical.host; protocol = physical.protocol; reusedConnection = physical.reusedConnection
+                if (physical.exceptionClass != null) {
+                    exceptionClass = physical.exceptionClass; frames = physical.frames
+                }
             }
         }
         private fun emit(stage: Stage, outcome: Outcome, reason: Reason = Reason.NONE, count: Int = 0,
@@ -153,7 +181,8 @@ object SourceReadTrace {
                     state.sink(Event(state.id, readId, requestId, operation, stage, outcome, reason,
                         ((System.nanoTime() - state.started) / 1000).coerceAtLeast(0),
                         state.firstStage, state.firstReason, state.firstRequestId, status, bytes, reads,
-                        count.coerceAtLeast(0), owned, open))
+                        count.coerceAtLeast(0), owned, open, host = host, protocol = protocol,
+                        reusedConnection = reusedConnection, exceptionClass = exceptionClass, frames = frames))
                 }
             } catch (_: Throwable) { /* Diagnostics cannot alter source results or cancellation. */ }
         }
@@ -175,7 +204,7 @@ object SourceReadTrace {
                 block()
             }
         } catch (error: Throwable) {
-            handle.failure(reason(error)); throw error
+            handle.failure(error); throw error
         } finally { handle.endAction() }
     }
     suspend fun <T> read(operation: Operation, block: suspend () -> T): T {
@@ -183,7 +212,7 @@ object SourceReadTrace {
         val parent = current() ?: return operation(operation) { read(operation, block) }
         val handle = Handle.child(parent, operation)
         return try { withContext(Context(handle)) { block() } }
-        catch (error: Throwable) { handle.failure(reason(error)); throw error }
+        catch (error: Throwable) { handle.failure(error); throw error }
         finally { handle.end() }
     }
     /** A distinct immutable request identity fences late watchdog events from the next redirect. */
@@ -192,7 +221,7 @@ object SourceReadTrace {
         val physical = parent.physical()
         return withContext(Context(physical)) {
             try { block() }
-            catch (error: Throwable) { physical.failure(reason(error)); throw error }
+            catch (error: Throwable) { physical.failure(error); throw error }
             finally { physical.retire(); parent.adopt(physical) }
         }
     }

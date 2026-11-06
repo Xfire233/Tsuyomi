@@ -47,16 +47,13 @@ class ExtensionInstaller(
         val active = if (repositoryBinding == null) readReplaceableActive(candidate.manifest.sourceId) else readRepositoryActive(candidate.manifest.sourceId)
         val isLegacyMigration = if (repositoryBinding == null) {
             if (active != null) {
-                if (candidate.manifest.version == active.manifest.version && (
+                if (candidate.publisherIdentity == active.publisherIdentity && candidate.manifest.version == active.manifest.version && (
                     candidate.publisherIdentity != HxpPublisherIdentity.LocalUnsigned ||
                         active.publisherIdentity != HxpPublisherIdentity.LocalUnsigned ||
                         candidate.packageSha256 == active.packageSha256
                     )
                 ) {
                     throw ExtensionInstallException(ExtensionInstallError.REPLAY_REJECTED)
-                }
-                if (candidate.publisherIdentity != active.publisherIdentity) {
-                    throw ExtensionInstallException(ExtensionInstallError.KEY_ROTATION_NOT_AUTHORIZED)
                 }
             }
             false
@@ -66,22 +63,15 @@ class ExtensionInstaller(
                     throw ExtensionInstallException(ExtensionInstallError.REPOSITORY_VERSION_REJECTED)
                 }
                 val keyChanged = candidate.manifest.publisherKeyId != active.manifest.publisherKeyId
-                if (keyChanged) {
-                    val authorized = repositoryBinding.legacyMigration?.let { migration ->
-                        migration.fromPublisherFingerprint == active.publisherFingerprint &&
-                            migration.fromPackageSha256 == active.packageSha256
-                    } == true
-                    if (!authorized) throw ExtensionInstallException(ExtensionInstallError.KEY_ROTATION_NOT_AUTHORIZED)
-                }
-                keyChanged
+                keyChanged && repositoryBinding.legacyMigration?.let { migration ->
+                    migration.fromPublisherFingerprint == active.publisherFingerprint && migration.fromPackageSha256 == active.packageSha256
+                } == true
             } else {
                 false
             }
         }
-        val requiresPublisherTransition = !isLegacyMigration && packageExecutionTrust.requiresPublisherTransition(candidate)
-        if (requiresPublisherTransition && store.readActive(candidate.manifest.sourceId) != null) {
-            throw ExtensionInstallException(ExtensionInstallError.KEY_ROTATION_NOT_AUTHORIZED)
-        }
+        val requiresPublisherTransition = !isLegacyMigration &&
+            (active != null && candidate.publisherIdentity != active.publisherIdentity || packageExecutionTrust.requiresPublisherTransition(candidate))
         val addedCapabilities = addedCapabilities(candidate.manifest, active?.manifest) +
             (candidate.effectiveCapabilities - active?.effectiveCapabilities.orEmpty())
         val resourceLimitIncreases = resourceLimitIncreases(candidate.manifest, active?.manifest) +
@@ -103,6 +93,42 @@ class ExtensionInstaller(
             policyChanged = candidate.sourcePolicy?.canonicalJson != active?.sourcePolicy?.canonicalJson,
         )
     }
+
+    /** One short-lived durable rollback journal, owned by this installer, not a session archive. */
+    fun beginActivation(prepared: PreparedExtensionInstall, protectedAppState: ByteArray) {
+        check(store.readActivationJournal() == null) { "Source activation recovery is pending" }
+        val previous = store.readActive(prepared.candidate.manifest.sourceId)
+        val bytes = java.io.ByteArrayOutputStream().use { output ->
+            java.io.DataOutputStream(output).use { data ->
+                data.writeInt(1); data.writeUTF(prepared.candidate.manifest.sourceId.value)
+                data.writeInt(previous?.size ?: -1); if (previous != null) data.write(previous)
+                data.writeInt(protectedAppState.size); data.write(protectedAppState)
+            }
+            output.toByteArray()
+        }
+        store.writeActivationJournal(bytes)
+    }
+
+    suspend fun recoverActivation(restoreAppState: suspend (SourceId, ByteArray) -> Unit): Boolean {
+        val bytes = store.readActivationJournal() ?: return false
+        val recovered = java.io.DataInputStream(java.io.ByteArrayInputStream(bytes)).use { data ->
+            require(data.readInt() == 1)
+            val source = SourceId(data.readUTF())
+            val length = data.readInt()
+            require(length == -1 || length in 1..bytes.size)
+            val previous = if (length == -1) null else ByteArray(length).also(data::readFully)
+            val stateLength = data.readInt(); require(stateLength in 0..bytes.size)
+            val state = ByteArray(stateLength).also(data::readFully)
+            require(data.read() == -1)
+            Triple(source, previous, state)
+        }
+        store.restoreActive(recovered.first, recovered.second)
+        restoreAppState(recovered.first, recovered.third)
+        store.clearActivationJournal()
+        return true
+    }
+
+    fun finishActivation() { store.clearActivationJournal() }
 
     /** Revalidates the candidate and active snapshot immediately before the atomic replacement. */
     fun activate(prepared: PreparedExtensionInstall, approval: ExtensionInstallApproval) {
@@ -131,9 +157,8 @@ class ExtensionInstaller(
             packageExecutionTrust.requireActivation(prepared)
             val sourceId = prepared.candidate.manifest.sourceId
             val current = readReplaceableActive(sourceId)
-            if (current?.packageSha256 != prepared.active?.packageSha256 ||
-                prepared.requiresPublisherTransition && store.readActive(sourceId) != null
-            ) throw ExtensionInstallException(ExtensionInstallError.APPROVAL_MISMATCH)
+            if (current?.packageSha256 != prepared.active?.packageSha256)
+                throw ExtensionInstallException(ExtensionInstallError.APPROVAL_MISMATCH)
             val previousBytes = store.readActive(sourceId)
             store.writeActive(reverified)
             try {

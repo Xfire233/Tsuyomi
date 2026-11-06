@@ -93,4 +93,5 @@
     <string name="reader_option_not_selected">未选择</string>
     <string name="reader_post_avatar">作者头像</string>
     <string name="reader_post_signature">签名</string>
+    <string name="reader_position_unknown">当前位置未确认</string>
 </resources>

@@ -19,11 +19,13 @@ class InterfacePreferencesResetter(
 ) {
     suspend fun resetToConstitutionDefaults() {
         dataStore.edit { values ->
+            val before = captureImportGuard(values)
             StringKeys.forEach(values::remove)
             BooleanKeys.forEach(values::remove)
             IntKeys.forEach(values::remove)
             DoubleKeys.forEach(values::remove)
             StringSetKeys.forEach(values::remove)
+            requireImportAllowsChanges(before, values)
         }
     }
 

@@ -21,6 +21,7 @@ import org.tsuyomi.core.database.room.LocalBookTagEntity
 import org.tsuyomi.core.database.room.ManualCollectionMembershipEntity
 import org.tsuyomi.core.database.room.ImportSessionEntity
 import org.tsuyomi.core.database.room.ImportWarningEntity
+import org.tsuyomi.core.database.room.ImportIsolationEntity
 import org.tsuyomi.core.database.room.ReadingProgressEntity
 import org.tsuyomi.core.database.room.RemoteMirrorBindingEntity
 import org.tsuyomi.core.database.room.RemoteMirrorItemEntity
@@ -63,6 +64,7 @@ import org.tsuyomi.core.database.room.UpdateUndoEntity
         BrowsingHistoryEntity::class,
         ImportSessionEntity::class,
         ImportWarningEntity::class,
+        ImportIsolationEntity::class,
         SearchHistoryEntity::class,
         SmartRuleEntity::class,
         SubscriptionDraftEntity::class,
@@ -75,7 +77,7 @@ import org.tsuyomi.core.database.room.UpdateUndoEntity
         UpdateSourceExclusionEntity::class,
         UpdateUndoEntity::class,
     ],
-    version = 17,
+    version = 20,
     exportSchema = true,
 )
 @TypeConverters(RoomConverters::class)
@@ -310,5 +312,53 @@ val MIGRATION_16_17 = object : Migration(16, 17) {
         db.execSQL("ALTER TABLE source_remote_policy ADD COLUMN favorites_pull_enabled INTEGER NOT NULL DEFAULT 1")
         db.execSQL("ALTER TABLE source_remote_policy ADD COLUMN source_enabled_revision INTEGER NOT NULL DEFAULT 0")
         db.execSQL("ALTER TABLE source_remote_policy ADD COLUMN favorites_pull_revision INTEGER NOT NULL DEFAULT 0")
+    }
+}
+
+/** Removes obsolete operation consent receipts while preserving source choices and private media provenance. */
+val MIGRATION_17_18 = object : Migration(17, 18) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("CREATE TABLE source_remote_policy_new (source_id TEXT NOT NULL, trusted_publisher_fingerprint TEXT NOT NULL, capability_set_fingerprint TEXT NOT NULL, approved_origin TEXT NOT NULL, source_enabled INTEGER NOT NULL DEFAULT 1, favorites_pull_enabled INTEGER NOT NULL DEFAULT 1, source_enabled_revision INTEGER NOT NULL DEFAULT 0, favorites_pull_revision INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(source_id))")
+        db.execSQL("INSERT INTO source_remote_policy_new SELECT source_id, trusted_publisher_fingerprint, capability_set_fingerprint, approved_origin, source_enabled, favorites_pull_enabled, source_enabled_revision, favorites_pull_revision FROM source_remote_policy")
+        db.execSQL("DROP TABLE source_remote_policy")
+        db.execSQL("ALTER TABLE source_remote_policy_new RENAME TO source_remote_policy")
+        db.execSQL("ALTER TABLE books ADD COLUMN cover_purpose TEXT NOT NULL DEFAULT 'SOURCE_AUTHENTICATED'")
+    }
+}
+
+/** Pending transfer scope survives process death; Room object guards retire with its transaction. */
+val MIGRATION_18_19 = object : Migration(18, 19) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("CREATE TABLE IF NOT EXISTS import_isolation (session_id TEXT NOT NULL, kind TEXT NOT NULL, key_one TEXT NOT NULL, key_two TEXT NOT NULL, PRIMARY KEY(session_id,kind,key_one,key_two))")
+        // Reconstruct valid pre-isolation journals during the schema transaction, before a DAO or
+        // background writer can open the upgraded database. Invalid journals remain recoverable
+        // failures; no unchecked input becomes a mutation scope or an applied import.
+        db.query("SELECT id,plan_digest,normalized_plan_path FROM import_sessions WHERE status='PREPARED'").use { cursor ->
+            while (cursor.moveToNext()) {
+                val id = cursor.getString(0)
+                val digest = cursor.getString(1)
+                val plan = runCatching {
+                    val file = java.io.File(cursor.getString(2)).canonicalFile
+                    require(file.parentFile?.name == "import-plans" && file.extension == "json")
+                    require(file.length() in 1..org.tsuyomi.shared.backup.MAX_TRANSFER_BYTES.toLong())
+                    val bytes = file.readBytes()
+                    require(bytes.size <= org.tsuyomi.shared.backup.MAX_TRANSFER_BYTES && org.tsuyomi.shared.backup.TransferCodec.digest(bytes) == digest)
+                    org.tsuyomi.shared.backup.ImportPlanCodec.decode(bytes).getOrThrow()
+                }.getOrNull() ?: continue
+                importIsolationRows(id, plan).forEach { row ->
+                    db.execSQL("INSERT OR IGNORE INTO import_isolation(session_id,kind,key_one,key_two) VALUES (?,?,?,?)",
+                        arrayOf(row.sessionId, row.kind, row.keyOne, row.keyTwo))
+                }
+            }
+        }
+        installImportIsolationTriggers(db)
+    }
+}
+
+/** Never infer the publisher/account of legacy ledger rows from the active installation. */
+val MIGRATION_19_20 = object : Migration(19, 20) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE remote_library_reconciliation ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE remote_library_reconciliation ADD COLUMN durable_owner TEXT")
     }
 }

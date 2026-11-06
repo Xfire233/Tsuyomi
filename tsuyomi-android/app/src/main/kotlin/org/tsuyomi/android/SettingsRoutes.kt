@@ -55,13 +55,14 @@ internal fun NavGraphBuilder.settingsRoutes(
     }
     appDestination(Routes.ReaderSettings) {
         val scope = rememberCoroutineScope()
+        val context = androidx.compose.ui.platform.LocalContext.current
         val preferences by dependencies.application.readerPreferencesRepository.preferences
             .collectAsStateWithLifecycle(initialValue = dependencies.readerPreferences)
         ReaderDefaultsScreen(
             preferences = preferences,
             environment = dependencies.environment,
             onPreferencesChanged = { updated ->
-                scope.launch { dependencies.application.readerPreferencesRepository.update(updated) }
+                scope.launch { context.withImportMutationFeedback { dependencies.application.readerPreferencesRepository.update(updated) } }
             },
         )
     }
@@ -71,8 +72,10 @@ internal fun NavGraphBuilder.settingsRoutes(
             readerPreferences = dependencies.readerPreferences,
             onImportConfirmed = onImportConfirmed,
             onResetInterfacePreferences = {
-                dependencies.application.interfacePreferencesResetter.resetToConstitutionDefaults()
-                dependencies.displayController.requestRedraw()
+                dependencies.application.withImportMutationFeedback {
+                    dependencies.application.interfacePreferencesResetter.resetToConstitutionDefaults()
+                    dependencies.displayController.requestRedraw()
+                }
             },
         )
     }

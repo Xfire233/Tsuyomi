@@ -14,10 +14,22 @@ private val READER_SHA256 = Regex("^[a-f0-9]{64}$")
 private val RESOURCE_MIME_TYPES = setOf("image/jpeg", "image/png", "image/gif", "image/webp")
 private val NOTE_ID = Regex("^[A-Za-z][A-Za-z0-9_.:-]{0,255}$")
 
+/** Transport semantics selected by the negotiated media wire, never inferred from a URL. */
+enum class MediaPurpose(val wireValue: String) {
+    PUBLIC("public"), SOURCE_AUTHENTICATED("source-authenticated");
+
+    companion object {
+        fun fromWire(value: String): MediaPurpose = entries.single { it.wireValue == value }
+    }
+}
+
 /** A resource reference, never a filesystem path or a provider URI. */
 sealed interface ReaderResourceRef {
-    /** Remote images remain inert HTTPS references and require the host's existing remote-media grant. */
-    data class RemoteHttps(val url: String) : ReaderResourceRef {
+    /** Inert HTTPS media; legacy references retain source-authenticated provenance. */
+    data class RemoteHttps(
+        val url: String,
+        val purpose: MediaPurpose = MediaPurpose.SOURCE_AUTHENTICATED,
+    ) : ReaderResourceRef {
         init {
             val uri = runCatching { URI(url) }.getOrNull()
             require(url.length in 1..4096 && uri != null && uri.scheme.equals("https", true)) {

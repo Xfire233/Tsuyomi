@@ -24,6 +24,7 @@ import org.tsuyomi.core.files.StorageQuota
 import org.tsuyomi.core.files.StorageRoot
 import org.tsuyomi.core.files.StorageRoots
 import org.tsuyomi.shared.sourcecontract.DecodeMode
+import org.tsuyomi.shared.sourcecontract.HttpsOrigin
 import org.tsuyomi.shared.sourcecontract.NetworkMethod
 import org.tsuyomi.core.network.DirectActionTokenRegistry
 import org.tsuyomi.core.network.FileHostNetworkCache
@@ -32,6 +33,7 @@ import org.tsuyomi.core.network.HostResponseHeaders
 import org.tsuyomi.core.network.HostHttpTransport
 import org.tsuyomi.core.network.HostHttpRequest
 import org.tsuyomi.core.network.HostNativeSingleHandoffTransport
+import org.tsuyomi.core.network.HostPublicResourceTransport
 import org.tsuyomi.core.network.HostNetworkCache
 import org.tsuyomi.core.network.HostNetworkError
 import org.tsuyomi.core.network.HostNetworkException
@@ -157,6 +159,7 @@ internal object SourceGatewayFactory {
             directActionTokens = directActionTokens,
             nativeSingleHandoff = singleHandoff,
             nativeCookieAuthorityKey = if (packageInfo.sourcePolicy?.favorites?.writeIdentity != null) searchAuthorityKey else null,
+            publicResourceTransport = transport as? HostPublicResourceTransport,
         )
         credentialSnapshots.forEach { (origin, snapshot) ->
             gateway.importSourceCookies(
@@ -237,20 +240,100 @@ internal object SourceGatewayFactory {
         referrerPath = referrerPath,
     )
 
-    /** Stable opaque revision for display caches; source session bytes never leave this factory. */
+    fun privatePartition(context: Context, sourceId: String): String = VerifiedBrowserSessionStore(context).privatePartition(sourceId)
+
+    fun restorePrivatePartition(context: Context, sourceId: String, partition: String) = VerifiedBrowserSessionStore(context).restorePrivatePartition(sourceId, partition)
+
+    fun retirePrivatePartition(context: Context, sourceId: String) = VerifiedBrowserSessionStore(context).retirePrivatePartition(sourceId)
+
+    internal data class RetainedSessionOwner(val publisher: String, val owner: String, val origins: Set<HttpsOrigin>)
+
+    fun sessionOwnerSnapshot(context: Context, sourceId: String): String? =
+        context.getSharedPreferences("source-session-owners", Context.MODE_PRIVATE).getString(sourceId, null)
+
+    fun restoreSessionOwnerSnapshot(context: Context, sourceId: String, value: String?) {
+        val edit = context.getSharedPreferences("source-session-owners", Context.MODE_PRIVATE).edit()
+        check((if (value == null) edit.remove(sourceId) else edit.putString(sourceId, value)).commit())
+    }
+
+    fun retainedSessionOrigins(context: Context, sourceId: String): Set<HttpsOrigin> = sessionOwnerSnapshot(context, sourceId)?.let { raw ->
+        val values = org.json.JSONObject(raw).getJSONArray("origins")
+        (0 until values.length()).mapTo(linkedSetOf()) { HttpsOrigin(values.getString(it)) }
+    }.orEmpty()
+
+    internal fun retainedSessionOwner(context: Context, sourceId: String): RetainedSessionOwner? =
+        sessionOwnerSnapshot(context, sourceId)?.let { raw ->
+            val value = org.json.JSONObject(raw)
+            if (value.getString("partition") != privatePartition(context, sourceId)) null else
+                RetainedSessionOwner(value.getString("publisher"), value.getString("owner"), retainedSessionOrigins(context, sourceId))
+        }
+
+    fun rememberSessionOwner(context: Context, packageInfo: VerifiedHxpPackage) {
+        val source = packageInfo.manifest.sourceId.value
+        val origins = retainedSessionOrigins(context, source) + packageInfo.manifest.capabilities.cookies.origins
+        restoreSessionOwnerSnapshot(context, source, org.json.JSONObject()
+            .put("publisher", packageInfo.publisherFingerprint ?: "local-unsigned")
+            .put("owner", durableOwner(context, packageInfo)).put("partition", privatePartition(context, source))
+            .put("origins", org.json.JSONArray(origins.sortedBy { it.canonical }.map { it.canonical })).toString())
+    }
+
+    /** Stable credential custody, independent of the live encrypted-record revision. */
     fun mediaCredentialRevision(context: Context, packageInfo: VerifiedHxpPackage): String {
+        val manifest = packageInfo.manifest
+        val sessions = VerifiedBrowserSessionStore(context)
+        val partitions = manifest.capabilities.cookies.origins.sortedBy { it.canonical }.map { origin ->
+            origin.canonical + ":" + (sessions.getSnapshot(SourceCredentialPartition(manifest.sourceId.value, origin))?.cachePartitionId ?: privatePartition(context, manifest.sourceId.value))
+        }
+        return SourceSearchStore.digest(partitions.ifEmpty { listOf(privatePartition(context, manifest.sourceId.value)) }.joinToString("\u0000"))
+    }
+
+    /** Exact pre-cutover key, used only to move bytes proven to belong to this installed session. */
+    fun legacyMediaCredentialRevision(context: Context, packageInfo: VerifiedHxpPackage): String {
         if (packageInfo.sourcePolicy != null) return SourceSearchStore.digest(
             "${searchCredentialAuthority(context, packageInfo)}\u0000${credentialStorageRevision(context, packageInfo)}")
-        val manifest = packageInfo.manifest
-        val snapshots = manifest.capabilities.cookies.origins.mapNotNull { origin ->
-            VerifiedBrowserSessionStore(context).getSnapshot(SourceCredentialPartition(manifest.sourceId.value, origin))
-                ?.let { snapshot -> origin.canonical to snapshot.cachePartitionId }
+        val sessions = VerifiedBrowserSessionStore(context)
+        val values = packageInfo.manifest.capabilities.cookies.origins.mapNotNull { origin ->
+            sessions.getSnapshot(SourceCredentialPartition(packageInfo.manifest.sourceId.value, origin))?.let { origin.canonical to it.cachePartitionId }
         }
-        if (snapshots.isEmpty()) return "anonymous"
-        return sha256(
-            snapshots.sortedBy { it.first }.joinToString(separator = "\n") { (origin, partition) -> "$origin\u0000$partition" }
-                .encodeToByteArray(),
-        )
+        return if (values.isEmpty()) "anonymous" else SourceSearchStore.digest(values.sortedBy { it.first }
+            .joinToString("\n") { (origin, partition) -> "$origin\u0000$partition" })
+    }
+
+    /** Persistence only: this value never admits a request or revives a retired live lease. */
+    fun durableOwner(context: Context, packageInfo: VerifiedHxpPackage, provenAccountId: String? = null): String {
+        val publisher = packageInfo.publisherFingerprint ?: "local-unsigned"
+        val sessions = VerifiedBrowserSessionStore(context)
+        val accounts = packageInfo.manifest.capabilities.cookies.origins.mapNotNull { origin ->
+            sessions.durableAccount(SourceCredentialPartition(packageInfo.manifest.sourceId.value, origin), publisher)
+        }.distinct()
+        val account = provenAccountId ?: accounts.singleOrNull()
+        return SourceSearchStore.digest("source-owner-v1\u0000${packageInfo.manifest.sourceId.value}\u0000$publisher\u0000" +
+            (account?.let { "account:$it" } ?: "private:${privatePartition(context, packageInfo.manifest.sourceId.value)}"))
+    }
+
+    fun observeDurableAccount(context: Context, packageInfo: VerifiedHxpPackage, accountId: String) {
+        val sessions = VerifiedBrowserSessionStore(context)
+        val publisher = packageInfo.publisherFingerprint ?: "local-unsigned"
+        val source = packageInfo.manifest.sourceId.value
+        var wasPrivate = true
+        var accountChanged = false
+        for (origin in packageInfo.manifest.capabilities.cookies.origins) {
+            sessions.durableAccount(SourceCredentialPartition(source, origin), publisher)?.let { previous ->
+                wasPrivate = false
+                if (previous != accountId) accountChanged = true
+            }
+        }
+        val previousOwner = if (wasPrivate) durableOwner(context, packageInfo) else null
+        packageInfo.manifest.capabilities.cookies.origins.forEach { origin ->
+            sessions.observeDurableAccount(SourceCredentialPartition(packageInfo.manifest.sourceId.value, origin), publisher, accountId)
+        }
+        if (previousOwner != null) {
+            val owner = durableOwner(context, packageInfo, accountId)
+            NormalizedSourceStore(context).bindAuthority(owner, previousOwner)
+            NormalizedSourceStore(context).migrateForumOwner(source, owner, previousOwner = previousOwner)
+            org.tsuyomi.core.media.api.CoverRepositoryFactory.migrateOwnedBytes(context, source, "", "", owner, previousOwner)
+        }
+        if (wasPrivate || accountChanged) rememberSessionOwner(context, packageInfo)
     }
 
     /** Live opaque change detection, not credential authentication; no cookie values or UA. */

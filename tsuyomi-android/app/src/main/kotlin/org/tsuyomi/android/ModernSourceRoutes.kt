@@ -804,8 +804,6 @@ internal fun NavGraphBuilder.modernAccountRoutes(owner: SourceRouteOwner, nav: N
             if ("source-history:read" in packageInfo?.effectiveCapabilities.orEmpty()) add("history")
             if (packageInfo?.sourcePolicy?.favorites != null) {
                 add("write-status"); add("add-status"); add("remove-status")
-                if (modern.favoriteWritePermissions?.addWritebackEnabled == true) add("revoke-add")
-                if (modern.favoriteWritePermissions?.removeWritebackEnabled == true) add("revoke-remove")
             }
         }
         val accountContent: @Composable (Int) -> Unit = { index ->
@@ -819,13 +817,9 @@ internal fun NavGraphBuilder.modernAccountRoutes(owner: SourceRouteOwner, nav: N
                 "history" -> TsuyomiButton(stringResource(R.string.modern_source_history), onClick = { nav.navigate(Routes.SourceHistory) })
                 "write-status" -> ModernAccountText(stringResource(R.string.modern_source_write_status), title = true)
                 "add-status" -> ModernAccountText(modern.favoriteWriteUnavailableReason(requireNotNull(packageInfo), true)?.let { favoriteWriteUnavailableMessage(it) }
-                    ?: stringResource(if (modern.favoriteWritePermissions?.addWritebackEnabled == true) R.string.modern_source_write_add_allowed else R.string.modern_source_write_add_confirmation))
+                    ?: stringResource(R.string.modern_source_write_add_allowed))
                 "remove-status" -> ModernAccountText(modern.favoriteWriteUnavailableReason(requireNotNull(packageInfo), false)?.let { favoriteWriteUnavailableMessage(it) }
                     ?: stringResource(R.string.modern_source_write_remove_confirmation))
-                "revoke-add" -> TsuyomiButton(stringResource(R.string.modern_source_revoke_add),
-                    onClick = { scope.launch { modern.revokeFavoriteWritePermission(requireNotNull(packageInfo), true) } }, enabled = !modern.working)
-                "revoke-remove" -> TsuyomiButton(stringResource(R.string.modern_source_revoke_remove),
-                    onClick = { scope.launch { modern.revokeFavoriteWritePermission(requireNotNull(packageInfo), false) } }, enabled = !modern.working)
             }
         }
         Scaffold(topBar = { TsuyomiTopBar(stringResource(R.string.modern_source_account), onNavigateUp = { nav.navigateUp() }) }) { padding ->
@@ -927,7 +921,6 @@ internal fun ModernSourceMirror(owner: SourceRouteOwner, nav: NavHostController,
         if (modern.localPublicationGeneration != before && modern.canNotifyLocalPublication(packageInfo.manifest.sourceId.value)) owner.notifyLibraryChanged()
     }
     var selected by remember(packageInfo.packageSha256, owner.credentialGeneration, modern.authorityGeneration) { mutableStateOf(emptySet<String>()) }
-    var confirmCopy by remember(packageInfo.packageSha256, owner.credentialGeneration, modern.authorityGeneration) { mutableStateOf(false) }
     var removeBook by remember(packageInfo.packageSha256, owner.credentialGeneration, modern.authorityGeneration) { mutableStateOf<SourceBookSummary?>(null) }
     var removeLease by remember(packageInfo.packageSha256, owner.credentialGeneration, modern.authorityGeneration) {
         mutableStateOf<org.tsuyomi.source.extensionmanager.SourceFavoriteWriteLease?>(null)
@@ -953,7 +946,7 @@ internal fun ModernSourceMirror(owner: SourceRouteOwner, nav: NavHostController,
         books = modern.favorites, selectedIds = selected, state = state,
         message = if (modern.working) stringResource(R.string.modern_source_loading) else favoriteFailure?.let { modernFailureMessage(it) }
             ?: modern.receipt ?: modern.favoritesObservedAt?.let { stringResource(R.string.modern_source_observed_at, it.toString()) },
-        refreshFailure = favoriteFailure != null && modern.favorites.isNotEmpty(), copyConfirmationVisible = confirmCopy,
+        refreshFailure = favoriteFailure != null && modern.favorites.isNotEmpty(),
         failureRecovery = if (modern.cookieMetadataRequiredPackage != null) {
             { CookieMetadataRecovery(owner) }
         } else null,
@@ -964,8 +957,7 @@ internal fun ModernSourceMirror(owner: SourceRouteOwner, nav: NavHostController,
             if (modern.localPublicationGeneration != before && modern.canNotifyLocalPublication(packageInfo.manifest.sourceId.value)) owner.notifyLibraryChanged()
         } },
         onToggleSelection = { book -> val id = remoteLibrarySelectionId(book); selected = if (id in selected) selected - id else selected + id },
-        onClearSelection = { selected = emptySet() }, onRequestCopy = { confirmCopy = true }, onDismissCopy = { confirmCopy = false },
-        onConfirmCopy = { confirmCopy = false; scope.launch {
+        onClearSelection = { selected = emptySet() }, onRequestCopy = { scope.launch {
             val before = modern.localPublicationGeneration
             modern.copyFavorites(modern.favorites.filter { selected.isEmpty() || remoteLibrarySelectionId(it) in selected }.mapTo(linkedSetOf()) { it.identity })
             selected = emptySet()
@@ -995,7 +987,7 @@ internal fun ModernSourceMirror(owner: SourceRouteOwner, nav: NavHostController,
             removeBook = null; removeLease = null
             if (lease != null) scope.launch {
                 val before = modern.localPublicationGeneration
-                val result = if (modern.authorizeFavoriteWrite(packageInfo, false, lease)) modern.setFavorite(book, false, lease) else null
+                val result = modern.setFavorite(book, false, lease)
                 if (modern.localPublicationGeneration != before && modern.canNotifyLocalPublication(book.identity.sourceId)) {
                     if (result == RemoteMutationUiResult.Confirmed) selected = selected - remoteLibrarySelectionId(book)
                     owner.notifyLibraryChanged()
@@ -1067,7 +1059,6 @@ internal fun modernFailureMessage(code: String): String {
         "favorites-pull-disabled" -> R.string.source_favorites_pull_disabled_reason
         "cookie-metadata-required" -> R.string.cookie_metadata_required
         "cookie-metadata-provider-unsupported" -> R.string.cookie_metadata_provider_unsupported
-        "favorite-permission-revoke-failed" -> R.string.modern_source_permission_revoke_failed
         "account-unconfirmed" -> R.string.modern_source_account_unknown
         "login-required" -> R.string.modern_source_login_required
         "session-expired" -> R.string.modern_source_login_failure

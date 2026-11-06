@@ -27,6 +27,7 @@ import org.tsuyomi.shared.librarydomain.RemoteMirrorBookSnapshot
 import org.tsuyomi.core.database.RemoteMirrorReplaceRequest
 import org.tsuyomi.shared.librarydomain.RemoteMirrorSnapshot
 import org.tsuyomi.shared.librarydomain.RemoteMirrorTargetSnapshot
+import org.tsuyomi.shared.librarydomain.RemoteLibraryTraversal
 import org.tsuyomi.shared.librarydomain.SourceRemotePolicy
 import org.tsuyomi.core.network.DirectActionBinding
 import org.tsuyomi.core.security.SourceCredentialPartition
@@ -46,7 +47,7 @@ import org.tsuyomi.source.extensionmanager.RemoteOperation
 import org.tsuyomi.source.extensionmanager.VerifiedHxpPackage
 
 internal class SourceRemoteLibraryCoordinator(
-    context: Context,
+    private val context: Context,
     private val library: RoomLibraryRepository,
     private val sessionOwner: SourceSessionOwner,
     private val remoteCapabilitySetFingerprint: (VerifiedHxpPackage) -> String,
@@ -63,6 +64,7 @@ internal class SourceRemoteLibraryCoordinator(
         val lease: RemoteExecutionLease,
         val sourceEnabledRevision: Long,
         val favoritesPullRevision: Long,
+        val durableOwner: String,
     )
 
     private sealed interface RemoteClientCapture {
@@ -125,19 +127,19 @@ internal class SourceRemoteLibraryCoordinator(
         val activePackage = active?.packageInfo
         val addPolicy = activePackage?.manifest?.capabilities?.remoteLibrary?.policies?.get(RemoteOperation.ADD)
         val availability = library.sourceAvailability(summary.identity.sourceId)
-        val addWritesRemote = library.sourceRemotePolicy(summary.identity.sourceId)?.addWritebackEnabled == true &&
+        val addWritesRemote =
             availability?.available == true && activePackage != null && addPolicy != null &&
             remoteAddCredentialReady(activePackage, addPolicy.origin)
         val removePolicy = activePackage?.manifest?.capabilities?.remoteLibrary?.policies?.get(RemoteOperation.REMOVE)
-        val removeWritesRemote = library.sourceRemotePolicy(summary.identity.sourceId)?.removeWritebackEnabled == true &&
+        val removeWritesRemote =
             availability?.available == true && activePackage != null && removePolicy != null &&
             remoteAddCredentialReady(activePackage, removePolicy.origin)
         val movePolicy = activePackage?.manifest?.capabilities?.remoteLibrary?.policies?.get(RemoteOperation.MOVE)
-        val moveWritesRemote = library.sourceRemotePolicy(summary.identity.sourceId)?.moveWritebackEnabled == true &&
+        val moveWritesRemote =
             availability?.available == true && activePackage != null && movePolicy != null &&
             remoteAddCredentialReady(activePackage, movePolicy.origin)
         val entry = library.libraryEntry(summary.identity)
-        val reconciliation = library.bookReconciliation(summary.identity.sourceId, summary.identity.remoteBookId)
+        val reconciliation = library.bookReconciliation(summary.identity.sourceId, summary.identity.remoteBookId, activePackage?.let { SourceGatewayFactory.durableOwner(context, it) })
         val sourceEnabled = library.sourceRemotePolicy(summary.identity.sourceId)?.sourceEnabled == true
         val publishSelection = {
             if (selectedIdentity == summary.identity) {
@@ -217,10 +219,9 @@ internal class SourceRemoteLibraryCoordinator(
         if (session.packageInfo.manifest.capabilities.remoteLibrary.policies[RemoteOperation.READ] == null) {
             return RemoteLibraryPullResult.Failure("remote-read-not-granted")
         }
-        val seenCursors = hashSetOf<String>()
-        val summaries = linkedMapOf<BookIdentity, SourceBookSummary>()
+        val recovery = library.unresolvedReconciliationsForSource(session.sourceId, session.durableOwner)
+        val traversal = RemoteLibraryTraversal(session.sourceId, aggregateLimitBytes, MAX_REMOTE_LIBRARY_RECORDS)
         var cursor: String? = null
-        var aggregateBytes = 0L
         while (true) {
             remoteAdmissionFailure(session, favoritesPull = true)?.let { return RemoteLibraryPullResult.Failure(it) }
             val page = try {
@@ -232,26 +233,18 @@ internal class SourceRemoteLibraryCoordinator(
                 return error.toPullResult()
             }
             remoteAdmissionFailure(session, favoritesPull = true)?.let { return RemoteLibraryPullResult.Failure(it) }
-            val known = summaries.size
-            page.items.forEach { item ->
-                if (item.identity.sourceId != session.sourceId) return RemoteLibraryPullResult.Failure("source-identity-mismatch")
-                aggregateBytes += normalizedSize(item)
-                if (aggregateBytes > aggregateLimitBytes) {
-                    return RemoteLibraryPullResult.Failure("aggregate-limit")
-                }
-                summaries.putIfAbsent(item.identity, item)
-                if (summaries.size > MAX_REMOTE_LIBRARY_RECORDS) {
-                    return RemoteLibraryPullResult.Failure("record-limit")
+            when (val decision = traversal.accept(page)) {
+                is RemoteLibraryTraversal.Decision.Failure -> return RemoteLibraryPullResult.Failure(decision.safeCode)
+                is RemoteLibraryTraversal.Decision.Continue -> cursor = decision.cursor
+                is RemoteLibraryTraversal.Decision.Complete -> {
+                    // Complete traversal proves current presence/absence, not the historical write outcome.
+                    for (record in recovery) {
+                        remoteAdmissionFailure(session, favoritesPull = true)?.let { return RemoteLibraryPullResult.Failure(it) }
+                        library.observeRemoteMutation(record, Instant.now())
+                    }
+                    return RemoteLibraryPullResult.Success(decision.books)
                 }
             }
-            if (page.complete) {
-                if (page.nextCursor != null) return RemoteLibraryPullResult.Failure("complete-with-cursor")
-                return RemoteLibraryPullResult.Success(summaries.values.toList())
-            }
-            if (summaries.size == known) return RemoteLibraryPullResult.Failure("no-progress")
-            val next = page.nextCursor ?: return RemoteLibraryPullResult.Failure("incomplete-page")
-            if (!seenCursors.add(next)) return RemoteLibraryPullResult.Failure("duplicate-cursor")
-            cursor = next
         }
     }
 
@@ -286,6 +279,7 @@ internal class SourceRemoteLibraryCoordinator(
         )
         val captured = CapturedRemoteClient(
             active, packageInfo, client, sourceId, lease, policy.sourceEnabledRevision, policy.favoritesPullRevision,
+            SourceGatewayFactory.durableOwner(context, packageInfo),
         )
         remoteAdmissionFailure(captured, favoritesPull)?.let { return RemoteClientCapture.Failure(it) }
         return RemoteClientCapture.Ready(captured)
@@ -325,6 +319,7 @@ internal class SourceRemoteLibraryCoordinator(
             summary.copy(
                 author = summary.author ?: existing?.author,
                 coverUrl = summary.coverUrl ?: existing?.coverUrl,
+                coverPurpose = if (summary.coverUrl != null) summary.coverPurpose else existing?.coverPurpose ?: summary.coverPurpose,
                 canonicalUrl = summary.canonicalUrl.takeIf(String::isNotBlank) ?: existing?.canonicalUrl.orEmpty(),
             )
         }
@@ -447,6 +442,7 @@ internal class SourceRemoteLibraryCoordinator(
                 title = currentBook.title,
                 author = currentBook.author,
                 coverUrl = currentBook.coverUrl,
+                coverPurpose = currentBook.coverPurpose,
                 canonicalUrl = currentBook.canonicalUrl.orEmpty(),
             )
             retryRemoteAddLocked(summary, currentBook, importedAt, expectedSession = session)
@@ -459,71 +455,7 @@ internal class SourceRemoteLibraryCoordinator(
         return removed
     }
 
-    suspend fun authorizeWriteback(sourceId: String, operation: String, enabled: Boolean): Boolean {
-        if (operation != "add" && operation != "remove" && operation != "move") return false
-        val active = sessionOwner.active()?.takeIf { it.packageInfo.manifest.sourceId.value == sourceId }
-        val client = active?.let(sessionOwner::clientFor)
-        val admittedFingerprint = if (enabled) {
-            val packageInfo = active?.packageInfo ?: return false
-            if (packageInfo.sourcePolicy != null || client == null) return false
-            remoteCapabilitySetFingerprint(packageInfo)
-        } else null
-        val selected = selectedIdentity
-        val policy = library.sourceRemotePolicy(sourceId) ?: return false
-        val fingerprint = admittedFingerprint ?: policy.capabilitySetFingerprint
-        currentCoroutineContext().ensureActive()
-        // Cancellable admission precedes SQL; a committed permission change is delivered without
-        // cancellable post-commit reads, and never refreshes a replacement session's selection.
-        return withContext(NonCancellable) {
-            if (enabled && (client == null || active == null || sessionOwner.clientFor(active) !== client)) {
-                return@withContext false
-            }
-            val saved = when (operation) {
-                "remove" -> library.setRemoveWritebackEnabled(sourceId, fingerprint, enabled)
-                "move" -> library.setMoveWritebackEnabled(sourceId, fingerprint, enabled)
-                else -> library.setAddWritebackEnabled(sourceId, fingerprint, enabled)
-            }
-            if (!saved) return@withContext false
-            if (active != null && sessionOwner.clientFor(active) !== client) return@withContext false
-            selected?.let { identity ->
-                if (active != null && client != null && identity.sourceId == sourceId && selectedIdentity == identity) {
-                    val entry = library.libraryEntry(identity)
-                    if (entry != null) {
-                        val summary = SourceBookSummary(
-                            identity = identity,
-                            title = entry.book.title,
-                            author = entry.book.author,
-                            coverUrl = entry.book.coverUrl,
-                            canonicalUrl = entry.book.canonicalUrl.orEmpty(),
-                        )
-                        refreshSelection(summary, active, client)
-                    }
-                }
-            }
-            active == null || sessionOwner.clientFor(active) === client
-        }
-    }
 
-    suspend fun writebackAuthorized(sourceId: String, operation: String): Boolean {
-        val active = sessionOwner.active() ?: return false
-        if (active.packageInfo.manifest.sourceId.value != sourceId) return false
-        val policy = library.sourceRemotePolicy(sourceId) ?: return false
-        val availability = library.sourceAvailability(sourceId) ?: return false
-        if (!policy.sourceEnabled || !availability.available || availability.verifiedVersion != active.packageInfo.manifest.version.original) return false
-        val remoteOperation = when (operation) {
-            "add" -> RemoteOperation.ADD
-            "move" -> RemoteOperation.MOVE
-            "remove" -> RemoteOperation.REMOVE
-            else -> return false
-        }
-        val operationPolicy = active.packageInfo.manifest.capabilities.remoteLibrary.policies[remoteOperation] ?: return false
-        val receiptEnabled = when (operation) {
-            "add" -> policy.addWritebackEnabled
-            "move" -> policy.moveWritebackEnabled
-            else -> policy.removeWritebackEnabled
-        }
-        return receiptEnabled && remoteAddCredentialReady(active.packageInfo, operationPolicy.origin)
-    }
 
     suspend fun removeBookFromWebsite(summary: SourceBookSummary?, importedAt: Instant = Instant.now()): RemoteMutationUiResult =
         withRemoteMutationClient({ RemoteMutationUiResult.Failure(it) }) withLock@ { session ->
@@ -539,7 +471,7 @@ internal class SourceRemoteLibraryCoordinator(
             val availability = library.sourceAvailability(selected.identity.sourceId)
             val removePolicy = packageInfo.manifest.capabilities.remoteLibrary.policies[RemoteOperation.REMOVE]
             val credentialReady = removePolicy != null && remoteAddCredentialReady(packageInfo, removePolicy.origin)
-            if (policy?.removeWritebackEnabled != true || availability?.available != true || removePolicy == null ||
+            if (policy == null || availability?.available != true || removePolicy == null ||
                 policy.capabilitySetFingerprint.isBlank() || !credentialReady
             ) {
                 return@withLock RemoteMutationUiResult.Failure("remote-remove-not-authorized")
@@ -580,7 +512,7 @@ internal class SourceRemoteLibraryCoordinator(
             return@withLock RemoteTargetedAddResult.Failure("source-changed")
         }
         val continuationTargetId = targetId.takeIf { it != defaultTargetId }
-        val current = library.bookReconciliation(summary.identity.sourceId, summary.identity.remoteBookId)
+        val current = library.bookReconciliation(summary.identity.sourceId, summary.identity.remoteBookId, session.durableOwner)
         val add = if (current?.operation.equals("ADD", ignoreCase = true) &&
             current?.state == RemoteReconciliationState.CONFIRMED && current.targetId != null
         ) {
@@ -604,6 +536,7 @@ internal class SourceRemoteLibraryCoordinator(
                 } else {
                     when (val move = executeAuthorizedMoveLocked(summary, targetId, targetName, importedAt, expectedSession = session)) {
                         RemoteMutationUiResult.Confirmed -> RemoteTargetedAddResult.Confirmed
+                        RemoteMutationUiResult.CurrentStateObserved,
                         RemoteMutationUiResult.Unresolved,
                         RemoteMutationUiResult.Cancelled,
                         -> RemoteTargetedAddResult.Partial(defaultTargetId, targetId, targetName)
@@ -616,6 +549,7 @@ internal class SourceRemoteLibraryCoordinator(
                     }
                 }
             }
+            RemoteAddUiResult.CurrentStateObserved -> RemoteTargetedAddResult.Failure("current-state-observed-prior-outcome-unknown")
             RemoteAddUiResult.Unresolved -> RemoteTargetedAddResult.Unresolved
             RemoteAddUiResult.Cancelled -> RemoteTargetedAddResult.Cancelled
             is RemoteAddUiResult.Failure -> RemoteTargetedAddResult.Failure(add.safeCode)
@@ -633,8 +567,17 @@ internal class SourceRemoteLibraryCoordinator(
             if (capturedSession.sourceId != selected.identity.sourceId) {
                 return@withLock RemoteMutationUiResult.Failure("source-changed")
             }
-            val record = library.bookReconciliation(selected.identity.sourceId, selected.identity.remoteBookId)
+            var record = library.bookReconciliation(selected.identity.sourceId, selected.identity.remoteBookId, capturedSession.durableOwner)
                 ?: return@withLock RemoteMutationUiResult.Failure("no-reconciliation-record")
+            if (record.state == RemoteReconciliationState.UNRESOLVED) {
+                val read = pullCaptured(capturedSession, MAX_REMOTE_LIBRARY_AGGREGATE_BYTES)
+                if (read !is RemoteLibraryPullResult.Success) return@withLock RemoteMutationUiResult.Unresolved
+                val observed = library.bookReconciliation(selected.identity.sourceId, selected.identity.remoteBookId, capturedSession.durableOwner)
+                if (observed?.id != record.id || observed.state != RemoteReconciliationState.CURRENT_STATE_OBSERVED)
+                    return@withLock RemoteMutationUiResult.Unresolved
+                if (selectedIdentity == selected.identity) selectedBookReconciliation = RemoteReconciliationState.CURRENT_STATE_OBSERVED
+                return@withLock RemoteMutationUiResult.CurrentStateObserved
+            }
             val targetedAddContinuation = record.operation.equals("ADD", ignoreCase = true) &&
                 record.state == RemoteReconciliationState.CONFIRMED && record.targetId != null
             val effectiveOperation = if (targetedAddContinuation) "MOVE" else record.operation
@@ -655,7 +598,7 @@ internal class SourceRemoteLibraryCoordinator(
                     val availability = library.sourceAvailability(selected.identity.sourceId)
                     val removePolicy = packageInfo.manifest.capabilities.remoteLibrary.policies[RemoteOperation.REMOVE]
                     val credentialReady = removePolicy != null && remoteAddCredentialReady(packageInfo, removePolicy.origin)
-                    if (policy?.removeWritebackEnabled != true || availability?.available != true || removePolicy == null || !credentialReady) {
+                    if (policy == null || availability?.available != true || removePolicy == null || !credentialReady) {
                         return@withLock RemoteMutationUiResult.Failure("remote-remove-not-authorized")
                     }
                     executeRemoteRemove(
@@ -707,6 +650,7 @@ internal class SourceRemoteLibraryCoordinator(
                                     expectedSession = capturedSession,
                                 )
                             }
+                            RemoteAddUiResult.CurrentStateObserved -> RemoteMutationUiResult.CurrentStateObserved
                             is RemoteAddUiResult.Unresolved -> RemoteMutationUiResult.Unresolved
                             is RemoteAddUiResult.Cancelled -> RemoteMutationUiResult.Cancelled
                             is RemoteAddUiResult.Failure -> RemoteMutationUiResult.Failure(addResult.safeCode)
@@ -719,17 +663,16 @@ internal class SourceRemoteLibraryCoordinator(
         }
 
     suspend fun acknowledgeUnresolved(identity: BookIdentity.Remote): Boolean = remoteAddMutex.withLock {
-        val record = library.bookReconciliation(identity.sourceId, identity.remoteBookId) ?: return@withLock false
-        if (record.state != RemoteReconciliationState.UNRESOLVED || record.operation.equals("ADD", ignoreCase = true)) {
-            return@withLock false
+        val session = when (val captured = captureRemoteClient(null, favoritesPull = true)) {
+            is RemoteClientCapture.Failure -> return@withLock false
+            is RemoteClientCapture.Ready -> captured.session
         }
-        val ok = library.cancelUnresolvedMutations(
-            identity,
-            record.operation,
-            Instant.now(),
-        )
-        if (ok) updateReconciliation(identity, RemoteReconciliationState.CANCELLED)
-        ok
+        if (session.sourceId != identity.sourceId) return@withLock false
+        val record = library.bookReconciliation(identity.sourceId, identity.remoteBookId, session.durableOwner) ?: return@withLock false
+        if (record.state != RemoteReconciliationState.UNRESOLVED) return@withLock false
+        if (pullCaptured(session, MAX_REMOTE_LIBRARY_AGGREGATE_BYTES) !is RemoteLibraryPullResult.Success) return@withLock false
+        updateReconciliation(identity, RemoteReconciliationState.CURRENT_STATE_OBSERVED)
+        true
     }
     private suspend fun executeAuthorizedMoveLocked(
         selected: SourceBookSummary,
@@ -750,7 +693,7 @@ internal class SourceRemoteLibraryCoordinator(
         val availability = library.sourceAvailability(selected.identity.sourceId)
         val movePolicy = packageInfo.manifest.capabilities.remoteLibrary.policies[RemoteOperation.MOVE]
         val credentialReady = movePolicy != null && remoteAddCredentialReady(packageInfo, movePolicy.origin)
-        if (policy?.moveWritebackEnabled != true || availability?.available != true || movePolicy == null ||
+        if (policy == null || availability?.available != true || movePolicy == null ||
             policy.capabilitySetFingerprint.isBlank() || !credentialReady
         ) {
             return RemoteMutationUiResult.Failure("remote-move-not-authorized")
@@ -805,6 +748,7 @@ internal class SourceRemoteLibraryCoordinator(
                 capabilitySetFingerprint = policy.capabilitySetFingerprint,
                 registryGeneration = availability.generation,
                 startedAt = importedAt,
+                durableOwner = session.durableOwner,
             ),
             retryingUnresolvedId,
         )
@@ -923,6 +867,7 @@ internal class SourceRemoteLibraryCoordinator(
                 capabilitySetFingerprint = policy.capabilitySetFingerprint,
                 registryGeneration = availability.generation,
                 startedAt = importedAt,
+                durableOwner = session.durableOwner,
             ),
             retryingUnresolvedId,
         )
@@ -1053,11 +998,19 @@ internal class SourceRemoteLibraryCoordinator(
             is RemoteClientCapture.Failure -> return RemoteAddUiResult.Failure(captured.safeCode)
             is RemoteClientCapture.Ready -> captured.session
         }
-        val reconciliation = library.bookReconciliation(summary.identity.sourceId, summary.identity.remoteBookId)
+        val reconciliation = library.bookReconciliation(summary.identity.sourceId, summary.identity.remoteBookId, session.durableOwner)
         if (reconciliation?.operation?.uppercase() != "ADD" ||
             reconciliation.state !in RETRYABLE_RECONCILIATION_STATES
         ) {
             return RemoteAddUiResult.Failure("remote-add-not-retryable")
+        }
+        if (reconciliation.state == RemoteReconciliationState.UNRESOLVED) {
+            val current = pullCaptured(session, MAX_REMOTE_LIBRARY_AGGREGATE_BYTES)
+            if (current !is RemoteLibraryPullResult.Success) return RemoteAddUiResult.Unresolved
+            val observed = library.bookReconciliation(summary.identity.sourceId, summary.identity.remoteBookId, session.durableOwner)
+            if (observed?.id != reconciliation.id || observed.state != RemoteReconciliationState.CURRENT_STATE_OBSERVED)
+                return RemoteAddUiResult.Unresolved
+            return RemoteAddUiResult.CurrentStateObserved
         }
         val packageInfo = session.packageInfo
         if (session.sourceId != summary.identity.sourceId) return RemoteAddUiResult.Failure("source-changed")
@@ -1066,10 +1019,7 @@ internal class SourceRemoteLibraryCoordinator(
         val availability = library.sourceAvailability(summary.identity.sourceId)
         val addPolicy = packageInfo.manifest.capabilities.remoteLibrary.policies[RemoteOperation.ADD]
         val credentialReady = addPolicy != null && remoteAddCredentialReady(packageInfo, addPolicy.origin)
-        if (policy?.addWritebackEnabled == true && !credentialReady) {
-            library.setAddWritebackEnabled(summary.identity.sourceId, policy.capabilitySetFingerprint, false)
-        }
-        if (policy?.addWritebackEnabled != true || availability?.available != true || addPolicy == null ||
+        if (policy == null || availability?.available != true || addPolicy == null ||
             policy.capabilitySetFingerprint.isBlank() || !credentialReady
         ) {
             if (selectedIdentity == summary.identity) selectedBookAddWritesRemote = false
@@ -1103,11 +1053,12 @@ internal class SourceRemoteLibraryCoordinator(
             is RemoteClientCapture.Failure -> return RemoteAddUiResult.Failure(captured.safeCode)
             is RemoteClientCapture.Ready -> captured.session
         }
-        val reconciliation = library.bookReconciliation(summary.identity.sourceId, summary.identity.remoteBookId)
+        if (remoteMutationBlocked(summary.identity)) return RemoteAddUiResult.Failure("remote-mutation-blocked-unresolved")
+        val reconciliation = library.bookReconciliation(summary.identity.sourceId, summary.identity.remoteBookId, session.durableOwner)
         if (reconciliation?.operation?.uppercase() == "ADD") {
             when (reconciliation.state) {
                 RemoteReconciliationState.CONFIRMED -> return RemoteAddUiResult.Failure("book-already-added")
-                RemoteReconciliationState.CANCELLED -> Unit
+                RemoteReconciliationState.CANCELLED, RemoteReconciliationState.CURRENT_STATE_OBSERVED -> Unit
                 else -> return RemoteAddUiResult.Failure("remote-add-not-retryable")
             }
         }
@@ -1122,12 +1073,9 @@ internal class SourceRemoteLibraryCoordinator(
         val availability = library.sourceAvailability(summary.identity.sourceId)
         val addPolicy = packageInfo.manifest.capabilities.remoteLibrary.policies[RemoteOperation.ADD]
         val credentialReady = addPolicy != null && remoteAddCredentialReady(packageInfo, addPolicy.origin)
-        if (policy?.addWritebackEnabled != true || availability?.available != true || addPolicy == null ||
+        if (policy == null || availability?.available != true || addPolicy == null ||
             policy.capabilitySetFingerprint.isBlank() || !credentialReady
         ) {
-            if (policy?.addWritebackEnabled == true && !credentialReady) {
-                library.setAddWritebackEnabled(summary.identity.sourceId, policy.capabilitySetFingerprint, false)
-            }
             if (selectedIdentity == summary.identity) selectedBookAddWritesRemote = false
             return RemoteAddUiResult.Failure("remote-add-not-authorized")
         }
@@ -1178,6 +1126,7 @@ internal class SourceRemoteLibraryCoordinator(
                 capabilitySetFingerprint = policy.capabilitySetFingerprint,
                 registryGeneration = availability.generation,
                 startedAt = importedAt,
+                durableOwner = session.durableOwner,
             ),
             retryingUnresolvedAddId,
         )
@@ -1299,8 +1248,16 @@ internal class SourceRemoteLibraryCoordinator(
         }
     }
 
-    private suspend fun remoteMutationBlocked(identity: BookIdentity.Remote): Boolean =
-        library.bookReconciliation(identity.sourceId, identity.remoteBookId)?.state in BLOCKING_RECONCILIATION_STATES
+    private suspend fun remoteMutationBlocked(identity: BookIdentity.Remote): Boolean {
+        val active = sessionOwner.active()?.packageInfo?.takeIf { it.manifest.sourceId.value == identity.sourceId } ?: return false
+        val record = library.bookReconciliation(identity.sourceId, identity.remoteBookId, SourceGatewayFactory.durableOwner(context, active))
+        if (record?.state == RemoteReconciliationState.UNRESOLVED) {
+            val captured = captureRemoteClient(active, favoritesPull = true) as? RemoteClientCapture.Ready ?: return true
+            if (pullCaptured(captured.session, MAX_REMOTE_LIBRARY_AGGREGATE_BYTES) !is RemoteLibraryPullResult.Success) return true
+            return library.bookReconciliation(identity.sourceId, identity.remoteBookId, captured.session.durableOwner)?.state in BLOCKING_RECONCILIATION_STATES
+        }
+        return record?.state in BLOCKING_RECONCILIATION_STATES
+    }
 
     private suspend fun remoteClientLeaseStillValid(session: CapturedRemoteClient): Boolean =
         sessionOwner.clientFor(session.active) === session.client &&
@@ -1371,12 +1328,6 @@ internal class SourceRemoteLibraryCoordinator(
         credentialStore.getSnapshot(SourceCredentialPartition(packageInfo.manifest.sourceId.value, origin)) != null
     }.getOrDefault(false)
 
-    private fun normalizedSize(item: SourceBookSummary): Int =
-        item.title.encodeToByteArray().size + item.identity.remoteBookId.encodeToByteArray().size +
-            item.canonicalUrl.encodeToByteArray().size + (item.author?.encodeToByteArray()?.size ?: 0) +
-            (item.coverUrl?.encodeToByteArray()?.size ?: 0) +
-            (item.remoteTargetId?.encodeToByteArray()?.size ?: 0)
-
     private fun SourceBookSummary.toLibraryBook(importedAt: Instant) = LibraryBook(
         identity = identity,
         title = title,
@@ -1384,6 +1335,7 @@ internal class SourceRemoteLibraryCoordinator(
         metadataUpdatedAt = importedAt,
         author = author,
         coverUrl = coverUrl,
+        coverPurpose = coverPurpose,
         canonicalUrl = canonicalUrl,
     )
 
@@ -1446,6 +1398,7 @@ data class RemoteLibraryCopyResult(val total: Int, val added: Int)
 sealed interface RemoteAddUiResult {
     data object LocalOnly : RemoteAddUiResult
     data object Confirmed : RemoteAddUiResult
+    data object CurrentStateObserved : RemoteAddUiResult
     data object Unresolved : RemoteAddUiResult
     data object Cancelled : RemoteAddUiResult
     data class Failure(val safeCode: String) : RemoteAddUiResult
@@ -1466,6 +1419,7 @@ sealed interface RemoteTargetedAddResult {
 
 sealed interface RemoteMutationUiResult {
     data object Confirmed : RemoteMutationUiResult
+    data object CurrentStateObserved : RemoteMutationUiResult
     data object Unresolved : RemoteMutationUiResult
     data object Cancelled : RemoteMutationUiResult
     data class Failure(val safeCode: String) : RemoteMutationUiResult

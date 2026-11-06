@@ -16,6 +16,15 @@ import org.tsuyomi.shared.sourcecontract.inlineSpans
 
 enum class ReaderPresentation { SCROLL, PAGED, DUAL_PAGE }
 
+/** Host-owned distinct-unit direction commands, independent of selectable directory aliases. */
+data class ReaderAdjacentNavigation(
+    val previousAvailable: Boolean,
+    val nextAvailable: Boolean,
+    /** Opts a mounted bounded fragment into the host's existing adjacent scroll continuation. */
+    val scrollContinuationEnabled: Boolean = false,
+    val onNavigate: (forward: Boolean, landAtEnd: Boolean) -> Unit,
+)
+
 /**
  * Resolves the presentation that can be rendered in the current window without
  * rewriting the user's requested presentation. A narrow window temporarily
@@ -248,7 +257,7 @@ private fun ReaderBlock.updateDigest(digest: MessageDigest) {
         is ReaderBlock.Heading -> digest.updateField(level.toString())
         is ReaderBlock.Image -> {
             when (val ref = resource) {
-                is ReaderResourceRef.RemoteHttps -> { digest.updateField("https"); digest.updateField(ref.url) }
+                is ReaderResourceRef.RemoteHttps -> { digest.updateField("https"); digest.updateField(ref.url); digest.updateField(ref.purpose.name) }
                 is ReaderResourceRef.Local -> {
                     digest.updateField("local"); digest.updateField(ref.publicationId); digest.updateField(ref.resourceId)
                     digest.updateField(ref.mimeType); digest.updateField(ref.sha256)

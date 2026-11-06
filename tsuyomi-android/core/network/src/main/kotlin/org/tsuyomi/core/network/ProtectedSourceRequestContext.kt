@@ -33,20 +33,30 @@ class ProtectedSourceReadRule(
     val accept: String? = null,
     /** Never follow a redirect; return it with its single same-origin Location as observed evidence. */
     val observeRedirect: Boolean = false,
+    val method: NetworkMethod = NetworkMethod.GET,
+    val contentType: String? = null,
 ) {
-    init { require(!observeRedirect || redirects.isEmpty()) }
+    init {
+        require(method == NetworkMethod.GET || method == NetworkMethod.POST)
+        require(contentType == null || method == NetworkMethod.POST)
+        require(!observeRedirect || redirects.isEmpty())
+    }
 }
 
-/** Exact expanded GETs minted by the native policy interpreter, never by JavaScript. */
+/** Exact expanded semantic reads minted by the native policy interpreter, never by JavaScript. */
 class ProtectedSourceRequestContext(
     val rule: ProtectedSourceReadRule,
     val request: SourceNetworkRequest,
     val redirects: List<String>,
 ) {
     init {
-        require(request.method == NetworkMethod.GET && request.form == null && request.utf8Body == null)
+        require(request.method == rule.method)
+        require(request.method == NetworkMethod.POST || request.form == null && request.utf8Body == null)
         require(rule.accept == null || rule.accept in setOf("application/json", "text/html", "text/plain", "text/html,application/xhtml+xml"))
-        require(request.headers == rule.accept?.let { mapOf("Accept" to it) }.orEmpty())
+        require(request.headers == buildMap {
+            rule.accept?.let { put("Accept", it) }
+            rule.contentType?.let { put("Content-Type", it) }
+        })
         require(request.cache == NetworkCacheMode.NETWORK_ONLY && request.semanticCacheKey == null)
         require(rule.initial.matches(URI(request.url)))
         require(redirects.size == rule.redirects.size && redirects.size <= 5)

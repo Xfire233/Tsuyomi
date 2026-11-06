@@ -40,9 +40,9 @@ authentication.
 
 - A write reuses the identifier already present in the record, and mints one only when no v2 record
   exists, when the caller requests a renewal, or after the partition was deleted.
-- The session store requests a renewal when the admitted cookie-name set changes, which is what a
-  login or logout does, and does not renew for a value-only refresh such as a rotated challenge
-  cookie.
+- Cookie names and values are request state, not evidence of server account identity. Ordinary owned
+  Cookie/UA evolution retains the partition even when the name set changes. Explicit deletion or
+  renewal retires it; a proven authenticated account ID, scoped by publisher, selects the real account.
 - A schema version 1 record stays readable and keeps its previous revision until its next write, which
   upgrades it to version 2 in place.
 - The derived revision is the identifier itself for version 2 records and the previous digest for
@@ -55,9 +55,12 @@ fetched content, and the identity that scopes a cache is the credential identity
 encryption artifact. Deletion or an explicit renewal still starts a fresh partition, so identity
 isolation and logout semantics are unchanged.
 
-One consequence is deliberate and must be stated: a credential change that only alters cookie values
-no longer invalidates credential-bound caches. A source that needs a cache discarded for a reason
-other than a change of identity has to delete the partition or request a renewal explicitly.
-
-The revision is now stable across writes, so it can no longer be used to detect that credentials were
-rewritten. Nothing may treat a change of revision as evidence of a credential refresh.
+The 2026-11 architecture reform separates durable saved-content ownership from live credential change
+detection. The durable owner is source + publisher + proven real account or owned private partition;
+package digest, grant, encrypted-record storage revision and request generation are not that owner.
+An authenticated account observation binds separate encrypted ownership metadata; Cookie-name equality
+does not. Compatible ordinary/Home/forum/media caches migrate all readers and actual bytes under that
+owner. Unknown legacy provenance remains unknown. An explicit signer transfer can rebind compatible
+offline content; clear retires that access. Neither choice admits an old live lease or grants code
+authority. The whole authenticated-record fingerprint still detects live Cookie/UA/scope rewrites and
+fences outstanding work; durable cache continuity never suppresses that retirement.

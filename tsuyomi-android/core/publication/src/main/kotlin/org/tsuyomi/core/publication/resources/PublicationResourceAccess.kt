@@ -47,7 +47,7 @@ import org.tsuyomi.core.network.PublicInternetAddressPolicy
 import org.tsuyomi.shared.sourcecontract.DecodeMode
 import org.tsuyomi.shared.sourcecontract.NetworkMethod
 
-/** Host-only fetch port for an explicitly granted, publication-bound inert HTTPS image. */
+/** Host-only fetch port for a publication-bound inert public HTTPS image. */
 interface PublicationReaderResourceAccess {
     suspend fun fetch(
         publicationId: String,
@@ -56,12 +56,6 @@ interface PublicationReaderResourceAccess {
     ): PublicationResourceFetchResult
 }
 
-data class PublicationResourceGrant(
-    val publicationId: String,
-    val originalSha256: String,
-    val origins: Set<String>,
-    val mimeTypes: Set<String>,
-)
 
 sealed interface PublicationResourceFetchResult {
     data class Success(
@@ -76,10 +70,7 @@ sealed interface PublicationResourceFetchResult {
 
 enum class PublicationResourceRejection {
     INVALID_INPUT,
-    NO_GRANT,
-    GRANT_MISMATCH,
     INVALID_URL,
-    ORIGIN_NOT_GRANTED,
     NON_PUBLIC_ADDRESS,
     NETWORK_FAILURE,
     TIMEOUT,
@@ -98,9 +89,9 @@ internal fun interface PublicationPinnedTransport {
     suspend fun execute(request: HostHttpRequest): HostHttpResponse
 }
 
-internal interface PublicationGrantPersistence {
-    fun load(): Map<String, StoredPublicationResourceGrant>
-    fun replace(grants: Map<String, StoredPublicationResourceGrant>)
+internal interface PublicationBindingPersistence {
+    fun load(): Map<String, StoredPublicationResourceBinding>
+    fun replace(bindings: Map<String, StoredPublicationResourceBinding>)
 }
 
 internal interface PublicationResourceCache {
@@ -110,11 +101,9 @@ internal interface PublicationResourceCache {
     fun delete(relativePath: String): Boolean
 }
 
-internal data class StoredPublicationResourceGrant(
+internal data class StoredPublicationResourceBinding(
     val publicationId: String,
     val originalSha256: String,
-    val origins: Set<String>,
-    val mimeTypes: Set<String>,
     val generation: String,
 )
 
@@ -134,11 +123,11 @@ internal data class PublicationResourceBudgets(
 }
 
 /**
- * Default-off HTTPS image gateway for a local publication. Grants are durable private host state;
+ * Anonymous HTTPS image gateway for a local publication. Original bindings are private host state;
  * fetched resources are disposable cache data and never become part of the publication original.
  */
 class PublicationResourceAccess internal constructor(
-    private val grantPersistence: PublicationGrantPersistence,
+    private val bindingPersistence: PublicationBindingPersistence,
     private val transport: PublicationPinnedTransport,
     private val cache: PublicationResourceCache,
     private val budgets: PublicationResourceBudgets = PublicationResourceBudgets(),
@@ -150,39 +139,40 @@ class PublicationResourceAccess internal constructor(
     constructor(context: Context) : this(defaultDependencies(context.applicationContext))
 
     private constructor(dependencies: ResourceAccessDependencies) : this(
-        grantPersistence = dependencies.grantPersistence,
+        bindingPersistence = dependencies.bindingPersistence,
         transport = dependencies.transport,
         cache = dependencies.cache,
         budgets = PublicationResourceBudgets(),
     )
 
-    /** Replaces this publication's permission; a new generation invalidates every in-flight fetch. */
-    suspend fun grant(
-        publicationId: String,
-        originalSha256: String,
-        origins: Set<String>,
-        mimeTypes: Set<String>,
-    ): PublicationResourceGrant = withContext(Dispatchers.IO) {
-        val normalized = normalizeGrant(publicationId, originalSha256, origins, mimeTypes)
-        lock.withLock {
-            val current = grantPersistence.load().toMutableMap()
-            val stored = normalized
-            current[publicationId] = stored
-            grantPersistence.replace(current)
-            invalidatePublication(publicationId)
-            clearPublicationCache(publicationId)
-            publicationBudgets.keys.removeAll { it.publicationId == publicationId }
-            normalized.toPublicGrant()
+    /** Called only after the host admits the current original, never as a permission prompt. */
+    suspend fun bindOriginal(publicationId: String, originalSha256: String) = withContext(Dispatchers.IO) {
+        requireCanonicalPublicationId(publicationId)
+        require(isSha256(originalSha256))
+        lock.withLock { bindOriginalLocked(publicationId, originalSha256, bindingPersistence.load().toMutableMap()) }
+        Unit
+    }
+
+    private fun bindOriginalLocked(publicationId: String, originalSha256: String,
+        current: MutableMap<String, StoredPublicationResourceBinding>): StoredPublicationResourceBinding {
+        current[publicationId]?.takeIf { it.originalSha256 == originalSha256 }?.let { return it }
+        invalidatePublication(publicationId)
+        clearPublicationCache(publicationId)
+        publicationBudgets.keys.removeAll { it.publicationId == publicationId }
+        return StoredPublicationResourceBinding(publicationId, originalSha256, UUID.randomUUID().toString()).also {
+            current[publicationId] = it
+            bindingPersistence.replace(current)
         }
     }
 
-    /** Revokes all network origins for this publication and prevents late results/cache writes. */
+
+    /** Retires this original's resource lifetime and prevents late results/cache writes. */
     suspend fun revoke(publicationId: String): Boolean = withContext(Dispatchers.IO) {
         requireCanonicalPublicationId(publicationId)
         lock.withLock {
-            val current = grantPersistence.load().toMutableMap()
+            val current = bindingPersistence.load().toMutableMap()
             if (current.remove(publicationId) == null) return@withLock false
-            grantPersistence.replace(current)
+            bindingPersistence.replace(current)
             invalidatePublication(publicationId)
             clearPublicationCache(publicationId)
             publicationBudgets.keys.removeAll { it.publicationId == publicationId }
@@ -190,26 +180,6 @@ class PublicationResourceAccess internal constructor(
         }
     }
 
-    /** Returns the complete persisted permission only when its source digest still matches. */
-    suspend fun grantSnapshot(
-        publicationId: String,
-        originalSha256: String,
-    ): PublicationResourceGrant? = withContext(Dispatchers.IO) {
-        if (!isCanonicalPublicationId(publicationId) || !isSha256(originalSha256)) return@withContext null
-        lock.withLock {
-            val stored = runCatching { grantPersistence.load()[publicationId] }.getOrNull()
-            stored?.takeIf { it.originalSha256 == originalSha256 }?.toPublicGrant()
-        }
-    }
-
-    /** Returns only origins bound to the exact current original digest; absent/mismatched is empty. */
-    suspend fun origins(publicationId: String, originalSha256: String): Set<String> = withContext(Dispatchers.IO) {
-        if (!isCanonicalPublicationId(publicationId) || !isSha256(originalSha256)) return@withContext emptySet()
-        lock.withLock {
-            val stored = runCatching { grantPersistence.load()[publicationId] }.getOrNull()
-            if (stored?.originalSha256 == originalSha256) stored.origins.toSortedSet() else emptySet()
-        }
-    }
 
     override suspend fun fetch(
         publicationId: String,
@@ -232,25 +202,22 @@ class PublicationResourceAccess internal constructor(
         originalSha256: String,
         rawUrl: String,
     ): Preparation {
-        val stored = try {
-            grantPersistence.load()[publicationId]
-        } catch (_: Exception) {
-            return Preparation.Denied(PublicationResourceRejection.STORAGE_FAILURE)
-        } ?: return Preparation.Denied(PublicationResourceRejection.NO_GRANT)
-        if (stored.originalSha256 != originalSha256) {
-            invalidatePublication(publicationId)
-            return Preparation.Denied(PublicationResourceRejection.GRANT_MISMATCH)
-        }
         val initial = parseHttpsUrl(rawUrl)
             ?: return Preparation.Denied(PublicationResourceRejection.INVALID_URL)
-        if (initial.origin !in stored.origins) {
-            return Preparation.Denied(PublicationResourceRejection.ORIGIN_NOT_GRANTED)
+        val stored = try {
+            val current = bindingPersistence.load().toMutableMap()
+            val previous = current[publicationId]
+            if (previous != null && previous.originalSha256 != originalSha256)
+                return Preparation.Denied(PublicationResourceRejection.REVOKED)
+            previous ?: bindOriginalLocked(publicationId, originalSha256, current)
+        } catch (_: Exception) {
+            return Preparation.Denied(PublicationResourceRejection.STORAGE_FAILURE)
         }
 
         val cachePath = cachePath(stored, initial.uri)
         val cached = runCatching { cache.read(cachePath) }.getOrNull()
         if (cached != null) {
-            if (cached.mimeType in stored.mimeTypes && validateInertRaster(cached.bytes, cached.mimeType)) {
+            if (cached.mimeType in SUPPORTED_RASTER_MIME_TYPES && validateInertRaster(cached.bytes, cached.mimeType)) {
                 return Preparation.Cached(PublicationResourceFetchResult.Success(cached.bytes, cached.mimeType))
             }
             runCatching { cache.delete(cachePath) }
@@ -273,7 +240,7 @@ class PublicationResourceAccess internal constructor(
         activeFetches.getOrPut(publicationId) { linkedSetOf() }.add(active)
         return Preparation.Ready(
             PreparedFetch(
-                grant = stored,
+                binding = stored,
                 initial = initial,
                 cachePath = cachePath,
                 budget = budget,
@@ -291,12 +258,12 @@ class PublicationResourceAccess internal constructor(
             val resource = (downloaded as DownloadResult.Value).resource
             return lock.withLock {
                 val current = try {
-                    grantPersistence.load()[prepared.grant.publicationId]
+                    bindingPersistence.load()[prepared.binding.publicationId]
                 } catch (_: Exception) {
                     null
                 }
-                val stillLive = current != null && current.generation == prepared.grant.generation &&
-                    current.originalSha256 == prepared.grant.originalSha256
+                val stillLive = current != null && current.generation == prepared.binding.generation &&
+                    current.originalSha256 == prepared.binding.originalSha256
                 if (prepared.active.invalidated.isCompleted || !stillLive) {
                     return@withLock rejected(PublicationResourceRejection.REVOKED)
                 }
@@ -327,9 +294,9 @@ class PublicationResourceAccess internal constructor(
             withContext(NonCancellable) {
                 lock.withLock {
                     if (!committed) prepared.budget.reservedBytes -= prepared.reservationBytes
-                    activeFetches[prepared.grant.publicationId]?.let { active ->
+                    activeFetches[prepared.binding.publicationId]?.let { active ->
                         active.remove(prepared.active)
-                        if (active.isEmpty()) activeFetches.remove(prepared.grant.publicationId)
+                        if (active.isEmpty()) activeFetches.remove(prepared.binding.publicationId)
                     }
                 }
             }
@@ -363,7 +330,7 @@ class PublicationResourceAccess internal constructor(
             val request = HostHttpRequest(
                 url = current.uri,
                 method = NetworkMethod.GET,
-                headers = mapOf("Accept" to prepared.grant.mimeTypes.sorted().joinToString(", ")),
+                headers = mapOf("Accept" to SUPPORTED_RASTER_MIME_TYPES.sorted().joinToString(", ")),
                 decode = DecodeMode.AUTO,
                 body = null,
                 referrer = null,
@@ -393,9 +360,6 @@ class PublicationResourceAccess internal constructor(
                     ?: return DownloadResult.Denied(PublicationResourceRejection.REDIRECT_REJECTED)
                 val next = parseHttpsUrl(nextUri.toASCIIString())
                     ?: return DownloadResult.Denied(PublicationResourceRejection.REDIRECT_REJECTED)
-                if (next.origin != prepared.initial.origin) {
-                    return DownloadResult.Denied(PublicationResourceRejection.REDIRECT_REJECTED)
-                }
                 current = next
                 redirects++
                 continue
@@ -405,7 +369,7 @@ class PublicationResourceAccess internal constructor(
             val contentTypes = response.headerValues("content-type")
             if (contentTypes.size != 1) return DownloadResult.Denied(PublicationResourceRejection.CONTENT_TYPE)
             val mimeType = contentTypes.single().substringBefore(';').trim().lowercase(Locale.ROOT)
-            if (mimeType !in prepared.grant.mimeTypes || mimeType !in SUPPORTED_RASTER_MIME_TYPES) {
+            if (mimeType !in SUPPORTED_RASTER_MIME_TYPES) {
                 return DownloadResult.Denied(PublicationResourceRejection.CONTENT_TYPE)
             }
             val contentEncodings = response.headerValues("content-encoding")
@@ -471,7 +435,7 @@ class PublicationResourceAccess internal constructor(
     private data class BudgetState(var usedBytes: Long, var reservedBytes: Long = 0)
 
     private data class PreparedFetch(
-        val grant: StoredPublicationResourceGrant,
+        val binding: StoredPublicationResourceBinding,
         val initial: HttpsTarget,
         val cachePath: String,
         val budget: BudgetState,
@@ -492,12 +456,6 @@ class PublicationResourceAccess internal constructor(
 
 
 
-    private fun StoredPublicationResourceGrant.toPublicGrant() = PublicationResourceGrant(
-        publicationId = publicationId,
-        originalSha256 = originalSha256,
-        origins = origins.toSortedSet(),
-        mimeTypes = mimeTypes.toSortedSet(),
-    )
 
     private fun HostHttpResponse.headerValues(name: String): List<String> = buildList {
         headers.forEachValue(name) { add(it) }
@@ -530,7 +488,7 @@ class PublicationResourceAccess internal constructor(
 }
 
 private data class ResourceAccessDependencies(
-    val grantPersistence: PublicationGrantPersistence,
+    val bindingPersistence: PublicationBindingPersistence,
     val transport: PublicationPinnedTransport,
     val cache: PublicationResourceCache,
 )
@@ -539,12 +497,12 @@ private fun defaultDependencies(context: Context): ResourceAccessDependencies {
     val roots = StorageRoots.from(context)
     val pinnedTransport = PinnedHttpsHostTransport()
     return ResourceAccessDependencies(
-        grantPersistence = PrivatePublicationGrantPersistence(
+        bindingPersistence = PrivatePublicationBindingPersistence(
             QuotaFileStore(
                 roots = roots,
                 root = StorageRoot.NO_BACKUP,
                 namespace = "publication-resource-grants",
-                quota = StorageQuota(maxBytes = MAX_GRANT_STORE_BYTES, maxEntries = 1),
+                quota = StorageQuota(maxBytes = MAX_BINDING_STORE_BYTES, maxEntries = 1),
             ),
         ),
         transport = PublicationPinnedTransport(pinnedTransport::executePublicResource),
@@ -559,17 +517,13 @@ private fun defaultDependencies(context: Context): ResourceAccessDependencies {
     )
 }
 
-private data class HttpsTarget(
-    val uri: URI,
-    val origin: String,
-    val literalAddress: InetAddress?,
-)
+private data class HttpsTarget(val uri: URI)
 
 private fun parseHttpsUrl(value: String): HttpsTarget? {
     val parsed = runCatching { URI(value) }.getOrNull() ?: return null
     if (
         parsed.scheme?.equals("https", ignoreCase = true) != true || parsed.isOpaque ||
-        parsed.rawUserInfo != null || parsed.port != -1 && parsed.port != 443
+        parsed.rawUserInfo != null || parsed.rawFragment != null || parsed.port != -1 && parsed.port != 443 || value.length > 8192
     ) return null
     val rawHost = parsed.host?.removeSurrounding("[", "]")?.takeIf { it.isNotBlank() && '%' !in it } ?: return null
     val host = rawHost.lowercase(Locale.ROOT)
@@ -577,19 +531,11 @@ private fun parseHttpsUrl(value: String): HttpsTarget? {
     if (literal == null && (':' in host || host.all { it in '0'..'9' || it == '.' })) return null
     if (isReservedHostname(host)) return null
     if (literal == null && !isPublicDnsName(host)) return null
-    val originHost = if (':' in host) "[$host]" else host
-    val origin = "https://$originHost"
-    val ascii = runCatching { URI(parsed.toASCIIString().substringBefore('#')) }.getOrNull() ?: return null
+    val ascii = runCatching { URI(parsed.toASCIIString()) }.getOrNull() ?: return null
     if (ascii.rawPath?.any { it == '\r' || it == '\n' } == true || ascii.rawQuery?.any { it == '\r' || it == '\n' } == true) return null
-    return HttpsTarget(ascii, origin, literal)
+    return HttpsTarget(ascii)
 }
 
-private fun parseGrantOrigin(value: String): String? {
-    val parsed = runCatching { URI(value) }.getOrNull() ?: return null
-    if (!parsed.rawPath.isNullOrEmpty() || parsed.rawQuery != null || parsed.rawFragment != null) return null
-    val target = parseHttpsUrl(value) ?: return null
-    return target.origin.takeIf { value == it }
-}
 
 private fun parseAddressLiteral(host: String): InetAddress? {
     if (isStrictIpv4(host)) {
@@ -637,108 +583,62 @@ private fun requireCanonicalPublicationId(value: String) {
 
 private fun isSha256(value: String): Boolean = SHA256_PATTERN.matches(value)
 
-private fun normalizeGrant(
-    publicationId: String,
-    originalSha256: String,
-    origins: Set<String>,
-    mimeTypes: Set<String>,
-): StoredPublicationResourceGrant {
-    requireCanonicalPublicationId(publicationId)
-    require(isSha256(originalSha256)) { "originalSha256 must be 64 lowercase hexadecimal characters" }
-    require(origins.size in 1..MAX_ORIGINS_PER_GRANT) { "A grant needs 1..$MAX_ORIGINS_PER_GRANT origins" }
-    val canonicalOrigins = origins.map { value ->
-        val canonical = parseGrantOrigin(value)
-            ?: throw IllegalArgumentException("Origin must be a canonical public HTTPS origin")
-        val target = parseHttpsUrl(canonical) ?: throw IllegalArgumentException("Invalid public HTTPS origin")
-        require(target.literalAddress == null || PublicInternetAddressPolicy.isPublicGlobalUnicast(target.literalAddress)) {
-            "Grant origins must be globally reachable"
-        }
-        canonical
-    }.toSet()
-    require(canonicalOrigins.size == origins.size) { "Grant origins must be unique after canonicalization" }
-    require(mimeTypes.isNotEmpty() && mimeTypes.all { it in SUPPORTED_MIME_TYPES }) {
-        "Only explicitly selected image/jpeg and image/png resources are supported"
-    }
-    return StoredPublicationResourceGrant(
-        publicationId = publicationId,
-        originalSha256 = originalSha256,
-        origins = canonicalOrigins,
-        mimeTypes = mimeTypes.toSet(),
-        generation = UUID.randomUUID().toString(),
-    )
-}
 
 
-internal class PrivatePublicationGrantPersistence(private val files: QuotaFileStore) : PublicationGrantPersistence {
-    override fun load(): Map<String, StoredPublicationResourceGrant> {
-        val encoded = files.read(GRANT_FILE) ?: return emptyMap()
+/** The legacy grant file is migrated as original identity only, never as network permission. */
+internal class PrivatePublicationBindingPersistence(private val files: QuotaFileStore) : PublicationBindingPersistence {
+    override fun load(): Map<String, StoredPublicationResourceBinding> {
+        val encoded = files.read(BINDING_FILE) ?: return emptyMap()
         return try {
-            decodeGrants(encoded)
+            require(encoded.size <= MAX_BINDING_STORE_BYTES)
+            DataInputStream(ByteArrayInputStream(encoded)).use { input ->
+                val magic = input.readInt()
+                require(magic == BINDINGS_MAGIC || magic == LEGACY_GRANTS_MAGIC)
+                val count = input.readInt()
+                require(count in 0..MAX_STORED_BINDINGS)
+                val bindings = LinkedHashMap<String, StoredPublicationResourceBinding>(count)
+                repeat(count) {
+                    val publicationId = input.readUTF()
+                    val digest = input.readUTF()
+                    val generation = input.readUTF()
+                    require(isCanonicalPublicationId(publicationId) && isSha256(digest))
+                    require(UUID.fromString(generation).toString() == generation)
+                    if (magic == LEGACY_GRANTS_MAGIC) {
+                        val origins = input.readInt()
+                        require(origins in 1..16)
+                        repeat(origins) { input.readUTF() }
+                        val types = input.readInt()
+                        require(types in 1..SUPPORTED_MIME_TYPES.size)
+                        repeat(types) { input.readUTF() }
+                    }
+                    require(bindings.put(publicationId, StoredPublicationResourceBinding(publicationId, digest, generation)) == null)
+                }
+                require(input.available() == 0)
+                bindings
+            }
         } catch (_: Exception) {
-            runCatching { files.delete(GRANT_FILE) }
+            runCatching { files.delete(BINDING_FILE) }
             emptyMap()
         }
     }
 
-    override fun replace(grants: Map<String, StoredPublicationResourceGrant>) {
-        require(grants.size <= MAX_STORED_GRANTS)
-        files.write(GRANT_FILE, encodeGrants(grants))
-    }
-
-    private fun encodeGrants(grants: Map<String, StoredPublicationResourceGrant>): ByteArray {
+    override fun replace(bindings: Map<String, StoredPublicationResourceBinding>) {
+        require(bindings.size <= MAX_STORED_BINDINGS)
         val bytes = ByteArrayOutputStream()
         DataOutputStream(bytes).use { output ->
-            output.writeInt(GRANTS_MAGIC)
-            output.writeInt(grants.size)
-            grants.toSortedMap().forEach { (publicationId, grant) ->
+            output.writeInt(BINDINGS_MAGIC)
+            output.writeInt(bindings.size)
+            bindings.toSortedMap().forEach { (publicationId, binding) ->
                 output.writeUTF(publicationId)
-                output.writeUTF(grant.originalSha256)
-                output.writeUTF(grant.generation)
-                output.writeInt(grant.origins.size)
-                grant.origins.sorted().forEach(output::writeUTF)
-                output.writeInt(grant.mimeTypes.size)
-                grant.mimeTypes.sorted().forEach(output::writeUTF)
+                output.writeUTF(binding.originalSha256)
+                output.writeUTF(binding.generation)
             }
         }
-        return bytes.toByteArray()
-    }
-
-    private fun decodeGrants(bytes: ByteArray): Map<String, StoredPublicationResourceGrant> {
-        require(bytes.size <= MAX_GRANT_STORE_BYTES.toInt())
-        DataInputStream(ByteArrayInputStream(bytes)).use { input ->
-            require(input.readInt() == GRANTS_MAGIC)
-            val count = input.readInt()
-            require(count in 0..MAX_STORED_GRANTS)
-            val grants = LinkedHashMap<String, StoredPublicationResourceGrant>(count)
-            repeat(count) {
-                val publicationId = input.readUTF()
-                val digest = input.readUTF()
-                val generation = input.readUTF()
-                val originCount = input.readInt()
-                require(originCount in 1..MAX_ORIGINS_PER_GRANT)
-                val origins = List(originCount) { input.readUTF() }.toSet()
-                val mimeCount = input.readInt()
-                require(mimeCount in 1..SUPPORTED_MIME_TYPES.size)
-                val mimeTypes = List(mimeCount) { input.readUTF() }.toSet()
-                require(isCanonicalPublicationId(publicationId) && isSha256(digest))
-                require(UUID.fromString(generation).toString() == generation)
-                require(origins.size == originCount && origins.all { parseGrantOrigin(it) == it })
-                require(mimeTypes.size == mimeCount && mimeTypes.all { it in SUPPORTED_MIME_TYPES })
-                require(grants.put(publicationId, StoredPublicationResourceGrant(
-                    publicationId = publicationId,
-                    originalSha256 = digest,
-                    origins = origins,
-                    mimeTypes = mimeTypes,
-                    generation = generation,
-                )) == null)
-            }
-            require(input.available() == 0)
-            return grants
-        }
+        files.write(BINDING_FILE, bytes.toByteArray())
     }
 
     private companion object {
-        const val GRANT_FILE = "grants.bin"
+        const val BINDING_FILE = "grants.bin"
     }
 }
 
@@ -773,8 +673,8 @@ private class QuotaPublicationResourceCache(private val files: QuotaFileStore) :
     override fun delete(relativePath: String): Boolean = files.delete(relativePath)
 }
 
-private fun cachePath(grant: StoredPublicationResourceGrant, uri: URI): String =
-    "${grant.publicationId}/${grant.originalSha256}/${grant.generation}/${sha256Hex(uri.toASCIIString())}.bin"
+private fun cachePath(binding: StoredPublicationResourceBinding, uri: URI): String =
+    "${binding.publicationId}/${binding.originalSha256}/${binding.generation}/${sha256Hex(uri.toASCIIString())}.bin"
 
 private fun sha256Hex(value: String): String {
     val digest = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(StandardCharsets.UTF_8))
@@ -922,10 +822,10 @@ private const val MAX_PUBLICATION_BYTES = 32L * 1024 * 1024
 private const val MAX_IMAGE_EDGE = 16_384
 private const val MAX_IMAGE_PIXELS = 40_000_000L
 private const val MAX_PNG_CHUNKS = 4_096
-private const val MAX_GRANT_STORE_BYTES = 8L * 1024 * 1024
-private const val MAX_STORED_GRANTS = 1_024
-private const val MAX_ORIGINS_PER_GRANT = 16
-private const val GRANTS_MAGIC = 0x50524731
+private const val MAX_BINDING_STORE_BYTES = 8L * 1024 * 1024
+private const val MAX_STORED_BINDINGS = 1_024
+private const val BINDINGS_MAGIC = 0x50524231
+private const val LEGACY_GRANTS_MAGIC = 0x50524731
 private const val CACHE_MAGIC = 0x50524331
 private const val MAX_RESOURCE_CACHE_BYTES = 128L * 1024 * 1024
 private const val MAX_RESOURCE_CACHE_ENTRIES = 2_048

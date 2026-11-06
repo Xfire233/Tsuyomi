@@ -249,9 +249,13 @@ internal class SourceFlowController(
         val client = captured.client.projections ?: throw sourceNotOpenException()
         val retirement = modern.readRetirement
         // Stable private credential partition survives process restoration; session generation is admission-only.
-        val credentialPartition = SourceSearchStore.digest(
-            "${captured.client.credentialAuthority}\u0000${captured.client.credentialStorageRevision}")
+        val credentialPartition = SourceGatewayFactory.durableOwner(applicationContext, packageInfo)
         val authority = modern.normalizedAuthority(captured.active)
+        withContext(Dispatchers.IO) {
+            normalizedStore.migrateForumOwner(book.sourceId, credentialPartition,
+                legacyPackage = packageInfo.packageSha256, legacyGrant = packageInfo.effectiveGrantFingerprint,
+                legacyCredential = SourceGatewayFactory.legacyMediaCredentialRevision(applicationContext, packageInfo))
+        }
         val current = {
             ownerCurrent() && modern.readRetirement == retirement && selectedBook?.identity == book &&
                 hasCurrentSourceSession(captured) &&
@@ -403,7 +407,7 @@ internal class SourceFlowController(
         sourceOwner: () -> Boolean,
     ): (CoverRepository, String, String) -> Boolean {
         val credentialPartition = lease?.takeIf { it.active.packageInfo.sourcePolicy != null }?.let {
-            SourceSearchStore.digest("${it.client.credentialAuthority}\u0000${it.client.credentialStorageRevision}")
+            SourceGatewayFactory.durableOwner(applicationContext, it.active.packageInfo)
         }
         return { repository, packageRevision, credentialRevision ->
             val media = readerMedia
@@ -446,6 +450,10 @@ internal class SourceFlowController(
     private var verifiedChapterRequest = 0L
 
     private var selectionGeneration = 0L
+    internal fun favoriteSelectionOwner(book: SourceBookSummary): () -> Boolean {
+        val generation = selectionGeneration
+        return { matchesSelection(book, generation) }
+    }
     private val sourceOpenRequestLock = Any()
     private var sourceOpenRequestGeneration = 0L
     private var sourceOpenRequestPackageSha256: String? = null
@@ -621,6 +629,11 @@ internal class SourceFlowController(
     suspend fun openHome(packageInfo: VerifiedHxpPackage): SourceSessionOpenResult {
         val requestGeneration = beginSourceOpenRequest(packageInfo)
         val sourceId = packageInfo.manifest.sourceId.value
+        withContext(Dispatchers.IO) {
+            val owner = SourceGatewayFactory.durableOwner(applicationContext, packageInfo)
+            normalizedStore.bindHomeOwner(sourceId, packageInfo.packageSha256,
+                SourceGatewayFactory.mediaCredentialRevision(applicationContext, packageInfo), owner)
+        }
         val partition = HomeCachePartition(
             sourceId = sourceId,
             packageRevision = packageInfo.packageSha256,
@@ -727,14 +740,6 @@ internal class SourceFlowController(
         return if (modern.failure == null && current() && retainedOwner()) RemoteLibraryCopyResult(selected.size, added) else null
     }
 
-    suspend fun localCopyConfirmationRequired(sourceId: String): Boolean =
-        library.sourceRemotePolicy(sourceId)?.firstImportPromptDismissed != true
-
-    suspend fun acknowledgeLocalCopyConfirmation(sourceId: String): Boolean {
-        val policy = library.sourceRemotePolicy(sourceId) ?: return false
-        return policy.firstImportPromptDismissed ||
-            library.dismissFirstRemoteImportPrompt(sourceId, policy.capabilitySetFingerprint)
-    }
 
     suspend fun addSelectedBook(detail: SourceBookDetail?, importedAt: Instant = Instant.now()): RemoteAddUiResult {
         val result = remoteLibrary.addLocalBook(selectedBook, importedAt)
@@ -759,8 +764,9 @@ internal class SourceFlowController(
         val book = selectedBook ?: return RemoteAddUiResult.Failure("book-not-selected")
         if (operationPackage?.sourcePolicy != null) {
             val lease = takeFavoriteAction(book.identity, true) ?: return RemoteAddUiResult.Failure("favorite-owner-retired")
-            return when (val result = modern.setFavorite(book, true, lease)) {
+            return when (val result = modern.setFavorite(book, true, lease, favoriteSelectionOwner(book))) {
                 RemoteMutationUiResult.Confirmed -> RemoteAddUiResult.Confirmed
+                RemoteMutationUiResult.CurrentStateObserved -> RemoteAddUiResult.CurrentStateObserved
                 RemoteMutationUiResult.Unresolved -> RemoteAddUiResult.Unresolved
                 RemoteMutationUiResult.Cancelled -> RemoteAddUiResult.Cancelled
                 is RemoteMutationUiResult.Failure -> RemoteAddUiResult.Failure(result.safeCode)
@@ -777,10 +783,12 @@ internal class SourceFlowController(
     suspend fun moveSelectedBookOnWebsite(targetId: String, targetName: String, importedAt: Instant = Instant.now()): RemoteMutationUiResult =
         remoteLibrary.moveBookOnWebsite(selectedBook, targetId, targetName, importedAt)
 
-    suspend fun removeBookFromWebsite(book: SourceBookSummary, importedAt: Instant = Instant.now()): RemoteMutationUiResult {
+    suspend fun removeBookFromWebsite(book: SourceBookSummary, importedAt: Instant = Instant.now(),
+        displayOwner: (() -> Boolean)? = null): RemoteMutationUiResult {
         if (operationPackage?.sourcePolicy == null) return remoteLibrary.removeBookFromWebsite(book, importedAt)
         val lease = takeFavoriteAction(book.identity, false) ?: return RemoteMutationUiResult.Failure("favorite-owner-retired")
-        return modern.setFavorite(book, false, lease)
+        val selection = favoriteSelectionOwner(book)
+        return modern.setFavorite(book, false, lease) { selection() && displayOwner?.invoke() != false }
     }
 
     suspend fun moveBookOnWebsite(book: SourceBookSummary, targetId: String, targetName: String, importedAt: Instant = Instant.now()): RemoteMutationUiResult =
@@ -800,9 +808,6 @@ internal class SourceFlowController(
             else RemoteLibrarySnapshotRefreshResult.Failure(failure)
     }
 
-    suspend fun writebackAuthorized(sourceId: String, operation: String): Boolean =
-        if (operationPackage?.sourcePolicy != null && operation in setOf("add", "remove")) modern.favoriteWriteAuthorized(sourceId, operation == "add")
-        else remoteLibrary.writebackAuthorized(sourceId, operation)
 
     suspend fun remoteMirrorSnapshot(packageInfo: VerifiedHxpPackage): org.tsuyomi.shared.librarydomain.RemoteMirrorSnapshot? {
         val sourceId = packageInfo.manifest.sourceId.value
@@ -827,7 +832,7 @@ internal class SourceFlowController(
         options: SourceRemotePolicy?,
     ): RemoteMutationUiResult {
         val capturedBook = book ?: return RemoteMutationUiResult.Failure("book-not-selected")
-        val nativeRecord = library.bookReconciliation(capturedBook.identity.sourceId, capturedBook.identity.remoteBookId)?.credentialAuthority != null
+        val nativeRecord = remoteReconciliation(capturedBook.identity)?.credentialAuthority != null
         if (nativeRecord || operationPackage?.sourcePolicy != null) return if (operationPackage?.sourcePolicy != null) {
             val capturedOptions = options ?: return RemoteMutationUiResult.Failure("favorite-owner-retired")
             modern.reconcileFavorite(capturedBook, capturedOptions)
@@ -837,26 +842,15 @@ internal class SourceFlowController(
 
 
     suspend fun acknowledgeUnresolved(identity: BookIdentity.Remote): Boolean {
-        if (library.bookReconciliation(identity.sourceId, identity.remoteBookId)?.credentialAuthority != null) return false
+        if (remoteReconciliation(identity)?.credentialAuthority != null) return false
         return remoteLibrary.acknowledgeUnresolved(identity)
     }
 
-    suspend fun remoteReconciliation(identity: BookIdentity.Remote) =
-        library.bookReconciliation(identity.sourceId, identity.remoteBookId)
-
-    suspend fun authorizeWriteback(sourceId: String, operation: String, enabled: Boolean): Boolean {
-        val packageInfo = operationPackage
-        if (packageInfo?.sourcePolicy != null) {
-            if (packageInfo.manifest.sourceId.value != sourceId || operation !in setOf("add", "remove")) return false
-            if (enabled) {
-                val lease = pendingFavoriteAction?.takeIf { it.sourceId == sourceId && it.desiredPresent == (operation == "add") } ?: return false
-                return modern.authorizeFavoriteWrite(packageInfo, operation == "add", lease)
-            }
-            modern.revokeFavoriteWritePermission(packageInfo, operation == "add")
-            return modern.failure == null
-        }
-        return remoteLibrary.authorizeWriteback(sourceId, operation, enabled)
+    suspend fun remoteReconciliation(identity: BookIdentity.Remote): org.tsuyomi.shared.librarydomain.RemoteReconciliationRecord? {
+        val packageInfo = sessionOwner.active()?.packageInfo?.takeIf { it.manifest.sourceId.value == identity.sourceId } ?: return null
+        return library.bookReconciliation(identity.sourceId, identity.remoteBookId, SourceGatewayFactory.durableOwner(applicationContext, packageInfo))
     }
+
 
 
     suspend fun unresolvedReconciliations() = library.unresolvedReconciliations()
@@ -1147,6 +1141,7 @@ internal class SourceFlowController(
         admission?.invoke()
         if (selectedBook?.identity != book.identity) {
             selectionGeneration += 1
+            modern.clearRetiredFavoriteTarget()
             detailState = SourceBookState.Loading
             directoryState = SourceBookState.Loading
             selectedChapter = null
@@ -1871,6 +1866,7 @@ internal class SourceFlowController(
             title = summary.title,
             author = summary.author,
             coverUrl = summary.coverUrl,
+            coverPurpose = summary.coverPurpose,
             canonicalUrl = summary.canonicalUrl,
             addedAt = updatedAt,
             metadataUpdatedAt = updatedAt,
@@ -1892,6 +1888,7 @@ internal class SourceFlowController(
             author = author,
             authors = authors,
             coverUrl = summary.coverUrl ?: base.coverUrl,
+            coverPurpose = if (summary.coverUrl != null) summary.coverPurpose else base.coverPurpose,
             canonicalUrl = summary.canonicalUrl.takeIf(String::isNotBlank) ?: base.canonicalUrl,
             remoteTags = sourceTags?.toSet() ?: base.remoteTags,
         )

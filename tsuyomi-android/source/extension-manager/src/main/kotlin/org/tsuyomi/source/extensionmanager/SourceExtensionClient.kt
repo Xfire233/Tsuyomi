@@ -80,6 +80,7 @@ import org.tsuyomi.shared.sourcecontract.SourceSearchRequest
 import org.tsuyomi.shared.sourcecontract.SourceSearchPage
 import org.tsuyomi.shared.sourcecontract.SourceSearchKind
 import org.tsuyomi.source.extensionmanager.SourceSearchJsonCodec.exact
+import org.tsuyomi.source.extensionmanager.SourceSearchJsonCodec.boolean
 import org.tsuyomi.source.extensionmanager.SourceSearchJsonCodec.string
 import org.tsuyomi.source.quickjsruntime.QuickJsRuntimeError
 import org.tsuyomi.source.quickjsruntime.QuickJsRuntimeException
@@ -134,6 +135,7 @@ class SourceExtensionClient private constructor(
         protectedSurfaces = policyExecution.surfaces,
         protectedReadRootReferrers = policyExecution.rootReferrers,
         protectedNativeRules = favoritePolicyExecution.grantedRules,
+        protectedMutationRules = favoritePolicyExecution.mutationRules,
     )
 
     private val searchLock = Mutex()
@@ -163,18 +165,38 @@ class SourceExtensionClient private constructor(
         { bookId -> synchronized(searchStateLock) { directoryEvidence[bookId] } },
     )
 
-    /** A pre-captured intent/saved-data owner must execute its own account prerequisite. */
+    /** Explicit account status always reads; other operations may re-admit a real current observation. */
     suspend fun accountStatusV1(lease: SourceReadLease, allowReadVerification: Boolean = true,
         cookieCustody: org.tsuyomi.core.network.ProtectedSourceCookieCustody? = null): SourceAccountObservation =
         projections.account(lease, allowReadVerification, cookieCustody)
+    suspend fun reuseAccountObservationV1(lease: SourceReadLease, observation: SourceAccountObservation,
+        cookieCustody: org.tsuyomi.core.network.ProtectedSourceCookieCustody? = null): SourceAccountObservation? =
+        projections.reuseAccount(lease, observation, cookieCustody)
     suspend fun beginHistoryV1(observation: SourceAccountObservation): SourceListTraversal = projections.beginList("history.read", observation)
-    suspend fun beginFavoritesV1(observation: SourceAccountObservation): SourceListTraversal = projections.beginList("favorites.read", observation)
+    suspend fun beginHistoryV1(lease: SourceReadLease, observation: SourceAccountObservation? = null,
+        cookieCustody: org.tsuyomi.core.network.ProtectedSourceCookieCustody? = null,
+        allowReadVerification: Boolean = true): SourceListTraversal =
+        projections.beginList("history.read", lease, observation, cookieCustody, allowReadVerification)
+    suspend fun beginFavoritesV1(lease: SourceReadLease, observation: SourceAccountObservation? = null,
+        cookieCustody: org.tsuyomi.core.network.ProtectedSourceCookieCustody? = null,
+        allowReadVerification: Boolean = true, favoriteTargets: Set<String> = emptySet()): SourceListTraversal =
+        projections.beginList("favorites.read", lease, observation, cookieCustody, allowReadVerification, favoriteTargets)
+    suspend fun listAccountObservationV1(traversal: SourceListTraversal): SourceAccountObservation = projections.listAccountObservation(traversal)
+    suspend fun renewListV1(lease: SourceReadLease, oldTraversal: SourceListTraversal,
+        verification: SourceReadVerification): SourceListTraversal = projections.renewList(lease, oldTraversal, verification)
+    suspend fun beginFavoritesV1(observation: SourceAccountObservation, favoriteTargets: Set<String> = emptySet()): SourceListTraversal =
+        projections.beginList("favorites.read", observation, favoriteTargets)
     suspend fun readHistoryPageV1(traversal: SourceListTraversal): SourceHistoryPageV1 = projections.history(traversal)
     /** Credential-bound policy additionally requires exact same-response authenticated account/list
      * identity on every page; a separate status or partial traversal cannot mint settlement proof. */
     suspend fun favoritesPageV1(traversal: SourceListTraversal): SourceFavoritesPageV1 = projections.favorites(traversal)
     /** Recheck immediately before host atomic mirror/import publication under the captured lease. */
     suspend fun admitListPublication(traversal: SourceListTraversal) = projections.listPublication(traversal)
+    /** Admit a bound listed target (real record or complete matching recordless proof), or proved exhausted absence. */
+    suspend fun admitFavoriteTarget(traversal: SourceListTraversal, bookId: String) {
+        require(traversal.operation == "favorites.read")
+        projections.listPublication(traversal, bookId)
+    }
     /** Native-only authority of this client's actual complete favorites observation. */
     fun favoriteCookieAuthority(traversal: SourceListTraversal): String? = listCookieAuthority(traversal, "favorites.read")
 
@@ -339,23 +361,26 @@ class SourceExtensionClient private constructor(
         requirePolicyExports()
         trace?.pass(org.tsuyomi.core.network.SourceReadTrace.Stage.AUTHORITY_ADMISSION)
         val response = try {
-            gateway.request(grant, request, protectedContext = context, cookieCustody = cookieCustody, admission = {
-                requirePolicyExports(); admitReadLease(lease); cookieCustody?.admit()
-            })
+            transientRead(request, admission = { requirePolicyExports(); admitReadLease(lease); cookieCustody?.admit() }) {
+                gateway.request(readGrant(context), request, protectedContext = context, cookieCustody = cookieCustody, admission = {
+                    requirePolicyExports(); admitReadLease(lease); cookieCustody?.admit()
+                })
+            }
         } catch (_: org.tsuyomi.core.network.HostNativeTransportUnavailableException) {
             throw SourceProjectionException(SourceFailureCodeV1.UNSUPPORTED)
         }
         trace?.begin(org.tsuyomi.core.network.SourceReadTrace.Stage.AUTHORITY_ADMISSION)
         admitReadLease(lease)
         cookieCustody?.admit()
-        trace?.begin(org.tsuyomi.core.network.SourceReadTrace.Stage.PUBLIC_RESPONSE_VIEW)
-        val publicResponse = SourceProjectionJsonCodec.safeView(policyExecution.publicResponseRule(context), response)
-        trace?.pass(org.tsuyomi.core.network.SourceReadTrace.Stage.PUBLIC_RESPONSE_VIEW)
+        val publicResponse = SourceProjectionJsonCodec.rawResponse(response)
         trace?.begin(org.tsuyomi.core.network.SourceReadTrace.Stage.AUTHORITY_ADMISSION)
         admitReadLease(lease)
         cookieCustody?.admit()
         return publicResponse
     }
+    private fun readGrant(context: ProtectedSourceRequestContext?): SourceNetworkGrant =
+        if (context == null || grant.protectedReadRules.any { it === context.rule }) grant
+        else grant.copy(protectedReadRules = grant.protectedReadRules + context.rule)
 
 
     /** Null means precisely the native MISSING_FUNCTION result, never a failed descriptor. */
@@ -364,9 +389,12 @@ class SourceExtensionClient private constructor(
     private suspend fun loadSearchDescriptor(): SourceSearchDescriptor? {
         requireSearchOpen()
         if (descriptorLoaded) return descriptor
-        val root = callOptional("getSearchDescriptorV1", emptyArray(), "search-descriptor", allowMissing = true)
+        val modern = callOptional("getSearchDescriptorV2", emptyArray(), "search-descriptor", allowMissing = true)
+        val version = if (modern == null) 1 else 2
+        val root = modern ?: callOptional("getSearchDescriptorV1", emptyArray(), "search-descriptor", allowMissing = true)
         descriptor = root?.let { malformedResponse("search-descriptor", "invalid-search-descriptor") {
-            SourceSearchJsonCodec.descriptor(it.jsonObject, manifest.sourceId.value)
+            if (version == 2) runtime.requireFunctions(setOf("buildSearchRequestV2", "parseSearchStepV2", "parseDetailV2"))
+            SourceSearchJsonCodec.descriptor(it.jsonObject, manifest.sourceId.value, version)
         } }
         requireSearchOpen()
         descriptorLoaded = true
@@ -418,12 +446,19 @@ class SourceExtensionClient private constructor(
         try {
             searchAdmission(admitted)
             requireSearchOpen()
+            var automaticRecovery = false
             val built = malformedResponse("search-v1-build", "invalid-search-request") {
-                val root = call("buildSearchRequestV1", arrayOf(SourceSearchJsonCodec.request(admitted)), "search-v1-build").jsonObject
+                val version = declared.schemaVersion
+                val root = call("buildSearchRequestV$version", arrayOf(SourceSearchJsonCodec.request(admitted, version)), "search-v$version-build").jsonObject
                 searchFailure(root)
-                if (traversal != null || detailLease != null) admitNativeGet(root) else SourceSearchJsonCodec.admitGet(root, grant.origins)
+                if (version == 2) {
+                    automaticRecovery = declared.automaticReadRecovery && root.boolean("automaticReadRecovery")
+                    SourceSearchJsonCodec.admitRead(root, grant.origins)
+                }
+                else if (traversal != null || detailLease != null) admitNativeGet(root) else SourceSearchJsonCodec.admitGet(root, grant.origins)
             }
-            executeSearchStep(admitted, built, 0, gateway, traversal, detailLease, lookupBookId)
+            executeSearchStep(admitted, built, 0, gateway, traversal, detailLease, lookupBookId,
+                retryBudget = if (declared.schemaVersion == 2) SourceReadRetryBudget() else null, automaticRecovery = automaticRecovery)
         } catch (failure: SourceException) {
             if (traversal != null || detailLease != null) retireReadCustody()
             val previous = previousTraversal
@@ -455,6 +490,7 @@ class SourceExtensionClient private constructor(
 
     /** Consumes the exact handle once. Only the paused step uses the snapshot bridge. */
     suspend fun resumeSearchPage(paused: PausedSourceSearch, snapshotGateway: HostNetworkGateway): SourceSearchPage = searchLock.withLock {
+        if (!paused.automaticResumeAllowed) fail(SourceErrorCode.SEARCH_RECOVERY_EXPIRED, "search-v1-resume", "post-requires-explicit-retry")
         val admitted = synchronized(searchStateLock) {
             if (closed || this.paused !== paused) {
                 fail(SourceErrorCode.SEARCH_RECOVERY_EXPIRED, "search-v1-resume", "search-recovery-expired")
@@ -464,7 +500,8 @@ class SourceExtensionClient private constructor(
         }
         searchAdmission(admitted.request)
         requireSearchOpen()
-        executeSearchStep(admitted.request, admitted.networkRequest, admitted.step, snapshotGateway)
+        executeSearchStep(admitted.request, admitted.networkRequest, admitted.step, snapshotGateway,
+            retryBudget = admitted.retryBudget, automaticRecovery = admitted.automaticReadRecovery)
     }
 
     private suspend fun executeSearchStep(
@@ -475,7 +512,9 @@ class SourceExtensionClient private constructor(
         traversal: SourcePolicySearchTraversal? = null,
         detailLease: SourceReadLease? = null,
         lookupBookId: String? = null,
-    ): SourceSearchPage {
+        retryBudget: SourceReadRetryBudget? = null,
+        automaticRecovery: Boolean = false,
+    ): SourceSearchPage = withSourceReadRetryBudget(retryBudget, enabled = descriptor?.schemaVersion == 2) {
         requireSearchOpen()
         try {
             requirePolicyExports()
@@ -491,13 +530,15 @@ class SourceExtensionClient private constructor(
                 }
             }
             val rawResponse = try {
-                transport.request(grant, protectedContext?.request ?: networkRequest, protectedContext = protectedContext, admission = {
-                    requireSearchOpen()
-                    requirePolicyExports()
-                    searchAdmission(request)
-                    traversal?.let { policyExecution.admitSearch(it, it.lease) }
-                    detailLease?.let { admitReadLease(it) }
-                })
+                transientRead(networkRequest, enabled = automaticRecovery, admission = {
+                    requireSearchOpen(); requirePolicyExports(); searchAdmission(request)
+                    traversal?.let { policyExecution.admitSearch(it, it.lease) }; detailLease?.let { admitReadLease(it) }
+                }) {
+                    transport.request(readGrant(protectedContext), protectedContext?.request ?: networkRequest, protectedContext = protectedContext, admission = {
+                        requireSearchOpen(); requirePolicyExports(); searchAdmission(request)
+                        traversal?.let { policyExecution.admitSearch(it, it.lease) }; detailLease?.let { admitReadLease(it) }
+                    })
+                }
             } catch (error: HostNetworkException) {
                 fail(mapNetworkError(error.error), "search-v1-network", error.error.name.lowercase(), error.diagnosticId)
             }
@@ -505,22 +546,13 @@ class SourceExtensionClient private constructor(
             searchAdmission(request)
             traversal?.let { policyExecution.admitSearch(it, it.lease) }
             detailLease?.let { admitReadLease(it) }
-            val publicResponseRule = policyExecution.publicResponseRule(protectedContext)
-            val response = SourceProjectionJsonCodec.safeView(publicResponseRule, rawResponse)
+            val response = if (protectedContext == null) rawResponse else SourceProjectionJsonCodec.rawResponse(rawResponse)
             requireSearchOpen()
             searchAdmission(request)
             traversal?.let { policyExecution.admitSearch(it, it.lease) }
             detailLease?.let { admitReadLease(it) }
-            // safeView alone emits this closed failure envelope; never read Message from an ordinary/raw response.
-            val nativeClassification = if (publicResponseRule?.publicResponseView != null &&
-                response.text?.startsWith("{\"Message\":") == true) {
-                JSON.parseToJsonElement(requireNotNull(response.text)).jsonObject
-                    .getValue("Message").jsonObject.string("messageval")
-            } else null
-            // Ordinary 429s keep their early fallback; native public views already canonicalized source evidence.
-            if (response.status == 429 && publicResponseRule?.publicResponseView == null)
-                fail(SourceErrorCode.RATE_LIMITED, "search-v1-classify", "rate-limited")
-            val classification = nativeClassification ?: malformedResponse("search-v1-classify", "invalid-page-classification") {
+            if (response.status == 429) fail(SourceErrorCode.RATE_LIMITED, "search-v1-classify", "rate-limited")
+            val classification = malformedResponse("search-v1-classify", "invalid-page-classification") {
                 val value = call("classifyPage", arrayOf<Any?>(response.text.orEmpty(), response.finalUrl, "search-v1", null, null), "search-v1-classify").jsonPrimitive
                 require(value.isString)
                 value.content
@@ -529,8 +561,6 @@ class SourceExtensionClient private constructor(
                 "ok" -> Unit
                 "session-required", "login-required" -> fail(SourceErrorCode.SESSION_REQUIRED, "search-v1-classify", "session-required")
                 "session-expired" -> {
-                    if (nativeClassification != null && request.cursor == null)
-                        throw SourceProjectionException(SourceFailureCodeV1.SESSION_EXPIRED)
                     fail(if (request.cursor == null) SourceErrorCode.SESSION_REQUIRED else SourceErrorCode.SEARCH_CURSOR_EXPIRED,
                         "search-v1-classify", "session-expired")
                 }
@@ -548,8 +578,9 @@ class SourceExtensionClient private constructor(
                 else -> fail(SourceErrorCode.MALFORMED_SOURCE_RESPONSE, "search-v1-classify", "invalid-page-classification")
             }
             if (response.status == 429) fail(SourceErrorCode.RATE_LIMITED, "search-v1-classify", "rate-limited")
-            val root = call("parseSearchStepV1", arrayOf<Any?>(response.text.orEmpty(), response.finalUrl,
-                SourceSearchJsonCodec.request(request), step), "search-v1-parse").jsonObject
+            val version = requireNotNull(descriptor).schemaVersion
+            val root = call("parseSearchStepV$version", arrayOf<Any?>(response.text.orEmpty(), response.finalUrl,
+                SourceSearchJsonCodec.request(request, version), step), "search-v$version-parse").jsonObject
             if (detailLease == null) searchFailure(root)
             else withReadVerification(protectedContext, detailLease, { admitReadLease(detailLease) }, remoteBookId = lookupBookId) {
                 try { searchFailure(root) }
@@ -558,11 +589,11 @@ class SourceExtensionClient private constructor(
                     throw SourceProjectionException(SourceFailureCodeV1.VERIFICATION_REQUIRED)
                 }
             }
-            return malformedResponse("search-v1-parse", "invalid-search-step") {
+            return@withSourceReadRetryBudget malformedResponse("search-v1-parse", "invalid-search-step") {
                 when (root.string("kind")) {
                     "page" -> {
                         root.exact("kind", "page")
-                        SourceSearchJsonCodec.page(root.requiredObject("page"), request, grant.origins).also {
+                        SourceSearchJsonCodec.page(root.requiredObject("page"), request, grant.origins, version).also {
                             require(descriptor?.authorRequiresId != true || it.items.all { item ->
                                 item.authorReference?.let { reference -> reference.id != null } != false
                             }) { "Missing source author ID" }
@@ -592,8 +623,10 @@ class SourceExtensionClient private constructor(
                         root.exact("kind", "request")
                         require(step == 0) { "Search exceeded two steps" }
                         require(traversal == null && detailLease == null) { "Protected reads cannot switch request authority" }
-                        val next = SourceSearchJsonCodec.admitGet(root.requiredObject("request"), grant.origins)
-                        executeSearchStep(request, next, 1, gateway)
+                        val next = if (version == 2) SourceSearchJsonCodec.admitRead(root.requiredObject("request"), grant.origins)
+                            else SourceSearchJsonCodec.admitGet(root.requiredObject("request"), grant.origins)
+                        executeSearchStep(request, next, 1, gateway, retryBudget = kotlinx.coroutines.currentCoroutineContext()[SourceReadRetryBudget],
+                            automaticRecovery = version == 2 && descriptor?.automaticReadRecovery == true && root.requiredObject("request").boolean("automaticReadRecovery"))
                     }
                     else -> error("Unknown search step")
                 }
@@ -601,9 +634,11 @@ class SourceExtensionClient private constructor(
         } catch (failure: SourceException) {
             if (traversal == null && detailLease == null &&
                 (failure.code == SourceErrorCode.SESSION_REQUIRED || failure.code == SourceErrorCode.VERIFICATION_REQUIRED)) {
+                val activeBudget = kotlinx.coroutines.currentCoroutineContext()[SourceReadRetryBudget]
                 synchronized(searchStateLock) {
                     // An inner second-step failure owns recovery; never replace it with step zero.
-                    if (!closed && paused == null) paused = PausedSourceSearch(request, networkRequest, step, UUID.randomUUID().toString())
+                    if (!closed && paused == null) paused = PausedSourceSearch(request, networkRequest, step, UUID.randomUUID().toString(),
+                        activeBudget, automaticRecovery)
                 }
             }
             throw failure
@@ -732,10 +767,10 @@ class SourceExtensionClient private constructor(
         return malformedResponse("home-parse", "invalid-home-page") {
             parseHomePage(
                 call(
-                    "parseHome",
+                    if (searchDescriptor()?.schemaVersion == 2) "parseHomeMediaV2" else "parseHome",
                     arrayOf<Any?>(response.text.orEmpty(), cursor, selectedFilters),
                     "home-parse",
-                ).jsonObject,
+                ).jsonObject, searchDescriptor()?.schemaVersion ?: 1, grant.origins,
             )
         }.also { if (!offlineOnly) admission?.invoke() }
     }
@@ -753,6 +788,7 @@ class SourceExtensionClient private constructor(
 
 
     suspend fun detail(remoteBookId: String, offlineOnly: Boolean = false, admission: (suspend () -> Unit)? = null): SourceBookDetail {
+        val mediaVersion = searchDescriptor()?.schemaVersion ?: 1
         val nativeLease = captureNativeRead(SourcePolicyNativeReadOperation.DETAIL, remoteBookId)
         val response = invokeClassified(
             "buildDetailRequest",
@@ -766,7 +802,7 @@ class SourceExtensionClient private constructor(
             admission = admission,
         )
         return malformedResponse("detail-parse", "invalid-detail") {
-            val parsed = parseDetail(call("parseDetail", arrayOf<Any?>(response.text.orEmpty(), remoteBookId), "detail-parse").jsonObject)
+            val parsed = parseDetail(call(if (mediaVersion == 2) "parseDetailV2" else "parseDetail", arrayOf<Any?>(response.text.orEmpty(), remoteBookId), "detail-parse").jsonObject, mediaVersion, grant.origins)
             if (nativeLease != null) {
                 require(parsed.summary.identity == BookIdentity.Remote(manifest.sourceId.value, remoteBookId))
                 SourceSearchJsonCodec.admitUrl(parsed.summary.canonicalUrl, grant.origins)
@@ -834,9 +870,6 @@ class SourceExtensionClient private constructor(
                     require(chapters.map { it.chapterId }.toSet().size == chapters.size)
                     chapters.forEach { chapter ->
                         SourceSearchJsonCodec.admitUrl(chapter.url, grant.origins)
-                        if (policyExecution.hasNative(SourcePolicyNativeReadOperation.CHAPTER) &&
-                            !policyExecution.requiresDirectoryChapter(chapter))
-                            policyExecution.chapterInputs(chapter.url, remoteBookId, chapter.chapterId)
                     }
                     admitAttemptLease(nativeLease)
                 }
@@ -1021,7 +1054,7 @@ class SourceExtensionClient private constructor(
         return malformedResponse("chapter-parse", "invalid-document") {
             parseDocument(
                 call(
-                    "parseChapter",
+                    if (searchDescriptor()?.schemaVersion == 2) "parseChapterV2" else "parseChapter",
                     arrayOf<Any?>(response.text.orEmpty(), remoteBookId, chapter.chapterId, chapter.title, chapter.url),
                     "chapter-parse",
                 ).jsonObject,
@@ -1051,8 +1084,9 @@ class SourceExtensionClient private constructor(
             admission = admission,
         )
         return malformedResponse("remote-library-read-parse", "invalid-page") {
-            val root = call("parseRemoteLibrary", arrayOf<Any?>(response.text.orEmpty()), "remote-library-read-parse").jsonObject
-            val items = root.requiredArray("items").map { parseSummary(it.jsonObject) }
+            val mediaVersion = searchDescriptor()?.schemaVersion ?: 1
+            val root = call(if (mediaVersion == 2) "parseRemoteLibraryV2" else "parseRemoteLibrary", arrayOf<Any?>(response.text.orEmpty()), "remote-library-read-parse").jsonObject
+            val items = root.requiredArray("items").map { parseSummary(it.jsonObject, mediaVersion, grant.origins) }
             val nextCursor = root.optionalString("nextCursor")
             val complete = root["complete"]?.jsonPrimitive?.booleanOrNull
                 ?: fail(SourceErrorCode.MALFORMED_SOURCE_RESPONSE, "remote-library-read-parse", "missing-complete")
@@ -1224,7 +1258,7 @@ class SourceExtensionClient private constructor(
         nativeObservation: (ProtectedSourceRequestContext, SourceNetworkResponse) -> Unit = { _, _ -> },
         cookieCustody: org.tsuyomi.core.network.ProtectedSourceCookieCustody? = null,
         admission: (suspend () -> Unit)? = null,
-    ): SourceNetworkResponse {
+    ): SourceNetworkResponse = withSourceReadRetryBudget(enabled = nativeLease != null) {
         val nativeOperation = when (operation) {
             "detail" -> SourcePolicyNativeReadOperation.DETAIL
             "directory" -> SourcePolicyNativeReadOperation.DIRECTORY
@@ -1236,7 +1270,7 @@ class SourceExtensionClient private constructor(
         nativeLease?.let { admitReadLease(it) }
         val request = malformedResponse(networkStage, "invalid-native-request") {
             if (nativeOperation == null) buildNetworkRequest(function, arguments, networkStage, offlineOnly)
-            else admitNativeGet(call(function, arguments, "$networkStage-request").jsonObject)
+            else SourceSearchJsonCodec.admitNativeRead(call(function, arguments, "$networkStage-request").jsonObject, grant.origins)
         }
         val nativeContext = malformedResponse(networkStage, "invalid-native-request") {
             nativeOperation?.let { kind ->
@@ -1244,24 +1278,26 @@ class SourceExtensionClient private constructor(
                     policyExecution.directoryChapterContext(requireNotNull(remoteBookId), requireNotNull(nativeChapter), request,
                         directoryProof, requireNotNull(nativeLease))
                 } else {
-                    val inputs = if (kind == SourcePolicyNativeReadOperation.CHAPTER) {
-                        val chapter = requireNotNull(nativeChapter)
-                        policyExecution.chapterInputs(chapter.url, requireNotNull(remoteBookId), chapter.chapterId)
-                    } else mapOf(SourcePolicyBindingName.BOOK_ID to requireNotNull(remoteBookId))
-                    requireNotNull(policyExecution.builtContext(kind, request, inputs))
+                    require(kind != SourcePolicyNativeReadOperation.CHAPTER) { "Chapter read requires captured directory membership" }
+                    requireNotNull(policyExecution.builtContext(kind, request, mapOf(SourcePolicyBindingName.BOOK_ID to requireNotNull(remoteBookId))))
                 }
             }
         }
         if (nativeLease != null) requirePolicyExports()
         if (!offlineOnly) admission?.invoke()
         val response = try {
-            gateway.request(grant, nativeContext?.request ?: request, operationContext, protectedContext = nativeContext,
-                cookieCustody = cookieCustody, admission = {
+            transientRead(request, enabled = nativeLease != null, admission = {
                 if (!offlineOnly) admission?.invoke()
-                nativeLease?.let { requirePolicyExports() }
+                nativeLease?.let { requirePolicyExports(); admitReadLease(it) }
                 if (directoryProof != null) policyExecution.admitDirectoryChapter(directoryProof, requireNotNull(nativeLease))
-                nativeLease?.let { admitReadLease(it) }
-            })
+            }) {
+                gateway.request(readGrant(nativeContext), nativeContext?.request ?: request, operationContext, protectedContext = nativeContext,
+                    cookieCustody = cookieCustody, admission = {
+                        if (!offlineOnly) admission?.invoke()
+                        nativeLease?.let { requirePolicyExports(); admitReadLease(it) }
+                        if (directoryProof != null) policyExecution.admitDirectoryChapter(directoryProof, requireNotNull(nativeLease))
+                    })
+            }
         } catch (_: org.tsuyomi.core.network.HostNativeTransportUnavailableException) {
             throw SourceProjectionException(SourceFailureCodeV1.UNSUPPORTED)
         } catch (error: HostNetworkException) {
@@ -1281,7 +1317,7 @@ class SourceExtensionClient private constructor(
                 policyExecution.admitDirectoryChapterResponse(directoryProof, requireNotNull(nativeLease), requireNotNull(nativeContext), response)
             }
             nativeLease?.let { admitReadLease(it) }
-            val publicResponse = SourceProjectionJsonCodec.safeView(policyExecution.publicResponseRule(nativeContext), response)
+            val publicResponse = if (nativeContext == null) response else SourceProjectionJsonCodec.rawResponse(response)
             nativeLease?.let { admitReadLease(it) }
             if (nativeLease == null) classify(publicResponse, classifyStage, operation, remoteBookId, chapterId)
             else withReadVerification(nativeContext, nativeLease, { admitReadLease(nativeLease) }, remoteBookId, chapterId) {
@@ -1299,7 +1335,7 @@ class SourceExtensionClient private constructor(
             nativeLease?.let { admitReadLease(it) }
             if (!offlineOnly) admission?.invoke()
             if (nativeContext != null) nativeObservation(nativeContext, response)
-            return publicResponse
+            return@withSourceReadRetryBudget publicResponse
         } catch (error: SourceException) {
             if (!offlineOnly) admission?.invoke()
             if (nativeLease != null) throw error
@@ -1329,7 +1365,7 @@ class SourceExtensionClient private constructor(
                     classify(retried, classifyStage, operation, remoteBookId, chapterId)
                     gateway.rememberLastGood(grant, request, retried)
                     admission?.invoke()
-                    return retried
+                    return@withSourceReadRetryBudget retried
                 } catch (_: SourceException) {
                     Unit
                 }
@@ -1347,7 +1383,7 @@ class SourceExtensionClient private constructor(
                 admission?.invoke()
                 classify(cached, classifyStage, operation, remoteBookId, chapterId)
                 admission?.invoke()
-                return cached
+                return@withSourceReadRetryBudget cached
             } catch (_: SourceException) {
                 gateway.forgetLastGood(grant, request)
                 throw error
@@ -1373,7 +1409,9 @@ class SourceExtensionClient private constructor(
         stage: String,
         offlineOnly: Boolean,
     ): SourceNetworkRequest = try {
-        parseRequest(call(function, arguments, "$stage-request").jsonObject).let { built ->
+        val root = call(function, arguments, "$stage-request").jsonObject
+        (if (sourcePolicy?.nativeReads != null && function in NATIVE_READ_BUILD_EXPORTS) SourceSearchJsonCodec.admitNativeRead(root, grant.origins)
+        else parseRequest(root)).let { built ->
             if (offlineOnly) built.copy(cache = NetworkCacheMode.OFFLINE_ONLY) else built
         }
     } catch (error: CancellationException) {
@@ -1472,7 +1510,8 @@ class SourceExtensionClient private constructor(
                 try { SourceProjectionJsonCodec.decode(result, physicalPage = function == "parseForumPageV1" || function == "parseForumPageV2") }
                 catch (_: IllegalArgumentException) { throw SourceProjectionException(SourceFailureCodeV1.MALFORMED) }
                 catch (_: IllegalStateException) { throw SourceProjectionException(SourceFailureCodeV1.MALFORMED) }
-            } else if (function == "getSearchDescriptorV1" || function == "buildSearchRequestV1" || function == "parseSearchStepV1") {
+            } else if (function in setOf("getSearchDescriptorV1", "buildSearchRequestV1", "parseSearchStepV1",
+                    "getSearchDescriptorV2", "buildSearchRequestV2", "parseSearchStepV2")) {
                 SourceSearchJsonCodec.decode(result)
             } else {
                 requireReaderJsonNesting(result)
@@ -1590,7 +1629,7 @@ internal fun encodeUrlQuery(
     return "${uri.toASCIIString()}?$encoded"
 }
 
-private fun parseSummary(value: JsonObject): SourceBookSummary = SourceBookSummary(
+private fun parseSummary(value: JsonObject, mediaVersion: Int = 1, origins: Set<org.tsuyomi.shared.sourcecontract.HttpsOrigin> = emptySet()): SourceBookSummary = if (mediaVersion == 2) SourceSearchJsonCodec.summary(value, origins, 2) else SourceBookSummary(
     identity = BookIdentity.Remote(value.requiredString("sourceId"), value.requiredString("remoteBookId")),
     title = value.requiredString("title"),
     author = value.optionalString("author"),
@@ -1600,8 +1639,8 @@ private fun parseSummary(value: JsonObject): SourceBookSummary = SourceBookSumma
     authorReference = SourceSearchJsonCodec.authorReference(value["authorReference"]),
 )
 
-private fun parseDetail(value: JsonObject): SourceBookDetail = SourceBookDetail(
-    summary = parseSummary(value.requiredObject("summary")),
+private fun parseDetail(value: JsonObject, mediaVersion: Int = 1, origins: Set<org.tsuyomi.shared.sourcecontract.HttpsOrigin> = emptySet()): SourceBookDetail = SourceBookDetail(
+    summary = parseSummary(value.requiredObject("summary"), mediaVersion, origins),
     description = value.optionalString("description"),
     tags = value.requiredArray("tags").map { it.jsonPrimitive.content },
     status = value.optionalString("status"),
@@ -1634,7 +1673,7 @@ private fun parseUpdateCheck(value: JsonObject): ParsedSourceUpdateCheck {
         lastUpdatedDate = value.optionalLiteralString("lastUpdatedDate"),
     )
 }
-private fun parseHomePage(value: JsonObject): SourceHomePage = SourceHomePage(
+private fun parseHomePage(value: JsonObject, mediaVersion: Int = 1, origins: Set<org.tsuyomi.shared.sourcecontract.HttpsOrigin> = emptySet()): SourceHomePage = SourceHomePage(
     schemaVersion = value["schemaVersion"]?.jsonPrimitive?.int
         ?: throw IllegalArgumentException("Missing home schema version"),
     title = value.requiredString("title"),
@@ -1658,7 +1697,7 @@ private fun parseHomePage(value: JsonObject): SourceHomePage = SourceHomePage(
         SourceHomeSection(
             id = section.requiredString("id"),
             title = section.requiredString("title"),
-            items = section.requiredArray("items").map { parseSummary(it.jsonObject) },
+            items = section.requiredArray("items").map { parseSummary(it.jsonObject, mediaVersion, origins) },
         )
     },
     features = value["features"]

@@ -26,6 +26,7 @@ import org.tsuyomi.shared.sourcecontract.MAX_READER_BLOCK_DEPTH
 import org.tsuyomi.shared.sourcecontract.MAX_READER_BODY_BLOCKS
 import org.tsuyomi.shared.sourcecontract.MAX_READER_DOCUMENT_BLOCKS
 import org.tsuyomi.shared.sourcecontract.MAX_READER_NESTED_BLOCKS
+import org.tsuyomi.shared.sourcecontract.MediaPurpose
 import org.tsuyomi.shared.sourcecontract.ReaderAnchorTarget
 import org.tsuyomi.shared.sourcecontract.ReaderBlock
 import org.tsuyomi.shared.sourcecontract.ReaderDocument
@@ -209,7 +210,7 @@ object ReaderDocumentJsonCodec {
             }
             "image" -> {
                 if (host) return decodeHostImage(value)
-                val base = setOf(idField, "kind", "url")
+                val base = setOf(idField, "kind", if (version2) "resource" else "url")
                 val extras = when {
                     version2 -> setOf("altText", "width", "height", "anchorId")
                     legacy -> setOf("alt", "altText", "width", "height", "aspectRatio")
@@ -218,7 +219,8 @@ object ReaderDocumentJsonCodec {
                 value.requireFields(base, base + extras)
                 ReaderBlock.Image(
                     blockId = blockId,
-                    resource = ReaderResourceRef.RemoteHttps(value.requiredString("url")),
+                    resource = if (version2) decodeMedia(value.requiredObject("resource"))
+                        else ReaderResourceRef.RemoteHttps(value.requiredString("url"), MediaPurpose.SOURCE_AUTHENTICATED),
                     altText = value.optionalString("altText", allowNull) ?: value.optionalString("alt", allowNull),
                     width = value.optionalInt("width", allowNull),
                     height = value.optionalInt("height", allowNull),
@@ -390,8 +392,9 @@ object ReaderDocumentJsonCodec {
         val resource = value.requiredObject("resource")
         val reference = when (resource.requiredString("kind")) {
             "remoteHttps" -> {
-                resource.requireExactKeys("kind", "url")
-                ReaderResourceRef.RemoteHttps(resource.requiredString("url"))
+                resource.requireFields(setOf("kind", "url"), setOf("kind", "url", "purpose"))
+                ReaderResourceRef.RemoteHttps(resource.requiredString("url"),
+                    resource.optionalString("purpose", allowNull = false)?.let(MediaPurpose::fromWire) ?: MediaPurpose.SOURCE_AUTHENTICATED)
             }
             "local" -> {
                 resource.requireExactKeys("kind", "publicationId", "resourceId", "mimeType", "sha256")
@@ -442,7 +445,9 @@ object ReaderDocumentJsonCodec {
                     block.aspectRatio?.let { put("aspectRatio", JsonPrimitive(it)) }
                 } else {
                     val resource = block.resource as? ReaderResourceRef.RemoteHttps ?: error("Local resources cannot be encoded as source data")
-                    put("url", JsonPrimitive(resource.url)); putNullable("altText", block.altText)
+                    put("resource", buildJsonObject {
+                        put("url", JsonPrimitive(resource.url)); put("purpose", JsonPrimitive(resource.purpose.wireValue))
+                    }); putNullable("altText", block.altText)
                     putNullable("width", block.width); putNullable("height", block.height); putNullable("anchorId", block.anchorId)
                 }
             }
@@ -500,9 +505,18 @@ object ReaderDocumentJsonCodec {
         }) }
     }
 
+    private fun decodeMedia(value: JsonObject): ReaderResourceRef.RemoteHttps {
+        value.requireFields(setOf("url"), setOf("url", "purpose"))
+        return ReaderResourceRef.RemoteHttps(value.requiredString("url"),
+            value.optionalString("purpose", allowNull = false)?.let(MediaPurpose::fromWire) ?: MediaPurpose.PUBLIC)
+    }
+
     private fun encodeResource(resource: ReaderResourceRef): JsonObject = buildJsonObject {
         when (resource) {
-            is ReaderResourceRef.RemoteHttps -> { put("kind", JsonPrimitive("remoteHttps")); put("url", JsonPrimitive(resource.url)) }
+            is ReaderResourceRef.RemoteHttps -> {
+                put("kind", JsonPrimitive("remoteHttps")); put("url", JsonPrimitive(resource.url))
+                put("purpose", JsonPrimitive(resource.purpose.wireValue))
+            }
             is ReaderResourceRef.Local -> {
                 put("kind", JsonPrimitive("local")); put("publicationId", JsonPrimitive(resource.publicationId))
                 put("resourceId", JsonPrimitive(resource.resourceId)); put("mimeType", JsonPrimitive(resource.mimeType)); put("sha256", JsonPrimitive(resource.sha256))

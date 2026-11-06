@@ -153,13 +153,14 @@ internal fun ReaderReadingInfoBar(
     visible: Boolean,
     modifier: Modifier = Modifier,
     chapterContentComplete: Boolean = true,
+    contentPositionLabel: String? = null,
 ) {
     if (!visible) return
     val displayPosition = if (progress == position.progress) position else {
         ReaderPosition.fromProgress(progress, position.pageCount, position.pageStep)
     }
     val positionLabel = when {
-        !chapterContentComplete -> boundedReaderPositionLabel(displayPosition, continuous)
+        !chapterContentComplete -> contentPositionLabel ?: boundedReaderPositionLabel(displayPosition, continuous)
         continuous -> stringResource(R.string.reader_chapter_percent, progress)
         else -> stringResource(R.string.reader_page_progress, displayPosition.page, displayPosition.pageCount, progress)
     }
@@ -194,6 +195,10 @@ internal fun ReaderReadingInfoBar(
                 )
                 Text(
                     positionLabel,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.End,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -240,6 +245,7 @@ internal fun ReaderBottomChrome(
     canPreviousChapter: Boolean = (chapterIndex > 0),
     canNextChapter: Boolean = (chapterIndex >= 0 && chapterIndex < chapterCount - 1),
     chapterContentComplete: Boolean = true,
+    contentPositionLabel: String? = null,
 ) {
     val compactHeightPx = with(LocalDensity.current) { 600.dp.roundToPx() }
     val compact = LocalWindowInfo.current.containerSize.height < compactHeightPx
@@ -249,7 +255,7 @@ internal fun ReaderBottomChrome(
         continuousSeek -> ReaderPosition.fromProgress(preview, position.pageCount, position.pageStep)
         else -> ReaderPosition.fromSeekProgress(preview, position.pageCount, position.pageStep)
     }
-    val boundedPositionLabel = if (!chapterContentComplete) boundedReaderPositionLabel(previewPosition, continuousSeek) else ""
+    val boundedPositionLabel = if (!chapterContentComplete) contentPositionLabel ?: boundedReaderPositionLabel(previewPosition, continuousSeek) else ""
     val seekConfirmationLabel = if (chapterContentComplete) "确认本章定位" else stringResource(R.string.reader_confirm_bounded_seek)
     val selectableStops = position.selectablePageCount
     val sliderSteps = if (continuousSeek) 0 else (selectableStops - 2).coerceAtLeast(0)

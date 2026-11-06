@@ -34,6 +34,9 @@ import org.tsuyomi.core.database.MIGRATION_13_14
 import org.tsuyomi.core.database.MIGRATION_14_15
 import org.tsuyomi.core.database.MIGRATION_15_16
 import org.tsuyomi.core.database.MIGRATION_16_17
+import org.tsuyomi.core.database.MIGRATION_17_18
+import org.tsuyomi.core.database.MIGRATION_18_19
+import org.tsuyomi.core.database.MIGRATION_19_20
 import org.tsuyomi.core.database.RoomLibraryRepository
 import org.tsuyomi.core.database.RoomTransferRepository
 import org.tsuyomi.core.database.TsuyomiDatabase
@@ -98,12 +101,15 @@ class TsuyomiApplication : Application() {
                 MIGRATION_14_15,
                 MIGRATION_15_16,
                 MIGRATION_16_17,
+                MIGRATION_17_18,
+                MIGRATION_18_19,
+                MIGRATION_19_20,
             )
             .addCallback(object : androidx.room.RoomDatabase.Callback() {
                 override fun onOpen(db: androidx.sqlite.db.SupportSQLiteDatabase) {
-                    // Only native records have captured authority. Process death never replays a write.
-                    db.execSQL("UPDATE remote_library_reconciliation SET state='UNRESOLVED' WHERE credential_authority IS NOT NULL AND state='IN_FLIGHT'")
-                    db.execSQL("UPDATE remote_library_reconciliation SET state='CANCELLED' WHERE credential_authority IS NOT NULL AND state='PENDING_USER_ACTION'")
+                    // Both SDK and native accepted writes lose live ownership on process death; never replay.
+                    db.execSQL("UPDATE remote_library_reconciliation SET state='UNRESOLVED',revision=revision+1 WHERE state='IN_FLIGHT'")
+                    db.execSQL("UPDATE remote_library_reconciliation SET state='CANCELLED',revision=revision+1 WHERE state='PENDING_USER_ACTION'")
                 }
             })
             .build()
@@ -145,6 +151,7 @@ class TsuyomiApplication : Application() {
         updateRuntime.scheduler
     }
     private val updateScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    internal val importRecoveryScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     override fun onCreate() {
         super.onCreate()
@@ -158,9 +165,12 @@ class TsuyomiApplication : Application() {
                     "operation=${event.operation} stage=${event.stage} outcome=${event.outcome} reason=${event.reason} " +
                     "elapsed_us=${event.elapsedUs} first_stage=${event.firstStage} first_reason=${event.firstReason} " +
                     "first_req=${event.firstRequestId} status=${event.status} bytes=${event.bytes} reads=${event.reads} " +
-                    "count=${event.count} owned=${event.owned} open=${event.open} dropped=${event.droppedEvents}")
+                    "count=${event.count} owned=${event.owned} open=${event.open} dropped=${event.droppedEvents} " +
+                    "host=${event.host} protocol=${event.protocol} reused=${event.reusedConnection} " +
+                    "exception=${event.exceptionClass} frames=${event.frames.joinToString(",")}")
             }
         }
+        transferCoordinator.startRecovery(importRecoveryScope)
         updateScope.launch { updateRuntime.restore() }
     }
 

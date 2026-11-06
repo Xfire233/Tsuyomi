@@ -21,6 +21,7 @@ import org.tsuyomi.shared.smartshelf.HikariSmartRuleTranslation
 import org.tsuyomi.shared.smartshelf.HikariSmartRuleTranslator
 import org.tsuyomi.shared.smartshelf.SmartRuleCodec
 import org.tsuyomi.shared.model.BookIdentity
+import org.tsuyomi.shared.sourcecontract.MediaPurpose
 
 internal object HikariBackupCodec {
     fun parse(root: JsonObject): ImportParseResult = try {
@@ -110,6 +111,7 @@ internal object HikariBackupCodec {
                 authors = item.stringListLenient("authors", warnings, "bookshelf.items[$index].authors", 32, 1024).toSet(),
                 canonicalUrl = canonicalUrl,
                 coverUrl = coverUrl,
+                coverPurpose = MediaPurpose.SOURCE_AUTHENTICATED,
                 status = normalizeStatus(item.string("status")),
                 remoteTags = remoteTags.toSet(),
                 localTags = localTags.toSet(),

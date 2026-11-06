@@ -55,8 +55,9 @@ class SourceMediaOwner internal constructor(
         val evidence = chapter?.takeIf { policy.requiresDirectoryChapter(it) }
             ?.let { directoryEvidence(book.remoteBookId) ?: throw SourceProjectionException(SourceFailureCodeV1.INCOMPLETE) }
         val context = policy.mediaReferrerContext(book.remoteBookId, chapter, referrer, lease, evidence)
-        val proof = context?.let { gateway.captureSourceMediaReferrer(grant, it) }
-        return gateway.fetchSourceMedia(grant, url, referrer, proof) {
+        val mediaGrant = if (context == null) grant else grant.copy(protectedReadRules = grant.protectedReadRules + context.rule)
+        val proof = context?.let { gateway.captureSourceMediaReferrer(mediaGrant, it) }
+        return gateway.fetchSourceMedia(mediaGrant, url, referrer, proof) {
             admitLease()
             admission()
             evidence?.let { policy.admitDirectoryChapter(it, lease) }
@@ -84,30 +85,32 @@ class SourceAccountObservation internal constructor(
     internal val cookieCustody: org.tsuyomi.core.network.ProtectedSourceCookieCustody?,
     internal val readVerificationAllowed: Boolean = true,
 ) {
-    internal var consumedForList = false
 }
 
 class SourceListTraversal internal constructor(
-    internal val operation: String, internal val observation: SourceAccountObservation,
+    internal val operation: String, internal var observation: SourceAccountObservation,
     internal val cookieCustody: org.tsuyomi.core.network.ProtectedSourceCookieCustody?,
     internal val cookieAuthority: String?,
+    internal val retryBudget: SourceReadRetryBudget = SourceReadRetryBudget(),
+    favoriteTargets: Set<String> = emptySet(),
 ) {
+    internal val favoriteTargets: Set<String> = java.util.Collections.unmodifiableSet(favoriteTargets.toSet())
+    internal val observedFavoriteTargets = mutableSetOf<String>()
+    internal val absentFavoriteTargets = mutableSetOf<String>()
+    internal val uncertainFavoriteAbsences = mutableSetOf<String>()
     internal var cursor: String? = null
     internal var page: Int = 1
     internal var complete: Boolean = false
     internal var retired: Boolean = false
+    internal var renewalContext: org.tsuyomi.core.network.ProtectedSourceRequestContext? = null
     internal val cursors = mutableSetOf<String>()
     internal val books = mutableSetOf<String>()
     internal val recordIds = mutableSetOf<String>()
     internal val lock = kotlinx.coroutines.sync.Mutex()
 }
 
-/** Only the SDK's own exact Home GET/parser can mint this current-owner finite option set. */
-internal class SourceHomeOptionEvidence internal constructor(internal val client: Any, internal val lease: SourceReadLease,
-    internal val options: Map<String, Set<String>>, internal val contexts: Map<String, Map<String, String>>)
-
 class SourceHomeTraversal internal constructor(internal val lease: SourceReadLease, internal val client: Any,
-    internal val selectedFilters: Map<String, String>, internal var optionEvidence: SourceHomeOptionEvidence? = null) {
+    internal val selectedFilters: Map<String, String>, internal val retryBudget: SourceReadRetryBudget = SourceReadRetryBudget()) {
     internal var cursor: String? = null
     internal var page = 1
     internal var complete = false
@@ -126,7 +129,7 @@ class SourceHomeContinuation internal constructor(
     internal val page: Int, internal val cursors: Set<String>,
     // A pending one-use renewal cannot be cloned into an ordinary traversal, even for defaults.
     internal val renewalOnly: Boolean = false,
-    internal val optionEvidence: SourceHomeOptionEvidence? = null,
+    internal val retryBudget: SourceReadRetryBudget = SourceReadRetryBudget(),
 ) {
     override fun toString(): String = "SourceHomeContinuation(redacted)"
 }
@@ -134,7 +137,7 @@ class SourceHomeContinuation internal constructor(
 enum class SourceForumOperationPurpose { PAGE, CATALOGUE_BUILD, CHAPTER_SPAN }
 class SourceForumOperation internal constructor(internal val lease: SourceReadLease, internal val client: Any,
     internal val remoteBookId: String, internal val threadId: String, internal val purpose: SourceForumOperationPurpose,
-    internal val startedNanos: Long = System.nanoTime()) {
+    internal val startedNanos: Long = System.nanoTime(), internal val retryBudget: SourceReadRetryBudget = SourceReadRetryBudget()) {
     internal var requests = 0
     internal var pages = 0
     internal var posts = 0
@@ -166,7 +169,7 @@ data class SourceHomePageV2(
     val features: List<SourceHomeFeatureV2>, val tagReferences: List<SourceTagReferenceV1>,
     val nextCursor: String?, val complete: Boolean,
 ) {
-    /** Dependency context is descriptive; only the SDK's own response may mint option authority. */
+    /** Describes filter dependency context; it is not a second capability or bootstrap proof. */
     fun optionContext(filterId: String): Map<String, String> {
         val context = mutableMapOf<String, String>()
         fun ancestors(id: String) {
@@ -205,10 +208,13 @@ data class SourceForumNavigationEntryV1(val entryId: String, val label: String, 
     val physicalPage: Int, val order: Int, val selectionRole: String, val postId: String?)
 data class SourceForumNavigationV1(val sourceId: String, val remoteBookId: String, val threadId: String,
     val revision: String, val catalogueEntries: List<SourceForumNavigationEntryV1>)
-data class SourceForumPresentationV1(val postId: String, val avatarUrl: String?, val signature: List<ReaderBlock>?)
-data class SourceForumCandidateV1(val entryId: String, val label: String, val startPid: String, val provenancePostId: String, val displayOrder: Int)
+data class SourceForumPresentationV1(val postId: String, val avatarUrl: String?, val signature: List<ReaderBlock>?,
+    val avatarPurpose: org.tsuyomi.shared.sourcecontract.MediaPurpose = org.tsuyomi.shared.sourcecontract.MediaPurpose.SOURCE_AUTHENTICATED)
+data class SourceForumCandidateV1(val entryId: String, val label: String, val startPid: String, val provenancePostId: String, val displayOrder: Int,
+    val nextStartPid: String? = null)
 sealed interface SourceForumCoverV1 {
-    data class Present(val url: String, val postId: String) : SourceForumCoverV1
+    data class Present(val url: String, val postId: String,
+        val purpose: org.tsuyomi.shared.sourcecontract.MediaPurpose = org.tsuyomi.shared.sourcecontract.MediaPurpose.SOURCE_AUTHENTICATED) : SourceForumCoverV1
     data object Absent : SourceForumCoverV1
     data object Unresolved : SourceForumCoverV1
 }
@@ -218,7 +224,8 @@ data class SourceForumPage(val sourceId: String, val requestId: String, val remo
     val navigation: SourceForumNavigationV1, val postPresentation: List<SourceForumPresentationV1>,
     val candidates: List<SourceForumCandidateV1>, val candidatesComplete: Boolean, val catalogueSource: ForumCatalogueSource?,
     val coverEvidence: SourceForumCoverV1,
-    val normalizedBytes: Int)
+    val normalizedBytes: Int,
+    val schemaVersion: Int = 1)
 
 enum class SourceFailureCodeV1(val wireValue: String) {
     INVALID_INPUT("invalid-input"), UNSUPPORTED("unsupported"), UPGRADE_REQUIRED("upgrade-required"),
@@ -235,9 +242,17 @@ class SourceReadVerification internal constructor(
     private val remoteBookId: String? = null,
     private val chapterId: String? = null,
     private val homeContinuation: SourceHomeContinuation? = null,
+    internal val retryBudget: SourceReadRetryBudget? = null,
+    val listTraversal: SourceListTraversal? = null,
 ) {
     private var homeRenewalApproved = false
     private var homeRenewalConsumed = false
+    private var classifiedApproved = false
+    private var retryConsumed = false
+    private val listCursor = listTraversal?.cursor
+    private val listPage = listTraversal?.page
+    val method: org.tsuyomi.shared.sourcecontract.NetworkMethod get() = context.request.method
+    val automaticResumeAllowed: Boolean get() = method == org.tsuyomi.shared.sourcecontract.NetworkMethod.GET
     suspend fun requestUrl(sourceId: String, packageSha256: String, grantFingerprint: String?): String {
         if (sourceId != lease.sourceId || packageSha256 != lease.packageSha256 ||
             grantFingerprint != lease.effectiveGrantFingerprint) throw SourceProjectionException(SourceFailureCodeV1.CANCELLED)
@@ -250,9 +265,10 @@ class SourceReadVerification internal constructor(
         if (homeContinuation != null) synchronized(this) { homeRenewalApproved = false }
         require(text.isNotBlank() && text.encodeToByteArray().size <= maxResponseBytes)
         if (requestUrl(sourceId, packageSha256, grantFingerprint) != pageUrl) return false
-        val publicBody = SourceProjectionJsonCodec.safeCapturedBody(policyExecution.publicResponseRule(context), text)
-        classify(publicBody, context.rule.operation.removeSuffix(".read"), remoteBookId, chapterId)
+        if (!automaticResumeAllowed) return false
+        classify(SourceProjectionJsonCodec.boundedBody(text), context.rule.operation.removeSuffix(".read"), remoteBookId, chapterId)
         admit()
+        synchronized(this) { classifiedApproved = true }
         if (homeContinuation != null) synchronized(this) { if (!homeRenewalConsumed) homeRenewalApproved = true }
         return true
     }
@@ -263,13 +279,40 @@ class SourceReadVerification internal constructor(
         else original.client === continuation.client && original.lease.sameAuthority(continuation.lease) &&
             original.selectedFilters == continuation.selectedFilters && original.cursor == continuation.cursor &&
             original.page == continuation.page && original.cursors == continuation.cursors && original.renewalOnly == continuation.renewalOnly &&
-            original.optionEvidence === continuation.optionEvidence
-        if (!homeRenewalApproved || homeRenewalConsumed || context.rule.operation != "home.read" || !matches ||
+            original.retryBudget === continuation.retryBudget
+        if (!automaticResumeAllowed || !homeRenewalApproved || homeRenewalConsumed || context.rule.operation != "home.read" || !matches ||
             !lease.sameAuthority(original.lease) || current.sourceId != lease.sourceId || current.packageSha256 != lease.packageSha256 ||
             current.effectiveGrantFingerprint != lease.effectiveGrantFingerprint) throw SourceProjectionException(SourceFailureCodeV1.CANCELLED)
         homeRenewalApproved = false
         homeRenewalConsumed = true
         original to context
+    }
+    internal fun consumeListRenewal(previous: SourceListTraversal, current: SourceReadLease):
+        org.tsuyomi.core.network.ProtectedSourceRequestContext = synchronized(this) {
+        if (!automaticResumeAllowed || !classifiedApproved || retryConsumed || previous !== listTraversal ||
+            previous.cursor != listCursor || previous.page != listPage || previous.complete ||
+            context.rule.operation != previous.operation || !previous.observation.lease.sameAuthority(lease) ||
+            current.sourceId != lease.sourceId || current.packageSha256 != lease.packageSha256 ||
+            current.effectiveGrantFingerprint != lease.effectiveGrantFingerprint) throw SourceProjectionException(SourceFailureCodeV1.CANCELLED)
+        retryConsumed = true
+        context
+    }
+
+    /** Exact classified GET renewal under NEW owner admission; never re-admit retired browser custody. */
+    suspend fun <T> withRetryBudget(sourceId: String, packageSha256: String, grantFingerprint: String?,
+        admission: suspend () -> Unit, block: suspend () -> T): T {
+        synchronized(this) {
+            if (!automaticResumeAllowed || homeContinuation != null || listTraversal != null || !classifiedApproved || retryConsumed ||
+                sourceId != lease.sourceId || packageSha256 != lease.packageSha256 || grantFingerprint != lease.effectiveGrantFingerprint)
+                throw SourceProjectionException(SourceFailureCodeV1.CANCELLED)
+            retryConsumed = true
+        }
+        admission()
+        val budget = retryBudget ?: SourceReadRetryBudget()
+        budget.expectRenewal(context.request)
+        try {
+            return withSourceReadRetryBudget(budget) { admission(); block().also { admission() } }
+        } finally { budget.clearRenewal() }
     }
     override fun toString(): String = "SourceReadVerification(redacted)"
 }
@@ -277,7 +320,7 @@ class SourceReadVerification internal constructor(
 internal suspend fun <T> withReadVerification(
     context: org.tsuyomi.core.network.ProtectedSourceRequestContext?, lease: SourceReadLease,
     admit: suspend () -> Unit, remoteBookId: String? = null, chapterId: String? = null,
-    homeContinuation: (() -> SourceHomeContinuation?)? = null, block: suspend () -> T,
+    homeContinuation: (() -> SourceHomeContinuation?)? = null, listTraversal: SourceListTraversal? = null, block: suspend () -> T,
 ): T = try { block() } catch (failure: SourceProjectionException) {
     org.tsuyomi.core.network.SourceReadTrace.current()?.failure(
         org.tsuyomi.core.network.SourceReadTrace.sourceReason(failure.code.wireValue))
@@ -288,11 +331,59 @@ internal suspend fun <T> withReadVerification(
     }
     admit()
     throw SourceProjectionException(failure.code, failure.retryAfterMs,
-        SourceReadVerification(context, lease, admit, remoteBookId, chapterId, homeContinuation?.invoke()))
+        SourceReadVerification(context, lease, admit, remoteBookId, chapterId, homeContinuation?.invoke(),
+            kotlinx.coroutines.currentCoroutineContext()[SourceReadRetryBudget], listTraversal))
 }
 
 class SourceProjectionException(val code: SourceFailureCodeV1, val retryAfterMs: Int? = null,
     val readVerification: SourceReadVerification? = null) : Exception(code.wireValue) {
     init { require(readVerification == null || code == SourceFailureCodeV1.VERIFICATION_REQUIRED) }
     override fun toString(): String = "SourceProjectionException(${code.wireValue})"
+}
+
+/** One allowance and one active-time deadline shared by native attempts and verification continuations. */
+internal class SourceReadRetryBudget : kotlin.coroutines.AbstractCoroutineContextElement(Key) {
+    companion object Key : kotlin.coroutines.CoroutineContext.Key<SourceReadRetryBudget> {}
+    private var remainingNanos = 120_000_000_000L
+    private var transientAvailable = true
+    private var renewalRequest: org.tsuyomi.shared.sourcecontract.SourceNetworkRequest? = null
+    @Synchronized fun expectRenewal(request: org.tsuyomi.shared.sourcecontract.SourceNetworkRequest) { renewalRequest = request }
+    @Synchronized fun clearRenewal() { renewalRequest = null }
+    @Synchronized fun admitRequest(request: org.tsuyomi.shared.sourcecontract.SourceNetworkRequest?) {
+        renewalRequest?.let { if (request != it) throw SourceProjectionException(SourceFailureCodeV1.CANCELLED) }
+        renewalRequest = null
+    }
+    @Synchronized fun consumeTransient(): Boolean = if (transientAvailable) { transientAvailable = false; true } else false
+    @Synchronized fun remainingMillis(): Long = remainingNanos / 1_000_000
+    @Synchronized fun charge(nanos: Long) { remainingNanos -= nanos }
+}
+
+internal suspend fun <T> withSourceReadRetryBudget(budget: SourceReadRetryBudget? = null, enabled: Boolean = true,
+    block: suspend () -> T): T {
+    if (!enabled) return block()
+    val active = kotlinx.coroutines.currentCoroutineContext()[SourceReadRetryBudget]
+    val owner = active ?: budget ?: SourceReadRetryBudget()
+    if (active === owner) return block()
+    val remaining = owner.remainingMillis()
+    if (remaining <= 0) throw SourceProjectionException(SourceFailureCodeV1.CAPPED)
+    val started = System.nanoTime()
+    try {
+        return kotlinx.coroutines.withTimeout(remaining) { kotlinx.coroutines.withContext(owner) { block() } }
+    } finally { owner.charge(System.nanoTime() - started) }
+}
+
+internal suspend fun <T> transientRead(request: org.tsuyomi.shared.sourcecontract.SourceNetworkRequest? = null,
+    enabled: Boolean = true, admission: suspend () -> Unit, block: suspend () -> T): T {
+    val budget = kotlinx.coroutines.currentCoroutineContext()[SourceReadRetryBudget]
+    budget?.admitRequest(request)
+    while (true) {
+        admission()
+        try { return block() }
+        catch (failure: org.tsuyomi.core.network.HostNetworkException) {
+            if (!enabled || budget == null || failure.error !in setOf(org.tsuyomi.core.network.HostNetworkError.OFFLINE,
+                    org.tsuyomi.core.network.HostNetworkError.TIMEOUT, org.tsuyomi.core.network.HostNetworkError.TRANSPORT) ||
+                !budget.consumeTransient()) throw failure
+            admission()
+        }
+    }
 }

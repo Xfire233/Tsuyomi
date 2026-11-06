@@ -6,6 +6,12 @@ package org.tsuyomi.core.network
 
 import org.tsuyomi.shared.sourcecontract.DecodeMode
 import org.tsuyomi.shared.sourcecontract.NetworkMethod
+import org.tsuyomi.shared.sourcecontract.HttpsOrigin
+
+/** Signed mutation boundary; the trusted builder owns website path and form semantics. */
+class ProtectedSourceMutationRule(val origin: HttpsOrigin, val method: NetworkMethod) {
+    init { require(method == NetworkMethod.GET || method == NetworkMethod.POST) }
+}
 
 /** Identity-owned stage grant, constructed only from the verified native policy. No ordinary bypass. */
 class ProtectedSourceNativeRule(
@@ -21,7 +27,7 @@ class ProtectedSourceNativeRule(
     val headerNames = headerNames.map { it.lowercase(java.util.Locale.ROOT) }.toSet()
     init {
         require(method == NetworkMethod.GET || method == NetworkMethod.POST)
-        require(!mutation || method == NetworkMethod.POST && redirects.isEmpty())
+        require(!mutation || redirects.isEmpty())
         require(this.headerNames.none { it in FORBIDDEN || it.startsWith("sec-") || it.startsWith("proxy-") })
         require(maxResponseBytes == null || maxResponseBytes in 1..131075)
     }

@@ -10,9 +10,21 @@
   "revision": "2026-10-07-rich-reader",
   "contentDigest": "1111111111111111111111111111111111111111111111111111111111111111",
   "anchors": [
-    { "id": "start", "blockId": "chapter-heading", "codePointOffset": 0 },
-    { "id": "arrival", "blockId": "paragraph-1", "codePointOffset": 0 },
-    { "id": "note-1", "blockId": "note-block-1", "codePointOffset": 0 }
+    {
+      "id": "start",
+      "blockId": "chapter-heading",
+      "codePointOffset": 0
+    },
+    {
+      "id": "arrival",
+      "blockId": "paragraph-1",
+      "codePointOffset": 0
+    },
+    {
+      "id": "note-1",
+      "blockId": "note-block-1",
+      "codePointOffset": 0
+    }
   ],
   "blocks": [
     {
@@ -27,25 +39,57 @@
       "kind": "paragraph",
       "text": "沿海站里，灯火仍然亮着。¹",
       "spans": [
-        { "start": 5, "end": 7, "kind": "strong" },
-        { "start": 7, "end": 9, "kind": "link", "target": { "type": "internal", "contentId": "chapter-2", "fragment": "arrival" } },
-        { "start": 9, "end": 11, "kind": "ruby", "annotation": "liàng zhe" },
-        { "start": 12, "end": 13, "kind": "noteReference", "noteId": "note-1" }
+        {
+          "start": 5,
+          "end": 7,
+          "kind": "strong"
+        },
+        {
+          "start": 7,
+          "end": 9,
+          "kind": "link",
+          "target": {
+            "type": "internal",
+            "contentId": "chapter-2",
+            "fragment": "arrival"
+          }
+        },
+        {
+          "start": 9,
+          "end": 11,
+          "kind": "ruby",
+          "annotation": "liàng zhe"
+        },
+        {
+          "start": 12,
+          "end": 13,
+          "kind": "noteReference",
+          "noteId": "note-1"
+        }
       ]
     },
     {
       "id": "station-image",
       "kind": "image",
-      "url": "https://media.example.test/station.jpg",
       "altText": "雨夜的旧车站",
       "width": 1200,
-      "height": 800
+      "height": 800,
+      "resource": {
+        "url": "https://media.example.test/station.jpg",
+        "purpose": "public"
+      }
     },
     {
       "id": "quoted-letter",
       "kind": "quote",
       "text": "我会在最后一班车之前回来。",
-      "spans": [{ "start": 4, "end": 8, "kind": "emphasis" }],
+      "spans": [
+        {
+          "start": 4,
+          "end": 8,
+          "kind": "emphasis"
+        }
+      ],
       "attribution": "旧信"
     },
     {
@@ -54,16 +98,62 @@
       "ordered": true,
       "start": 2,
       "items": [
-        { "itemId": "route-item-1", "blocks": [{ "id": "route-p-1", "kind": "paragraph", "text": "沿着海堤向北。" }] },
-        { "itemId": "route-item-2", "blocks": [{ "id": "route-p-2", "kind": "paragraph", "text": "在灯塔旁停留。", "preformatted": false }] }
+        {
+          "itemId": "route-item-1",
+          "blocks": [
+            {
+              "id": "route-p-1",
+              "kind": "paragraph",
+              "text": "沿着海堤向北。"
+            }
+          ]
+        },
+        {
+          "itemId": "route-item-2",
+          "blocks": [
+            {
+              "id": "route-p-2",
+              "kind": "paragraph",
+              "text": "在灯塔旁停留。",
+              "preformatted": false
+            }
+          ]
+        }
       ]
     },
     {
       "id": "arrival-table",
       "kind": "table",
       "rows": [
-        { "cells": [{ "text": "车次", "header": true }, { "text": "时间", "header": true }] },
-        { "cells": [{ "text": "末班车" }, { "text": "23:40", "spans": [{ "start": 0, "end": 5, "kind": "code" }] }] }
+        {
+          "cells": [
+            {
+              "text": "车次",
+              "header": true
+            },
+            {
+              "text": "时间",
+              "header": true
+            }
+          ]
+        },
+        {
+          "cells": [
+            {
+              "text": "末班车"
+            },
+            {
+              "text": "23:40",
+              "spans": [
+                {
+                  "start": 0,
+                  "end": 5,
+                  "kind": "code"
+                }
+              ]
+            }
+          ]
+        }
       ]
     },
     {
@@ -72,7 +162,13 @@
       "noteId": "note-1",
       "label": "1",
       "anchorId": "note-1",
-      "blocks": [{ "id": "note-p-1", "kind": "paragraph", "text": "此处的灯火指站台尽头的信号灯。" }]
+      "blocks": [
+        {
+          "id": "note-p-1",
+          "kind": "paragraph",
+          "text": "此处的灯火指站台尽头的信号灯。"
+        }
+      ]
     },
     {
       "id": "post-9001",
@@ -83,7 +179,13 @@
       "floor": 21,
       "createdAt": "2026-10-07T08:15:30Z",
       "replyToPostId": "9000",
-      "blocks": [{ "id": "post-9001-text", "kind": "paragraph", "text": "我也在那座车站等过人。" }]
+      "blocks": [
+        {
+          "id": "post-9001-text",
+          "kind": "paragraph",
+          "text": "我也在那座车站等过人。"
+        }
+      ]
     }
   ]
 }

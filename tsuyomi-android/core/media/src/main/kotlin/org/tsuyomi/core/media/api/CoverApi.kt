@@ -9,6 +9,7 @@ import android.graphics.Bitmap
 import kotlinx.coroutines.flow.Flow
 import org.tsuyomi.core.media.internal.DefaultCoverRepository
 import org.tsuyomi.shared.sourcecontract.HttpsOrigin
+import org.tsuyomi.shared.sourcecontract.MediaPurpose
 
 data class CoverMediaPayload(val bytes: ByteArray, val contentType: String)
 
@@ -39,6 +40,7 @@ sealed interface SourceMediaReference {
         val remoteBookId: String,
         val coverUrl: String?,
         val canonicalReferrer: String?,
+        val coverPurpose: MediaPurpose = MediaPurpose.SOURCE_AUTHENTICATED,
     ) : SourceMediaReference
     class Chapter(
         val document: org.tsuyomi.shared.sourcecontract.ReaderDocument,
@@ -67,6 +69,7 @@ data class CoverRequest(
     val fallback: FallbackSpec,
     val mediaKind: MediaKind = MediaKind.COVER,
     val sourceReference: SourceMediaReference? = null,
+    val purpose: MediaPurpose = MediaPurpose.SOURCE_AUTHENTICATED,
 ) {
     init {
         require(sourceId.isNotBlank())
@@ -113,7 +116,8 @@ object CoverRepositoryFactory {
         sourceId: String,
         packageRevision: String,
         credentialRevision: String,
-        mediaFetcher: CoverMediaFetcher? = null,
+        mediaFetcher: CoverMediaFetcher,
+        durableOwner: String? = null,
     ): CoverRepository = DefaultCoverRepository(
         context = context.applicationContext,
         origins = origins,
@@ -122,5 +126,29 @@ object CoverRepositoryFactory {
         packageRevision = packageRevision,
         credentialRevision = credentialRevision,
         mediaFetcher = mediaFetcher,
+        durableOwner = durableOwner,
     )
+
+    /** Copies only a caller-proven old owner; unknown historical namespaces are never enumerated. */
+    fun migrateOwnedBytes(context: Context, sourceId: String, packageRevision: String, credentialRevision: String,
+        owner: String, previousOwner: String? = null) {
+        fun digest(value: String) = java.security.MessageDigest.getInstance("SHA-256").digest(value.encodeToByteArray())
+            .take(12).joinToString("") { "%02x".format(it.toInt() and 255) }
+        val from = if (previousOwner == null) "cover-${digest("$sourceId\u0000$packageRevision\u0000$credentialRevision")}" else
+            "cover-${digest("$sourceId\u0000owner:$previousOwner")}" 
+        val to = "cover-${digest("$sourceId\u0000owner:$owner")}" 
+        if (from == to) return
+        fun store(namespace: String) = org.tsuyomi.core.files.QuotaFileStore(org.tsuyomi.core.files.StorageRoots.from(context),
+            org.tsuyomi.core.files.StorageRoot.CACHE, namespace, org.tsuyomi.core.files.StorageQuota(128L * 1024 * 1024, 4_000))
+        val old = store(from)
+        val current = store(to)
+        val marker = "migration/$from"
+        if (current.read(marker) != null) return
+        for (entry in old.entries()) {
+            if (entry.relativePath.startsWith("migration/")) continue
+            val bytes = old.read(entry.relativePath) ?: continue
+            if (current.read(entry.relativePath) == null) current.write(entry.relativePath, bytes)
+        }
+        current.write(marker, byteArrayOf(1))
+    }
 }

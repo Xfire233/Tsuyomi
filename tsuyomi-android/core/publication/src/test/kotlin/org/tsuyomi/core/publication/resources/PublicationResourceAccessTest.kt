@@ -38,97 +38,58 @@ import org.tsuyomi.shared.sourcecontract.NetworkMethod
 
 class PublicationResourceAccessTest {
     @Test
-    fun missing_or_mismatched_grant_never_transports() = runBlocking {
+    fun passive_images_need_no_origin_or_publication_permission() = runBlocking {
         val transport = RecordingTransport { request -> success(request) }
-        val grants = InMemoryGrantPersistence()
-        val access = access(grants, transport)
-
-        assertEquals(
-            PublicationResourceFetchResult.Rejected(PublicationResourceRejection.NO_GRANT),
-            access.fetch(PUBLICATION_ID, ORIGINAL_DIGEST, RESOURCE_URL),
-        )
-        access.grant(PUBLICATION_ID, ORIGINAL_DIGEST, setOf(ORIGIN), setOf("image/png"))
-        assertRejected(
-            access.fetch("123e4567-e89b-12d3-a456-426614174001", ORIGINAL_DIGEST, RESOURCE_URL),
-            PublicationResourceRejection.NO_GRANT,
-        )
-        assertEquals(
-            PublicationResourceFetchResult.Rejected(PublicationResourceRejection.GRANT_MISMATCH),
-            access.fetch(PUBLICATION_ID, OTHER_DIGEST, RESOURCE_URL),
-        )
-        assertEquals(
-            PublicationResourceFetchResult.Rejected(PublicationResourceRejection.ORIGIN_NOT_GRANTED),
-            access.fetch(PUBLICATION_ID, ORIGINAL_DIGEST, "https://other.example/cover.png"),
-        )
-        assertEquals(
-            PublicationResourceFetchResult.Rejected(PublicationResourceRejection.INVALID_URL),
-            access.fetch(PUBLICATION_ID, ORIGINAL_DIGEST, "http://assets.example/cover.png"),
-        )
-        assertEquals(0, transport.requests.size)
+        val access = access(InMemoryGrantPersistence(), transport)
+        assertTrue(access.fetch(PUBLICATION_ID, ORIGINAL_DIGEST, RESOURCE_URL) is PublicationResourceFetchResult.Success)
+        assertTrue(access.fetch(PUBLICATION_ID, ORIGINAL_DIGEST, "https://new-cdn.example/cover.png") is PublicationResourceFetchResult.Success)
+        assertTrue(access.fetch("123e4567-e89b-12d3-a456-426614174001", ORIGINAL_DIGEST, RESOURCE_URL) is PublicationResourceFetchResult.Success)
+        assertRejected(access.fetch("not-a-publication", ORIGINAL_DIGEST, RESOURCE_URL), PublicationResourceRejection.INVALID_INPUT)
+        assertRejected(access.fetch(PUBLICATION_ID, ORIGINAL_DIGEST, "http://assets.example/cover.png"), PublicationResourceRejection.INVALID_URL)
+        assertEquals(3, transport.requests.size)
     }
 
     @Test
-    fun grants_are_persisted_privately_and_bound_to_the_original_digest() = runBlocking {
-        val root = Files.createTempDirectory("publication-resource-grants").toFile()
+    fun original_bindings_persist_privately_and_reuse_only_exact_digest_cache() = runBlocking {
+        val root = Files.createTempDirectory("publication-resource-bindings").toFile()
         try {
             val roots = StorageRoots(File(root, "no-backup"), File(root, "cache"))
-            val firstStore = QuotaFileStore(
-                roots = roots,
-                root = StorageRoot.NO_BACKUP,
-                namespace = "publication-resource-grants",
-                quota = StorageQuota(8L * 1024 * 1024, 1),
-            )
-            val firstPersistence = PrivatePublicationGrantPersistence(firstStore)
-            val first = access(firstPersistence, RecordingTransport { request -> success(request) })
-            val grant = first.grant(PUBLICATION_ID, ORIGINAL_DIGEST, setOf(ORIGIN), setOf("image/png"))
-
-            assertEquals(PublicationResourceGrant(PUBLICATION_ID, ORIGINAL_DIGEST, setOf(ORIGIN), setOf("image/png")), grant)
+            val firstStore = QuotaFileStore(roots, StorageRoot.NO_BACKUP, "publication-resource-grants", StorageQuota(8L * 1024 * 1024, 1))
+            val bindings = PrivatePublicationBindingPersistence(firstStore)
+            val cache = InMemoryResourceCache()
+            val first = access(bindings, RecordingTransport { request -> success(request) }, cache)
+            assertTrue(first.fetch(PUBLICATION_ID, ORIGINAL_DIGEST, RESOURCE_URL) is PublicationResourceFetchResult.Success)
+            val binding = requireNotNull(bindings.load()[PUBLICATION_ID])
+            assertEquals(ORIGINAL_DIGEST, binding.originalSha256)
             assertTrue(firstStore.directory().canonicalPath.startsWith(roots.noBackupDirectory.canonicalPath))
-
-            val restarted = access(
-                persistence(roots),
-                RecordingTransport { request -> success(request) },
-            )
-            assertEquals(grant, restarted.grantSnapshot(PUBLICATION_ID, ORIGINAL_DIGEST))
-            assertEquals(setOf(ORIGIN), restarted.origins(PUBLICATION_ID, ORIGINAL_DIGEST))
-            assertEquals(null, restarted.grantSnapshot(PUBLICATION_ID, OTHER_DIGEST))
+            val transport = RecordingTransport { request -> success(request) }
+            val restarted = access(persistence(roots), transport, cache)
+            assertTrue(restarted.fetch(PUBLICATION_ID, ORIGINAL_DIGEST, RESOURCE_URL) is PublicationResourceFetchResult.Success)
+            assertEquals(0, transport.requests.size)
+            restarted.bindOriginal(PUBLICATION_ID, OTHER_DIGEST)
+            assertTrue(restarted.fetch(PUBLICATION_ID, OTHER_DIGEST, RESOURCE_URL) is PublicationResourceFetchResult.Success)
+            assertEquals(1, transport.requests.size)
             assertTrue(restarted.revoke(PUBLICATION_ID))
-            assertTrue(restarted.origins(PUBLICATION_ID, ORIGINAL_DIGEST).isEmpty())
-        } finally {
-            root.deleteRecursively()
-        }
+            assertTrue(persistence(roots).load().isEmpty())
+        } finally { root.deleteRecursively() }
     }
 
     @Test
-    fun grants_reject_private_origins_unusual_ports_and_active_content_types() = runBlocking {
-        val access = access()
-        val invalidOrigins = listOf(
-            "http://assets.example",
-            "https://127.0.0.1",
-            "https://192.0.2.1",
-            "https://10.0.0.8",
-            "https://169.254.169.254",
-            "https://198.18.0.1",
-            "https://[::1]",
-            "https://assets.example:8443",
-            "https://user@assets.example",
-            "https://assets.example/",
-            "https://inside.local",
-        )
-        invalidOrigins.forEach { origin ->
-            assertIllegalGrant { access.grant(PUBLICATION_ID, ORIGINAL_DIGEST, setOf(origin), setOf("image/png")) }
+    fun unsafe_logical_urls_never_reach_transport() = runBlocking {
+        val transport = RecordingTransport { request -> success(request) }
+        val access = access(InMemoryGrantPersistence(), transport)
+        listOf("http://assets.example/image.png", "https://assets.example:8443/image.png",
+            "https://user@assets.example/image.png", "https://inside.local/image.png").forEach { url ->
+            assertRejected(access.fetch(PUBLICATION_ID, ORIGINAL_DIGEST, url), PublicationResourceRejection.INVALID_URL)
         }
-        listOf("image/svg+xml", "text/html", "font/woff2", "image/gif").forEach { mime ->
-            assertIllegalGrant { access.grant(PUBLICATION_ID, ORIGINAL_DIGEST, setOf(ORIGIN), setOf(mime)) }
-        }
+        assertTrue(transport.requests.isEmpty())
     }
 
     @Test
-    fun granted_rasters_use_credential_free_requests_and_successful_results_are_cached() = runBlocking {
+    fun rasters_use_credential_free_requests_and_successful_results_are_cached() = runBlocking {
         val transport = RecordingTransport { request -> success(request) }
         val cache = InMemoryResourceCache()
         val access = access(InMemoryGrantPersistence(), transport, cache)
-        access.grant(PUBLICATION_ID, ORIGINAL_DIGEST, setOf(ORIGIN), setOf("image/png"))
 
         val first = access.fetch(PUBLICATION_ID, ORIGINAL_DIGEST, RESOURCE_URL) as PublicationResourceFetchResult.Success
         assertEquals("image/png", first.mimeType)
@@ -137,7 +98,7 @@ class PublicationResourceAccessTest {
         val request = transport.requests.single()
         assertEquals(RESOURCE_URL, request.url.toASCIIString())
         assertEquals(NetworkMethod.GET, request.method)
-        assertEquals(mapOf("Accept" to "image/png"), request.headers)
+        assertEquals(mapOf("Accept" to "image/jpeg, image/png"), request.headers)
         assertEquals(null, request.body)
         assertEquals(null, request.referrer)
         assertTrue(cache.entries().isNotEmpty())
@@ -154,7 +115,6 @@ class PublicationResourceAccessTest {
             if (hopIndex.getAndIncrement() == 0) response(request, 302, "location" to "/images/cover.png") else success(request)
         }
         val access = access(InMemoryGrantPersistence(), transport)
-        access.grant(PUBLICATION_ID, ORIGINAL_DIGEST, setOf(ORIGIN), setOf("image/png"))
 
         val result = access.fetch(PUBLICATION_ID, ORIGINAL_DIGEST, RESOURCE_URL) as PublicationResourceFetchResult.Success
         assertArrayEquals(PNG, result.bytes)
@@ -165,9 +125,19 @@ class PublicationResourceAccessTest {
     }
 
     @Test
-    fun cross_origin_downgrade_credentials_and_nonstandard_port_redirects_are_rejected() = runBlocking {
+    fun a_safe_public_cdn_redirect_is_anonymous_on_both_hops() = runBlocking {
+        val transport = RecordingTransport { request ->
+            if (request.url.host == "assets.example") response(request, 302, "location" to "https://new-cdn.example/image.png") else success(request)
+        }
+        val result = access(InMemoryGrantPersistence(), transport).fetch(PUBLICATION_ID, ORIGINAL_DIGEST, RESOURCE_URL)
+        assertTrue(result is PublicationResourceFetchResult.Success)
+        assertEquals(listOf("assets.example", "new-cdn.example"), transport.requests.map { it.url.host })
+        assertTrue(transport.requests.all { it.referrer == null && it.headers.keys == setOf("Accept") })
+    }
+
+    @Test
+    fun downgrade_credentials_and_nonstandard_port_redirects_are_rejected() = runBlocking {
         val locations = listOf(
-            "https://other.example/image.png",
             "http://assets.example/image.png",
             "https://assets.example:8443/image.png",
             "https://user@assets.example/image.png",
@@ -175,7 +145,6 @@ class PublicationResourceAccessTest {
         locations.forEach { location ->
             val transport = RecordingTransport { request -> response(request, 302, "location" to location) }
             val access = access(InMemoryGrantPersistence(), transport)
-            access.grant(PUBLICATION_ID, ORIGINAL_DIGEST, setOf(ORIGIN), setOf("image/png"))
 
             assertRejected(access.fetch(PUBLICATION_ID, ORIGINAL_DIGEST, RESOURCE_URL), PublicationResourceRejection.REDIRECT_REJECTED)
             assertEquals(1, transport.requests.size)
@@ -186,7 +155,6 @@ class PublicationResourceAccessTest {
     fun redirects_are_bounded_before_an_excess_hop_is_requested() = runBlocking {
         val transport = RecordingTransport { request -> response(request, 302, "location" to "/again") }
         val access = access(InMemoryGrantPersistence(), transport)
-        access.grant(PUBLICATION_ID, ORIGINAL_DIGEST, setOf(ORIGIN), setOf("image/png"))
 
         assertRejected(access.fetch(PUBLICATION_ID, ORIGINAL_DIGEST, RESOURCE_URL), PublicationResourceRejection.REDIRECT_LIMIT)
         assertEquals(6, transport.requests.size)
@@ -209,7 +177,6 @@ class PublicationResourceAccessTest {
             cache,
             PublicationResourceBudgets(PNG.size, PNG.size.toLong()),
         )
-        access.grant(PUBLICATION_ID, ORIGINAL_DIGEST, setOf(ORIGIN), setOf("image/png"))
 
         assertRejected(access.fetch(PUBLICATION_ID, ORIGINAL_DIGEST, RESOURCE_URL), PublicationResourceRejection.RESOURCE_LIMIT)
         assertTrue(cache.entries().isEmpty())
@@ -226,7 +193,6 @@ class PublicationResourceAccessTest {
         }
         val cache = InMemoryResourceCache()
         val access = access(InMemoryGrantPersistence(), transport, cache)
-        access.grant(PUBLICATION_ID, ORIGINAL_DIGEST, setOf(ORIGIN), setOf("image/png"))
 
         assertRejected(
             access.fetch(PUBLICATION_ID, ORIGINAL_DIGEST, "https://assets.example/bad.png"),
@@ -248,7 +214,6 @@ class PublicationResourceAccessTest {
             InMemoryResourceCache(),
             PublicationResourceBudgets(PNG.size, PNG.size.toLong() + PNG.size / 2),
         )
-        access.grant(PUBLICATION_ID, ORIGINAL_DIGEST, setOf(ORIGIN), setOf("image/png"))
 
         assertTrue(access.fetch(PUBLICATION_ID, ORIGINAL_DIGEST, RESOURCE_URL) is PublicationResourceFetchResult.Success)
         val second = access.fetch(PUBLICATION_ID, ORIGINAL_DIGEST, "https://assets.example/second.png")
@@ -270,7 +235,6 @@ class PublicationResourceAccessTest {
             InMemoryResourceCache(),
             PublicationResourceBudgets(PNG.size, PNG.size.toLong()),
         )
-        access.grant(PUBLICATION_ID, ORIGINAL_DIGEST, setOf(ORIGIN), setOf("image/png"))
 
         val first = async { access.fetch(PUBLICATION_ID, ORIGINAL_DIGEST, RESOURCE_URL) }
         val firstRequest = started.await()
@@ -292,7 +256,6 @@ class PublicationResourceAccessTest {
         }
         val cache = InMemoryResourceCache()
         val access = access(InMemoryGrantPersistence(), transport, cache)
-        access.grant(PUBLICATION_ID, ORIGINAL_DIGEST, setOf(ORIGIN), setOf("image/png"))
         val pending = async { access.fetch(PUBLICATION_ID, ORIGINAL_DIGEST, RESOURCE_URL) }
         val request = started.await()
 
@@ -319,20 +282,17 @@ class PublicationResourceAccessTest {
         }
         val cache = InMemoryResourceCache()
         val access = access(InMemoryGrantPersistence(), transport, cache)
-        access.grant(PUBLICATION_ID, ORIGINAL_DIGEST, setOf(ORIGIN), setOf("image/png"))
         val pending = async { access.fetch(PUBLICATION_ID, ORIGINAL_DIGEST, RESOURCE_URL) }
         val oldRequest = started.await()
 
-        assertRejected(
-            access.fetch(PUBLICATION_ID, OTHER_DIGEST, RESOURCE_URL),
-            PublicationResourceRejection.GRANT_MISMATCH,
-        )
+        access.bindOriginal(PUBLICATION_ID, OTHER_DIGEST)
+        assertTrue(access.fetch(PUBLICATION_ID, OTHER_DIGEST, RESOURCE_URL) is PublicationResourceFetchResult.Success)
         release.complete(success(oldRequest))
         assertRejected(pending.await(), PublicationResourceRejection.REVOKED)
-        assertTrue(cache.entries().isEmpty())
+        assertEquals(1, cache.entries().size)
 
-        access.grant(PUBLICATION_ID, OTHER_DIGEST, setOf(ORIGIN), setOf("image/png"))
         assertTrue(access.fetch(PUBLICATION_ID, OTHER_DIGEST, RESOURCE_URL) is PublicationResourceFetchResult.Success)
+        assertRejected(access.fetch(PUBLICATION_ID, ORIGINAL_DIGEST, RESOURCE_URL), PublicationResourceRejection.REVOKED)
         assertEquals(2, transport.requests.size)
     }
 
@@ -356,7 +316,6 @@ class PublicationResourceAccessTest {
             cache,
             PublicationResourceBudgets(PNG.size, PNG.size.toLong()),
         )
-        access.grant(PUBLICATION_ID, ORIGINAL_DIGEST, setOf(ORIGIN), setOf("image/png"))
         val pending = async { access.fetch(PUBLICATION_ID, ORIGINAL_DIGEST, RESOURCE_URL) }
         val firstRequest = started.await()
 
@@ -392,7 +351,6 @@ class PublicationResourceAccessTest {
                 cache,
                 PublicationResourceBudgets(PNG.size, PNG.size.toLong()),
             )
-            access.grant(PUBLICATION_ID, ORIGINAL_DIGEST, setOf(ORIGIN), setOf("image/png"))
 
             assertRejected(access.fetch(PUBLICATION_ID, ORIGINAL_DIGEST, RESOURCE_URL), rejection)
             assertTrue(cache.entries().isEmpty())
@@ -403,14 +361,13 @@ class PublicationResourceAccessTest {
     }
 
     @Test
-    fun ungranted_or_active_response_types_never_enter_cache() = runBlocking {
-        listOf("image/jpeg", "image/svg+xml", "text/html").forEach { mimeType ->
+    fun unsupported_active_response_types_never_enter_cache() = runBlocking {
+        listOf("image/svg+xml", "text/html", "image/gif").forEach { mimeType ->
             val transport = RecordingTransport { request ->
                 response(request, 200, "content-type" to mimeType)
             }
             val cache = InMemoryResourceCache()
             val access = access(InMemoryGrantPersistence(), transport, cache)
-            access.grant(PUBLICATION_ID, ORIGINAL_DIGEST, setOf(ORIGIN), setOf("image/png"))
 
             assertRejected(access.fetch(PUBLICATION_ID, ORIGINAL_DIGEST, RESOURCE_URL), PublicationResourceRejection.CONTENT_TYPE)
             assertTrue(cache.entries().isEmpty())
@@ -418,14 +375,14 @@ class PublicationResourceAccessTest {
     }
 
     private fun access(
-        grants: PublicationGrantPersistence = InMemoryGrantPersistence(),
+        bindings: PublicationBindingPersistence = InMemoryGrantPersistence(),
         transport: RecordingTransport = RecordingTransport { request -> success(request) },
         cache: InMemoryResourceCache = InMemoryResourceCache(),
         budgets: PublicationResourceBudgets = PublicationResourceBudgets(),
-    ) = PublicationResourceAccess(grants, transport, cache, budgets)
+    ) = PublicationResourceAccess(bindings, transport, cache, budgets)
 
-    private fun persistence(roots: StorageRoots): PrivatePublicationGrantPersistence =
-        PrivatePublicationGrantPersistence(
+    private fun persistence(roots: StorageRoots): PrivatePublicationBindingPersistence =
+        PrivatePublicationBindingPersistence(
             QuotaFileStore(
                 roots = roots,
                 root = StorageRoot.NO_BACKUP,
@@ -434,23 +391,15 @@ class PublicationResourceAccessTest {
             ),
         )
 
-    private fun assertIllegalGrant(block: suspend () -> Unit) {
-        try {
-            runBlocking { block() }
-            throw AssertionError("Expected invalid grant to be rejected")
-        } catch (_: IllegalArgumentException) {
-            // Invalid authorization inputs cannot be persisted.
-        }
-    }
 
     private fun assertRejected(result: PublicationResourceFetchResult, status: PublicationResourceRejection) {
         assertEquals(PublicationResourceFetchResult.Rejected(status), result)
     }
 
-    private class InMemoryGrantPersistence : PublicationGrantPersistence {
-        private val values = linkedMapOf<String, StoredPublicationResourceGrant>()
-        override fun load(): Map<String, StoredPublicationResourceGrant> = values.toMap()
-        override fun replace(grants: Map<String, StoredPublicationResourceGrant>) {
+    private class InMemoryGrantPersistence : PublicationBindingPersistence {
+        private val values = linkedMapOf<String, StoredPublicationResourceBinding>()
+        override fun load(): Map<String, StoredPublicationResourceBinding> = values.toMap()
+        override fun replace(grants: Map<String, StoredPublicationResourceBinding>) {
             values.clear()
             values.putAll(grants)
         }

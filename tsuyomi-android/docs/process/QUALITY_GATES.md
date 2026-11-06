@@ -14,7 +14,7 @@ Gate 是进入下一阶段或合并/发布的判定点，不是工作范围或�
 
 本文件的固定生命周期使用 `G0–G7`；Android UI 审阅过程使用 `UI-R0–UI-R4.1`；产品工作范围使用 `P1–P4`/`P4A–P4C`；Review Graph 节点写为 `RG-L01`、`RG-B03` 等。历史文件名和 schema 可保留旧名，但当前决策不得只写无命名空间的 `R1` 或 `Gate 4`。
 
-每个非平凡变更复用同一个 Change Packet，不为计划、设计、技术审阅或 PR 另造互不兼容的格式：
+需要计划或跨边界审阅的变更复用同一个 Change Packet，不为计划、设计、技术审阅或 PR 另造互不兼容的格式。常规、已定、低风险修复按 G0 使用简短范围与结果摘要，不强制填写完整计划包：
 
 ```text
 Change identity and immutable baseline/input
@@ -35,9 +35,11 @@ Implementation/merge authorization result
 
 ### G0. Plan and execution authorization
 
-实现前，记录版本化计划包：目标/非目标、端到端与失败路径、组件和迁移、UI 影响、风险、验收矩阵、回退提交顺序。需要 UI/交互/golden 评审的变更由独立 UI/UX 审阅者检查；整体架构、安全、生命周期、并发/取消或验证风险由独立技术审阅者检查。审阅结论绑定计划输入。此流程不要求特定 agent、角色工具或个人工作站集成。
+先按实际受影响边界判断风险，而不按文件数或修改行数。常规、已定、低风险修复只记录目标/范围、实际终点、必要定向回归和一个结果摘要；复用已接受的 contract 与现有实施授权，不强制版本化计划包、独立计划审阅、固定双代理或全图 UI-R1。Documentation/workflow-only 变更同样按实际影响选择审阅范围，不继承 Android 构建/设备任务。
 
-开始实现前须有该项目要求的计划审阅和实施授权；授权范围扩大、UI 增加或风险变化时须重新审阅。实施授权不取代受保护分支的用户合并确认。
+新增或改变协议/凭据/持久化/并发与取消等核心边界、实质架构或未定验收决策时，才使用适用的完整计划：目标/非目标、端到端与失败路径、组件和迁移、UI 影响、风险、验收矩阵、回退边界。新增可见 UI、material reshape 或未定设计按 G2 处理；技术风险按 G4 处理，不按角色数增加固定陪跑轮次。该分类不能绕过既有 Phase 的明确实施前提或人工授权。
+
+开始实现前须有该项目实际要求的审阅和实施授权；只有范围扩大、新 UI 或新风险使既有决定不再覆盖时，才重审受影响部分。G5 单独拥有本地执行授权；实施授权不取代受保护检查或用户合并确认。
 
 ### G1. Scope
 
@@ -48,7 +50,7 @@ Implementation/merge authorization result
 - persisted/effective/capability 状态；
 - 安全、隐私、E-ink、无障碍、离线和失败边界；
 - 回退时允许丢弃和必须保留的数据。
-- Android UI/交互改动遵循仓库级 `UI-R1` 的 scope/evidence 选择流程；`.agents/skills/tsuyomi-android-review/SKILL.md` 是可选的本地操作指南，不是前置工具。独立评审、受影响 Review Graph 节点和验证证据仍按本项目要求记录；忽略报告只选择受影响范围，不授予批准。
+- Android UI/交互改动按 G5 Tier 2 选择受影响节点和证据；已知 owner 的低风险小修复可直接引用相关节点/状态，不强制全图 UI-R1。`.agents/skills/tsuyomi-android-review/SKILL.md` 提供匹配分支的可选操作指南，不是前置工具；影响报告不授予执行或人工批准。
 - Every explicit user design correction or supersession is reconciled into the owning active contract in the same work session, then propagated to the affected Review Graph obligation and highest observable regression seam. Chat, private memory, issue drafts, prototype comments and screenshots are not sufficient standalone persistence. Optional continuity practices are described in [`DESIGN_MEMORY_WORKFLOW.md`](DESIGN_MEMORY_WORKFLOW.md).
 
 ### G2. Design
@@ -79,7 +81,7 @@ G2 按实际设计变更适用，不因非平凡工作自动触发。Workflow-on
 
 ### G4. Independent technical review
 
-独立技术评审对目标 Git 输入检查：
+核心跨协议/凭据/持久化/并发等边界的变更，在完整候选输入上做一次独立技术评审；常规已定低风险修复不因此自动增加独立审阅轮次，明确请求的审阅及 PR/Phase 要求仍适用。独立指审阅者未实现被审候选，不是固定两个代理；一位具备相应能力的独立审阅者可以分别标注 **Standards**（现行工程约束）与 **Spec**（最新要求及 owning contract）结论。按实际影响检查：
 
 - 正确性、生命周期、并发/取消、资源与分配；
 - 状态所有权和模块依赖；
@@ -90,13 +92,13 @@ G2 按实际设计变更适用，不因非平凡工作自动触发。Workflow-on
 
 从受影响调用链追踪完整 operation lifetime，而不只看修改行：readiness 判定及其真实消费者、每个 suspension 后回到 Main 的消费者、取消/retirement 与已 admitted completion 的归属、一次性 intent 的消费时点、实际存储 key 及读写/恢复路径。涉及 fixture/呈现时核对确定性的 immutable input，并区分 mounted/displayed/raw observable 与 retained/decorated 状态；局部值正确不证明下游可见结果正确。复用受影响 original tests 和 production seam 评估覆盖，不新建第二套审阅模板或验证产品。
 
-在实现中发现这些生命周期或下游风险时，先做对应的有界 source review，再继续依赖它的宽范围验证；最终独立技术评审仍须针对完整候选输入。Source review 是只读推理，不计作编译、runtime 或人工批准。
+在实现中发现具体生命周期或下游风险时，先做对应的有界 source review，再继续依赖它的宽范围验证；这不新增固定预审轮次，最终需要独立评审时仍覆盖完整候选输入。Source review 是只读推理，不计作编译、runtime 或人工批准。
 
-每个 finding 必须记录严重度、证据路径、源头修复、验证及关闭时的候选输入/已有提交引用；未获准提交的 worktree 用固定 snapshot/diff 标识，不为关闭 finding 自动创建提交。目标输入改变时，只允许明确标注“不影响审阅范围”，否则重审。公开仓库只保留适合长期维护的结论和规则，不提交本地会话、提示词或私有审阅转录。
+每个 finding 必须指出具体可达失效路径、严重度、primary evidence、违反的约束/验收项及有界源头修复；证据不足时标注假设与真正缺失的观察，不以索要更大证明包代替论证。记录关闭时的候选输入及适用验证；未获准提交的 worktree 用固定 snapshot/diff 标识，不为关闭 finding 自动创建提交。修复后仅复核受影响 findings、调用者及新风险；不受影响的结论复用并说明依据，不机械重跑完整双轴审阅。候选发生实质新变化时重新覆盖该变化，不把“一次”当作永久免审。公开仓库只保留适合长期维护的结论和规则，不提交本地会话、提示词或私有审阅转录。
 
 ### G4.5. PR admission and merge authorization
 
-PR 创建后及最终功能变更后，必须对 PR head 再进行独立技术审阅；新 finding 必须按严重度关闭，head 变化会使受影响审阅失效。所有 required checks 成功后仍必须等待用户人工确认才可合并。设计/技术审阅结论、CI success 和实施授权都不等同于 GitHub review 或合并许可。
+PR admission 的独立技术评审必须覆盖当前 PR head；可复用绑定相同候选内容的 G4 结论，不因创建 PR 再审相同字节。最终功能变更后只重审受影响部分及新风险，新 finding 按严重度关闭；head 变化使受影响结论失效。所有 required checks 成功后仍必须等待用户人工确认才可合并。设计/技术审阅结论、CI success 和实施授权都不等同于 GitHub review 或合并许可。
 
 合并操作先记录最新 PR head、目标 base 与对应 PR CI run；确认五项 required checks 在当前候选输入上全部成功，并核对 planner 选中的关键步骤确实执行。没有受影响任务的检查只能记录为 planner no-op，不能称为测试执行通过。常规使用 `gh pr merge <PR> --squash --match-head-commit <verified-head>`，由 strict branch protection 拒绝过期 base 或未完成检查；不得常规使用 `--admin`、自动合并或放宽保护。管理员例外必须有当前用户的单独明确授权，不能沿用历史例外。
 
@@ -104,16 +106,18 @@ PR 创建后及最终功能变更后，必须对 PR head 再进行独立技术�
 
 ### G5. Verification
 
-验证分三层。三层复用同一 Change Packet、Git 边界和 affected-path 计划；Android Studio/Android CLI 只缩短反馈，不建立第二套 proof system。
+验证分三层，按 G0 风险分支复用现有 Change Packet 或简短范围/结果摘要、Git 边界和 affected-path 计划；Android Studio/Android CLI 只缩短反馈，不建立第二套 proof system。
 
-每条证据注明 immutable source/artifact/fixture 输入、原始入口、精确命令、process identity/context、执行顺序、结果与限制。Source review、compile、isolated test、多个独立运行的 retained union、原始 same-process/order、production runtime、human approval、merge 和 publication 是不同结论，不能互相替代或凭较多局部 pass 自动升级。保留/装饰后的汇总也不能冒充原始 mounted/displayed/raw 观察。只有 owning claim 和获准 admission 要求原始 same-process/order 时才执行该上下文；focused pass 或独立分段并集不能替代它。可复用仍适用于当前输入和上下文的已有证据，避免为同一 claim 制作第二套产品/runner/helper；helper 调查不是新增 release prerequisite。
+每个实际受影响端到端路径保留一份简洁证据摘要，引用现有测试输出、必要终点图及适用的不可变 source/artifact 输入、原始入口/命令、结果与限制。设备身份/安装 APK 仅适用于实际设备证据；process identity/context、精确顺序和 fixture identity 按 owning claim 或 admission 的真实依赖记录，不为每个键、焦点或内部步骤新建回执文件。常规修复不做无关全库哈希；具体存储/数据丢失问题只核对受影响数据，真正全局故障才可能需要全库完整性检查并受执行授权约束。
+
+Source review、compile、isolated test、多个独立运行的 retained union、原始 same-process/order、production runtime、human approval、merge 和 publication 是不同结论，不能互相替代或凭较多局部 pass 自动升级。保留/装饰后的汇总也不能冒充原始 mounted/displayed/raw 观察。只有 owning claim 和获准 admission 要求原始 same-process/order 时才执行该上下文；focused pass 或独立分段并集不能替代它。可复用仍适用于当前输入和上下文的已有证据，避免为同一 claim 制作第二套产品/runner/helper；helper 调查不是新增 release prerequisite。
 
 #### Assistant local execution authorization
 
 For configured assistant execution, the maintainer's latest explicit direction takes precedence over automatic scope selected by a planner, `UI-R1`, profile policy, resource mode or inherited workflow. This section owns local execution authorization; it does not waive Phase, contract, CI or human approval requirements. Repository instructions and client hooks are not a runtime sandbox for direct shell/eval/subprocess access; report only enforcement actually provided by the active mechanism.
 
 - Default to `LOW` and the smallest changed/directly coupled proof at the existing production seam; when device evidence is needed, use the actual production app and one explicitly designated AVD. Docs/workflow-only or plugin-only work does not inherit Android suites, production builds or device operations.
-- Before execution, record the exact mapping: changed path/symbol → contract claim and production route/state/action → reason for any direct coupling → lowest existing evidence seam, immutable inputs, original entrypoint and exact command/process/order → source/build and APK SHA-256 where applicable (including installed APK identity for device evidence) → AVD name, bound serial, profile, ownership and preserved state only for device work. Record observed results and remaining CI/human obligations against that mapping; mark inapplicable runtime/device fields rather than provisioning them.
+- Before execution, record one concise changed-path → observable claim/actual endpoint → lowest existing evidence seam/command mapping in the existing summary, with the reason for any direct coupling. Reuse shared immutable inputs and command/result receipts instead of per-symbol, per-key or per-focus files. Add original process/order facts only where the claim depends on them; for device evidence record source/build, installed APK SHA-256, bound AVD name/serial/profile, ownership and preserved state. Record observed results, limits and remaining CI/human obligations there; omit inapplicable runtime/device fields rather than provisioning them. This is a scope boundary, not a mandatory full G0 plan packet.
 - Obtain direct maintainer confirmation before adding/extending tests or expanding execution to an adjacent sequence, broader class/module/suite or profile/matrix, or creating an additional differently numbered AVD beyond the designated existing device. Test existence, a selected node/profile or cold-start/full-restoration selection is never that authorization. Choosing `HIGH` for the same checks is a resource decision, not a new permission request or automatic admission gate. Starting an existing designated AVD, installing on its working app and checking the result do not each need confirmation. An explicit continuous grant covers ordinary corrected in-scope attempts and the corresponding changed candidate; tool/command correction or an in-scope failure does not expire it. Changed inputs still require applicable evidence and affected approvals to be renewed. Ask only at a genuine scope expansion, a consumed explicitly one-shot authorization or a new side effect outside the grant; preserve frozen-human and device-ownership boundaries below.
 - Required evidence outside the authorized local scope remains `PENDING`, not passed or silently waived. Apply the Constitution's current E-ink pause and major-UI trigger before functional evidence selection; historical initial-restoration authorization is not an execution exception. Retained complete graph/state/device/physical-human restoration exits are deferred and unpassed, not prerequisites for separately authorized Standard/local-reading execution. Targeted local success cannot close full restoration, physical-panel quality or a Phase gate. Only genuinely inapplicable incremental evidence under its owning contract/policy may be recorded as not required; this never passes retained acceptance/readiness exits.
 - Record preexisting AVDs and ownership before device work; report unexpected extra devices. Do not stop/delete another owner's AVD without owner confirmation. Preserve persistent/canonical APK signing, app data, display state and dedicated-account sessions. Routine in-scope deployment to the designated working AVD is permitted without per-install approval; once a candidate is frozen for human review, do not replace its APK or mutate its state until that review boundary is explicitly lifted.
@@ -122,16 +126,16 @@ For configured assistant execution, the maintainer's latest explicit direction t
 
 #### Tier 1 — Fast edit loop
 
-- Android Studio editor/gutter、Compose Preview、Live Edit/Apply Changes、Layout Inspector 和 debugger 只回答当前编辑问题，不形成 gate evidence。
+- Android Studio editor/gutter、Compose Preview、Live Edit/Apply Changes、Layout Inspector 和针对性 debugger 只回答当前编辑问题，不形成 gate evidence。诊断先复用现有已脱敏阶段日志（source read 见 SOURCES 的 diagnostics owner）；只有普通诊断无法回答具体运行时状态问题时才使用 targeted debugger，不默认 JDI 反射/暂停协程。受 debugger 暂停干扰的时延不是性能证据。
 - 使用已签入的 `.run/` Gradle configuration 或 Gradle tool window 的精确 module task；Gradle Wrapper 仍拥有 compiler/lint/test 结论。
 - 不运行全项目 model discovery、全 Android suite、AVD 重建或重复截图。
 
 #### Tier 2 — Affected-change proof
 
-1. UI change 先由 `UI-R1` 以显式 baseline 或 Git merge-base 选择 owning Review Graph nodes、cross-cutting capabilities 和 evidence lanes；这是证据需求识别，不是本地执行授权。
+1. 已定、已知 owner 的低风险 UI 小修复直接在摘要引用受影响 Review Graph 节点/状态及证据 owner，不强制 UI-R1 或全图遍历。共享 UI/跨面变更、影响不明或明确请求 impact report 时，由 `UI-R1` 使用显式 baseline 或正确 Git merge-base 识别 owning nodes、cross-cutting capabilities 和 evidence lanes；保守全图只用于真实全局/未知影响或明确完整审阅，不因普通修复/流程文档变更自动触发。影响选择不是本地执行授权，未执行的必需证据仍为 `PENDING`。
 2. `tools/android_ci_plan.py` 将 changed paths 映射为精确 build、lint、JVM、screenshot、instrumentation 与 dependency-lock tasks。已知 module 不得自动扩张到全 Android；未知 Android source 或无有效 Git base 才使用保守全集计划，该 fallback 不授予 assistant 本地全量执行权限。
 3. Gradle 一次构建受影响 production target；普通验证和 CI admission 不得使用 `--write-locks`。只有 dependency input 改变时才在独立的本地 maintenance 步骤更新 lock，再以干净 worktree 运行一次普通 strict verification 证明提交结果。CI 直接验证提交中的 lock；先重写 lock 再重复构建既掩盖输入事实，也浪费 admission 时间。
-4. 运行真实证明：Bug 先复现后消失；UI 用 production semantics/layout/behavior、受影响 screenshot assertion 和必要 AVD interaction；持久化/安全覆盖 API 下界、重建、隔离、删除和错误；协议使用 valid/invalid fixtures 与 conformance。
+4. 运行实际证明：Bug 的已有失败观察作为基线，修复验证回到原受影响终点，不为确认用户报告而重跑失败；UI 用 production semantics/layout/behavior、受影响 screenshot assertion 和必要 AVD interaction；持久化/安全按实际改变的失败路径覆盖 API 下界、重建、隔离、删除和错误；协议使用受影响 valid/invalid fixtures 与 conformance。帖子读取的终点是正文与相关图片，不是 HTTP200 或 Detail；多个消费端分别覆盖其受影响终点，不设固定一个 E2E 上限，也不以无关证明缺失阻断已完成路径。
 5. Runtime change 只在授权 mapping 指定的 AVD 上验证真实 production app，复用当前适用部署/证据，必要的 corrected candidate deployment 仍在持续授权范围内。Android CLI 拥有 delta install、exact activity launch、layout diff 和 PNG；一个 observable claim 只指定一个 evidence owner。截图不替代 gesture/state-transition proof，也不自动增加另一轮测试；冻结 human candidate 的限制不变。
 
 #### Bounded failure escalation

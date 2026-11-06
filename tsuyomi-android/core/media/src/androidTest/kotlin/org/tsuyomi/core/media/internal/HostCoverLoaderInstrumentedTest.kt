@@ -36,6 +36,7 @@ import org.tsuyomi.core.media.api.CoverUiState
 import org.tsuyomi.core.media.api.FallbackSpec
 import org.tsuyomi.core.media.api.MediaKind
 import org.tsuyomi.shared.sourcecontract.HttpsOrigin
+import org.tsuyomi.shared.sourcecontract.MediaPurpose
 
 @RunWith(AndroidJUnit4::class)
 class HostCoverLoaderInstrumentedTest {
@@ -46,6 +47,117 @@ class HostCoverLoaderInstrumentedTest {
         context.cacheDir.listFiles()
             ?.filter { it.name.startsWith("cover-media-test") }
             ?.forEach(java.io.File::deleteRecursively)
+    }
+
+    @Test
+    fun mediaPurposeSeparatesMemoryDiskAndOfflineReadsAfterRecreation() = runBlocking {
+        val encoded = encodedBitmap(4, 6, Bitmap.CompressFormat.PNG)
+        val url = "https://image.example/shared.png"
+        val namespace = "cover-media-test-purpose-${System.nanoTime()}"
+        var requests = 0
+        val fetcher = CoverMediaFetcher { _, _ -> requests++; CoverMediaPayload(encoded, "image/png") }
+        val policy = MediaOriginPolicy(setOf(HttpsOrigin("https://image.example")))
+        val first = HostCoverLoader(context, policy, namespace, mediaFetcher = fetcher)
+        try {
+            first.cacheForOffline(url, null, 4, 6, MediaKind.COVER, purpose = MediaPurpose.SOURCE_AUTHENTICATED) { it() }
+            assertNull(first.cached(url, 4, 6, purpose = MediaPurpose.PUBLIC))
+            assertNull(first.readOffline(url, 4, 6, MediaKind.COVER, purpose = MediaPurpose.PUBLIC))
+            first.cacheForOffline(url, null, 4, 6, MediaKind.COVER, purpose = MediaPurpose.PUBLIC) { it() }
+            assertEquals(2, requests)
+            assertTrue(first.cached(url, 4, 6, purpose = MediaPurpose.PUBLIC) !== first.cached(url, 4, 6))
+        } finally { first.close() }
+        val restored = HostCoverLoader(context, policy, namespace,
+            mediaFetcher = CoverMediaFetcher { _, _ -> throw AssertionError("Offline purpose lookup fetched") })
+        try {
+            for (purpose in MediaPurpose.entries) assertTrue(restored.readOffline(url, 4, 6, MediaKind.COVER, purpose = purpose) != null)
+        } finally { restored.close() }
+    }
+
+    @Test
+    fun legacyUrlOnlyDiskBytesRemainPrivateAndMigrateWithoutNetwork() = runBlocking {
+        val encoded = encodedBitmap(4, 6, Bitmap.CompressFormat.PNG)
+        val url = "https://image.example/legacy.png"
+        val namespace = "cover-media-test-legacy-purpose-${System.nanoTime()}"
+        val disk = org.tsuyomi.core.files.QuotaFileStore(org.tsuyomi.core.files.StorageRoots.from(context),
+            org.tsuyomi.core.files.StorageRoot.CACHE, namespace, org.tsuyomi.core.files.StorageQuota(1_048_576, 10))
+        val hash = java.security.MessageDigest.getInstance("SHA-256").digest(url.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        disk.write("$hash.image", encoded)
+        val loader = HostCoverLoader(context, MediaOriginPolicy(setOf(HttpsOrigin("https://image.example"))), namespace,
+            mediaFetcher = CoverMediaFetcher { _, _ -> throw AssertionError("Legacy private migration fetched") })
+        try {
+            assertNull(loader.readOffline(url, 4, 6, MediaKind.COVER, purpose = MediaPurpose.PUBLIC))
+            assertTrue(loader.readOffline(url, 4, 6, MediaKind.COVER) != null)
+            loader.cacheForOffline(url, null, 4, 6, MediaKind.COVER) { it() }
+            assertEquals(2, disk.entries().size)
+            assertNull(loader.readOffline(url, 4, 6, MediaKind.COVER, purpose = MediaPurpose.PUBLIC))
+        } finally { loader.close() }
+    }
+
+    @Test
+    fun provenOwnerMigrationReadsActualOldBytesAcrossUpdatesAndExplicitSignerTransferWithoutNetwork() = runBlocking {
+        val sourceId = "fixture.media-owner.${System.nanoTime()}"
+        val previousDirectories = context.cacheDir.listFiles().orEmpty().map { it.name }.toSet()
+        val origins = setOf(HttpsOrigin("https://image.example"))
+        val request = CoverRequest(sourceId, "old-package", "old-credential", "https://image.example/retained.png",
+            targetWidthPx = 4, targetHeightPx = 6, fallback = FallbackSpec("Retained", null))
+        val factory = org.tsuyomi.core.media.api.CoverRepositoryFactory
+        val encoded = encodedBitmap(4, 6, Bitmap.CompressFormat.PNG)
+        var requests = 0
+        val network = CoverMediaFetcher { _, _ -> requests++; CoverMediaPayload(encoded, "image/png") }
+        val offline = CoverMediaFetcher { _, _ -> throw AssertionError("Durable offline lookup fetched") }
+        fun assertRetained(bitmap: Bitmap?) {
+            val retained = requireNotNull(bitmap)
+            assertEquals(4, retained.width)
+            assertEquals(6, retained.height)
+            assertEquals(android.graphics.Color.rgb(20, 40, 60), retained.getPixel(2, 3))
+        }
+        try {
+            val old = factory.create(context, origins, 1_048_576, sourceId, "old-package", "old-credential", network)
+            try {
+                old.cacheForOffline(request) { it() }
+                assertRetained(old.readOffline(request) {}?.bitmap)
+            } finally { old.close() }
+            factory.migrateOwnedBytes(context, sourceId, "old-package", "old-credential", "publisher-a/account-42")
+            val same = factory.create(context, origins, 1_048_576, sourceId, "new-package", "evolved-cookie", offline, "publisher-a/account-42")
+            try {
+                assertRetained(same.readOffline(request.copy(packageRevision = "new-package", credentialRevision = "evolved-cookie")) {}?.bitmap)
+            } finally { same.close() }
+            val stranger = factory.create(context, origins, 1_048_576, sourceId, "new-package", "evolved-cookie", offline, "publisher-a/account-99")
+            try {
+                assertNull(stranger.readOffline(request.copy(packageRevision = "new-package", credentialRevision = "evolved-cookie")) {})
+            } finally { stranger.close() }
+            factory.migrateOwnedBytes(context, sourceId, "", "", "publisher-b/account-42", previousOwner = "publisher-a/account-42")
+            val transferred = factory.create(context, origins, 1_048_576, sourceId, "transferred-package", "same-partition", offline, "publisher-b/account-42")
+            try {
+                assertRetained(transferred.readOffline(request.copy(packageRevision = "transferred-package", credentialRevision = "same-partition")) {}?.bitmap)
+            } finally { transferred.close() }
+            assertEquals(1, requests)
+        } finally {
+            context.cacheDir.listFiles().orEmpty().filter { it.name.startsWith("cover-") && it.name !in previousDirectories }.forEach(java.io.File::deleteRecursively)
+        }
+    }
+
+    @Test
+    fun differentMediaPurposesCannotCoalesceTheSameUrl() = runBlocking {
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val calls = AtomicInteger()
+        val encoded = encodedBitmap(4, 6, Bitmap.CompressFormat.PNG)
+        val loader = HostCoverLoader(context, MediaOriginPolicy(setOf(HttpsOrigin("https://image.example"))),
+            "cover-media-test-inflight-purpose-${System.nanoTime()}", mediaFetcher = CoverMediaFetcher { _, _ ->
+                if (calls.incrementAndGet() == 2) started.complete(Unit)
+                release.await()
+                CoverMediaPayload(encoded, "image/png")
+            })
+        try {
+            val privateLoad = async { loader.load("https://image.example/shared.png", null, 4, 6) }
+            val publicLoad = async { loader.load("https://image.example/shared.png", null, 4, 6, purpose = MediaPurpose.PUBLIC) }
+            kotlinx.coroutines.withTimeout(5_000) { started.await() }
+            release.complete(Unit)
+            assertTrue(privateLoad.await() !== publicLoad.await())
+            assertEquals(2, calls.get())
+        } finally { release.complete(Unit); loader.close() }
     }
 
     @Test

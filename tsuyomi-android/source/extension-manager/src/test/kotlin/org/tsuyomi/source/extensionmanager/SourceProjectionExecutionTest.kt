@@ -9,6 +9,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.*
 import org.junit.Assert.*
 import org.junit.Test
@@ -16,25 +17,34 @@ import org.tsuyomi.core.network.ProtectedSourceRequestContext
 import org.tsuyomi.shared.sourcecontract.*
 
 class SourceProjectionExecutionTest {
-    @Test fun separateListPullsRequireSeparateFreshAccountObservations() = runBlocking {
+    @Test fun realAccountObservationCanBeReusedForIndependentListPullsWithoutExtraStatusReads() = runBlocking {
         val harness = Harness(); harness.authenticated()
-        val first = harness.execution.account(harness.lease)
-        harness.execution.beginList("history.read", first)
-        failure(SourceFailureCodeV1.INVALID_INPUT) { harness.execution.beginList("favorites.read", first) }
+        val account = harness.execution.account(harness.lease)
+        val history = harness.execution.beginList("history.read", account)
+        val favorites = harness.execution.beginList("favorites.read", account)
+        assertNotSame(history, favorites)
         assertEquals(1, harness.requests.size)
-        val second = harness.execution.account(harness.lease)
-        assertNotEquals(first.requestId, second.requestId)
-        harness.execution.beginList("favorites.read", second)
-        assertEquals(2, harness.requests.size)
+        assertNotNull(harness.execution.reuseAccount(harness.lease, account, null))
+        assertEquals(1, harness.requests.size)
     }
 
     @Test fun cancelledListParserCannotResumeOrPublishItsTraversal() = runBlocking {
         val harness = Harness(); harness.authenticated()
         val traversal = harness.execution.beginList("favorites.read", harness.execution.account(harness.lease))
         val parserEntered = CompletableDeferred<Unit>()
-        harness.parse = { _, _ -> parserEntered.complete(Unit); delay(1000); error("Cancelled parser resumed") }
+        harness.parse = { function, request ->
+            when (function) {
+                "parseAccountV1" -> projectionRoot("""{"schemaVersion":1,"sourceId":"$projectionSource","requestId":"${request.getValue("requestId").jsonPrimitive.content}","state":"authenticated","account":{"id":null,"displayName":"Reader"}}""")
+                "parseFavoritesPageV1" -> {
+                    parserEntered.complete(Unit)
+                    delay(1000)
+                    error("Cancelled parser resumed")
+                }
+                else -> error("Unexpected export $function")
+            }
+        }
         val pending = async { harness.execution.favorites(traversal) }
-        parserEntered.await(); pending.cancelAndJoin()
+        withTimeout(5000) { parserEntered.await(); pending.cancelAndJoin() }
         assertTrue(pending.isCancelled); assertEquals(2, harness.requests.size)
         failure(SourceFailureCodeV1.INVALID_INPUT) { harness.execution.favorites(traversal) }
         failure(SourceFailureCodeV1.INCOMPLETE) { harness.execution.listPublication(traversal) }
@@ -69,7 +79,7 @@ class SourceProjectionExecutionTest {
         harness.parse = { _, _ -> parserEntered.complete(Unit); delay(1000); error("Cancelled parser resumed") }
         val operation = harness.execution.beginForum(harness.lease, "thread", "thread", SourceForumOperationPurpose.PAGE)
         val pending = async { harness.execution.forum(operation, SourceForumTargetV1.Post("pid-2")) }
-        parserEntered.await(); pending.cancelAndJoin()
+        withTimeout(5000) { parserEntered.await(); pending.cancelAndJoin() }
         assertTrue(pending.isCancelled); assertEquals(1, harness.requests.size)
         failure(SourceFailureCodeV1.CANCELLED) { harness.execution.forum(operation, SourceForumTargetV1.Post("pid-2")) }
         assertEquals(1, harness.requests.size)
@@ -109,7 +119,7 @@ class SourceProjectionExecutionTest {
         val execution = SourceProjectionExecution(packageInfo, projectionOrigins, rules, Any(), { it.admission() },
             call = { function, response, request ->
                 if (function == "buildForumPageRequestV1") {
-                    projectionRoot("""{"url":"https://source.example/resolve?tid=thread&pid=pid-2","method":"GET","decode":"utf-8","cache":"network-only"}""")
+                    projectionRoot("""{"url":"https://source.example/resolve?tid=thread&pid=pid-2","method":"GET","headers":{},"decode":"utf-8","cache":"network-only"}""")
                 } else {
                     assertEquals("parseForumPostResolutionV1", function); observed += response?.observedRedirect
                     projectionRoot("""{"kind":"error","sourceId":"$projectionSource","requestId":"${request.getValue("requestId").jsonPrimitive.content}","code":"incomplete"}""")
@@ -129,13 +139,12 @@ class SourceProjectionExecutionTest {
         assertEquals(2, transports); assertEquals(1, observed.size)
     }
 
-    private class Harness(policy: JsonObject = projectionPolicy()) {
-        val packageInfo = projectionPackage(policy)
+    private class Harness(policy: JsonObject = projectionPolicy(), val packageInfo: VerifiedHxpPackage = projectionPackage(policy)) {
         val owner = Any()
         var live = true
         var parse: suspend (String, JsonObject) -> JsonObject = { _, _ -> error("Unexpected parser") }
         var build: (String, JsonObject) -> JsonObject = { _, _ ->
-            projectionRoot("""{"url":"https://source.example/thread","method":"GET","decode":"utf-8","cache":"network-only"}""")
+            projectionRoot("""{"url":"https://source.example/thread","method":"GET","headers":{},"decode":"utf-8","cache":"network-only"}""")
         }
         var responseText: String = "synthetic fixture"
         val requests = mutableListOf<SourceNetworkRequest>()
@@ -189,7 +198,7 @@ class SourceProjectionExecutionTest {
         assertEquals(listOf("buildForumPageRequestV1", "parseForumPageV1"), harness.parserRequests.map { it.first })
     }
 
-    @Test fun negotiatedV2UsesOneSameResponseNativeAdmissionAndReturnsOnlyTypedProof() = runBlocking {
+    @Test fun negotiatedV2UsesOneRawResponseAndReturnsTrustedNormalizedProvenance() = runBlocking {
         val policy = projectionPolicy()
         val h = Harness(JsonObject(policy + ("forum" to JsonObject(policy.getValue("forum").jsonObject + ("pageVersion" to JsonPrimitive(2))))))
         h.responseText = requireNotNull(projectionCatalogueResponse(projectionCatalogueRow("101", metadata = ",\"number\":1"),
@@ -208,21 +217,19 @@ class SourceProjectionExecutionTest {
         h.execution.forumPublication(operation)
     }
 
-    @Test fun forgedV2ProofRetiresOriginalOperationBeforeDeliveryWithoutAnotherGet() = runBlocking {
-        for (raw in listOf(projectionCatalogueResponse(projectionCatalogueRow("101", metadata = ",\"number\":3"),
-            projectionCatalogueRow("102", metadata = ",\"number\":99"), projectionCatalogueRow("103", metadata = ",\"number\":2")),
-            projectionCatalogueResponse(projectionCatalogueRow("101", metadata = ",\"number\":1"),
-                projectionCatalogueRow("102", "8", ",\"number\":99"), projectionCatalogueRow("103", metadata = ",\"number\":2")))) {
-            val policy = projectionPolicy()
-            val h = Harness(JsonObject(policy + ("forum" to JsonObject(policy.getValue("forum").jsonObject + ("pageVersion" to JsonPrimitive(2))))))
-            h.responseText = requireNotNull(raw.text)
-            h.parse = { _, request -> projectionCataloguePage(requestId = request.getValue("requestId").jsonPrimitive.content) }
-            val operation = h.execution.beginForum(h.lease, "86420", "86420", SourceForumOperationPurpose.PAGE)
-            failure(SourceFailureCodeV1.MALFORMED) { h.execution.forum(operation, SourceForumTargetV1.PhysicalPage(1)) }
-            failure(SourceFailureCodeV1.CANCELLED) { h.execution.forumPublication(operation) }
-            failure(SourceFailureCodeV1.CANCELLED) { h.execution.forum(operation, SourceForumTargetV1.PhysicalPage(1)) }
-            assertEquals(1, h.requests.size)
+    @Test fun normalizedV2OwnerMismatchRetiresOnlyItsOriginalOperation() = runBlocking {
+        val policy = projectionPolicy()
+        val h = Harness(JsonObject(policy + ("forum" to JsonObject(policy.getValue("forum").jsonObject + ("pageVersion" to JsonPrimitive(2))))))
+        h.responseText = "Arbitrary trusted-source syntax; the host has no site parser"
+        h.parse = { _, request ->
+            val root = projectionCataloguePage(requestId = request.getValue("requestId").jsonPrimitive.content)
+            JsonObject(root + ("catalogueSource" to JsonObject(root.getValue("catalogueSource").jsonObject + ("authorId" to JsonPrimitive("foreign")))))
         }
+        val operation = h.execution.beginForum(h.lease, "86420", "86420", SourceForumOperationPurpose.PAGE)
+        failure(SourceFailureCodeV1.MALFORMED) { h.execution.forum(operation, SourceForumTargetV1.PhysicalPage(1)) }
+        failure(SourceFailureCodeV1.CANCELLED) { h.execution.forumPublication(operation) }
+        failure(SourceFailureCodeV1.CANCELLED) { h.execution.forum(operation, SourceForumTargetV1.PhysicalPage(1)) }
+        assertEquals(1, h.requests.size)
     }
     @Test fun postUsesExactlyTwoGetsFreshAttemptIdsAndRetainsOriginalPid() = runBlocking {
         val harness = Harness()
@@ -325,15 +332,15 @@ class SourceProjectionExecutionTest {
                     failure.code
                 }
             }
-            entered.await()
+            withTimeout(5000) { entered.await() }
             assertEquals(listOf("forum.boundary"), h.requestRoles)
             if (cancelled) {
-                pending.cancelAndJoin()
+                withTimeout(5000) { pending.cancelAndJoin() }
                 assertTrue(pending.isCancelled)
             } else {
                 h.live = false
                 release.complete(Unit)
-                assertEquals(SourceFailureCodeV1.CANCELLED, pending.await())
+                assertEquals(SourceFailureCodeV1.CANCELLED, withTimeout(5000) { pending.await() })
             }
             assertNull(boundary)
             failure(SourceFailureCodeV1.CANCELLED) { h.execution.forumPublication(operation) }
@@ -364,7 +371,7 @@ class SourceProjectionExecutionTest {
                 } else {
                     "https://source.example/resolve?threadId=$thread&pid=${request.getValue("target").jsonObject.getValue("pid").jsonPrimitive.content}"
                 }
-                projectionRoot("""{"url":"$url","method":"GET","decode":"utf-8","cache":"network-only"}""")
+                projectionRoot("""{"url":"$url","method":"GET","headers":{},"decode":"utf-8","cache":"network-only"}""")
             }
             parse = { function, request ->
                 val id = request.getValue("requestId").jsonPrimitive.content
@@ -383,9 +390,13 @@ class SourceProjectionExecutionTest {
         assertNull(account.accountId); assertEquals("Reader", account.displayName); assertEquals(1, harness.requests.size)
         val traversal = harness.execution.beginList("favorites.read", account)
         harness.parse = { function, request ->
-            assertEquals("parseFavoritesPageV1", function)
-            assertNotEquals(account.requestId, request.getValue("requestId").jsonPrimitive.content)
-            projectionRoot("""{"schemaVersion":1,"sourceId":"$projectionSource","requestId":"${request.getValue("requestId").jsonPrimitive.content}","accountId":null,"topology":"flat","items":[],"nextCursor":null,"complete":true}""")
+            val id = request.getValue("requestId").jsonPrimitive.content
+            assertNotEquals(account.requestId, id)
+            when (function) {
+                "parseAccountV1" -> projectionRoot("""{"schemaVersion":1,"sourceId":"$projectionSource","requestId":"$id","state":"authenticated","account":{"id":null,"displayName":"Reader"}}""")
+                "parseFavoritesPageV1" -> projectionRoot("""{"schemaVersion":1,"sourceId":"$projectionSource","requestId":"$id","accountId":null,"topology":"flat","items":[],"nextCursor":null,"complete":true}""")
+                else -> error("Unexpected export $function")
+            }
         }
         assertTrue(harness.execution.favorites(traversal).complete)
         harness.execution.listPublication(traversal)
@@ -396,7 +407,7 @@ class SourceProjectionExecutionTest {
         failure(SourceFailureCodeV1.CANCELLED) { harness.execution.listPublication(traversal) }
     }
     @Test fun credentialReadOnlyReconciliationRequiresSameResponseAccountForEveryCompleteListPage() = runBlocking {
-        val h = Harness(projectionPolicy("native-credential-favorite-toggle")); h.authenticated()
+        val h = Harness(projectionPolicy("credential-bound-honest-identity-mode")); h.authenticated()
         val account = h.execution.account(h.lease)
         val traversal = h.execution.beginList("favorites.read", account)
         h.parse = { function, request ->
@@ -415,7 +426,7 @@ class SourceProjectionExecutionTest {
 
     @Test fun credentialReconciliationRejectsAnonymousReplacementAndNullableListIdentityConflicts() = runBlocking {
         for (failureMode in listOf("anonymous", "replacement", "list")) {
-            val h = Harness(projectionPolicy("native-credential-favorite-toggle")); h.authenticated()
+            val h = Harness(projectionPolicy("credential-bound-honest-identity-mode")); h.authenticated()
             val traversal = h.execution.beginList("favorites.read", h.execution.account(h.lease))
             h.parse = { function, request ->
                 val id = request.getValue("requestId").jsonPrimitive.content
@@ -424,27 +435,33 @@ class SourceProjectionExecutionTest {
                     projectionRoot("""{"schemaVersion":1,"sourceId":"$projectionSource","requestId":"$id","state":"${if (authenticated) "authenticated" else "anonymous"}","account":${if (!authenticated) "null" else """{"id":${if (failureMode == "replacement") "\"replacement\"" else "null"},"displayName":"Reader"}"""}}""")
                 } else projectionRoot("""{"schemaVersion":1,"sourceId":"$projectionSource","requestId":"$id","accountId":"invented","topology":"flat","items":[],"nextCursor":null,"complete":true}""")
             }
-            failure(SourceFailureCodeV1.MALFORMED) { h.execution.favorites(traversal) }
+            failure(if (failureMode == "replacement") SourceFailureCodeV1.SESSION_EXPIRED else SourceFailureCodeV1.MALFORMED) {
+                h.execution.favorites(traversal)
+            }
             failure(SourceFailureCodeV1.INCOMPLETE) { h.execution.listPublication(traversal) }
             failure(SourceFailureCodeV1.INVALID_INPUT) { h.execution.favorites(traversal) }
             assertEquals(2, h.requests.size)
         }
     }
 
-    @Test fun credentialPartialOrParserRetiredListCannotPublishReconciliation() = runBlocking {
+    @Test fun credentialPartialTargetProofDoesNotAuthorizeWholeMirrorOrRetiredPublication() = runBlocking {
         for (retired in listOf(false, true)) {
-            val h = Harness(projectionPolicy("native-credential-favorite-toggle")); h.authenticated()
-            val traversal = h.execution.beginList("favorites.read", h.execution.account(h.lease))
+            val h = Harness(projectionPolicy("credential-bound-honest-identity-mode")); h.authenticated()
+            val traversal = h.execution.beginList("favorites.read", h.execution.account(h.lease), favoriteTargets = setOf("thread"))
             h.parse = { function, request ->
                 val id = request.getValue("requestId").jsonPrimitive.content
                 if (function == "parseAccountV1") projectionRoot("""{"schemaVersion":1,"sourceId":"$projectionSource","requestId":"$id","state":"authenticated","account":{"id":null,"displayName":"Reader"}}""")
                 else {
                     if (retired) h.live = false
-                    projectionRoot("""{"schemaVersion":1,"sourceId":"$projectionSource","requestId":"$id","accountId":null,"topology":"flat","items":[{"summary":${projectionSummary()},"recordId":null,"metadataRevision":null}],"nextCursor":${if (retired) "null" else "\"next\""},"complete":$retired}""")
+                    projectionRoot("""{"schemaVersion":1,"sourceId":"$projectionSource","requestId":"$id","accountId":null,"topology":"flat","items":[{"summary":${projectionSummary()},"recordId":"record-thread","metadataRevision":null}],"nextCursor":${if (retired) "null" else "\"next\""},"complete":$retired}""")
                 }
             }
             if (retired) failure(SourceFailureCodeV1.CANCELLED) { h.execution.favorites(traversal) }
-            else assertFalse(h.execution.favorites(traversal).complete)
+            else {
+                assertFalse(h.execution.favorites(traversal).complete)
+                h.execution.listPublication(traversal, "thread")
+                failure(SourceFailureCodeV1.INCOMPLETE) { h.execution.listPublication(traversal, "unobserved") }
+            }
             failure(SourceFailureCodeV1.INCOMPLETE) { h.execution.listPublication(traversal) }
             assertEquals(2, h.requests.size)
         }
@@ -453,11 +470,396 @@ class SourceProjectionExecutionTest {
     @Test fun listLineageOwnsNativePageOrdinalRejectsRepeatedBooksAndCannotPublishPartial() = runBlocking {
         val harness = Harness(); harness.authenticated()
         val traversal = harness.execution.beginList("history.read", harness.execution.account(harness.lease))
-        harness.parse = { _, request -> projectionRoot("""{"schemaVersion":1,"sourceId":"$projectionSource","requestId":"${request.getValue("requestId").jsonPrimitive.content}","accountId":null,"items":[{"summary":${projectionSummary()},"chapter":{"chapterId":"chapter","title":"Chapter","canonicalUrl":"https://source.example/book/thread/chapter"},"precision":"chapter","remoteReadAt":null}],"nextCursor":"next-${traversal.page}","complete":false}""") }
+        harness.parse = { function, request ->
+            val id = request.getValue("requestId").jsonPrimitive.content
+            when (function) {
+                "parseAccountV1" -> projectionRoot("""{"schemaVersion":1,"sourceId":"$projectionSource","requestId":"$id","state":"authenticated","account":{"id":null,"displayName":"Reader"}}""")
+                "parseReadHistoryPageV1" -> projectionRoot("""{"schemaVersion":1,"sourceId":"$projectionSource","requestId":"$id","accountId":null,"items":[{"summary":${projectionSummary()},"chapter":{"chapterId":"chapter","title":"Chapter","canonicalUrl":"https://source.example/book/thread/chapter"},"precision":"chapter","remoteReadAt":null}],"nextCursor":"next-${traversal.page}","complete":false}""")
+                else -> error("Unexpected export $function")
+            }
+        }
         harness.execution.history(traversal)
         assertEquals(2, traversal.page)
         failure(SourceFailureCodeV1.INCOMPLETE) { harness.execution.listPublication(traversal) }
         failure(SourceFailureCodeV1.INCOMPLETE) { harness.execution.history(traversal) }
         failure(SourceFailureCodeV1.INCOMPLETE) { harness.execution.listPublication(traversal) }
+    }
+    @Test fun targetFirstListDerivesAccountFromActualPageWithoutStatusPrerequisite() = runBlocking {
+        val h = Harness()
+        val traversal = h.execution.beginList("favorites.read", h.lease, null)
+        h.parse = { function, request ->
+            val id = request.getValue("requestId").jsonPrimitive.content
+            if (function == "parseAccountV1") projectionRoot("""{"schemaVersion":1,"sourceId":"$projectionSource","requestId":"$id","state":"authenticated","account":{"id":"actor","displayName":"Reader"}}""")
+            else projectionRoot("""{"schemaVersion":1,"sourceId":"$projectionSource","requestId":"$id","accountId":"actor","topology":"flat","items":[],"nextCursor":null,"complete":true}""")
+        }
+        assertTrue(h.execution.favorites(traversal).complete)
+        val fact = h.execution.listAccountObservation(traversal)
+        assertEquals("actor", fact.accountId)
+        h.execution.listPublication(traversal)
+        assertEquals(1, h.requests.size)
+        assertSame(h.parserResponses[0].second, h.parserResponses[1].second)
+        assertNotNull(h.execution.reuseAccount(h.lease, fact, null))
+        assertEquals(1, h.requests.size)
+        h.live = false
+        failure(SourceFailureCodeV1.CANCELLED) { h.execution.reuseAccount(h.lease, fact, null) }
+    }
+
+    @Test fun observedPartialFavoriteAdmitsOnlyItsTargetWithoutAuthorizingMirrorOrUnseenAbsence() = runBlocking {
+        val h = Harness()
+        val traversal = h.execution.beginList("favorites.read", h.lease, null, favoriteTargets = setOf("target", "unseen"))
+        h.parse = { function, request ->
+            val id = request.getValue("requestId").jsonPrimitive.content
+            when (function) {
+                "parseAccountV1" -> projectionRoot("""{"schemaVersion":1,"sourceId":"$projectionSource","requestId":"$id","state":"authenticated","account":{"id":"actor","displayName":"Reader"}}""")
+                "parseFavoritesPageV1" -> {
+                    val book = if (traversal.page == 1) "target" else "later"
+                    projectionRoot("""{"schemaVersion":1,"sourceId":"$projectionSource","requestId":"$id","accountId":"actor","topology":"flat","items":[{"summary":${projectionSummary(book)},"recordId":"record-$book","metadataRevision":null}],"nextCursor":${if (traversal.page == 1) "\"second\"" else "null"},"complete":${traversal.page == 2}}""")
+                }
+                "parseFavoriteStateV1" -> favoriteState(request, traversal.page == 2)
+                else -> error("Unexpected export $function")
+            }
+        }
+        assertFalse(h.execution.favorites(traversal).complete)
+        assertEquals(listOf("/favorites/1"), h.requests.map { java.net.URI(it.url).path })
+        h.execution.listPublication(traversal, "target")
+        failure(SourceFailureCodeV1.INCOMPLETE) { h.execution.listPublication(traversal) }
+        failure(SourceFailureCodeV1.INCOMPLETE) { h.execution.listPublication(traversal, "unseen") }
+        val other = Harness()
+        failure(SourceFailureCodeV1.INCOMPLETE) { other.execution.listPublication(traversal, "target") }
+        assertTrue(other.requests.isEmpty())
+        assertEquals(1, h.requests.size)
+        assertSame(h.parserResponses[0].second, h.parserResponses[1].second)
+        assertEquals("actor", h.execution.listAccountObservation(traversal).accountId)
+        assertTrue(h.execution.favorites(traversal).complete)
+        h.execution.listPublication(traversal)
+        h.execution.listPublication(traversal, "unseen")
+        assertEquals(listOf("/favorites/1", "/favorites/2"), h.requests.map { java.net.URI(it.url).path })
+        h.live = false
+        failure(SourceFailureCodeV1.CANCELLED) { h.execution.listPublication(traversal, "target") }
+    }
+
+    @Test fun unseenFavoriteRequiresLaterPageAndItsOriginalObservedActorBeforeTargetAdmission() = runBlocking {
+        for (replacementActor in listOf(false, true)) {
+            val h = Harness()
+            val traversal = h.execution.beginList("favorites.read", h.lease, null, favoriteTargets = setOf("target"))
+            h.parse = { function, request ->
+                val id = request.getValue("requestId").jsonPrimitive.content
+                val actor = if (replacementActor && traversal.page == 2) "replacement" else "actor"
+                when (function) {
+                    "parseAccountV1" -> projectionRoot("""{"schemaVersion":1,"sourceId":"$projectionSource","requestId":"$id","state":"authenticated","account":{"id":"$actor","displayName":"Reader"}}""")
+                    "parseFavoriteStateV1" -> favoriteState(request, false)
+                    "parseFavoritesPageV1" -> {
+                        val book = if (traversal.page == 1) "peer" else "target"
+                        projectionRoot("""{"schemaVersion":1,"sourceId":"$projectionSource","requestId":"$id","accountId":"$actor","topology":"flat","items":[{"summary":${projectionSummary(book)},"recordId":"record-$book","metadataRevision":null}],"nextCursor":"next-${traversal.page}","complete":false}""")
+                    }
+                    else -> error("Unexpected export $function")
+                }
+            }
+            assertFalse(h.execution.favorites(traversal).complete)
+            failure(SourceFailureCodeV1.INCOMPLETE) { h.execution.listPublication(traversal, "target") }
+            if (replacementActor) {
+                failure(SourceFailureCodeV1.SESSION_EXPIRED) { h.execution.favorites(traversal) }
+                failure(SourceFailureCodeV1.INCOMPLETE) { h.execution.listPublication(traversal, "target") }
+            } else {
+                assertFalse(h.execution.favorites(traversal).complete)
+                h.execution.listPublication(traversal, "target")
+                failure(SourceFailureCodeV1.INCOMPLETE) { h.execution.listPublication(traversal) }
+            }
+            assertEquals(listOf("/favorites/1", "/favorites/2"), h.requests.map { java.net.URI(it.url).path })
+        }
+    }
+    @Test fun observedFavoriteTargetCannotSurviveLaterAccountReplacement() = runBlocking<Unit> {
+        val h = Harness()
+        val traversal = h.execution.beginList("favorites.read", h.lease, null, favoriteTargets = setOf("target"))
+        h.parse = { function, request -> when (function) {
+            "parseAccountV1" -> if (traversal.page == 1) favoriteAccount(request) else {
+                val account = favoriteAccount(request)
+                JsonObject(account + ("account" to projectionRoot("""{"id":"replacement","displayName":"Reader"}""")))
+            }
+            "parseFavoritesPageV1" -> favoritePage(request, "target", false)
+            else -> error("Unexpected export $function")
+        } }
+        assertFalse(h.execution.favorites(traversal).complete)
+        h.execution.listPublication(traversal, "target")
+        failure(SourceFailureCodeV1.SESSION_EXPIRED) { h.execution.favorites(traversal) }
+        failure(SourceFailureCodeV1.INCOMPLETE) { h.execution.listPublication(traversal, "target") }
+        assertEquals(2, h.requests.size)
+    }
+
+    private fun favoriteState(request: JsonObject, complete: Boolean): JsonObject = JsonObject(
+        request.filterKeys { it in setOf("sourceId", "requestId", "bookId", "accountId") } + mapOf(
+            "observedPresent" to if (complete) JsonPrimitive(false) else JsonNull,
+            "recordId" to JsonNull, "complete" to JsonPrimitive(complete)))
+
+    private fun favoritePage(request: JsonObject, book: String, complete: Boolean, record: String? = "record-$book"): JsonObject {
+        val id = request.getValue("requestId").jsonPrimitive.content
+        return projectionRoot("""{"schemaVersion":1,"sourceId":"$projectionSource","requestId":"$id","accountId":"actor","topology":"flat","items":[{"summary":${projectionSummary(book)},"recordId":${record?.let { "\"$it\"" } ?: "null"},"metadataRevision":null}],"nextCursor":${if (complete) "null" else "\"next-$book\""},"complete":$complete}""")
+    }
+
+    private fun favoriteAccount(request: JsonObject): JsonObject = projectionRoot("""{"schemaVersion":1,"sourceId":"$projectionSource","requestId":"${request.getValue("requestId").jsonPrimitive.content}","state":"authenticated","account":{"id":"actor","displayName":"Reader"}}""")
+
+    @Test fun uncertainFavoriteAbsenceIsStickyButOrdinaryCompleteMirrorRemainsAvailable() = runBlocking<Unit> {
+        for (uncertainPage in listOf(1, 2)) {
+            val h = Harness()
+            val traversal = h.execution.beginList("favorites.read", h.lease, null, favoriteTargets = setOf("target"))
+            h.parse = { function, request -> when (function) {
+                "parseAccountV1" -> favoriteAccount(request)
+                "parseFavoritesPageV1" -> favoritePage(request, "peer-${traversal.page}", traversal.page == 2)
+                "parseFavoriteStateV1" -> if (traversal.page == uncertainPage) projectionRoot("""{"kind":"error","sourceId":"$projectionSource","requestId":"${request.getValue("requestId").jsonPrimitive.content}","code":"incomplete"}""")
+                    else favoriteState(request, traversal.page == 2)
+                else -> error("Unexpected export $function")
+            } }
+            assertFalse(h.execution.favorites(traversal).complete)
+            failure(SourceFailureCodeV1.INCOMPLETE) { h.execution.listPublication(traversal, "target") }
+            assertTrue(h.execution.favorites(traversal).complete)
+            h.execution.listPublication(traversal)
+            failure(SourceFailureCodeV1.INCOMPLETE) { h.execution.listPublication(traversal, "target") }
+            assertEquals(2, h.requests.size)
+            assertEquals(2, h.parserResponses.count { it.first == "parseFavoriteStateV1" })
+            for (calls in h.parserResponses.chunked(3)) {
+                assertSame(calls[0].second, calls[1].second)
+                assertSame(calls[1].second, calls[2].second)
+            }
+        }
+    }
+
+    @Test fun intactPartialFavoritePagesAllowOnlyExhaustedBoundAbsence() = runBlocking<Unit> {
+        val h = Harness()
+        val traversal = h.execution.beginList("favorites.read", h.lease, null, favoriteTargets = setOf("target"))
+        h.parse = { function, request -> when (function) {
+            "parseAccountV1" -> favoriteAccount(request)
+            "parseFavoritesPageV1" -> favoritePage(request, "peer-${traversal.page}", traversal.page == 2)
+            "parseFavoriteStateV1" -> favoriteState(request, traversal.page == 2)
+            else -> error("Unexpected export $function")
+        } }
+        assertFalse(h.execution.favorites(traversal).complete)
+        failure(SourceFailureCodeV1.INCOMPLETE) { h.execution.listPublication(traversal, "target") }
+        assertTrue(h.execution.favorites(traversal).complete)
+        h.execution.listPublication(traversal, "target")
+        h.execution.listPublication(traversal)
+        failure(SourceFailureCodeV1.INCOMPLETE) { h.execution.listPublication(traversal, "unbound") }
+        assertEquals(2, h.requests.size)
+    }
+
+    @Test fun laterRealFavoriteRecordProvesTargetDespiteEarlierOmittedRow() = runBlocking<Unit> {
+        val h = Harness()
+        val traversal = h.execution.beginList("favorites.read", h.lease, null, favoriteTargets = setOf("target"))
+        h.parse = { function, request -> when (function) {
+            "parseAccountV1" -> favoriteAccount(request)
+            "parseFavoritesPageV1" -> favoritePage(request, if (traversal.page == 1) "peer" else "target", false)
+            "parseFavoriteStateV1" -> {
+                assertEquals(1, traversal.page)
+                projectionRoot("""{"kind":"error","sourceId":"$projectionSource","requestId":"${request.getValue("requestId").jsonPrimitive.content}","code":"incomplete"}""")
+            }
+            else -> error("Unexpected export $function")
+        } }
+        assertFalse(h.execution.favorites(traversal).complete)
+        assertFalse(h.execution.favorites(traversal).complete)
+        h.execution.listPublication(traversal, "target")
+        failure(SourceFailureCodeV1.INCOMPLETE) { h.execution.listPublication(traversal) }
+        assertEquals(2, h.requests.size)
+        assertEquals(1, h.parserResponses.count { it.first == "parseFavoriteStateV1" })
+    }
+
+    @Test fun favoriteTargetAdmissionCannotBeRetrofittedOrBorrowContradictoryRecordlessRows() = runBlocking<Unit> {
+        for ((bound, record) in listOf(false to "record-target", true to null)) {
+            val h = Harness()
+            val traversal = h.execution.beginList("favorites.read", h.lease, null,
+                favoriteTargets = if (bound) setOf("target") else emptySet())
+            h.parse = { function, request -> when (function) {
+                "parseAccountV1" -> favoriteAccount(request)
+                "parseFavoritesPageV1" -> favoritePage(request, "target", true, record)
+                "parseFavoriteStateV1" -> favoriteState(request, true)
+                else -> error("Unexpected export $function")
+            } }
+            assertTrue(h.execution.favorites(traversal).complete)
+            h.execution.listPublication(traversal)
+            failure(SourceFailureCodeV1.INCOMPLETE) { h.execution.listPublication(traversal, "target") }
+            assertEquals(1, h.requests.size)
+        }
+    }
+
+    @Test fun listedRecordlessFavoriteUsesCompleteSameResponseProofWithoutWholeMirror() = runBlocking<Unit> {
+        for (targetPage in listOf(1, 2)) {
+            val h = Harness()
+            val traversal = h.execution.beginList("favorites.read", h.lease, null, favoriteTargets = setOf("target"))
+            h.parse = { function, request -> when (function) {
+                "parseAccountV1" -> favoriteAccount(request)
+                "parseFavoritesPageV1" -> if (traversal.page == targetPage) favoritePage(request, "target", false, null)
+                    else JsonObject(favoritePage(request, "omitted", false) + ("items" to JsonArray(emptyList())))
+                "parseFavoriteStateV1" -> if (traversal.page == targetPage)
+                    JsonObject(favoriteState(request, true) + ("observedPresent" to JsonPrimitive(true)))
+                    else projectionRoot("""{"kind":"error","sourceId":"$projectionSource","requestId":"${request.getValue("requestId").jsonPrimitive.content}","code":"incomplete"}""")
+                else -> error("Unexpected export $function")
+            } }
+            repeat(targetPage) { index ->
+                val page = h.execution.favorites(traversal)
+                assertFalse(page.complete)
+                if (index + 1 == targetPage) {
+                    assertNull(page.items.single().recordId)
+                    h.execution.listPublication(traversal, "target")
+                } else {
+                    assertTrue(page.items.isEmpty())
+                    failure(SourceFailureCodeV1.INCOMPLETE) { h.execution.listPublication(traversal, "target") }
+                }
+            }
+            failure(SourceFailureCodeV1.INCOMPLETE) { h.execution.listPublication(traversal) }
+            assertEquals(targetPage, h.requests.size)
+            assertEquals(targetPage, h.parserResponses.count { it.first == "parseFavoriteStateV1" })
+            for (calls in h.parserResponses.chunked(3)) {
+                assertSame(calls[0].second, calls[1].second)
+                assertSame(calls[1].second, calls[2].second)
+            }
+        }
+    }
+
+    @Test fun recordlessListedTargetNeedsCompleteMatchingPositiveProof() = runBlocking<Unit> {
+        for (complete in listOf(false, true)) {
+            val h = Harness()
+            val traversal = h.execution.beginList("favorites.read", h.lease, null, favoriteTargets = setOf("target"))
+            h.parse = { function, request -> when (function) {
+                "parseAccountV1" -> favoriteAccount(request)
+                "parseFavoritesPageV1" -> favoritePage(request, "target", false, null)
+                "parseFavoriteStateV1" -> if (complete) JsonObject(favoriteState(request, true) + mapOf(
+                    "observedPresent" to JsonPrimitive(true), "recordId" to JsonPrimitive("unmatched-record")))
+                    else favoriteState(request, false)
+                else -> error("Unexpected export $function")
+            } }
+            assertFalse(h.execution.favorites(traversal).complete)
+            failure(SourceFailureCodeV1.INCOMPLETE) { h.execution.listPublication(traversal, "target") }
+            failure(SourceFailureCodeV1.INCOMPLETE) { h.execution.listPublication(traversal) }
+            assertEquals(1, h.requests.size)
+        }
+    }
+
+    @Test fun completePositiveStateCannotInventAnUnlistedRecordlessFavorite() = runBlocking<Unit> {
+        val h = Harness()
+        val traversal = h.execution.beginList("favorites.read", h.lease, null, favoriteTargets = setOf("target"))
+        h.parse = { function, request -> when (function) {
+            "parseAccountV1" -> favoriteAccount(request)
+            "parseFavoritesPageV1" -> favoritePage(request, "peer", true)
+            "parseFavoriteStateV1" -> JsonObject(favoriteState(request, true) + ("observedPresent" to JsonPrimitive(true)))
+            else -> error("Unexpected export $function")
+        } }
+        assertTrue(h.execution.favorites(traversal).complete)
+        h.execution.listPublication(traversal)
+        failure(SourceFailureCodeV1.INCOMPLETE) { h.execution.listPublication(traversal, "target") }
+        assertEquals(1, h.requests.size)
+    }
+
+    @Test fun emptyContinuedFavoritesRetainAbsenceUncertaintyWithoutBlockingValidLaterRows() = runBlocking<Unit> {
+        for (omittedRow in listOf(false, true)) {
+            val h = Harness()
+            val traversal = h.execution.beginList("favorites.read", h.lease, null, favoriteTargets = setOf("target"))
+            h.parse = { function, request -> when (function) {
+                "parseAccountV1" -> favoriteAccount(request)
+                "parseFavoritesPageV1" -> if (traversal.page == 1)
+                    JsonObject(favoritePage(request, "empty", false) + ("items" to JsonArray(emptyList())))
+                    else favoritePage(request, "peer", true)
+                "parseFavoriteStateV1" -> if (omittedRow && traversal.page == 1)
+                    projectionRoot("""{"kind":"error","sourceId":"$projectionSource","requestId":"${request.getValue("requestId").jsonPrimitive.content}","code":"incomplete"}""")
+                    else favoriteState(request, traversal.page == 2)
+                else -> error("Unexpected export $function")
+            } }
+            val first = h.execution.favorites(traversal)
+            assertTrue(first.items.isEmpty()); assertFalse(first.complete)
+            failure(SourceFailureCodeV1.INCOMPLETE) { h.execution.listPublication(traversal, "target") }
+            val last = h.execution.favorites(traversal)
+            assertTrue(last.complete); assertEquals("peer", last.items.single().summary.identity.remoteBookId)
+            h.execution.listPublication(traversal)
+            if (omittedRow) failure(SourceFailureCodeV1.INCOMPLETE) { h.execution.listPublication(traversal, "target") }
+            else h.execution.listPublication(traversal, "target")
+            assertEquals(2, h.requests.size)
+        }
+    }
+
+    @Test fun emptyContinuedHistoryReachesItsValidLaterRows() = runBlocking<Unit> {
+        val h = Harness()
+        val traversal = h.execution.beginList("history.read", h.lease, null)
+        h.parse = { function, request -> when (function) {
+            "parseAccountV1" -> favoriteAccount(request)
+            "parseReadHistoryPageV1" -> {
+                val rows = if (traversal.page == 1) "" else """{"summary":${projectionSummary()},"chapter":{"chapterId":"chapter","title":"Chapter","canonicalUrl":"https://source.example/book/thread/chapter"},"precision":"chapter","remoteReadAt":null}"""
+                projectionRoot("""{"schemaVersion":1,"sourceId":"$projectionSource","requestId":"${request.getValue("requestId").jsonPrimitive.content}","accountId":"actor","items":[$rows],"nextCursor":${if (traversal.page == 1) "\"history-next\"" else "null"},"complete":${traversal.page == 2}}""")
+            }
+            else -> error("Unexpected export $function")
+        } }
+        val first = h.execution.history(traversal)
+        assertTrue(first.items.isEmpty()); assertFalse(first.complete)
+        failure(SourceFailureCodeV1.INCOMPLETE) { h.execution.listPublication(traversal) }
+        val last = h.execution.history(traversal)
+        assertTrue(last.complete); assertEquals("thread", last.items.single().summary.identity.remoteBookId)
+        h.execution.listPublication(traversal)
+        assertEquals(2, h.requests.size)
+    }
+
+    @Test fun emptyContinuedListsStillRejectCursorCyclesAndPageCap() = runBlocking<Unit> {
+        for (operation in listOf("favorites.read", "history.read")) for (capped in listOf(false, true)) {
+            val h = Harness()
+            val traversal = h.execution.beginList(operation, h.lease, null)
+            if (capped) traversal.page = 1000
+            h.parse = { function, request -> when (function) {
+                "parseAccountV1" -> favoriteAccount(request)
+                "parseFavoritesPageV1", "parseReadHistoryPageV1" -> {
+                    val topology = if (operation == "favorites.read") "\"topology\":\"flat\"," else ""
+                    val cursor = if (traversal.page == 2) "second" else "first"
+                    projectionRoot("""{"schemaVersion":1,"sourceId":"$projectionSource","requestId":"${request.getValue("requestId").jsonPrimitive.content}","accountId":"actor",${topology}"items":[],"nextCursor":"$cursor","complete":false}""")
+                }
+                else -> error("Unexpected export $function")
+            } }
+            suspend fun readPage() {
+                if (operation == "favorites.read") h.execution.favorites(traversal) else h.execution.history(traversal)
+            }
+            if (!capped) {
+                readPage(); readPage()
+                failure(SourceFailureCodeV1.INCOMPLETE) { h.execution.listPublication(traversal) }
+            }
+            failure(if (capped) SourceFailureCodeV1.CAPPED else SourceFailureCodeV1.INCOMPLETE) { readPage() }
+            failure(SourceFailureCodeV1.INCOMPLETE) { h.execution.listPublication(traversal) }
+            assertEquals(if (capped) 1 else 3, h.requests.size)
+        }
+    }
+
+    @Test fun verifiedListRenewalRetainsBoundTargetsPositiveFactsAndEarlierAbsenceUncertainty() = runBlocking<Unit> {
+        val original = Harness()
+        val traversal = original.execution.beginList("favorites.read", original.lease, null, favoriteTargets = setOf("target", "early"))
+        original.parse = { function, request -> when (function) {
+            "parseAccountV1" -> favoriteAccount(request)
+            "parseFavoritesPageV1" -> {
+                if (traversal.page == 2) throw SourceProjectionException(SourceFailureCodeV1.VERIFICATION_REQUIRED)
+                favoritePage(request, "early", false)
+            }
+            "parseFavoriteStateV1" -> projectionRoot("""{"kind":"error","sourceId":"$projectionSource","requestId":"${request.getValue("requestId").jsonPrimitive.content}","code":"incomplete"}""")
+            else -> error("Unexpected export $function")
+        } }
+        assertFalse(original.execution.favorites(traversal).complete)
+        val error = assertThrows(SourceProjectionException::class.java) { runBlocking { original.execution.favorites(traversal) } }
+        val verification = requireNotNull(error.readVerification)
+        val pkg = original.packageInfo
+        val grant = requireNotNull(pkg.effectiveGrantFingerprint)
+        val url = verification.requestUrl(projectionSource, pkg.packageSha256, grant)
+        assertTrue(verification.classifyPage(projectionSource, pkg.packageSha256, grant, url, "Verified favorites", 1024,
+            SourcePolicyReadExecution(pkg.sourcePolicy)) { _, _, _, _ -> })
+        val replacement = Harness(packageInfo = pkg)
+        val current = SourceReadLease(projectionSource, pkg.packageSha256, grant, 2, 2, "synthetic-keyed-authority") {
+            if (!replacement.live) throw SourceProjectionException(SourceFailureCodeV1.CANCELLED)
+        }
+        val renewed = replacement.execution.renewList(current, traversal, verification)
+        failure(SourceFailureCodeV1.INCOMPLETE) { replacement.execution.listPublication(renewed, "early") }
+        replacement.parse = { function, request -> when (function) {
+            "parseAccountV1" -> favoriteAccount(request)
+            "parseFavoritesPageV1" -> favoritePage(request, "peer", true)
+            "parseFavoriteStateV1" -> favoriteState(request, true)
+            else -> error("Unexpected export $function")
+        } }
+        assertTrue(replacement.execution.favorites(renewed).complete)
+        replacement.execution.listPublication(renewed)
+        replacement.execution.listPublication(renewed, "early")
+        failure(SourceFailureCodeV1.INCOMPLETE) { replacement.execution.listPublication(renewed, "target") }
+        failure(SourceFailureCodeV1.INCOMPLETE) { replacement.execution.listPublication(renewed, "unbound") }
+        assertEquals(2, original.requests.size)
+        assertEquals(1, replacement.requests.size)
+        assertEquals(listOf("target"), replacement.parserRequests.filter { it.first == "parseFavoriteStateV1" }
+            .map { it.second.getValue("bookId").jsonPrimitive.content })
     }
 }

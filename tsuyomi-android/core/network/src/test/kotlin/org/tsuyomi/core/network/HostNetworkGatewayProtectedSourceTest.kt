@@ -10,6 +10,61 @@ import org.junit.Test
 import org.tsuyomi.shared.sourcecontract.*
 
 class HostNetworkGatewayProtectedSourceTest {
+    @Test fun publicMediaIsAnonymousAcrossUnlistedCdnRedirectsAndCannotStoreSourceCookies() = runBlocking {
+        val publicCalls = mutableListOf<HostHttpRequest>()
+        val privateCalls = mutableListOf<HostHttpRequest>()
+        val gateway = HostNetworkGateway(HostHttpTransport { value ->
+            privateCalls += value
+            HostHttpResponse(200, value.url, responseHeaders("content-type" to "image/png"), byteArrayOf(1))
+        }, publicResourceTransport = HostPublicResourceTransport { value ->
+            publicCalls += value
+            if (publicCalls.size == 1) HostHttpResponse(302, value.url,
+                responseHeaders("location" to "https://unlisted-cdn.example/image.png", "set-cookie" to "sid=poison; Secure; Path=/"), byteArrayOf())
+            else HostHttpResponse(200, value.url, responseHeaders("content-type" to "image/png"), byteArrayOf(2))
+        })
+        gateway.importSourceCookies(grant, origin, "sid=original", null)
+        val response = gateway.fetchPublicMedia(grant, "${origin.canonical}/image.png") {}
+        assertArrayEquals(byteArrayOf(2), response.bytes)
+        assertEquals(listOf("www.wenku8.net", "unlisted-cdn.example"), publicCalls.map { it.url.host })
+        assertTrue(publicCalls.all { it.method == NetworkMethod.GET && it.referrer == null && it.body == null && it.headers.keys == setOf("Accept") })
+        assertTrue(privateCalls.isEmpty())
+        gateway.fetchMedia(grant, "${origin.canonical}/private-image.png", null)
+        assertEquals("sid=original", privateCalls.single().headers["cookie"])
+    }
+
+    @Test fun publicMediaFailureNeverEscalatesIntoPrivateTransport() = runBlocking<Unit> {
+        var calls = 0
+        val gateway = HostNetworkGateway(HostHttpTransport { throw AssertionError("Authenticated fallback") },
+            publicResourceTransport = HostPublicResourceTransport { value ->
+                calls++
+                HostHttpResponse(401, value.url, responseHeaders("set-cookie" to "sid=challenge"), byteArrayOf())
+            })
+        assertEquals(HostNetworkError.TRANSPORT, assertHostFailure {
+            gateway.fetchPublicMedia(grant, "https://new-cdn.example/private.png") {}
+        }.error)
+        assertEquals(1, calls)
+        val unavailable = HostNetworkGateway(HostHttpTransport { throw AssertionError("Ordinary fallback") })
+        assertHostFailure { unavailable.fetchPublicMedia(grant, "${origin.canonical}/image.png") {} }
+    }
+
+    @Test fun authenticatedMediaCannotRedirectIntoAnotherCredentialOrigin() = runBlocking {
+        val other = HttpsOrigin("https://other.example")
+        val scoped = grant.copy(origins = grant.origins + other, cookieOrigins = grant.cookieOrigins + other)
+        val calls = mutableListOf<HostHttpRequest>()
+        val gateway = HostNetworkGateway(HostHttpTransport { value ->
+            calls += value
+            HostHttpResponse(302, value.url, responseHeaders("location" to "https://other.example/image.png"), byteArrayOf())
+        })
+        gateway.importSourceCookies(scoped, origin, "sid=first", null)
+        gateway.importSourceCookies(scoped, other, "sid=second", null)
+        assertEquals(HostNetworkError.REDIRECT_DISALLOWED, assertHostFailure {
+            gateway.fetchMedia(scoped, "${origin.canonical}/image.png", "https://other.example/book")
+        }.error)
+        assertEquals(1, calls.size)
+        assertEquals("sid=first", calls.single().headers["cookie"])
+        assertNull(calls.single().referrer)
+    }
+
     @Test fun unrelatedSearchGetAndPostMayReuseOnlyExactDeclaredSameOriginRootHeader() = runBlocking {
         val root = "https://www.wenku8.net/"
         val rootSurface = ProtectedSourceSurface(origin, emptyList())

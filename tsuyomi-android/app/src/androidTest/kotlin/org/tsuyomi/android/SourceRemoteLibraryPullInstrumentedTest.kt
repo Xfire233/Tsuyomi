@@ -422,13 +422,15 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
             assertEquals(setOf("1234", "5678"), library.libraryEntries().map { (it.book.identity as org.tsuyomi.shared.model.BookIdentity.Remote).remoteBookId }.toSet())
 
             val policy = requireNotNull(library.sourceRemotePolicy(sourceId))
-            assertTrue(library.setAddWritebackEnabled(sourceId, policy.capabilitySetFingerprint, true))
+            
             val selected = summary(sourceId, "9999", "远程直加测试")
             controller.selectBook(selected)
 
             assertEquals(RemoteAddUiResult.Confirmed, controller.addSelectedBookToWebsite(SOURCE_FLOW_TEST_TIME.plusSeconds(1)))
             val entry = requireNotNull(library.libraryEntries().firstOrNull { it.book.identity == selected.identity })
-            assertEquals(RemoteReconciliationState.CONFIRMED, entry.reconciliation)
+            assertTrue(entry.localMembership)
+            assertEquals(RemoteReconciliationState.CONFIRMED, library.bookReconciliation(sourceId, selected.identity.remoteBookId,
+                SourceGatewayFactory.durableOwner(context, packageInfo))?.state)
         } finally {
             controller.close()
         }
@@ -587,22 +589,46 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
         }
     }
     @Test
-    fun duplicateCursorIsRejectedWithoutLocalWrites() = runBlocking {
+    fun duplicateCursorPreservesRetainedMirrorAndUnresolvedReconciliation() = runBlocking {
         val packageInfo = installFixture()
         val sourceId = packageInfo.manifest.sourceId.value
+        val retained = summary(sourceId, "retained-before-rejection", "保留的网站收藏")
+        putCredential(sourceId)
+        var rejectSnapshot = false
         var page = 0
         val controller = controller {
             FakeSession(
                 listRemote = {
-                    page++
-                    RemoteLibraryPage(listOf(summary(sourceId, "$page", "收藏 $page")), "duplicate", false)
+                    if (!rejectSnapshot) RemoteLibraryPage(listOf(retained), null, true) else {
+                        page++
+                        RemoteLibraryPage(listOf(summary(sourceId, "$page", "收藏 $page")), "duplicate", false)
+                    }
                 },
             )
         }
         try {
             controller.open(packageInfo)
-            assertEquals(RemoteLibraryPullResult.Failure("duplicate-cursor"), controller.pullRemoteLibrary(packageInfo))
+            assertTrue(controller.refreshRemoteLibrarySnapshot(packageInfo) is RemoteLibrarySnapshotRefreshResult.Success)
+            val mirrorBefore = requireNotNull(controller.remoteMirrorSnapshot(packageInfo))
+            assertEquals(listOf(retained.identity), mirrorBefore.books.map { it.book.identity })
+            val durableOwner = SourceGatewayFactory.durableOwner(context, packageInfo)
+            val recordId = library.beginRemoteMutation(org.tsuyomi.core.database.RemoteMutationRequest(
+                mirrorBefore.books.single().book,
+                operation = "ADD", packageDigest = packageInfo.packageSha256, packageVersion = packageInfo.manifest.version.original,
+                capabilitySetFingerprint = requireNotNull(library.sourceRemotePolicy(sourceId)).capabilitySetFingerprint,
+                registryGeneration = requireNotNull(library.sourceAvailability(sourceId)).generation,
+                startedAt = SOURCE_FLOW_TEST_TIME, pinLocalBook = false, durableOwner = durableOwner))
+            assertTrue(library.transitionRemoteMutation(recordId, RemoteReconciliationState.PENDING_USER_ACTION,
+                RemoteReconciliationState.IN_FLIGHT, SOURCE_FLOW_TEST_TIME))
+            assertTrue(library.transitionRemoteMutation(recordId, RemoteReconciliationState.IN_FLIGHT,
+                RemoteReconciliationState.UNRESOLVED, SOURCE_FLOW_TEST_TIME))
+            val reconciliationBefore = requireNotNull(library.bookReconciliation(sourceId, retained.identity.remoteBookId, durableOwner))
+            rejectSnapshot = true
+            assertEquals(RemoteLibrarySnapshotRefreshResult.Failure("duplicate-cursor"), controller.refreshRemoteLibrarySnapshot(packageInfo))
             assertEquals(2, page)
+            assertEquals("Rejected partial pages cannot replace a prior complete Room mirror", mirrorBefore, controller.remoteMirrorSnapshot(packageInfo))
+            assertEquals("Rejected traversal cannot reconcile the earlier write", reconciliationBefore,
+                library.bookReconciliation(sourceId, retained.identity.remoteBookId, durableOwner))
             assertTrue(library.libraryEntries().isEmpty())
         } finally {
             controller.close()
@@ -1299,6 +1325,101 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
     }
 
     @Test
+    fun credentialBoundEsjRecordlessTargetRecoveryStopsBeforeContinuationAndCrossesEmptyPages() = runBlocking {
+        val installed = installCredentialBoundEsjFixture()
+        withContext(Dispatchers.Main.immediate) {
+            val sourceId = installed.manifest.sourceId.value
+            assertEquals("org.tsuyomi.esjzone", sourceId)
+            assertEquals("credential-bound", installed.sourcePolicy?.favorites?.writeIdentity?.mode)
+            VerifiedBrowserSessionStore(context).put(SourceCredentialPartition(sourceId, HttpsOrigin("https://www.esjzone.one")),
+                VerifiedBrowserSession("fixture_session=target-account", "fixture-webview-agent/1",
+                    cookieInfo = listOf("fixture_session=target-account; Domain=www.esjzone.one; Path=/; Secure; HttpOnly")))
+            val account = """<nav class="navbar"><a class="dropdown-toggle" href="/my/view">ControlledTarget<span>3104 EXP</span></a></nav>"""
+            fun page(number: Int, books: List<String>, next: Int?): String {
+                val rows = if (books.isEmpty()) "<tr><td>沒有收藏</td></tr>" else books.joinToString("") { book ->
+                    """<tr><td><div class="product-info"><div class="product-title"><a href="/detail/$book.html">Controlled $book</a></div></div></td></tr>"""
+                }
+                val continuation = if (next == null) """<li class="disabled"><span>下一頁</span></li>"""
+                    else """<li><a href="/my/favorite/udate/$next" rel="next">下一頁</a></li>"""
+                return """$account<div class="table-responsive"><table><thead><tr><th>收藏作品</th></tr></thead><tbody>$rows</tbody></table></div><ul class="pagination"><li class="active"><a href="/my/favorite/udate/$number">$number</a></li>$continuation</ul>"""
+            }
+            var pages = listOf(page(1, listOf("97531"), null))
+            val requests = CopyOnWriteArrayList<HostHttpRequest>()
+            suspend fun respond(request: HostHttpRequest): HostHttpResponse {
+                requests += request
+                assertEquals(NetworkMethod.GET, request.method)
+                assertEquals("www.esjzone.one", request.url.host)
+                assertNull(request.url.rawQuery)
+                val path = request.url.path
+                val content = if (path == "/my/view") account else {
+                    val number = path.removePrefix("/my/favorite/udate/").toIntOrNull()
+                    check(number != null && number in 1..pages.size) { "Recovery read beyond its observed target: $path" }
+                    pages[number - 1]
+                }
+                val html = """<!doctype html><html><head><link rel="canonical" href="https://www.esjzone.one$path"></head><body>$content</body></html>"""
+                return HostHttpResponse(200, request.url, HostResponseHeaders.of("Content-Type" to "text/html; charset=utf-8"), html.toByteArray())
+            }
+            val wire = object : HostHttpTransport, HostNativeSingleHandoffTransport {
+                override suspend fun execute(request: HostHttpRequest) = respond(request)
+                override suspend fun executeSingleHandoff(request: HostHttpRequest): HostHttpResponse {
+                    requireNotNull(request.nativeAcceptance).invoke()
+                    return respond(request)
+                }
+            }
+            lateinit var flow: SourceFlowController
+            flow = controller { pkg ->
+                val client = SourceExtensionClient.open(pkg, SourceGatewayFactory.create(context, pkg, wire, directActionTokens),
+                    nativeReadLease = { operation, identity, chapter -> flow.modern.nativeReadLease(pkg, operation, identity, chapter) })
+                ExtensionSourceFlowSession(client, { throw AssertionError("Target recovery cannot open a legacy browser") },
+                    SourceGatewayFactory.searchCredentialAuthority(context, pkg), SourceGatewayFactory.credentialStorageRevision(context, pkg))
+            }
+            fun book(id: String) = summary(sourceId, id, "Controlled $id").copy(canonicalUrl = "https://www.esjzone.one/detail/$id.html")
+            suspend fun seed(id: String): String {
+                val summary = book(id)
+                val record = library.beginRemoteMutation(org.tsuyomi.core.database.RemoteMutationRequest(
+                    LibraryBook(summary.identity, summary.title, SOURCE_FLOW_TEST_TIME, SOURCE_FLOW_TEST_TIME, canonicalUrl = summary.canonicalUrl),
+                    operation = "ADD", packageDigest = installed.packageSha256, packageVersion = installed.manifest.version.original,
+                    capabilitySetFingerprint = requireNotNull(installed.effectiveGrantFingerprint),
+                    registryGeneration = requireNotNull(library.sourceAvailability(sourceId)).generation, startedAt = SOURCE_FLOW_TEST_TIME,
+                    pinLocalBook = false, credentialAuthority = SourceGatewayFactory.searchCredentialAuthority(context, installed),
+                    credentialStorageRevision = SourceGatewayFactory.credentialStorageRevision(context, installed), accountId = null,
+                    writeIdentityMode = "credential-bound", durableOwner = SourceGatewayFactory.durableOwner(context, installed)))
+                assertTrue(library.transitionRemoteMutation(record, RemoteReconciliationState.PENDING_USER_ACTION,
+                    RemoteReconciliationState.IN_FLIGHT, SOURCE_FLOW_TEST_TIME))
+                assertTrue(library.transitionRemoteMutation(record, RemoteReconciliationState.IN_FLIGHT,
+                    RemoteReconciliationState.UNRESOLVED, SOURCE_FLOW_TEST_TIME))
+                return record
+            }
+            try {
+                flow.open(installed)
+                flow.modern.pullFavorites()
+                assertNull(flow.modern.failure)
+                val mirror = requireNotNull(flow.modern.libraryMirrorSnapshot(sourceId))
+                val visible = flow.modern.favorites.toList()
+                assertEquals(listOf("97531"), visible.map { it.identity.remoteBookId })
+                val policy = requireNotNull(library.sourceRemotePolicy(sourceId))
+                val unrelated = seed("86420")
+                for (targetPage in listOf(1, 2)) {
+                    val target = if (targetPage == 1) "24680" else "13579"
+                    val record = seed(target)
+                    pages = if (targetPage == 1) listOf(page(1, listOf(target), 2))
+                        else listOf(page(1, emptyList(), 2), page(2, listOf(target), 3))
+                    val start = requests.size
+                    assertEquals(RemoteMutationUiResult.CurrentStateObserved, flow.modern.reconcileFavorite(book(target), policy))
+                    assertNull(flow.modern.failure)
+                    assertEquals((1..targetPage).map { "/my/favorite/udate/$it" }, requests.drop(start).map { it.url.path })
+                    assertEquals("CURRENT_STATE_OBSERVED", reconciliationState(record))
+                    assertEquals("UNRESOLVED", reconciliationState(unrelated))
+                    assertEquals(mirror, flow.modern.libraryMirrorSnapshot(sourceId))
+                    assertEquals(visible, flow.modern.favorites)
+                }
+                assertTrue(library.libraryEntries().isEmpty())
+                assertTrue(library.readerHistoryEntries().isEmpty())
+            } finally { flow.close() }
+        }
+    }
+
+    @Test
     fun productionDetailFavoriteRecoveryKeepsUnknownMembershipAndDropsAbandonedProcessState() {
         fun main(block: suspend () -> Unit) = runBlocking { withContext(Dispatchers.Main.immediate) { block() } }
         val environment = DisplayEnvironment(
@@ -1662,6 +1783,104 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
             composeRule.waitForIdle()
             main { navigationModels.clear(); models.clear(); abandonedFlow?.close(); flow.close(); covers.clear() }
         }
+    }
+
+    @Test
+    fun confirmedCredentialBoundTargetRetiresWithNativeCookieCustody() = runBlocking {
+        val installed = installCredentialBoundEsjFixture()
+        assumeTrue("Requires the unchanged signed ESJ archive and publisher-key input",
+            installed.publisherIdentity is org.tsuyomi.source.extensionmanager.HxpPublisherIdentity.Signed)
+        withContext(Dispatchers.Main.immediate) {
+            val sourceId = installed.manifest.sourceId.value
+            val book = summary(sourceId, "24680", "Controlled favorite").copy(canonicalUrl = "https://www.esjzone.one/detail/24680.html")
+            val cookie = "fixture_session=confirmed-target"
+            VerifiedBrowserSessionStore(context).put(SourceCredentialPartition(sourceId, HttpsOrigin("https://www.esjzone.one")),
+                VerifiedBrowserSession(cookie, "fixture-webview-agent/1", cookieInfo = listOf("$cookie; Domain=www.esjzone.one; Path=/; Secure; HttpOnly")))
+            var favoriteReads = 0
+            suspend fun respond(request: HostHttpRequest): HostHttpResponse {
+                require(request.method == NetworkMethod.GET && request.url.host == "www.esjzone.one")
+                val account = """<nav class="navbar"><a class="dropdown-toggle" href="/my/view">ControlledDetail<span>3104 EXP</span></a></nav>"""
+                val content = when (request.url.path) {
+                    "/my/view" -> account
+                    "/my/favorite/udate/1" -> {
+                        favoriteReads++
+                        """$account<div class="table-responsive"><table><tbody><tr><td><div class="product-info"><div class="product-title"><a href="/detail/24680.html">Controlled favorite</a></div></div></td></tr></tbody></table></div><ul class="pagination"><li class="active"><a href="/my/favorite/udate/1">1</a></li><li class="disabled"><span>下一頁</span></li></ul>"""
+                    }
+                    "/detail/24680.html" -> """<div class="container"><h2>Controlled favorite</h2><ul class="book-detail"><li><label>狀態：</label>連載</li></ul><div class="description"><p>Controlled description</p></div><div id="chapterList"><a href="/forum/24680/91.html">Chapter 91</a></div></div>"""
+                    else -> error("Unexpected request outside the confirmed target")
+                }
+                val headers = if (request.url.path == "/detail/24680.html") HostResponseHeaders.of("Content-Type" to "text/html; charset=utf-8",
+                    "Set-Cookie" to "fixture_session=rotated-target; Path=/; Secure; HttpOnly")
+                    else HostResponseHeaders.of("Content-Type" to "text/html; charset=utf-8")
+                return HostHttpResponse(200, request.url, headers,
+                    """<!doctype html><html><head><link rel="canonical" href="https://www.esjzone.one${request.url.path}"></head><body>$content</body></html>""".toByteArray())
+            }
+            val wire = object : HostHttpTransport, HostNativeSingleHandoffTransport {
+                override suspend fun execute(request: HostHttpRequest) = respond(request)
+                override suspend fun executeSingleHandoff(request: HostHttpRequest): HostHttpResponse {
+                    requireNotNull(request.nativeAcceptance).invoke()
+                    return respond(request)
+                }
+            }
+            lateinit var flow: SourceFlowController
+            flow = controller { pkg ->
+                val client = SourceExtensionClient.open(pkg, SourceGatewayFactory.create(context, pkg, wire, directActionTokens),
+                    nativeReadLease = { operation, identity, chapter -> flow.modern.nativeReadLease(pkg, operation, identity, chapter) },
+                    favoriteWriteAdmission = { lease -> flow.modern.admitFavoriteWrite(pkg, lease) })
+                ExtensionSourceFlowSession(client, { throw AssertionError("No legacy browser read") },
+                    SourceGatewayFactory.searchCredentialAuthority(context, pkg), SourceGatewayFactory.credentialStorageRevision(context, pkg))
+            }
+            try {
+                flow.open(installed)
+                flow.prepareBook(book)
+                flow.modern.checkAccount()
+                val detail = SourceDetailRouteOwner(flow, SavedStateHandle()) {}
+                val lease = requireNotNull(flow.modern.captureFavoriteAction(installed, book, true,
+                    requireNotNull(library.sourceRemotePolicy(sourceId))))
+                detail.addBookToWebsite(book, lease)
+                assertEquals(org.tsuyomi.feature.book.DetailMutationReason.ALREADY_PRESENT, detail.mutation?.reason)
+                assertEquals(true, detail.favoritePresence(installed, book.identity))
+                assertEquals("Confirmed target must not launch an unrelated full pull", 1, favoriteReads)
+                assertTrue("A target never fabricates a complete mirror", flow.modern.favorites.isEmpty())
+                assertTrue(flow.requestDetail(book) is SourceBookState.Content)
+                assertTrue("Public metadata need not retire browser account readiness", flow.modern.canPublishSourceResult(sourceId))
+                assertNull("Native custody retirement must independently hide the target", detail.favoritePresence(installed, book.identity))
+                assertNull("The old receipt cannot survive retired native custody", detail.mutation)
+                assertEquals("Public metadata cannot implicitly refresh private favorites", 1, favoriteReads)
+                detail.dispose()
+            } finally { flow.close() }
+        }
+    }
+
+    @Test
+    fun detailAndDirectoryReasonsUseTypedClassificationWithoutRawDiagnostics() {
+        val failure = androidx.compose.runtime.mutableStateOf(SourceBookState.Failure(SourceErrorCode.NETWORK_OFFLINE,
+            org.tsuyomi.shared.sourcecontract.SourceDiagnostic("typed-detail-failure", "detail-network", "offline")))
+        val rendered = AtomicReference<org.tsuyomi.feature.book.BookScreenState.Failure>()
+        composeRule.setContent {
+            rendered.set(failure.value.toBookScreenState { it } as org.tsuyomi.feature.book.BookScreenState.Failure)
+        }
+        fun expect(code: SourceErrorCode, diagnostic: String, resource: Int, verification: Boolean = false) {
+            composeRule.runOnIdle {
+                failure.value = SourceBookState.Failure(code,
+                    org.tsuyomi.shared.sourcecontract.SourceDiagnostic("typed-directory-failure", "directory-classify", diagnostic))
+            }
+            composeRule.waitForIdle()
+            val result = rendered.get()
+            assertEquals(context.getString(resource), result.message)
+            assertEquals(verification, result.verificationRequired)
+            assertFalse(requireNotNull(result.message).contains(diagnostic))
+        }
+        expect(SourceErrorCode.NETWORK_OFFLINE, "network-offline", R.string.source_book_network_offline)
+        expect(SourceErrorCode.NETWORK_TIMEOUT, "network-timeout", R.string.source_book_network_timeout)
+        expect(SourceErrorCode.NETWORK_OFFLINE, "access-denied", R.string.source_book_access_denied)
+        expect(SourceErrorCode.ORIGIN_NOT_GRANTED, "origin-not-granted", R.string.source_book_origin_not_granted)
+        expect(SourceErrorCode.NETWORK_REDIRECT_DISALLOWED, "redirect-disallowed", R.string.source_book_network_blocked)
+        expect(SourceErrorCode.NETWORK_OFFLINE, "method-rejected", R.string.source_book_method_rejected)
+        expect(SourceErrorCode.SESSION_REQUIRED, "session-required", R.string.source_book_session_required, verification = true)
+        expect(SourceErrorCode.VERIFICATION_REQUIRED, "verification-required", R.string.source_book_verification_required, verification = true)
+        expect(SourceErrorCode.MALFORMED_SOURCE_RESPONSE, "invalid-directory", R.string.source_book_parse_failed)
+        expect(SourceErrorCode.EXTENSION_RUNTIME_FAILURE, "unrecognized-diagnostic", R.string.source_book_failed)
     }
 
     private suspend fun installCredentialBoundEsjFixture(): org.tsuyomi.source.extensionmanager.VerifiedHxpPackage {

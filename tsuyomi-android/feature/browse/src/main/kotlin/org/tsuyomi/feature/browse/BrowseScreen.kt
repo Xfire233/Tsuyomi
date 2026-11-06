@@ -79,6 +79,7 @@ import org.tsuyomi.core.ui.components.TsuyomiMeasuredTextPager
 import org.tsuyomi.core.ui.components.rememberTsuyomiMeasuredPagerState
 
 enum class BrowsePublisherIdentity { SIGNED, LOCAL_UNSIGNED }
+enum class BrowseSessionChoice { TRANSFER, CLEAR }
 
 sealed interface BrowseUiState {
     data object Empty : BrowseUiState
@@ -99,6 +100,8 @@ sealed interface BrowseUiState {
         val requiresSignedIdentityTransition: Boolean = false,
         val changedOperationScopes: List<String> = emptyList(),
         val policyChanged: Boolean = false,
+        val requiresSessionChoice: Boolean = false,
+        val sessionScope: String = "",
     ) : BrowseUiState
     data class PublisherKeyRequired(val keyId: String, val problem: String? = null) : BrowseUiState
     data class Installed(
@@ -275,6 +278,7 @@ fun BrowseScreen(
     onProvidePublisherKey: (String) -> Unit = {},
     onDismissPublisherKey: () -> Unit = {},
     onSourceOptionChange: (sourceId: String, enabled: Boolean, favoritesPull: Boolean) -> Unit = { _, _, _ -> },
+    onSessionChoice: (BrowseSessionChoice) -> Unit = {},
 ) {
 
     BrowseScreenContent(
@@ -293,6 +297,7 @@ fun BrowseScreen(
         onDismissFailure = onDismissFailure,
         onProvidePublisherKey = onProvidePublisherKey,
         onDismissPublisherKey = onDismissPublisherKey,
+        onSessionChoice = onSessionChoice,
         modifier = modifier,
     )
 }
@@ -314,6 +319,7 @@ private fun BrowseScreenContent(
     onDismissFailure: () -> Unit,
     onProvidePublisherKey: (String) -> Unit,
     onDismissPublisherKey: () -> Unit,
+    onSessionChoice: (BrowseSessionChoice) -> Unit,
     modifier: Modifier,
 ) {
     var selectedKey by rememberSaveable { mutableStateOf(BrowseSection.INSTALLED.name) }
@@ -352,7 +358,7 @@ private fun BrowseScreenContent(
         )
         when (state) {
             is BrowseUiState.Approval -> Column(Modifier.weight(1f).then(if (LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK) Modifier else Modifier.verticalScroll(rememberScrollState()))) {
-                ApprovalSourceCard(state, onApproveInstall, onApproveUnsigned, onDismissApproval)
+                ApprovalSourceCard(state, onApproveInstall, onApproveUnsigned, onDismissApproval, onSessionChoice)
                 Spacer(Modifier.height(TsuyomiSpacing.Lg))
             }
             is BrowseUiState.PublisherKeyRequired -> PublisherKeyRequiredCard(
@@ -1471,6 +1477,7 @@ private fun ApprovalSourceCard(
     onApprove: (Boolean, Boolean, Boolean) -> Unit,
     onApproveUnsigned: (Boolean, Boolean, Boolean) -> Unit,
     onDismiss: () -> Unit,
+    onSessionChoice: (BrowseSessionChoice) -> Unit,
 ) {
     val unsigned = state.publisherIdentity == BrowsePublisherIdentity.LOCAL_UNSIGNED
     var expanded by rememberSaveable(state.sourceId, state.version) { mutableStateOf(false) }
@@ -1479,6 +1486,8 @@ private fun ApprovalSourceCard(
     var nonOfficialConfirmed by remember(state.sourceId, state.packageSha256, state.publisherFingerprint) { mutableStateOf(false) }
     var unsignedRiskConfirmed by remember(state.sourceId, state.packageSha256) { mutableStateOf(false) }
     var identityTransitionConfirmed by remember(state.sourceId, state.packageSha256) { mutableStateOf(false) }
+    var sessionChoice by remember(state.sourceId, state.packageSha256) { mutableStateOf<BrowseSessionChoice?>(null) }
+    val chooseSession: (BrowseSessionChoice) -> Unit = { sessionChoice = it; onSessionChoice(it) }
     val disclosures = buildList {
         state.capabilities.forEach { add(stringResource(R.string.browse_install_added_capability, sourceCapabilityLabel(it))) }
         state.changedOperationScopes.forEach { add(stringResource(R.string.browse_install_changed_operation_scope, sourceCapabilityLabel(it))) }
@@ -1486,7 +1495,7 @@ private fun ApprovalSourceCard(
     }
     if (LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK) {
         val diffCount = if (expanded) disclosures.size + state.resourceLimitIncreases.size else 0
-        TsuyomiMeasuredPager(itemCount = 13 + diffCount, itemKey = { "approval:${state.sourceId}:$it" }, modifier = Modifier.fillMaxSize(),
+        TsuyomiMeasuredPager(itemCount = 14 + diffCount, itemKey = { "approval:${state.sourceId}:$it" }, modifier = Modifier.fillMaxSize(),
             itemContent = { index -> when {
                 index == 0 -> BrowsePagedText("${state.sourceName} ${state.version}")
                 index == 1 -> BrowsePagedText(stringResource(if (unsigned) R.string.browse_install_unsigned_candidate_summary else R.string.browse_install_candidate_summary, state.sourceId))
@@ -1504,11 +1513,12 @@ private fun ApprovalSourceCard(
                     7 -> if (state.requiresNonOfficialConsent) TsuyomiCheckboxRow(checked = nonOfficialConfirmed, onCheckedChange = { nonOfficialConfirmed = it }, label = stringResource(R.string.browse_approval_nonofficial), modifier = Modifier.testTag("browse-approval-nonofficial"))
                     8 -> if (unsigned) TsuyomiCheckboxRow(checked = unsignedRiskConfirmed, onCheckedChange = { unsignedRiskConfirmed = it }, label = stringResource(R.string.browse_approval_unsigned_risk), modifier = Modifier.testTag("browse-approval-unsigned-risk"))
                     9 -> if (state.requiresUnsignedIdentityTransition) TsuyomiCheckboxRow(checked = identityTransitionConfirmed, onCheckedChange = { identityTransitionConfirmed = it }, label = stringResource(R.string.browse_approval_unsigned_transition), modifier = Modifier.testTag("browse-approval-unsigned-transition"))
-                    10 -> TsuyomiButton(stringResource(R.string.browse_approval_install_action), {
+                    10 -> if (state.requiresSessionChoice) SignerSessionChoice(state.sessionScope, sessionChoice, chooseSession)
+                    11 -> TsuyomiButton(stringResource(R.string.browse_approval_install_action), {
                         if (unsigned) onApproveUnsigned(downgradeConfirmed, unsignedRiskConfirmed, identityTransitionConfirmed) else onApprove(downgradeConfirmed, legacyMigrationConfirmed, nonOfficialConfirmed)
-                    }, enabled = (!state.isDowngrade || downgradeConfirmed) && (!(state.isLegacyMigration || state.requiresSignedIdentityTransition) || legacyMigrationConfirmed) &&
+                    }, enabled = (!state.requiresSessionChoice || sessionChoice != null) && (!state.isDowngrade || downgradeConfirmed) && (!(state.isLegacyMigration || state.requiresSignedIdentityTransition) || legacyMigrationConfirmed) &&
                         (!state.requiresNonOfficialConsent || nonOfficialConfirmed) && (!unsigned || unsignedRiskConfirmed) && (!state.requiresUnsignedIdentityTransition || identityTransitionConfirmed))
-                    11 -> TsuyomiButton(stringResource(R.string.browse_cancel_action), onDismiss)
+                    12 -> TsuyomiButton(stringResource(R.string.browse_cancel_action), onDismiss)
                     else -> Unit
                 }
             } })
@@ -1636,6 +1646,7 @@ private fun ApprovalSourceCard(
                     )
                 }
             }
+            if (state.requiresSessionChoice) SignerSessionChoice(state.sessionScope, sessionChoice, chooseSession)
             TsuyomiButton(
                 text = stringResource(R.string.browse_approval_install_action),
                 onClick = {
@@ -1643,6 +1654,7 @@ private fun ApprovalSourceCard(
                     else onApprove(downgradeConfirmed, legacyMigrationConfirmed, nonOfficialConfirmed)
                 },
                 enabled = (!state.isDowngrade || downgradeConfirmed) &&
+                    (!state.requiresSessionChoice || sessionChoice != null) &&
                     (!(state.isLegacyMigration || state.requiresSignedIdentityTransition) || legacyMigrationConfirmed) &&
                     (!state.requiresNonOfficialConsent || nonOfficialConfirmed) &&
                     (!unsigned || unsignedRiskConfirmed) &&
@@ -1656,6 +1668,17 @@ private fun ApprovalSourceCard(
                 style = TsuyomiButtonStyle.TEXT,
             )
         }
+    }
+}
+
+@Composable
+private fun SignerSessionChoice(scope: String, choice: BrowseSessionChoice?, choose: (BrowseSessionChoice) -> Unit) {
+    Column {
+        Text(stringResource(R.string.browse_session_scope, scope))
+        org.tsuyomi.core.ui.components.TsuyomiRadioRow(stringResource(R.string.browse_session_transfer),
+            choice == BrowseSessionChoice.TRANSFER, { choose(BrowseSessionChoice.TRANSFER) })
+        org.tsuyomi.core.ui.components.TsuyomiRadioRow(stringResource(R.string.browse_session_clear),
+            choice == BrowseSessionChoice.CLEAR, { choose(BrowseSessionChoice.CLEAR) })
     }
 }
 

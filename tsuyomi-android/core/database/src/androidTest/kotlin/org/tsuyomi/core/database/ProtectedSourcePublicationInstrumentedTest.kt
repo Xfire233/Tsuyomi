@@ -48,7 +48,7 @@ class ProtectedSourcePublicationInstrumentedTest {
         assertEquals(retained, repository.book(retained.identity))
         val rejected = retained.copy(title = "Rejected")
         assertTrue(runCatching { repository.withSourceEnabledRevision(sourceId, 1) { repository.saveBook(rejected) } }.exceptionOrNull() is CancellationException)
-        repository.saveSourceRemotePolicy(SourceRemotePolicy(sourceId, "publisher", "grant", "https://example.invalid", false, false))
+        repository.saveSourceRemotePolicy(SourceRemotePolicy(sourceId, "publisher", "grant", "https://example.invalid"))
         repository.setSourceEnabled(sourceId, false)
         assertTrue(runCatching { repository.withSourceEnabledRevision(sourceId, 0) { repository.saveBook(rejected) } }.exceptionOrNull() is CancellationException)
         repository.setSourceEnabled(sourceId, true)
@@ -63,7 +63,7 @@ class ProtectedSourcePublicationInstrumentedTest {
     }
 
     @Test fun sourceRevisionGuardSerializesOptOutThroughMainAtomicFilePublication() = runBlocking {
-        repository.saveSourceRemotePolicy(SourceRemotePolicy(sourceId, "publisher", "grant", "https://example.invalid", false, false))
+        repository.saveSourceRemotePolicy(SourceRemotePolicy(sourceId, "publisher", "grant", "https://example.invalid"))
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val staged = File.createTempFile("source-revision-", ".staged", context.cacheDir)
         val committed = File(staged.absolutePath + ".committed")
@@ -108,7 +108,7 @@ class ProtectedSourcePublicationInstrumentedTest {
         val storedAuthority = authority.copy(accountId = "stored-site-account")
         val storedObservation = ProtectedSourceObservation("{\"retained\":true}", 30_000)
         val retained = book("retained-cold")
-        repository.saveSourceRemotePolicy(SourceRemotePolicy(sourceId, "publisher", "grant", "https://example.invalid", false, false))
+        repository.saveSourceRemotePolicy(SourceRemotePolicy(sourceId, "publisher", "grant", "https://example.invalid"))
         repository.publishProtectedMirror(mirror(retained), storedAuthority, storedObservation) {}
         repository.setSourceEnabled(sourceId, false)
         repository.setFavoritesPullEnabled(sourceId, false)
@@ -149,7 +149,7 @@ class ProtectedSourcePublicationInstrumentedTest {
     }
 
     @Test fun protectedPublicationsFenceOnlyTheirCapturedOptionsAndRetainCachedContent() = runBlocking {
-        repository.saveSourceRemotePolicy(SourceRemotePolicy(sourceId, "publisher", "grant", "https://example.invalid", false, false))
+        repository.saveSourceRemotePolicy(SourceRemotePolicy(sourceId, "publisher", "grant", "https://example.invalid"))
         val retained = book("retained")
         val original = ProtectedSourceObservation("[]", 30_000)
         repository.publishProtectedMirror(mirror(retained), authority, original, 0, 0) {}

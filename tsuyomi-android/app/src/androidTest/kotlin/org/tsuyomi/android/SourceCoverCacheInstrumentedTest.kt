@@ -36,9 +36,38 @@ import org.tsuyomi.shared.sourcecontract.ReaderBlock
 import org.tsuyomi.shared.sourcecontract.ReaderDocument
 import org.tsuyomi.shared.sourcecontract.ReaderResourceRef
 import org.tsuyomi.shared.sourcecontract.SourceChapter
+import org.tsuyomi.shared.sourcecontract.MediaPurpose
 
 @RunWith(AndroidJUnit4::class)
 internal class SourceCoverCacheInstrumentedTest : SourceFlowInstrumentedTestFixture() {
+    @Test
+    fun mediaPurposeIsPartOfObservedCoverLineageAndPrivateOfflineAdmission() = runBlocking {
+        clearCoverCaches()
+        val pkg = installFixture()
+        putCredential(pkg.manifest.sourceId.value)
+        val cache = SourceCoverCache(context, library = library, isPackageTrusted = { true })
+        Phase2SourceGateway.useCredentialCoverFixture(encodedCover())
+        try {
+            val state = cache.resolve(pkg)
+            val repository = requireNotNull(state.repository)
+            val url = "https://www.wenku8.net/files/article/image/12/1234/1234s.jpg"
+            val request = CoverRequest(requireNotNull(state.sourceId), requireNotNull(state.packageRevision), requireNotNull(state.credentialRevision),
+                url, targetWidthPx = 4, targetHeightPx = 6, fallback = FallbackSpec("Private cover", null),
+                sourceReference = SourceMediaReference.Cover(requireNotNull(state.sourceId), "1234", url, null))
+            repository.cacheForOffline(request) { it() }
+            assertTrue(repository.readOffline(request) {} != null)
+            val forged = mutableListOf<CoverUiState>()
+            repository.observe(request.copy(purpose = MediaPurpose.PUBLIC)).collect { forged += it }
+            assertTrue(forged.last() is CoverUiState.Failed)
+            val publicRequest = request.copy(purpose = MediaPurpose.PUBLIC,
+                sourceReference = (request.sourceReference as SourceMediaReference.Cover).copy(coverPurpose = MediaPurpose.PUBLIC))
+            assertNull(repository.readOffline(publicRequest) {})
+            assertEquals(1, Phase2SourceGateway.acceptedCredentialCoverCount())
+        } finally {
+            cache.clear(); Phase2SourceGateway.clearCredentialCoverFixture(); clearCoverCaches()
+        }
+    }
+
     @Test
     fun ready_covers_are_reused_but_revoked_or_absent_sources_cannot_fetch_through_retained_references() = runBlocking {
         clearCoverCaches()
@@ -147,42 +176,6 @@ internal class SourceCoverCacheInstrumentedTest : SourceFlowInstrumentedTestFixt
             assertEquals(2, Phase2SourceGateway.acceptedCredentialCoverCount())
         } finally {
             release.complete(Unit)
-            cache.clear()
-            Phase2SourceGateway.clearCredentialCoverFixture()
-            clearCoverCaches()
-        }
-    }
-
-    @Test
-    fun capturedForumAuthoritiesPartitionDurableMediaEvenWhenCookieRevisionIsUnchanged() = runBlocking {
-        clearCoverCaches()
-        val packageInfo = installFixture()
-        putCredential(packageInfo.manifest.sourceId.value)
-        val cookieRevision = SourceGatewayFactory.mediaCredentialRevision(context, packageInfo)
-        val authorityA = SourceSearchStore.digest("authority-a\u0000storage-revision")
-        val authorityB = SourceSearchStore.digest("authority-b\u0000storage-revision")
-        val cache = SourceCoverCache(context, library = library, isPackageTrusted = { true })
-        Phase2SourceGateway.useCredentialCoverFixture(encodedCover())
-        try {
-            val first = cache.resolve(packageInfo, authorityA)
-            assertEquals(authorityA, first.credentialRevision)
-            val request = CoverRequest(requireNotNull(first.sourceId), requireNotNull(first.packageRevision), authorityA,
-                "https://www.wenku8.net/files/article/image/12/1234/1234s.jpg", targetWidthPx = 4, targetHeightPx = 6,
-                fallback = FallbackSpec("论坛图片", "Source"))
-            val firstRepository = requireNotNull(first.repository)
-            firstRepository.cacheForOffline(request) { it() }
-            assertTrue(firstRepository.readOffline(request) {} != null)
-            val second = cache.resolve(packageInfo, authorityB)
-            assertEquals(authorityB, second.credentialRevision)
-            assertEquals(cookieRevision, SourceGatewayFactory.mediaCredentialRevision(context, packageInfo))
-            val secondRequest = request.copy(credentialRevision = authorityB)
-            val secondRepository = requireNotNull(second.repository)
-            assertEquals(null, secondRepository.readOffline(secondRequest) {})
-            secondRepository.cacheForOffline(secondRequest) { it() }
-            assertTrue(secondRepository.readOffline(secondRequest) {} != null)
-            assertEquals(2, Phase2SourceGateway.acceptedCredentialCoverCount())
-            assertEquals(cookieRevision, cache.resolve(packageInfo).credentialRevision)
-        } finally {
             cache.clear()
             Phase2SourceGateway.clearCredentialCoverFixture()
             clearCoverCaches()

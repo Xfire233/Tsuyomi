@@ -7,6 +7,7 @@ package org.tsuyomi.shared.librarydomain
 import java.time.Instant
 import org.tsuyomi.shared.locator.ReaderLocator
 import org.tsuyomi.shared.model.BookIdentity
+import org.tsuyomi.shared.sourcecontract.MediaPurpose
 
 
 enum class LocalPublicationFormat { EPUB, TXT, MOBI, AZW3 }
@@ -72,6 +73,7 @@ data class LibraryBook(
     val status: String? = null,
     val remoteTags: Set<String> = emptySet(),
     val localPublication: LocalPublicationMetadata? = null,
+    val coverPurpose: MediaPurpose = MediaPurpose.SOURCE_AUTHENTICATED,
 ) {
     init {
         require((identity is BookIdentity.Local) == (localPublication != null)) {
@@ -129,6 +131,8 @@ enum class RemoteReconciliationState {
     IN_FLIGHT,
     CONFIRMED,
     UNRESOLVED,
+    /** A current read released the intent lock; the earlier remote outcome remains unknown. */
+    CURRENT_STATE_OBSERVED,
     CANCELLED,
 }
 
@@ -149,6 +153,9 @@ data class RemoteReconciliationRecord(
     val accountId: String? = null,
     val writeIdentityMode: String? = null,
     val capturedOwnerGeneration: Long? = null,
+    /** Null denotes unknown historical provenance, not the currently active actor. */
+    val durableOwner: String? = null,
+    val revision: Long = 0,
 ) {
     override fun toString(): String = "RemoteReconciliationRecord(redacted)"
 }
@@ -158,10 +165,6 @@ data class SourceRemotePolicy(
     val trustedPublisherFingerprint: String,
     val capabilitySetFingerprint: String,
     val approvedOrigin: String,
-    val addWritebackEnabled: Boolean,
-    val firstImportPromptDismissed: Boolean,
-    val removeWritebackEnabled: Boolean = false,
-    val moveWritebackEnabled: Boolean = false,
     val sourceEnabled: Boolean = true,
     val favoritesPullEnabled: Boolean = true,
     val sourceEnabledRevision: Long = 0,

@@ -101,38 +101,23 @@ class RoomLibraryRepository(private val database: TsuyomiDatabase) {
     suspend fun setFavoritesPullEnabled(sourceId: String, enabled: Boolean): SourceRemotePolicy? =
         remote.setFavoritesPullEnabled(sourceId, enabled)
     suspend fun mergeRemoteLibrary(request: RemoteLibraryMergeRequest): Int = remote.merge(request)
-    suspend fun dismissFirstRemoteImportPrompt(sourceId: String, capabilityFingerprint: String): Boolean =
-        remote.dismissFirstRemoteImportPrompt(sourceId, capabilityFingerprint)
-    suspend fun setAddWritebackEnabled(sourceId: String, capabilityFingerprint: String, enabled: Boolean): Boolean =
-        remote.setAddWritebackEnabled(sourceId, capabilityFingerprint, enabled)
-    suspend fun setRemoveWritebackEnabled(sourceId: String, capabilityFingerprint: String, enabled: Boolean): Boolean =
-        remote.setRemoveWritebackEnabled(sourceId, capabilityFingerprint, enabled)
-    suspend fun setMoveWritebackEnabled(sourceId: String, capabilityFingerprint: String, enabled: Boolean): Boolean =
-        remote.setMoveWritebackEnabled(sourceId, capabilityFingerprint, enabled)
     suspend fun saveSourceRemotePolicy(policy: SourceRemotePolicy) = remote.saveSourceRemotePolicy(policy)
+    /** Restores only the source installation's captured local policy/availability, never books. */
+    suspend fun restoreSourceActivationState(sourceId: String, policy: SourceRemotePolicy?, availability: SourceAvailability?) = database.withTransaction {
+        require(policy == null || policy.sourceId == sourceId)
+        require(availability == null || availability.sourceId == sourceId)
+        if (policy == null) dao.deleteSourceRemotePolicy(sourceId) else remote.saveSourceRemotePolicy(policy)
+        if (availability == null) dao.deleteSourceAvailability(sourceId) else
+            remote.setSourceAvailability(sourceId, availability.verifiedVersion, availability.available, availability.generation)
+    }
     suspend fun synchronizeSourceRemotePolicy(
         sourceId: String,
         trustedPublisherFingerprint: String,
         capabilitySetFingerprint: String,
         approvedOrigin: String,
-        preserveWriteback: Boolean,
     ): SourceRemotePolicy = remote.synchronizeSourceRemotePolicy(
-        sourceId, trustedPublisherFingerprint, capabilitySetFingerprint, approvedOrigin, preserveWriteback,
+        sourceId, trustedPublisherFingerprint, capabilitySetFingerprint, approvedOrigin,
     )
-    suspend fun authorizeNativeFavoriteWrite(
-        sourceId: String,
-        publisherFingerprint: String,
-        grant: String,
-        present: Boolean,
-        admission: suspend () -> Unit,
-    ): Boolean = database.withTransaction {
-        admission()
-        val policy = remote.sourceRemotePolicy(sourceId) ?: return@withTransaction false
-        if (policy.trustedPublisherFingerprint != publisherFingerprint || policy.capabilitySetFingerprint != grant) return@withTransaction false
-        val saved = if (present) remote.setAddWritebackEnabled(sourceId, grant, true) else remote.setRemoveWritebackEnabled(sourceId, grant, true)
-        admission()
-        saved
-    }
     suspend fun beginRemoteAdd(request: RemoteAddRequest, retryingUnresolvedAddId: String? = null): String =
         remote.beginRemoteAdd(request, retryingUnresolvedAddId)
     suspend fun beginRemoteMutation(request: RemoteMutationRequest, retryingUnresolvedId: String? = null): String =
@@ -191,8 +176,8 @@ class RoomLibraryRepository(private val database: TsuyomiDatabase) {
         changed
     }
 
-    suspend fun cancelUnresolvedMutations(identity: BookIdentity.Remote, operation: String, now: Instant): Boolean =
-        remote.cancelUnresolvedMutations(identity, operation, now)
+    suspend fun cancelUnresolvedMutations(identity: BookIdentity.Remote, operation: String, now: Instant, owner: String? = null): Boolean =
+        remote.cancelUnresolvedMutations(identity, operation, now, owner)
     suspend fun transitionRemoteMutation(
         id: String,
         expected: RemoteReconciliationState,
@@ -202,8 +187,9 @@ class RoomLibraryRepository(private val database: TsuyomiDatabase) {
         expectedSourceEnabledRevision: Long? = null,
     ): Boolean = remote.transitionRemoteMutation(id, expected, next, now, diagnosticId, expectedSourceEnabledRevision)
     suspend fun unresolvedReconciliations(): List<RemoteReconciliationRecord> = remote.unresolvedReconciliations()
-    suspend fun unresolvedReconciliationsForSource(sourceId: String): List<RemoteReconciliationRecord> = remote.unresolvedReconciliationsForSource(sourceId)
-    suspend fun bookReconciliation(sourceId: String, remoteBookId: String): RemoteReconciliationRecord? = remote.bookReconciliation(sourceId, remoteBookId)
+    suspend fun unresolvedReconciliationsForSource(sourceId: String, owner: String? = null): List<RemoteReconciliationRecord> = remote.unresolvedReconciliationsForSource(sourceId, owner)
+    suspend fun bookReconciliation(sourceId: String, remoteBookId: String, owner: String? = null): RemoteReconciliationRecord? = remote.bookReconciliation(sourceId, remoteBookId, owner)
+    suspend fun observeRemoteMutation(record: RemoteReconciliationRecord, now: Instant): Boolean = remote.observeRemoteMutation(record, now)
     suspend fun ensureRemoteMirrorBinding(sourceId: String, sourceName: String, now: Instant = Instant.now()) =
         remote.ensureRemoteMirrorBinding(sourceId, sourceName, now)
     suspend fun saveRemoteMirrorSnapshot(request: RemoteMirrorReplaceRequest) = remote.saveRemoteMirrorSnapshot(request)

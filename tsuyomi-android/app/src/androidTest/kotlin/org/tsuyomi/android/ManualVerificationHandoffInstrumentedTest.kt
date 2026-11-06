@@ -1809,10 +1809,6 @@ class ManualVerificationHandoffInstrumentedTest {
             application.libraryRepository.libraryEntries()
                 .filter { (it.book.identity as? BookIdentity.Remote)?.sourceId == WENKU8_SOURCE_ID }
                 .forEach { application.libraryRepository.removeFromLibrary(it.book.identity) }
-            val remotePolicy = requireNotNull(application.libraryRepository.sourceRemotePolicy(WENKU8_SOURCE_ID))
-            application.libraryRepository.saveSourceRemotePolicy(
-                remotePolicy.copy(firstImportPromptDismissed = false),
-            )
             VerifiedBrowserSessionStore(composeRule.activity).put(
                 SourceCredentialPartition(WENKU8_SOURCE_ID, WENKU8_ORIGIN),
                 VerifiedBrowserSession("fixture_session=accepted", "fixture-webview-agent/1"),
@@ -1850,8 +1846,6 @@ class ManualVerificationHandoffInstrumentedTest {
         composeRule.onNodeWithTag("library-book-${BookIdentity.Remote(WENKU8_SOURCE_ID, "1234").storageKey}").performTouchInput { longClick() }
         waitForText("已选择 1 项")
         composeRule.onNodeWithContentDescription("复制所选到本地书架").performClick()
-        waitForText("复制网站收藏到本地书架")
-        composeRule.onNodeWithText("确认复制到本地书架").performClick()
         composeRule.waitUntil(15_000) {
             runBlocking {
                 (composeRule.activity.application as TsuyomiApplication).libraryRepository.libraryEntries()

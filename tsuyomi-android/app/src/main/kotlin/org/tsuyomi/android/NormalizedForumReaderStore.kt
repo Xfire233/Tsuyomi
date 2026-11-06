@@ -27,16 +27,15 @@ internal class NormalizedForumReaderStore(
     private val media: SourceCoverCacheState,
     private val referrerUrl: String,
 ) : ForumReaderStore {
-    private fun key(lease: ForumSourceLease, suffix: String) =
-        SourceSearchStore.digest("${ForumCacheCodec.lease(lease)}\u0000$suffix")
-    private val initialKey = SourceSearchStore.digest("forum-initial\u0000${source.book.storageKey}\u0000${source.fingerprint}")
+    private fun key(lease: ForumSourceLease, suffix: String) = ForumCacheCodec.key(lease, suffix)
+    private val initialKey = ForumCacheCodec.initialKey(source.book, source.fingerprint)
     override suspend fun readInitialLease(): ForumSourceLease? = withContext(Dispatchers.IO) {
         if (!source.isCurrent()) throw CancellationException("Forum offline owner retired")
         runCatching {
             records.readForumRecord(initialKey)?.let {
                 require(it.size <= 8192)
                 ForumCacheCodec.decodeLease(Json.parseToJsonElement(it.decodeToString()).jsonObject)
-                    .takeIf(source::isCurrent)
+                    .let(source::rebindCachedLease)
             }
         }.getOrNull()
     }
@@ -45,9 +44,10 @@ internal class NormalizedForumReaderStore(
         runCatching {
             records.readForumRecord(key(lease, suffix))?.let {
                 require(it.size <= 16 * 1024 * 1024)
-                val value = Json.parseToJsonElement(it.decodeToString()).jsonObject
-                require(value.int("schema") == 1 && ForumCacheCodec.decodeLease(value.obj("lease")) == lease)
-                // Return the decoded host DTO, never a body tree for parsing on the caller's Main dispatcher.
+                val stored = Json.parseToJsonElement(it.decodeToString()).jsonObject
+                require(stored.int("schema") == 1 && source.rebindCachedLease(ForumCacheCodec.decodeLease(stored.obj("lease"))) == lease)
+                // Rebind only durable offline compatibility; live package/credential fences stay current.
+                val value = JsonObject(stored + ("lease" to ForumCacheCodec.lease(lease)))
                 decode(value)
             }
         }.getOrNull()
@@ -133,11 +133,12 @@ internal class NormalizedForumReaderStore(
                 val requests = images.distinctBy { it.resource }.map { image ->
                     val resource = image.resource as? ReaderResourceRef.RemoteHttps
                         ?: throw ForumEvidenceException(ForumEvidenceFailureKind.STRUCTURAL)
-                    if (!source.isMediaGranted(resource.url)) throw ForumEvidenceException(ForumEvidenceFailureKind.STRUCTURAL)
+                    if (!source.isMediaGranted(resource.url, resource.purpose)) throw ForumEvidenceException(ForumEvidenceFailureKind.STRUCTURAL)
                     CoverRequest(lease.book.sourceId, requireNotNull(media.packageRevision),
                         media.credentialRevision ?: throw CancellationException("Forum media credentials retired"),
                         resource.url, referrerUrl, 1080, 2400, FallbackSpec(image.altText ?: lease.book.remoteBookId, null),
                         mediaKind = MediaKind.READER_ILLUSTRATION,
+                        purpose = resource.purpose,
                         sourceReference = org.tsuyomi.core.media.api.SourceMediaReference.Forum(lease.book.sourceId, lease.book.remoteBookId, image, referrerUrl,
                             networkAdmission = fence.networkAdmission) {
                             if (!source.isCurrent(lease) || !fence.isCurrent()) throw CancellationException("Forum download retired")
@@ -173,6 +174,9 @@ internal class NormalizedForumReaderStore(
 
 /** Closed host-cache encoding; SDK response envelope/request IDs and all transport state are discarded. */
 internal object ForumCacheCodec {
+    fun key(lease: ForumSourceLease, suffix: String) = SourceSearchStore.digest(
+        "forum-v2\u0000${lease.book.storageKey}\u0000${lease.sourceFingerprint}\u0000${lease.navigationRevision}\u0000${lease.ownerId}\u0000${lease.verifierVersion}\u0000$suffix")
+    fun initialKey(book: BookIdentity.Remote, fingerprint: String) = SourceSearchStore.digest("forum-initial\u0000${book.storageKey}\u0000$fingerprint")
     fun lease(value: ForumSourceLease): JsonObject = buildJsonObject {
         put("source", value.book.sourceId); put("book", value.book.remoteBookId); put("thread", value.threadId)
         put("package", value.packageRevision); put("grant", value.grantRevision); put("credential", value.credentialRevision)
@@ -195,8 +199,10 @@ internal object ForumCacheCodec {
 
     private fun candidate(v: ForumCatalogueCandidate) = buildJsonObject {
         put("id", v.entryId); put("label", v.label); put("pid", v.startPid); put("provenance", v.provenancePostId); put("order", v.displayOrder)
+        put("nextStartPid", v.nextStartPid?.let(::JsonPrimitive) ?: JsonNull)
     }
-    private fun decodeCandidate(v: JsonObject) = ForumCatalogueCandidate(v.text("id"), v.text("label"), v.text("pid"), v.text("provenance"), v.int("order"))
+    private fun decodeCandidate(v: JsonObject) = ForumCatalogueCandidate(v.text("id"), v.text("label"), v.text("pid"), v.text("provenance"), v.int("order"),
+        v["nextStartPid"]?.takeUnless { it is JsonNull }?.let { require(it is JsonPrimitive && it.isString); it.content })
     private fun dependencies(values: List<ForumPageDependency>) = JsonArray(values.map { v -> buildJsonObject {
         put("page", v.physicalPage); put("content", v.contentId); put("revision", v.revision); put("digest", v.digest)
     } })
@@ -218,15 +224,17 @@ internal object ForumCacheCodec {
             })
             put("presentation", JsonArray(v.postPresentation.map { p -> buildJsonObject {
                 put("post", p.postId); put("avatar", p.avatarUrl?.let(::JsonPrimitive) ?: JsonNull)
+                put("avatarPurpose", p.avatarPurpose.name)
                 put("signature", p.signature?.let { blocks -> ReaderDocumentJsonCodec.encodeHost(v.document.copy(blocks = blocks, anchors = emptyMap())) } ?: JsonNull)
             } }))
             put("candidates", JsonArray(v.candidates.map(::candidate))); put("candidatesComplete", v.candidatesComplete)
+            put("catalogueBoundariesAvailable", v.catalogueBoundariesAvailable)
             put("catalogueSource", v.catalogueSource?.let { selected -> buildJsonObject {
                 put("kind", selected.kind.wireValue); put("postId", selected.postId); put("authorId", selected.authorId)
                 put("listedIndex", selected.listedIndex); put("floor", selected.floor?.let(::JsonPrimitive) ?: JsonNull)
             } } ?: JsonNull)
             put("cover", when (val cover = v.coverEvidence) {
-                is ForumCoverEvidence.Present -> buildJsonObject { put("kind", "present"); put("url", cover.url); put("post", cover.postId) }
+                is ForumCoverEvidence.Present -> buildJsonObject { put("kind", "present"); put("url", cover.url); put("post", cover.postId); put("purpose", cover.purpose.name) }
                 ForumCoverEvidence.Absent -> buildJsonObject { put("kind", "absent") }
                 ForumCoverEvidence.Unresolved -> buildJsonObject { put("kind", "unresolved") }
             })
@@ -235,6 +243,12 @@ internal object ForumCacheCodec {
     fun decodePage(v: JsonObject, lease: ForumSourceLease): ForumPageResult {
         require(v.text("kind") == "page")
         val nav = v.obj("navigation")
+        val boundariesAvailable = v["catalogueBoundariesAvailable"]?.jsonPrimitive?.boolean ?: false
+        val candidates = v.array("candidates").map { value ->
+            val candidate = value.jsonObject
+            if (boundariesAvailable) require("nextStartPid" in candidate)
+            decodeCandidate(candidate)
+        }
         return ForumPageResult(lease.book, lease.threadId, v.int("page"), lease.ownerId, v.bool("complete"), v.nullInt("next"),
             v.bool("end"), document(v), ForumThreadNavigation(lease.book, lease.threadId, nav.text("revision"), nav.array("entries").map {
                 it.jsonObject.let { e -> ForumNavigationEntry(e.text("id"), e.text("label"), e.text("content"), e.int("page"), e.int("order"),
@@ -242,31 +256,51 @@ internal object ForumCacheCodec {
             }), v.array("presentation").map { it.jsonObject.let { p ->
                 ForumPostPresentation(p.text("post"), p.nullText("avatar"), p["signature"]?.takeUnless { s -> s is JsonNull }?.let {
                     ReaderDocumentJsonCodec.decodeHost(it.toString()).blocks
-                })
-            } }, v.array("candidates").map { decodeCandidate(it.jsonObject) }, v.bool("candidatesComplete"),
+                }, p["avatarPurpose"]?.jsonPrimitive?.content?.let(MediaPurpose::valueOf) ?: MediaPurpose.SOURCE_AUTHENTICATED)
+            } }, candidates, v.bool("candidatesComplete"),
             v["catalogueSource"]?.takeUnless { it is JsonNull }?.jsonObject?.let { selected ->
                 require(selected.keys == setOf("kind", "postId", "authorId", "listedIndex", "floor"))
                 ForumCatalogueSource(ForumCatalogueSourceKind.entries.single { it.wireValue == selected.text("kind") },
                     selected.text("postId"), selected.text("authorId"), selected.int("listedIndex"), selected.nullInt("floor"))
             },
             v.obj("cover").let { c -> when (c.text("kind")) {
-                "present" -> ForumCoverEvidence.Present(c.text("url"), c.text("post"))
+                "present" -> ForumCoverEvidence.Present(c.text("url"), c.text("post"),
+                    c["purpose"]?.jsonPrimitive?.content?.let(MediaPurpose::valueOf) ?: MediaPurpose.SOURCE_AUTHENTICATED)
                 "absent" -> ForumCoverEvidence.Absent
                 "unresolved" -> ForumCoverEvidence.Unresolved
                 else -> error("Unknown cached cover evidence")
-            } }, v.int("bytes"))
+            } }, v.int("bytes"), boundariesAvailable)
     }
     fun catalogue(v: VerifiedForumCatalogue) = record(v.lease, "catalogue") {
+        put("catalogueFormat", 2)
         put("fingerprint", v.fingerprint); put("verifiedAt", v.verifiedAt.toString()); put("dependencies", dependencies(v.dependencies))
         put("entries", JsonArray(v.entries.map { e -> buildJsonObject {
-            put("candidate", candidate(e.candidate)); put("page", e.physicalPage); put("content", e.contentId); put("index", e.postIndex)
+            put("candidate", candidate(e.candidate)); put("page", e.physicalPage?.let(::JsonPrimitive) ?: JsonNull)
+            put("content", e.contentId?.let(::JsonPrimitive) ?: JsonNull); put("index", e.postIndex?.let(::JsonPrimitive) ?: JsonNull)
         } }))
     }
     fun decodeCatalogue(v: JsonObject, lease: ForumSourceLease): VerifiedForumCatalogue {
         require(v.text("kind") == "catalogue")
-        return VerifiedForumCatalogue(lease, v.text("fingerprint"), Instant.parse(v.text("verifiedAt")), v.array("entries").map {
-            it.jsonObject.let { e -> VerifiedForumEntry(decodeCandidate(e.obj("candidate")), e.int("page"), e.text("content"), e.int("index")) }
-        }, decodeDependencies(v))
+        val format = v["catalogueFormat"]?.jsonPrimitive?.int ?: 1
+        require(format in 1..2)
+        var entries = v.array("entries").map { element ->
+            val entry = element.jsonObject
+            if (format == 2) require("nextStartPid" in entry.obj("candidate"))
+            VerifiedForumEntry(decodeCandidate(entry.obj("candidate")), entry.nullInt("page"), entry.nullText("content"), entry.nullInt("index"))
+        }
+        val storedDependencies = decodeDependencies(v)
+        val dependencies = if (format == 1) storedDependencies.filter { it.physicalPage == 1 } else storedDependencies
+        require(dependencies.size == 1 && dependencies.single().physicalPage == 1)
+        if (format == 1) {
+            // Old catalogues were committed only after every exact start had been physically verified.
+            require(entries.isNotEmpty() && entries.all { it.physicalPage != null && it.contentId != null && it.postIndex != null })
+            val chronological = entries.sortedWith(compareBy<VerifiedForumEntry> { requireNotNull(it.physicalPage) }.thenBy { requireNotNull(it.postIndex) })
+            require(chronological.zipWithNext().all { (a, b) -> a.physicalPage != b.physicalPage || a.postIndex != b.postIndex })
+            val next = chronological.mapIndexed { index, entry -> entry.candidate.entryId to chronological.getOrNull(index + 1)?.candidate?.startPid }.toMap()
+            entries = entries.map { it.copy(candidate = it.candidate.copy(nextStartPid = next[it.candidate.entryId])) }
+        }
+        val fingerprint = if (format == 1) org.tsuyomi.reader.engine.forumCatalogueFingerprint(lease, entries, dependencies) else v.text("fingerprint")
+        return VerifiedForumCatalogue(lease, fingerprint, Instant.parse(v.text("verifiedAt")), entries, dependencies)
     }
     fun span(v: VerifiedForumSpan) = record(v.lease, "span") {
         put("fingerprint", v.catalogueFingerprint); put("entry", v.entryId); put("start", v.startPid)
@@ -275,6 +309,7 @@ internal object ForumCacheCodec {
         put("document", ReaderDocumentJsonCodec.encodeHost(v.document))
         put("presentation", JsonArray(v.postPresentation.map { p -> buildJsonObject {
             put("post", p.postId); put("avatar", p.avatarUrl?.let(::JsonPrimitive) ?: JsonNull)
+            put("avatarPurpose", p.avatarPurpose.name)
             put("signature", p.signature?.let { blocks -> ReaderDocumentJsonCodec.encodeHost(v.document.copy(blocks = blocks, anchors = emptyMap())) } ?: JsonNull)
         } }))
     }
@@ -285,7 +320,7 @@ internal object ForumCacheCodec {
             v.array("presentation").map { it.jsonObject.let { p ->
                 ForumPostPresentation(p.text("post"), p.nullText("avatar"), p["signature"]?.takeUnless { s -> s is JsonNull }?.let {
                     ReaderDocumentJsonCodec.decodeHost(it.toString()).blocks
-                })
+                }, p["avatarPurpose"]?.jsonPrimitive?.content?.let(MediaPurpose::valueOf) ?: MediaPurpose.SOURCE_AUTHENTICATED)
             } })
     }
 }

@@ -125,8 +125,7 @@ class UpdateCoordinatorInstrumentedTest {
                 val repository = RoomLibraryRepository(database)
                 when (retirement) {
                     "generation" -> repository.setSourceAvailability(candidate.identity.sourceId, "1.0.0", true, 2L)
-                    "grant" -> repository.saveSourceRemotePolicy(SourceRemotePolicy(candidate.identity.sourceId,
-                        "fixture-publisher", "retired-grant", "https://source.example", false, false))
+                    "grant" -> repository.saveSourceRemotePolicy(SourceRemotePolicy(candidate.identity.sourceId, "fixture-publisher", "retired-grant", "https://source.example"))
                     else -> current = false
                 }
                 allowPublication.complete(Unit)
@@ -375,8 +374,7 @@ class UpdateCoordinatorInstrumentedTest {
                 metadataUpdatedAt = Instant.EPOCH,
             ))
             repository.setSourceAvailability(candidate.identity.sourceId, "1.0.0", true, 1L)
-            repository.saveSourceRemotePolicy(SourceRemotePolicy(candidate.identity.sourceId, "fixture-publisher",
-                "fixture-grant", "https://source.example", false, false))
+            repository.saveSourceRemotePolicy(SourceRemotePolicy(candidate.identity.sourceId, "fixture-publisher", "fixture-grant", "https://source.example"))
         }
     }
 

@@ -26,99 +26,66 @@ GRADLE_RESOURCE_RUNNERS = (
     ),
 )
 PROJECT_SKILLS_ROOT = Path(".agents/skills")
-TOOLING_REQUIRED_SECTIONS = (
-    "## Resource record standard",
-    "## Deterministic dispatch",
-    "## Execution resource modes",
-    "## Scope and completion",
-    "## Native and repository tools",
-    "## Skills",
-    "## MCP ownership",
-    "## Ambiguity and exclusion examples",
-    "## Change procedure",
+TOOLING_RESOURCE_FIELDS = (
+    "owner",
+    "trigger",
+    "preconditions",
+    "method",
+    "output",
+    "do not use",
+    "fallback",
+    "health check",
+    "scope",
+    "completion",
 )
-TOOLING_REQUIRED_MARKERS = (
-    "| Field | Meaning |",
-    "| Scope | Inputs, surfaces and side effects the resource may touch. |",
-    "| Completion | Observable condition that releases the resource; includes required cleanup or handoff. |",
-    "| Resource | Scope | Completion / stop condition |",
-    "| Resource | Owner | Trigger | Preconditions | Method | Output | Do not use | Fallback | Health check |",
-    "| Skill | Owner | Trigger | Preconditions | Method | Output | Do not use | Fallback | Health check |",
-    "| Server | Owner/state | Trigger | Preconditions | Method | Output | Do not use | Fallback | Health check |",
-    "| `android-cli` |",
-    "| `tsuyomi-android-review` |",
-    "| `frontend-design` |",
-    "| `screenshot` |",
-    "| `smell-check` |",
-    "| `find-skills` |",
-    "| `to-spec` |",
-    "| `context7` |",
-    "| `uiautomator2` |",
-    "| `node_repl` |",
-    "| `websearch` |",
-    "| `grep_app` |",
-)
-TOOLING_SCOPE_RESOURCES = (
-    "`read`",
-    "`glob`",
-    "`grep`",
+# Built-in and user-scoped resources cannot be discovered from a contributor's
+# checkout. Project Skills are instead inventoried from their canonical directory.
+TOOLING_NATIVE_RESOURCES = (
+    "read",
+    "glob",
+    "grep",
     "LSP",
-    "`ask`",
-    "`todo`",
-    "`multi_tool_use.parallel`",
-    "`task`",
-    "`eval`",
-    "`edit`",
-    "`write`",
-    "`ast_edit`",
-    "`bash`",
-    "`hub`",
-    "`debug`",
+    "ask",
+    "todo",
+    "multi_tool_use.parallel",
+    "task",
+    "eval",
+    "edit",
+    "write",
+    "ast_edit",
+    "bash",
+    "hub",
+    "debug",
     "Mnemopi memory",
-    "`web_search`",
+    "web_search",
     "Browser",
-    "`image_gen`",
-    "`xd://report_issue`",
+    "image_gen",
+    "xd://report_issue",
     "Gradle Wrapper",
+    "tools/android_api29.py",
     "Repository policy / REUSE",
-    "`android-cli`",
-    "`tsuyomi-android-review`",
-    "`frontend-design`",
-    "`screenshot`",
-    "`smell-check`",
-    "`find-skills`",
-    "`to-spec`",
-    "`tsuyomi-context-router`",
-    "`writing-for-agents`",
-    "`grill-with-docs`",
-    "`domain-modeling`",
-    "`diagnosing-bugs`",
-    "`code-review`",
-    "`retro`",
-    "Context7",
-    "UIAutomator2",
-    "`node_repl`",
-    "`websearch`",
-    "`grep_app`",
 )
-TOOLING_NATIVE_RESOURCES = TOOLING_SCOPE_RESOURCES[:22]
-TOOLING_SKILL_RESOURCES = TOOLING_SCOPE_RESOURCES[22:36]
-TOOLING_MCP_RESOURCES = ("`context7`", "`uiautomator2`", "`node_repl`", "`websearch`", "`grep_app`")
-PROJECT_SKILL_REQUIRED_SECTIONS = ("## When to use", "## Do not use", "## Required inputs")
-DOCUMENTATION_REQUIRED_SECTIONS = (
-    "## Record contract",
-    "## Dispatch procedure",
-    "## Repository entry and contribution documents",
-    "## Android process, design, Phase and verification documents",
-    "## Android architecture and ADR documents",
-    "## Protocol and extension contract documents",
-    "## Lifecycle changes",
+TOOLING_USER_SKILLS = (
+    "android-cli",
+    "frontend-design",
+    "screenshot",
+    "smell-check",
+    "find-skills",
+    "to-spec",
 )
-DOCUMENTATION_REQUIRED_MARKERS = (
-    "| Document | Role / purpose | Trigger | Method | Scope / exclusions | Completion / stop | Lifecycle |",
-    "| Scope / exclusions | Decisions it owns and nearby decisions it must not own. |",
-    "| Completion / stop | Evidence that the required reading or update is sufficient; linked documents are not read automatically after this point. |",
+TOOLING_MCP_RESOURCES = ("context7", "uiautomator2", "node_repl", "websearch", "grep_app")
+PROJECT_SKILL_REQUIRED_SECTIONS = ("when to use", "do not use", "required inputs")
+DOCUMENTATION_RESOURCE_FIELDS = (
+    "role / purpose",
+    "trigger",
+    "method",
+    "scope / exclusions",
+    "completion / stop",
+    "lifecycle",
 )
+REGISTRY_FIELD_ALIASES = {
+    "owner/state": "owner",
+}
 ACTIVE_TOOLING_DOCS = (
     Path("WORKSPACE.md"),
     Path("CONTRIBUTING.md"),
@@ -434,6 +401,39 @@ def documentation_inventory_paths(repo_root: Path) -> list[Path]:
         paths.update(path.relative_to(repo_root) for path in vendored_docs.glob("*.md") if path.is_file())
     return sorted(paths, key=lambda path: path.as_posix())
 
+def markdown_registry_records(text: str, identity: str) -> list[dict[str, str]]:
+    """Read responsibility tables by named fields, independent of their headings."""
+    records: list[dict[str, str]] = []
+    headers: list[str] = []
+    responsibility_fields = DOCUMENTATION_RESOURCE_FIELDS if identity == "document" else TOOLING_RESOURCE_FIELDS
+    lines = text.splitlines()
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            continue
+        cells = [cell.strip() for cell in re.split(r"(?<!\\)\|", stripped.strip("|"))]
+        normalized = [" ".join(cell.casefold().split()) for cell in cells]
+        next_line = lines[index + 1].strip() if index + 1 < len(lines) else ""
+        if re.fullmatch(r"\|[\s:|\-]+\|", next_line):
+            candidate_headers = [REGISTRY_FIELD_ALIASES.get(cell, cell) for cell in normalized]
+            headers = (
+                candidate_headers
+                if identity in candidate_headers and any(field in candidate_headers for field in responsibility_fields)
+                else []
+            )
+            continue
+        if not headers or all(re.fullmatch(r":?-+:?", cell) for cell in cells):
+            continue
+        # Keep missing values empty so responsibility validation reports them;
+        # additional named columns are permitted without changing the checker.
+        record = {header: cells[index] if index < len(cells) else "" for index, header in enumerate(headers)}
+        records.append(record)
+    return records
+
+
+def missing_registry_fields(record: Mapping[str, str], fields: Iterable[str]) -> list[str]:
+    return [field for field in fields if not record.get(field, "").strip()]
+
 
 def documentation_governance_violations(repo_root: Path = REPO_ROOT) -> list[str]:
     registry_path = repo_root / DOCUMENTATION_PATH
@@ -443,37 +443,29 @@ def documentation_governance_violations(repo_root: Path = REPO_ROOT) -> list[str
         return [f"{DOCUMENTATION_PATH.as_posix()}: cannot read documentation registry: {error}"]
 
     violations: list[str] = []
-    for section in DOCUMENTATION_REQUIRED_SECTIONS:
-        if section not in registry_text:
-            violations.append(f"{DOCUMENTATION_PATH.as_posix()}: missing required section {section}")
-    for marker in DOCUMENTATION_REQUIRED_MARKERS:
-        if marker not in registry_text:
-            violations.append(f"{DOCUMENTATION_PATH.as_posix()}: missing required registry marker {marker}")
-
-    document_rows: dict[str, list[str]] = {}
-    for line in registry_text.splitlines():
-        if not line.startswith("| `"):
-            continue
-        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
-        match = re.fullmatch(r"`([^`]+)`", cells[0]) if cells else None
+    document_rows: dict[str, list[dict[str, str]]] = {}
+    for record in markdown_registry_records(registry_text, "document"):
+        path_cell = record.get("document", "")
+        match = re.fullmatch(r"`([^`]+)`", path_cell)
         if match is None:
-            violations.append(f"{DOCUMENTATION_PATH.as_posix()}: malformed document path cell {line}")
+            violations.append(f"{DOCUMENTATION_PATH.as_posix()}: malformed document path cell {path_cell!r}")
             continue
         relative_text = match.group(1)
-        document_rows.setdefault(relative_text, []).append(line)
-        if len(cells) != 7 or any(not cell for cell in cells):
+        document_rows.setdefault(relative_text, []).append(record)
+        missing = missing_registry_fields(record, DOCUMENTATION_RESOURCE_FIELDS)
+        if missing:
             violations.append(
-                f"{DOCUMENTATION_PATH.as_posix()}: {relative_text} must define all seven responsibility fields"
+                f"{DOCUMENTATION_PATH.as_posix()}: {relative_text} missing responsibility fields: {', '.join(missing)}"
             )
         if not (repo_root / relative_text).is_file():
             violations.append(f"{DOCUMENTATION_PATH.as_posix()}: registered document does not exist: {relative_text}")
 
+    for relative_text, rows in document_rows.items():
+        if len(rows) > 1:
+            violations.append(f"{relative_text}: document has {len(rows)} responsibility rows")
     for relative in documentation_inventory_paths(repo_root):
-        rows = document_rows.get(relative.as_posix(), [])
-        if not rows:
+        if relative.as_posix() not in document_rows:
             violations.append(f"{relative.as_posix()}: document is not registered in {DOCUMENTATION_PATH.as_posix()}")
-        elif len(rows) > 1:
-            violations.append(f"{relative.as_posix()}: document has {len(rows)} responsibility rows")
     return violations
 
 def tooling_governance_violations(repo_root: Path = REPO_ROOT) -> list[str]:
@@ -484,12 +476,38 @@ def tooling_governance_violations(repo_root: Path = REPO_ROOT) -> list[str]:
     except OSError as error:
         return [f"{TOOLING_PATH.as_posix()}: cannot read canonical tooling registry: {error}"]
 
-    for section in TOOLING_REQUIRED_SECTIONS:
-        if section not in tooling_text:
-            violations.append(f"{TOOLING_PATH.as_posix()}: missing required section {section}")
-    for marker in TOOLING_REQUIRED_MARKERS:
-        if marker not in tooling_text:
-            violations.append(f"{TOOLING_PATH.as_posix()}: missing required registry marker {marker}")
+    records_by_name: dict[str, list[tuple[str, dict[str, str]]]] = {}
+    for identity, label in (("resource", "native tool"), ("skill", "Skill"), ("server", "MCP")):
+        for record in markdown_registry_records(tooling_text, identity):
+            resource = record.get(identity, "").strip("`")
+            if not resource:
+                violations.append(f"{TOOLING_PATH.as_posix()}: {label} record has no resource name")
+                continue
+            records_by_name.setdefault(resource, []).append((identity, record))
+            missing = missing_registry_fields(record, TOOLING_RESOURCE_FIELDS)
+            if missing:
+                violations.append(
+                    f"{TOOLING_PATH.as_posix()}: `{resource}` {label} record is incomplete: {', '.join(missing)}"
+                )
+            if identity == "skill":
+                for owner_path in re.findall(r"`(\.agents/skills/[^`]+)`", record.get("owner", "")):
+                    expected = (PROJECT_SKILLS_ROOT / resource).as_posix()
+                    if owner_path != expected or not (repo_root / owner_path / "SKILL.md").is_file():
+                        violations.append(
+                            f"{TOOLING_PATH.as_posix()}: `{resource}` has stale or mismatched project Skill owner {owner_path}"
+                        )
+
+    for resource, records in records_by_name.items():
+        if len(records) > 1:
+            violations.append(f"{TOOLING_PATH.as_posix()}: `{resource}` has {len(records)} canonical resource records")
+    for identity, label, resources in (
+        ("resource", "native tool", TOOLING_NATIVE_RESOURCES),
+        ("skill", "Skill", TOOLING_USER_SKILLS),
+        ("server", "MCP", TOOLING_MCP_RESOURCES),
+    ):
+        for resource in resources:
+            if not any(family == identity for family, _ in records_by_name.get(resource, [])):
+                violations.append(f"{TOOLING_PATH.as_posix()}: `{resource}` is missing its {label} record")
 
     for relative_runner_path, required_markers in GRADLE_RESOURCE_RUNNERS:
         resource_runner_path = repo_root / relative_runner_path
@@ -522,10 +540,20 @@ def tooling_governance_violations(repo_root: Path = REPO_ROOT) -> list[str]:
                     f"{relative_skill}: frontmatter name {declared_name!r} must match directory {skill_dir.name!r}"
                 )
             registry_path = (PROJECT_SKILLS_ROOT / skill_dir.name).as_posix()
-            if registry_path not in tooling_text:
+            registrations = [
+                record for family, record in records_by_name.get(skill_dir.name, []) if family == "skill"
+            ]
+            if not registrations:
                 violations.append(f"{relative_skill}: project Skill is not registered in {TOOLING_PATH.as_posix()}")
+            elif any(f"`{registry_path}`" not in record.get("owner", "") for record in registrations):
+                violations.append(f"{relative_skill}: project Skill registration must name its canonical owner {registry_path}")
+            sections = {
+                match.group(1).strip().rstrip("#").strip().casefold()
+                for line in skill_text.splitlines()
+                if (match := re.match(r"^#{1,6}\s+(.+)$", line))
+            }
             for section in PROJECT_SKILL_REQUIRED_SECTIONS:
-                if section not in skill_text:
+                if section not in sections:
                     violations.append(f"{relative_skill}: missing required trigger section {section}")
 
             policy_path = skill_dir / "review-policy.json"
@@ -554,41 +582,6 @@ def tooling_governance_violations(repo_root: Path = REPO_ROOT) -> list[str]:
                 for key in ("activeNodeCount", "activeSurfaceCount", "activeRouteStateObligationCount"):
                     if key in skill_text:
                         violations.append(f"{relative_skill}: copies dynamic policy field {key}")
-    scope_section = tooling_text.split("## Scope and completion", maxsplit=1)[-1].split("\n## ", maxsplit=1)[0]
-    for resource in TOOLING_SCOPE_RESOURCES:
-        row_marker = f"| {resource} |"
-        rows = [line for line in scope_section.splitlines() if line.startswith(row_marker)]
-        if len(rows) != 1:
-            violations.append(
-                f"{TOOLING_PATH.as_posix()}: {resource} must have exactly one scope/completion row"
-            )
-            continue
-        cells = [cell.strip() for cell in rows[0].strip().strip("|").split("|")]
-        if len(cells) != 3 or any(not cell for cell in cells):
-            violations.append(f"{TOOLING_PATH.as_posix()}: {resource} scope/completion row is incomplete")
-
-    record_specs = (
-        ("## Native and repository tools", TOOLING_NATIVE_RESOURCES, 9, "native tool"),
-        ("## Skills", TOOLING_SKILL_RESOURCES, 9, "Skill"),
-        ("## MCP ownership", TOOLING_MCP_RESOURCES, 9, "MCP"),
-    )
-    for heading, resources, field_count, label in record_specs:
-        if heading not in tooling_text:
-            continue
-        section = tooling_text.split(heading, maxsplit=1)[1].split("\n## ", maxsplit=1)[0]
-        for resource in resources:
-            row_marker = f"| {resource} |"
-            rows = [line for line in section.splitlines() if line.startswith(row_marker)]
-            if len(rows) != 1:
-                violations.append(
-                    f"{TOOLING_PATH.as_posix()}: {resource} must have exactly one {label} record"
-                )
-                continue
-            cells = [cell.strip() for cell in rows[0].strip().strip("|").split("|")]
-            if len(cells) != field_count or any(not cell for cell in cells):
-                violations.append(
-                    f"{TOOLING_PATH.as_posix()}: {resource} {label} record is incomplete"
-                )
 
     obsolete_skill_path = (Path("tools") / "skills" / "tsuyomi-android-review").as_posix()
     governed_docs = (*ACTIVE_TOOLING_DOCS, PROJECT_SKILLS_ROOT / "tsuyomi-android-review" / "SKILL.md")

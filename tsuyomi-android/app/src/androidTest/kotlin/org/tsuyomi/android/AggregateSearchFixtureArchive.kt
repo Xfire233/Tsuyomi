@@ -16,7 +16,7 @@ import org.json.JSONObject
 internal object AggregateSearchFixtureArchive {
     const val SourceId = "org.tsuyomi.test.wenku8.search"
 
-    fun assemble(context: Context, sourceId: String = SourceId, successfulSibling: Boolean = false, snapshotContinuation: Boolean = false): File {
+    fun assemble(context: Context, sourceId: String = SourceId, successfulSibling: Boolean = false, snapshotContinuation: Boolean = false, syntheticV2: Boolean = false): File {
         val contents = linkedMapOf<String, ByteArray>()
         ZipInputStream(context.assets.open("wenku8-fixture.hxp")).use { input ->
             while (true) {
@@ -39,15 +39,18 @@ internal object AggregateSearchFixtureArchive {
         val overlay = source.replace(identity, "const SOURCE_ID = '$sourceId';")
             .replace(detail, "const parseFixtureDetail = ")
             .replace(classify, "const classifyFixturePage = ")
-            .replace(api, v1Exports(successfulSibling, snapshotContinuation) + "\n" + api) +
-            "\nObject.assign(api, {getSearchDescriptorV1, buildSearchRequestV1, parseSearchStepV1});\n"
+            .replace(api, v1Exports(successfulSibling, snapshotContinuation) +
+                (if (syntheticV2) "\n" + v2Exports() else "") + "\n" + api) +
+            "\nObject.assign(api, {getSearchDescriptorV1, buildSearchRequestV1, parseSearchStepV1" +
+            (if (syntheticV2) ", getSearchDescriptorV2, buildSearchRequestV2, parseSearchStepV2, parseDetailV2" else "") + "});\n"
         val bytes = overlay.toByteArray(Charsets.UTF_8)
         manifest.put("manifestVersion", 2)
         manifest.put("id", sourceId)
         manifest.put("version", "0.3.0-test")
         manifest.getJSONObject("display").put("name", "Wenku8 搜索测试")
-            .put("summary", "仅供宿主回归的合成 V1 搜索与历史非搜索 HTML 测试包；不是网站插件发布。")
-        manifest.getJSONObject("hostApi").put("minInclusive", "1.3.0")
+            .put("summary", if (syntheticV2) "仅供宿主回归的合成 V2 只读 POST 搜索测试包；不是网站插件发布。"
+                else "仅供宿主回归的合成 V1 搜索与历史非搜索 HTML 测试包；不是网站插件发布。")
+        manifest.getJSONObject("hostApi").put("minInclusive", if (syntheticV2) "1.4.0" else "1.3.0")
         manifest.put("signing", JSONObject().put("algorithm", "none"))
         val files = JSONObject().put(entry, sha256(bytes))
         manifest.getJSONObject("integrity").put("files", files)
@@ -55,7 +58,7 @@ internal object AggregateSearchFixtureArchive {
         contents[entry] = bytes
         contents["manifest.json"] = manifest.toString().toByteArray(Charsets.UTF_8)
         contents.remove("signature.ed25519")
-        return File(context.cacheDir, "$sourceId-v1-test.hxp").also { archive ->
+        return File(context.cacheDir, "$sourceId-${if (syntheticV2) "v2" else "v1"}-test.hxp").also { archive ->
             ZipOutputStream(archive.outputStream()).use { output ->
                 contents.forEach { (name, content) ->
                     output.putNextEntry(ZipEntry(name).apply { time = 0 })
@@ -98,6 +101,31 @@ internal object AggregateSearchFixtureArchive {
             return {kind: 'page', page: {schemaVersion: 1, sourceId: SOURCE_ID,
                 requestId: request.requestId, items,
                 nextCursor: (fixtureSibling || fixtureSnapshotContinuation) && request.cursor === null ? 'fixture-next' : null}};
+        };
+    """.trimIndent()
+
+    private fun v2Exports(): String = """
+        // TEST ONLY: negotiated read-only POST; the historical V1 exports remain GET-only.
+        const fixtureMediaV2 = ({coverUrl, ...summary}) => ({...summary,
+            cover: coverUrl ? {url: coverUrl, purpose: 'source-authenticated'} : null});
+        export const getSearchDescriptorV2 = () => ({...getSearchDescriptorV1(), schemaVersion: 2,
+            automaticReadRecovery: false});
+        export const buildSearchRequestV2 = (request) => {
+            if (request.schemaVersion !== 2 || request.cursor !== null)
+                return {kind: 'error', code: 'invalid-input'};
+            return {semantics: 'read-only', automaticReadRecovery: false, request: {
+                url: ORIGIN + '/modules/article/search.php?fixture=read-only-post', method: 'POST',
+                headers: {Accept: 'text/html'},
+                utf8Body: 'searchtype=articlename&searchkey=' + encodeURIComponent(request.value) +
+                    '&page=1&fixture_token=synthetic-post-only',
+                decode: 'gb18030', cache: 'network-only'}};
+        };
+        export const parseSearchStepV2 = (html, finalUrl, request, step) => ({kind: 'page', page: {
+            schemaVersion: 2, sourceId: SOURCE_ID, requestId: request.requestId,
+            items: parseSearch(html, finalUrl).items.map(fixtureAuthor).map(fixtureMediaV2), nextCursor: null}});
+        export const parseDetailV2 = (html, remoteBookId) => {
+            const detail = parseDetail(html, remoteBookId);
+            return {...detail, summary: fixtureMediaV2(detail.summary)};
         };
     """.trimIndent()
 }

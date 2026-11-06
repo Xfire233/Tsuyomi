@@ -4,8 +4,6 @@
  */
 package org.tsuyomi.android
 
-import androidx.lifecycle.SavedStateHandle
-import java.io.File
 import org.tsuyomi.feature.book.SourceBookState
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
@@ -50,7 +48,7 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
         }
         try {
             val policy = requireNotNull(library.sourceRemotePolicy(sourceId))
-            assertTrue(library.setAddWritebackEnabled(sourceId, policy.capabilitySetFingerprint, true))
+            
             flow.open(packageInfo)
             flow.selectBook(book)
             val add = async { flow.addSelectedBookToWebsite(SOURCE_FLOW_TEST_TIME) }
@@ -61,9 +59,9 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
             release.complete(Unit)
             assertEquals(RemoteAddUiResult.Cancelled, add.await())
             assertEquals(0, writes)
-            assertEquals(RemoteReconciliationState.CANCELLED, library.bookReconciliation(sourceId, book.identity.remoteBookId)?.state)
+            assertEquals(RemoteReconciliationState.CANCELLED, library.bookReconciliation(sourceId, book.identity.remoteBookId, SourceGatewayFactory.durableOwner(context, packageInfo))?.state)
             assertTrue(library.libraryEntry(book.identity)?.localMembership == true)
-            assertTrue(requireNotNull(library.sourceRemotePolicy(sourceId)).addWritebackEnabled)
+            assertTrue(requireNotNull(library.sourceRemotePolicy(sourceId)).sourceEnabled)
         } finally {
             release.complete(Unit)
             flow.close()
@@ -96,8 +94,8 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
         }
         try {
             val policy = requireNotNull(library.sourceRemotePolicy(sourceId))
-            assertTrue(library.setAddWritebackEnabled(sourceId, policy.capabilitySetFingerprint, true))
-            assertTrue(library.setMoveWritebackEnabled(sourceId, policy.capabilitySetFingerprint, true))
+            
+            
             flow.open(packageInfo)
             flow.selectBook(book)
             val add = async { flow.addBookToWebsiteTarget(book, "favorites", "特别收藏", "default") }
@@ -107,7 +105,7 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
             flow.sourceOptionsChanged(sourceId, sourceEnabledChanged = true, favoritesPullChanged = true)
             release.complete(Unit)
             assertEquals(RemoteTargetedAddResult.Partial("default", "favorites", "特别收藏", "source-disabled"), add.await())
-            assertEquals(RemoteReconciliationState.CONFIRMED, library.bookReconciliation(sourceId, book.identity.remoteBookId)?.state)
+            assertEquals(RemoteReconciliationState.CONFIRMED, library.bookReconciliation(sourceId, book.identity.remoteBookId, SourceGatewayFactory.durableOwner(context, packageInfo))?.state)
             assertEquals("default", requireNotNull(flow.remoteMirrorSnapshot(packageInfo)).books.single().targetId)
             assertEquals(RemoteLibrarySnapshotRefreshResult.Failure("source-disabled"), flow.refreshRemoteLibrarySnapshot(packageInfo))
             assertEquals(RemoteAddUiResult.Failure("source-disabled"), flow.addSelectedBookToWebsite())
@@ -118,8 +116,8 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
             assertEquals(0, moves)
             assertEquals(0, pulls)
             val retained = requireNotNull(library.sourceRemotePolicy(sourceId))
-            assertTrue(retained.addWritebackEnabled && retained.moveWritebackEnabled)
-            assertFalse(retained.removeWritebackEnabled)
+            assertTrue(retained.sourceEnabled)
+            assertFalse(retained.favoritesPullEnabled)
         } finally {
             release.complete(Unit)
             flow.close()
@@ -157,7 +155,7 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
             }
             try {
                 val policy = requireNotNull(library.sourceRemotePolicy(sourceId))
-                assertTrue(library.setAddWritebackEnabled(sourceId, policy.capabilitySetFingerprint, true))
+                
                 flow.open(packageInfo)
                 if (selectBook) flow.selectBook(book)
                 val add = async(start = CoroutineStart.LAZY) {
@@ -170,10 +168,10 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
                 assertTrue("The post-begin lookup must be reached", cancelledAtLookup.get())
                 assertTrue(add.isCancelled)
                 assertEquals(0, calls.get())
-                val record = requireNotNull(library.bookReconciliation(sourceId, book.identity.remoteBookId))
+                val record = requireNotNull(library.bookReconciliation(sourceId, book.identity.remoteBookId, SourceGatewayFactory.durableOwner(context, packageInfo)))
                 assertEquals(RemoteReconciliationState.CANCELLED, record.state)
                 assertEquals("CANCELLED", reconciliationState(record.id))
-                assertTrue(library.unresolvedReconciliationsForSource(sourceId).isEmpty())
+                assertTrue(library.unresolvedReconciliationsForSource(sourceId, SourceGatewayFactory.durableOwner(context, packageInfo)).isEmpty())
                 assertEquals(
                     RemoteAddUiResult.Confirmed,
                     flow.remoteLibrary.addBookToWebsite(book, SOURCE_FLOW_TEST_TIME.plusSeconds(1)),
@@ -181,7 +179,7 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
                 assertEquals(1, calls.get())
                 assertEquals(
                     RemoteReconciliationState.CONFIRMED,
-                    library.bookReconciliation(sourceId, book.identity.remoteBookId)?.state,
+                    library.bookReconciliation(sourceId, book.identity.remoteBookId, SourceGatewayFactory.durableOwner(context, packageInfo))?.state,
                 )
             } finally {
                 flow.close()
@@ -208,7 +206,7 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
         val controller = controller { session }
         try {
             val policy = requireNotNull(library.sourceRemotePolicy(sourceId))
-            assertTrue(library.setAddWritebackEnabled(sourceId, policy.capabilitySetFingerprint, true))
+            
             controller.open(packageInfo)
             controller.selectBook(selected)
 
@@ -220,7 +218,8 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
 
             assertEquals(RemoteAddUiResult.Unresolved, add.await())
             val entry = requireNotNull(library.libraryEntries().single { it.book.identity == selected.identity })
-            assertEquals(RemoteReconciliationState.UNRESOLVED, entry.reconciliation)
+            assertTrue(entry.localMembership)
+            assertEquals(RemoteReconciliationState.UNRESOLVED, library.bookReconciliation(sourceId, selected.identity.remoteBookId, SourceGatewayFactory.durableOwner(context, packageInfo))?.state)
         } finally {
             releaseResponse.complete(Unit)
             controller.close()
@@ -256,7 +255,7 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
         }
         try {
             val policy = requireNotNull(library.sourceRemotePolicy(sourceId))
-            assertTrue(library.setAddWritebackEnabled(sourceId, policy.capabilitySetFingerprint, true))
+            
             flow.open(packageInfo)
             flow.selectBook(selected)
 
@@ -265,7 +264,7 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
             assertEquals(0, replacementCalls)
             assertEquals(
                 RemoteReconciliationState.CANCELLED,
-                library.libraryEntries().single { it.book.identity == selected.identity }.reconciliation,
+                library.bookReconciliation(sourceId, selected.identity.remoteBookId, SourceGatewayFactory.durableOwner(context, packageInfo))?.state,
             )
         } finally {
             flow.close()
@@ -292,7 +291,7 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
         val controller = controller { session }
         try {
             val policy = requireNotNull(library.sourceRemotePolicy(sourceId))
-            assertTrue(library.setAddWritebackEnabled(sourceId, policy.capabilitySetFingerprint, true))
+            
             controller.open(packageInfo)
             controller.selectBook(firstBook)
 
@@ -307,7 +306,7 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
             assertEquals(null, controller.remoteLibrary.selectedBookReconciliation)
             assertEquals(
                 RemoteReconciliationState.CONFIRMED,
-                library.libraryEntries().single { it.book.identity == firstBook.identity }.reconciliation,
+                library.bookReconciliation(sourceId, firstBook.identity.remoteBookId, SourceGatewayFactory.durableOwner(context, packageInfo))?.state,
             )
         } finally {
             releaseResponse.complete(Unit)
@@ -334,7 +333,7 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
         val controller = controller { session }
         try {
             val policy = requireNotNull(library.sourceRemotePolicy(sourceId))
-            assertTrue(library.setAddWritebackEnabled(sourceId, policy.capabilitySetFingerprint, true))
+            
             controller.open(packageInfo)
             controller.selectBook(selected)
 
@@ -346,7 +345,8 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
 
             assertEquals(RemoteAddUiResult.Cancelled, add.await())
             val entry = requireNotNull(library.libraryEntries().single { it.book.identity == selected.identity })
-            assertEquals(RemoteReconciliationState.CANCELLED, entry.reconciliation)
+            assertTrue(entry.localMembership)
+            assertEquals(RemoteReconciliationState.CANCELLED, library.bookReconciliation(sourceId, selected.identity.remoteBookId, SourceGatewayFactory.durableOwner(context, packageInfo))?.state)
             library.setSourceAvailability(sourceId, availability.verifiedVersion, true, availability.generation + 2)
             assertEquals(
                 RemoteAddUiResult.Confirmed,
@@ -359,7 +359,7 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
     }
 
     @Test
-    fun disablingWritebackBeforeAcceptanceCancelsWithoutRemoteCommit() = runBlocking {
+    fun disablingSourceBeforeAcceptanceCancelsWithoutRemoteCommit() = runBlocking {
         val packageInfo = installFixture()
         val sourceId = packageInfo.manifest.sourceId.value
         putCredential(sourceId)
@@ -377,19 +377,20 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
         val controller = controller { session }
         try {
             val policy = requireNotNull(library.sourceRemotePolicy(sourceId))
-            assertTrue(library.setAddWritebackEnabled(sourceId, policy.capabilitySetFingerprint, true))
+            
             controller.open(packageInfo)
             controller.selectBook(selected)
 
             val add = async { controller.addSelectedBookToWebsite(SOURCE_FLOW_TEST_TIME) }
             withTimeout(5_000) { transportEntered.await() }
-            assertTrue(library.setAddWritebackEnabled(sourceId, policy.capabilitySetFingerprint, false))
+            library.setSourceEnabled(sourceId, false)
+            controller.sourceOptionsChanged(sourceId, sourceEnabledChanged = true, favoritesPullChanged = false)
             releaseAcceptance.complete(Unit)
 
             assertEquals(RemoteAddUiResult.Cancelled, add.await())
             assertEquals(
                 RemoteReconciliationState.CANCELLED,
-                library.libraryEntries().single { it.book.identity == selected.identity }.reconciliation,
+                library.bookReconciliation(sourceId, selected.identity.remoteBookId, SourceGatewayFactory.durableOwner(context, packageInfo))?.state,
             )
         } finally {
             releaseAcceptance.complete(Unit)
@@ -406,7 +407,7 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
         val controller = controller { FakeSession() }
         try {
             val policy = requireNotNull(library.sourceRemotePolicy(sourceId))
-            assertTrue(library.setAddWritebackEnabled(sourceId, policy.capabilitySetFingerprint, true))
+            
             controller.open(packageInfo)
             controller.selectBook(selected)
             assertTrue(controller.remoteLibrary.selectedBookAddWritesRemote)
@@ -441,7 +442,7 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
         val controller = controller { session }
         try {
             val policy = requireNotNull(library.sourceRemotePolicy(sourceId))
-            assertTrue(library.setAddWritebackEnabled(sourceId, policy.capabilitySetFingerprint, true))
+            
             controller.open(packageInfo)
             controller.selectBook(selected)
 
@@ -475,7 +476,7 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
         val controller = controller { session }
         try {
             val policy = requireNotNull(library.sourceRemotePolicy(sourceId))
-            assertTrue(library.setAddWritebackEnabled(sourceId, policy.capabilitySetFingerprint, true))
+            
             controller.open(packageInfo)
             controller.selectBook(selected)
 
@@ -483,13 +484,13 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
             withTimeout(5_000) { transportEntered.await() }
             add.cancelAndJoin()
             withTimeout(5_000) {
-                while (library.libraryEntries().single { it.book.identity == selected.identity }.reconciliation != RemoteReconciliationState.CANCELLED) {
+                while (library.bookReconciliation(sourceId, selected.identity.remoteBookId, SourceGatewayFactory.durableOwner(context, packageInfo))?.state != RemoteReconciliationState.CANCELLED) {
                     kotlinx.coroutines.yield()
                 }
             }
             assertEquals(
                 RemoteReconciliationState.CANCELLED,
-                library.libraryEntries().single { it.book.identity == selected.identity }.reconciliation,
+                library.bookReconciliation(sourceId, selected.identity.remoteBookId, SourceGatewayFactory.durableOwner(context, packageInfo))?.state,
             )
         } finally {
             controller.close()
@@ -497,91 +498,45 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
     }
 
     @Test
-    fun unresolvedRemoteAddRetriesOnlyThroughANewExplicitAction() = runBlocking {
+    fun completeOppositeStateReadbackReleasesUnresolvedAddWithoutReplayingAndIncompleteCannot() = runBlocking {
         val packageInfo = installFixture()
         val sourceId = packageInfo.manifest.sourceId.value
         val selected = summary(sourceId, "7001", "重试收藏")
         putCredential(sourceId)
+        val owner = SourceGatewayFactory.durableOwner(context, packageInfo)
         var calls = 0
         var reads = 0
-        val acceptedReconciliationIds = mutableListOf<String>()
+        var complete = false
+        val acceptedIds = mutableListOf<String>()
         val session = FakeSession(
-            detail = { SourceBookDetail(it, "fixture", emptyList(), "连载中") },
-            listRemote = {
-                reads++
-                RemoteLibraryPage(listOf(selected), null, true)
-            },
+            listRemote = { reads++; RemoteLibraryPage(emptyList(), null, complete) },
             addRemote = { remoteBookId, token ->
-                calls += 1
-                if (calls == 2) error("preaccept retry failure")
+                calls++
                 val binding = directActionTokens.accept(sourceId, remoteBookId, token)
-                acceptedReconciliationIds += binding.reconciliationId
-                assertEquals(RemoteReconciliationState.IN_FLIGHT.name, reconciliationState(binding.reconciliationId))
-                if (calls == 1) error("ambiguous response")
-                RemoteLibraryAddResult(selected.identity, RemoteLibraryAddOutcome.ALREADY_PRESENT)
+                acceptedIds += binding.reconciliationId
+                if (calls == 1) error("ambiguous accepted response")
+                RemoteLibraryAddResult(selected.identity, RemoteLibraryAddOutcome.APPLIED)
             },
         )
-        val controller = controller { session }
-        try {
-            val policy = requireNotNull(library.sourceRemotePolicy(sourceId))
-            assertTrue(library.setAddWritebackEnabled(sourceId, policy.capabilitySetFingerprint, true))
-            controller.open(packageInfo)
-            controller.selectBook(selected)
-
-            assertEquals(RemoteAddUiResult.Unresolved, controller.addSelectedBookToWebsite(SOURCE_FLOW_TEST_TIME))
-            val detail = SourceDetailRouteOwner(controller, SavedStateHandle()) {}
-            assertTrue(detail.resyncRemoteLibrary(packageInfo, options = null))
-            assertEquals(1, reads)
+        controller { session }.use { flow ->
+            flow.open(packageInfo); flow.selectBook(selected)
+            assertEquals(RemoteAddUiResult.Unresolved, flow.addSelectedBookToWebsite(SOURCE_FLOW_TEST_TIME))
+            assertTrue(flow.refreshRemoteLibrarySnapshot(packageInfo) is RemoteLibrarySnapshotRefreshResult.Failure)
+            assertEquals(RemoteReconciliationState.UNRESOLVED, library.bookReconciliation(sourceId, selected.identity.remoteBookId, owner)?.state)
             assertEquals(1, calls)
-            assertEquals(RemoteReconciliationState.UNRESOLVED, controller.remoteLibrary.selectedBookReconciliation)
-            assertEquals(RemoteReconciliationState.UNRESOLVED, library.libraryEntry(selected.identity)?.reconciliation)
-            assertEquals(1, requireNotNull(controller.remoteMirrorSnapshot(packageInfo)).books.size)
-            assertEquals(1, reads)
+            complete = true
+            assertTrue(flow.refreshRemoteLibrarySnapshot(packageInfo) is RemoteLibrarySnapshotRefreshResult.Success)
+            assertEquals(RemoteReconciliationState.CURRENT_STATE_OBSERVED, library.bookReconciliation(sourceId, selected.identity.remoteBookId, owner)?.state)
+            assertEquals(RemoteReconciliationState.CURRENT_STATE_OBSERVED, flow.remoteLibrary.selectedBookReconciliation)
+            assertEquals("CURRENT_STATE_OBSERVED", reconciliationState(acceptedIds.single()))
             assertEquals(1, calls)
-            File(context.noBackupFilesDir, "source-credentials").deleteRecursively()
-            assertEquals(
-                RemoteAddUiResult.Failure("remote-add-not-authorized"),
-                controller.remoteLibrary.retryLocalBook(
-                    requireNotNull(library.book(selected.identity)),
-                    SOURCE_FLOW_TEST_TIME.plusMillis(500),
-                ),
-            )
-            assertFalse(requireNotNull(library.sourceRemotePolicy(sourceId)).addWritebackEnabled)
-            assertEquals(1, calls)
-            putCredential(sourceId)
-            assertTrue(library.setAddWritebackEnabled(sourceId, policy.capabilitySetFingerprint, true))
-            assertEquals(
-                RemoteAddUiResult.Unresolved,
-                controller.remoteLibrary.retryLocalBook(
-                    requireNotNull(library.book(selected.identity)),
-                    SOURCE_FLOW_TEST_TIME.plusSeconds(1),
-                ),
-            )
-            assertEquals(RemoteReconciliationState.UNRESOLVED, controller.remoteLibrary.selectedBookReconciliation)
-            assertEquals(RemoteReconciliationState.UNRESOLVED, library.libraryEntry(selected.identity)?.reconciliation)
-            val retryResult = withTimeout(2_000) {
-                controller.retryRemoteMutation(selected, SOURCE_FLOW_TEST_TIME.plusSeconds(2), options = null)
-            }
-            assertEquals(
-                RemoteAddUiResult.Failure("remote-add-not-retryable"),
-                controller.remoteLibrary.retryLocalBook(
-                    requireNotNull(library.book(selected.identity)),
-                    SOURCE_FLOW_TEST_TIME.plusSeconds(3),
-                ),
-            )
-            assertEquals(RemoteReconciliationState.CONFIRMED.name, reconciliationState(acceptedReconciliationIds.last()))
-            assertTrue(library.unresolvedReconciliationsForSource(sourceId).isEmpty())
-            assertEquals(RemoteMutationUiResult.Confirmed, retryResult)
-
-            assertEquals(3, calls)
-            assertEquals(2, acceptedReconciliationIds.distinct().size)
-            assertEquals(RemoteReconciliationState.CONFIRMED, controller.remoteLibrary.selectedBookReconciliation)
-            assertEquals(
-                RemoteReconciliationState.CONFIRMED,
-                library.libraryEntries().single { it.book.identity == selected.identity }.reconciliation,
-            )
-        } finally {
-            controller.close()
+            assertEquals(2, reads)
+            assertTrue(requireNotNull(flow.remoteMirrorSnapshot(packageInfo)).books.isEmpty())
+            assertTrue(library.libraryEntry(selected.identity)?.localMembership == true)
+            assertEquals(RemoteAddUiResult.Confirmed, flow.addSelectedBookToWebsite(SOURCE_FLOW_TEST_TIME.plusSeconds(1)))
+            assertEquals(2, calls)
+            assertEquals(2, acceptedIds.distinct().size)
+            assertEquals(RemoteReconciliationState.CONFIRMED, library.bookReconciliation(sourceId, selected.identity.remoteBookId, owner)?.state)
         }
     }
 
@@ -609,8 +564,8 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
         val controller = controller { session }
         try {
             val policy = requireNotNull(library.sourceRemotePolicy(sourceId))
-            assertTrue(library.setAddWritebackEnabled(sourceId, policy.capabilitySetFingerprint, true))
-            assertTrue(library.setMoveWritebackEnabled(sourceId, policy.capabilitySetFingerprint, true))
+            
+            
             controller.open(packageInfo)
 
             controller.selectBook(selected)
@@ -631,9 +586,11 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
             assertEquals("move", controller.remoteLibrary.selectedBookReconciliationOperation)
 
             assertEquals(
-                RemoteMutationUiResult.Confirmed,
+                RemoteMutationUiResult.CurrentStateObserved,
                 controller.retryRemoteMutation(selected, SOURCE_FLOW_TEST_TIME.plusSeconds(1), options = null),
             )
+            assertEquals(1, moveCalls)
+            assertEquals(RemoteMutationUiResult.Confirmed, controller.moveBookOnWebsite(selected, "favorites", "特别收藏", SOURCE_FLOW_TEST_TIME.plusSeconds(2)))
             assertEquals(1, addCalls)
             assertEquals(2, moveCalls)
             assertEquals(
@@ -665,7 +622,7 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
             },
         )
         val policy = requireNotNull(library.sourceRemotePolicy(sourceId))
-        assertTrue(library.setAddWritebackEnabled(sourceId, policy.capabilitySetFingerprint, true))
+        
 
         controller { session }.use { firstController ->
             firstController.open(packageInfo)
@@ -679,14 +636,14 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
             )
         }
 
-        val pendingMove = requireNotNull(library.bookReconciliation(sourceId, selected.identity.remoteBookId))
+        val pendingMove = requireNotNull(library.bookReconciliation(sourceId, selected.identity.remoteBookId, SourceGatewayFactory.durableOwner(context, packageInfo)))
         assertEquals("ADD", pendingMove.operation)
         assertEquals(RemoteReconciliationState.CONFIRMED, pendingMove.state)
         assertEquals("favorites", pendingMove.targetId)
         assertEquals(1, addCalls)
         assertEquals(0, moveCalls)
 
-        assertTrue(library.setMoveWritebackEnabled(sourceId, policy.capabilitySetFingerprint, true))
+        
         controller { session }.use { restoredController ->
             restoredController.open(packageInfo)
             assertEquals(RemoteMutationUiResult.Confirmed, restoredController.retryRemoteMutation(selected, options = null))

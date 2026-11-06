@@ -219,6 +219,12 @@ class PublicationOriginalArchive(private val store: PublicationOriginalStore) {
                         }
                         continue
                     }
+                    val recovered = store.recoverArchiveCommit(descriptor, existing)
+                    if (recovered != null) {
+                        receipts += recovered
+                        statuses += PublicationArchiveOriginalResult(descriptor, PublicationArchiveOriginalStatus.ALREADY_PRESENT)
+                        continue
+                    }
                     if (store.originalSlotOccupied(descriptor.publicationId)) {
                         statuses += PublicationArchiveOriginalResult(descriptor, PublicationArchiveOriginalStatus.CONFLICT)
                         continue
@@ -255,7 +261,7 @@ class PublicationOriginalArchive(private val store: PublicationOriginalStore) {
                 return PublicationArchiveRestoreResult(
                     metadataApplied = false,
                     originals = statuses.map { result ->
-                        if (result.status == PublicationArchiveOriginalStatus.RESTORED &&
+                        if ((result.status == PublicationArchiveOriginalStatus.RESTORED || result.status == PublicationArchiveOriginalStatus.ALREADY_PRESENT) &&
                             result.original.publicationId in rolledBack
                         ) {
                             result.copy(status = PublicationArchiveOriginalStatus.ROLLED_BACK)
@@ -590,6 +596,11 @@ class PublicationArchiveInspection internal constructor(
     val originals: List<PublicationArchiveOriginal> = Collections.unmodifiableList(ArrayList(manifest.originals))
     val transferSha256: String get() = manifest.transferSha256
     val transferSizeBytes: Long get() = manifest.transferSizeBytes
+    /** Retains validated input in the parent's private recovery journal without exposing its path. */
+    fun openArchive(): InputStream {
+        requireUsable(owner)
+        return archiveFile.inputStream()
+    }
 
 
     fun openTransferPayload(): InputStream {

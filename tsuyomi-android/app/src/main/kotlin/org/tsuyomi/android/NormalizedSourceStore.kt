@@ -50,6 +50,111 @@ internal class NormalizedSourceStore(context: Context) {
         quota = StorageQuota(maxBytes = 256L * 1024L * 1024L, maxEntries = 20_000),
     )
 
+    /** Only the current installed owner or an explicitly approved signer transfer may add aliases. */
+    fun bindAuthority(owner: String, previous: String) {
+        require(owner.matches(Regex("[a-f0-9]{64}")) && previous.matches(Regex("[a-f0-9]{64}")))
+        if (owner == previous) return
+        val aliases = (authorityCandidates(owner) + authorityCandidates(previous)).distinct().filterNot { it == owner }
+        files.write("owners/$owner.json", JsonArray(aliases.map(::JsonPrimitive)).toString().encodeToByteArray())
+    }
+
+    private fun authorityCandidates(owner: String?): List<String?> {
+        if (owner == null) return listOf(null)
+        val aliases = files.read("owners/$owner.json")?.let {
+            Json.parseToJsonElement(it.decodeToString()).jsonArray.map { item -> item.jsonPrimitive.content }
+        }.orEmpty()
+        return listOf(owner) + aliases
+    }
+
+    fun bindHomeOwner(sourceId: String, packageRevision: String, credentialRevision: String, owner: String) {
+        val identity = "$sourceId\u0000$packageRevision\u0000$credentialRevision"
+        val id = SourceSearchStore.digest(identity)
+        val path = "home-aliases/$owner.json"
+        val aliases = files.read(path)?.let { Json.parseToJsonElement(it.decodeToString()).jsonArray.map { v -> v.jsonPrimitive.content } }.orEmpty()
+        if (identity !in aliases) files.write(path, JsonArray((aliases + identity).map(::JsonPrimitive)).toString().encodeToByteArray())
+        if (files.read("home-owners/$id.json")?.decodeToString() != owner)
+            files.write("home-owners/$id.json", owner.encodeToByteArray())
+    }
+
+    /** Forum migration enumerates records only after their complete stored lease proves custody. */
+    internal fun forumRecords(): List<Pair<String, ByteArray>> = files.entries().filter {
+        it.relativePath.startsWith("forum/") && it.relativePath.endsWith(".json")
+    }.mapNotNull { entry -> files.read(entry.relativePath)?.let { entry.relativePath.removePrefix("forum/").removeSuffix(".json") to it } }
+
+    /** Rekeys pages, indexes, catalogues, spans and boundaries only after proven owner admission. */
+    fun migrateForumOwner(sourceId: String, owner: String, previousOwner: String = owner,
+        legacyPackage: String? = null, legacyGrant: String? = null, legacyCredential: String? = null) {
+        val marker = "forum-migrations/${SourceSearchStore.digest("$owner\u0000$previousOwner\u0000$legacyPackage\u0000$legacyGrant\u0000$legacyCredential")}.json"
+        if (files.read(marker) != null) return
+        val priorFingerprint = SourceSearchStore.digest("$sourceId\u0000$previousOwner")
+        val nextFingerprint = SourceSearchStore.digest("$sourceId\u0000$owner")
+        val legacyFingerprint = if (legacyPackage == null || legacyGrant == null || legacyCredential == null) null else
+            SourceSearchStore.digest("$sourceId\u0000$legacyPackage\u0000$legacyGrant\u0000$legacyCredential")
+        data class Record(val lease: org.tsuyomi.shared.sourcecontract.ForumSourceLease, val value: JsonObject, val initial: Boolean)
+        val admitted = forumRecords().mapNotNull { (_, bytes) ->
+            runCatching {
+                val value = Json.parseToJsonElement(bytes.decodeToString()).jsonObject
+                val initial = value["lease"] == null
+                val lease = ForumCacheCodec.decodeLease(if (initial) value else value.getValue("lease").jsonObject)
+                require(lease.book.sourceId == sourceId)
+                require(lease.credentialRevision == previousOwner && lease.sourceFingerprint == priorFingerprint ||
+                    legacyFingerprint != null && lease.packageRevision == legacyPackage && lease.grantRevision == legacyGrant &&
+                    lease.credentialRevision == legacyCredential && lease.sourceFingerprint == legacyFingerprint)
+                Record(lease, value, initial)
+            }.getOrNull()
+        }
+        fun rebind(lease: org.tsuyomi.shared.sourcecontract.ForumSourceLease) = lease.copy(credentialRevision = owner, sourceFingerprint = nextFingerprint)
+        fun dependencyKey(lease: org.tsuyomi.shared.sourcecontract.ForumSourceLease, page: Int) =
+            "${lease.book.storageKey}\u0000${lease.navigationRevision}\u0000${lease.ownerId}\u0000$page"
+        val dependencies = admitted.filter { !it.initial && it.value["kind"]?.jsonPrimitive?.content == "page" }.associate { record ->
+            val page = ForumCacheCodec.decodePage(record.value, record.lease)
+            dependencyKey(record.lease, page.physicalPage) to org.tsuyomi.reader.engine.forumPageDependency(page)
+        }
+        fun reboundDependencies(lease: org.tsuyomi.shared.sourcecontract.ForumSourceLease, values: List<org.tsuyomi.reader.engine.ForumPageDependency>) =
+            values.map { dependencies[dependencyKey(lease, it.physicalPage)] ?: it }
+        val catalogues = admitted.filter { !it.initial && it.value["kind"]?.jsonPrimitive?.content == "catalogue" }.associate { record ->
+            val old = ForumCacheCodec.decodeCatalogue(record.value, record.lease)
+            val lease = rebind(record.lease)
+            val deps = reboundDependencies(record.lease, old.dependencies).filter { it.physicalPage == 1 }
+            val fingerprint = org.tsuyomi.reader.engine.forumCatalogueFingerprint(lease, old.entries, deps)
+            "${record.lease.book.storageKey}\u0000${record.value.getValue("fingerprint").jsonPrimitive.content}" to old.copy(lease = lease, dependencies = deps, fingerprint = fingerprint)
+        }
+        for (record in admitted) {
+            val lease = rebind(record.lease)
+            if (record.initial) {
+                files.write("forum/${ForumCacheCodec.initialKey(lease.book, nextFingerprint)}.json", ForumCacheCodec.lease(lease).toString().encodeToByteArray())
+                continue
+            }
+            val kind = record.value.getValue("kind").jsonPrimitive.content
+            val value: JsonObject
+            val suffix: String
+            when (kind) {
+                "catalogue" -> {
+                    val current = catalogues.getValue("${record.lease.book.storageKey}\u0000${record.value.getValue("fingerprint").jsonPrimitive.content}")
+                    value = ForumCacheCodec.catalogue(current); suffix = "catalogue"
+                }
+                "span" -> {
+                    val old = ForumCacheCodec.decodeSpan(record.value, record.lease)
+                    val catalogue = catalogues["${record.lease.book.storageKey}\u0000${old.catalogueFingerprint}"] ?: continue
+                    val current = old.copy(lease = lease, catalogueFingerprint = catalogue.fingerprint,
+                        dependencies = reboundDependencies(record.lease, old.dependencies))
+                    value = ForumCacheCodec.span(current); suffix = "span:${catalogue.fingerprint}:${current.entryId}"
+                }
+                "page", "post-index", "story-boundary" -> {
+                    value = JsonObject(record.value + ("lease" to ForumCacheCodec.lease(lease)))
+                    suffix = if (kind == "page") "page:${record.value.getValue("page").jsonPrimitive.content}" else kind
+                }
+                else -> continue
+            }
+            files.write("forum/${ForumCacheCodec.key(lease, suffix)}.json", value.toString().encodeToByteArray())
+        }
+        files.write(marker, byteArrayOf(1))
+    }
+
+    private fun readOwned(path: (String?) -> String, authority: String?): ByteArray? {
+        for (candidate in authorityCandidates(authority)) files.read(path(candidate))?.let { return it }
+        return null
+    }
     internal fun readForumRecord(key: String): ByteArray? = files.read("forum/$key.json")
     internal suspend fun writeForumRecord(key: String, bytes: ByteArray, commit: suspend (() -> Unit) -> Unit) {
         require(bytes.size <= 16 * 1024 * 1024)
@@ -62,7 +167,7 @@ internal class NormalizedSourceStore(context: Context) {
     }
 
     fun readDetail(identity: BookIdentity.Remote, authority: String? = null): SourceBookDetail? = runCatching {
-        files.read(detailPath(identity, authority))?.let(SourceValueCodec::decodeDetail)
+        readOwned({ detailPath(identity, it) }, authority)?.let(SourceValueCodec::decodeDetail)
     }.getOrNull()
 
     suspend fun writeDirectory(directory: SourceDirectory, authority: String? = null, commit: suspend (() -> Unit) -> Unit = { it() }) {
@@ -70,7 +175,7 @@ internal class NormalizedSourceStore(context: Context) {
     }
 
     fun readDirectory(identity: BookIdentity.Remote, authority: String? = null): SourceDirectory? = runCatching {
-        files.read(directoryPath(identity, authority))?.let(SourceValueCodec::decodeDirectory)
+        readOwned({ directoryPath(identity, it) }, authority)?.let(SourceValueCodec::decodeDirectory)
     }.getOrNull()
 
     suspend fun writeDocument(identity: BookIdentity.Remote, document: ReaderDocument, authority: String? = null,
@@ -82,7 +187,7 @@ internal class NormalizedSourceStore(context: Context) {
     }
 
     fun readDocument(identity: BookIdentity.Remote, contentId: String, authority: String? = null): ReaderDocument? = runCatching {
-        files.read(documentPath(identity, contentId, authority))?.let(SourceValueCodec::decodeDocument)
+        readOwned({ documentPath(identity, contentId, it) }, authority)?.let(SourceValueCodec::decodeDocument)
             ?.takeIf { it.identity.book == identity && it.identity.contentId == contentId }
     }.getOrNull()
 
@@ -99,7 +204,7 @@ internal class NormalizedSourceStore(context: Context) {
             section.items.all { item -> item.identity.sourceId == sourceId }
         }) { "Source Home page contains a foreign source identity" }
         files.writeSuspending(
-            homePath(sourceId, packageRevision, credentialRevision, selectedFilters, cursor),
+            homePaths(sourceId, packageRevision, credentialRevision, selectedFilters, cursor).first(),
             SourceValueCodec.encodeHome(page),
             commit,
         )
@@ -112,7 +217,7 @@ internal class NormalizedSourceStore(context: Context) {
         selectedFilters: Map<String, String>,
         cursor: String?,
     ): SourceHomePage? = runCatching {
-        files.read(homePath(sourceId, packageRevision, credentialRevision, selectedFilters, cursor))
+        homePaths(sourceId, packageRevision, credentialRevision, selectedFilters, cursor).firstNotNullOfOrNull(files::read)
             ?.let(SourceValueCodec::decodeHome)
             ?.takeIf { page ->
                 page.sections.all { section ->
@@ -122,29 +227,25 @@ internal class NormalizedSourceStore(context: Context) {
     }.getOrNull()
 
 
-    private fun homePath(
-        sourceId: String,
-        packageRevision: String,
-        credentialRevision: String,
-        selectedFilters: Map<String, String>,
-        cursor: String?,
-    ): String {
+    private fun homePaths(sourceId: String, packageRevision: String, credentialRevision: String,
+        selectedFilters: Map<String, String>, cursor: String?): List<String> {
+        val identity = "$sourceId\u0000$packageRevision\u0000$credentialRevision"
+        val owner = files.read("home-owners/${SourceSearchStore.digest(identity)}.json")?.decodeToString()
         val query = buildString {
             selectedFilters.toSortedMap().forEach { (key, value) ->
-                append(key.length)
-                append(':')
-                append(key)
-                append(value.length)
-                append(':')
-                append(value)
+                append(key.length).append(':').append(key).append(value.length).append(':').append(value)
             }
         }
-        val digest = MessageDigest.getInstance("SHA-256")
-            .digest(
-                "$sourceId\u0000$packageRevision\u0000$credentialRevision\u0000$query\u0000${cursor.orEmpty()}"
-                    .toByteArray(Charsets.UTF_8),
-            )
-        return "home/${digest.joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }}.json"
+        fun path(key: String) = "home/${SourceSearchStore.digest("$key\u0000$query\u0000${cursor.orEmpty()}")}.json"
+        if (owner == null) return listOf(path(identity))
+        val identities = authorityCandidates(owner).filterNotNull().flatMap { alias ->
+            files.read("home-aliases/$alias.json")?.let {
+                Json.parseToJsonElement(it.decodeToString()).jsonArray.map { v -> v.jsonPrimitive.content }
+            }.orEmpty()
+        }
+        return (listOf(path("$sourceId\u0000owner:$owner")) +
+            authorityCandidates(owner).filterNotNull().map { path("$sourceId\u0000owner:$it") } +
+            identities.map(::path)).distinct()
     }
 
     /**
@@ -185,7 +286,7 @@ internal class NormalizedSourceStore(context: Context) {
             .asSequence()
             .filter { entry -> entry.byteCount > 0L }
             .mapTo(hashSetOf()) { entry -> entry.relativePath }
-        return chapterIds.filterTo(linkedSetOf()) { chapterId -> documentPath(identity, chapterId, authority) in stored }
+        return chapterIds.filterTo(linkedSetOf()) { chapterId -> authorityCandidates(authority).any { documentPath(identity, chapterId, it) in stored } }
     }
 
     private fun detailPath(identity: BookIdentity.Remote, authority: String?): String = "detail/${key(identity, authority = authority)}.json"
@@ -371,6 +472,7 @@ internal object SourceValueCodec {
         put("title", JsonPrimitive(value.title))
         putNullableString("author", value.author)
         putNullableString("coverUrl", value.coverUrl)
+        put("coverPurpose", JsonPrimitive(value.coverPurpose.name))
         put("canonicalUrl", JsonPrimitive(value.canonicalUrl))
         putNullableString("remoteTargetId", value.remoteTargetId)
         value.authorReference?.let { reference ->
@@ -387,6 +489,8 @@ internal object SourceValueCodec {
         title = value.requiredString("title"),
         author = value.nullableString("author"),
         coverUrl = value.nullableString("coverUrl"),
+        coverPurpose = value.nullableString("coverPurpose")?.let(org.tsuyomi.shared.sourcecontract.MediaPurpose::valueOf)
+            ?: org.tsuyomi.shared.sourcecontract.MediaPurpose.SOURCE_AUTHENTICATED,
         canonicalUrl = value.requiredString("canonicalUrl"),
         remoteTargetId = value.nullableString("remoteTargetId"),
         authorReference = value["authorReference"]?.jsonObject?.let { reference ->

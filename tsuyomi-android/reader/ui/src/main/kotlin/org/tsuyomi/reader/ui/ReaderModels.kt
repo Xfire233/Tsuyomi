@@ -7,15 +7,6 @@ package org.tsuyomi.reader.ui
 import androidx.compose.runtime.Immutable
 import kotlin.math.roundToInt
 
-/** Host-owned distinct-unit direction commands, independent of selectable directory aliases. */
-data class ReaderAdjacentNavigation(
-    val previousAvailable: Boolean,
-    val nextAvailable: Boolean,
-    /** Opts a mounted bounded fragment into the host's existing adjacent scroll continuation. */
-    val scrollContinuationEnabled: Boolean = false,
-    val onNavigate: (forward: Boolean, landAtEnd: Boolean) -> Unit,
-)
-
 @Immutable
 enum class ReaderFlow(val label: String) {
     PAGED("分页"),

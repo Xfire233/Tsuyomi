@@ -80,6 +80,7 @@ private class NativeReadRenewalRetryAdmission(
     val originId: String, val token: Long, val packageInfo: VerifiedHxpPackage,
     val ownerGeneration: Long, val retirement: Long,
     val retry: (suspend () -> Unit)?,
+    val capability: org.tsuyomi.source.extensionmanager.SourceReadVerification,
 )
 
 
@@ -216,7 +217,16 @@ internal class SourceRouteOwner(
         fallback: suspend () -> Unit): (suspend () -> Unit)? {
         val admitted = renewalRetryAdmission?.takeIf { it.originId == originId && it.token == token } ?: return null
         renewalRetryAdmission = null
-        return if (nativeReadRenewalRetryIsCurrent(admitted, originId, packageInfo)) admitted.retry ?: fallback else null
+        if (!nativeReadRenewalRetryIsCurrent(admitted, originId, packageInfo)) return null
+        return admitted.retry ?: {
+            admitted.capability.withRetryBudget(packageInfo.manifest.sourceId.value, packageInfo.packageSha256,
+                packageInfo.effectiveGrantFingerprint, admission = {
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                    if (!nativeReadRenewalRetryIsCurrent(admitted, originId, packageInfo)) {
+                        throw CancellationException("Native read renewal retired")
+                    }
+                }) { fallback() }
+        }
     }
 
     fun clearNativeReadVerification(entryId: String, completed: Boolean = false) {
@@ -254,6 +264,7 @@ internal class SourceRouteOwner(
         current: () -> Boolean, clear: () -> Unit, originId: String,
         route: String = Routes.Verification): Boolean {
         val origin = navController.currentBackStackEntry ?: return false
+        if (!capability.automaticResumeAllowed) return false
         if (origin.id != originId || !origin.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED) ||
             nativeVerification != null || !current() ||
             flow.operationPackage?.packageSha256 != packageInfo.packageSha256 ||
@@ -283,8 +294,9 @@ internal class SourceRouteOwner(
         val origin = navController.currentBackStackEntry ?: return
         if (!current() || flow.operationPackage?.packageSha256 != packageInfo.packageSha256 ||
             flow.operationPackage?.effectiveGrantFingerprint != packageInfo.effectiveGrantFingerprint) return
+        val automatic = automaticRenewal && capability.automaticResumeAllowed
         nativeVerification?.let { clearNativeReadVerification(it.entryId) }
-        if (!automaticRenewal) origin.savedStateHandle[NativeReadSessionOnlyKey] = packageInfo.packageSha256
+        if (!automatic) origin.savedStateHandle[NativeReadSessionOnlyKey] = packageInfo.packageSha256
         navController.navigate(route)
         val entry = navController.currentBackStackEntry ?: return
         entry.savedStateHandle.apply {
@@ -293,7 +305,7 @@ internal class SourceRouteOwner(
             set(VerificationPackageShaKey, packageInfo.packageSha256)
         }
         nativeVerification = NativeReadVerificationBinding(entry.id, origin.id, packageInfo, capability,
-            flow.mediaOwnerGeneration, flow.mediaRetirement, current, clear, automaticRenewal, origin.savedStateHandle,
+            flow.mediaOwnerGeneration, flow.mediaRetirement, current, clear, automatic, origin.savedStateHandle,
             flow.modern.renewalReadRetry(capability, origin.id))
     }
 
@@ -301,8 +313,20 @@ internal class SourceRouteOwner(
         val binding = nativeReadVerification(entryId) ?: return null
         if (!nativeReadVerificationCurrent(binding)) { clearNativeReadVerification(entryId); return null }
         return try {
-            val url = binding.capability.requestUrl(binding.packageInfo.manifest.sourceId.value,
+            val requested = binding.capability.requestUrl(binding.packageInfo.manifest.sourceId.value,
                 binding.packageInfo.packageSha256, binding.packageInfo.effectiveGrantFingerprint)
+            val url = if (binding.capability.automaticResumeAllowed) requested else {
+                // A semantic POST challenge opens login, never a GET substituted for its body.
+                val origins = binding.packageInfo.manifest.capabilities.webLogin.origins
+                binding.packageInfo.manifest.homepage?.takeIf { homepage ->
+                    val uri = java.net.URI(homepage)
+                    origins.any { origin ->
+                        val allowed = java.net.URI(origin.canonical)
+                        uri.scheme.equals(allowed.scheme, true) && uri.host.equals(allowed.host, true) &&
+                            (if (uri.port == -1) 443 else uri.port) == (if (allowed.port == -1) 443 else allowed.port)
+                    }
+                } ?: origins.firstOrNull()?.canonical
+            }
             if (nativeReadVerificationCurrent(binding)) url else { clearNativeReadVerification(entryId); null }
         } catch (cancelled: CancellationException) {
             clearNativeReadVerification(entryId)
@@ -572,6 +596,7 @@ internal class SourceRouteOwner(
                     title = entry.book.title,
                     author = entry.book.author,
                     coverUrl = entry.book.coverUrl,
+                    coverPurpose = entry.book.coverPurpose,
                     canonicalUrl = canonicalUrl,
                 ),
             )
@@ -648,6 +673,7 @@ internal class SourceRouteOwner(
             title = book.title,
             author = book.author,
             coverUrl = book.coverUrl,
+            coverPurpose = book.coverPurpose,
             canonicalUrl = canonicalUrl,
         )
     }
@@ -709,6 +735,7 @@ internal class SourceRouteOwner(
             title = entry.book.title,
             author = entry.book.author,
             coverUrl = entry.book.coverUrl,
+            coverPurpose = entry.book.coverPurpose,
             canonicalUrl = entry.book.canonicalUrl.orEmpty(),
         )
         // Capture the exact option/source/package/grant/credential owner before the drag queues work.
@@ -822,7 +849,7 @@ internal class SourceRouteOwner(
                     if (native.automaticRenewal && reopened) {
                         val token = SystemClock.elapsedRealtimeNanos()
                         renewalRetryAdmission = NativeReadRenewalRetryAdmission(origin.id, token, native.packageInfo,
-                            flow.mediaOwnerGeneration, flow.mediaRetirement, native.retry)
+                            flow.mediaOwnerGeneration, flow.mediaRetirement, native.retry, native.capability)
                         origin.savedStateHandle[NativeReadRenewalRetryKey] = token
                         retryIssued = true
                     }

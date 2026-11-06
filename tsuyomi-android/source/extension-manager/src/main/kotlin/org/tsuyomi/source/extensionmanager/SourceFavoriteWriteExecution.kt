@@ -24,6 +24,7 @@ import org.tsuyomi.source.extensionmanager.SourceSearchJsonCodec.boolean
 import org.tsuyomi.source.extensionmanager.SourceSearchJsonCodec.exact
 import org.tsuyomi.source.extensionmanager.SourceSearchJsonCodec.nullableString
 import org.tsuyomi.source.extensionmanager.SourceSearchJsonCodec.string
+import org.tsuyomi.source.extensionmanager.SourceSearchJsonCodec.shape
 
 internal class SourceFavoriteWriteExecution(
     private val packageInfo: VerifiedHxpPackage,
@@ -34,7 +35,7 @@ internal class SourceFavoriteWriteExecution(
     private val deadlineMillis: Long = 120_000,
 ) {
     init { require(deadlineMillis in 1..120_000) }
-    private data class Proof(val present: Boolean?, val record: String?, val complete: Boolean)
+    private data class Proof(val present: Boolean?, val record: String?, val complete: Boolean, val response: SourceNetworkResponse? = null)
 
     suspend fun execute(book: BookIdentity.Remote, desiredPresent: Boolean, token: SourceFavoriteActionToken,
         gateway: HostNetworkGateway, grant: SourceNetworkGrant): SourceFavoriteWriteResult {
@@ -43,7 +44,6 @@ internal class SourceFavoriteWriteExecution(
         val startedNanos = now()
         var accepted = false
         var result: SourceFavoriteWriteResult? = null
-        var secrets: NativeFavoriteSecrets? = null
         var stage = "state"
         val cookieCustody = if (packageInfo.sourcePolicy?.favorites?.writeIdentity != null) lease.nativeCookieCustody else null
         suspend fun admission() {
@@ -62,7 +62,7 @@ internal class SourceFavoriteWriteExecution(
         val inputs = mapOf(SourcePolicyBindingName.BOOK_ID to lease.bookId, SourcePolicyBindingName.ACCOUNT_ID to lease.accountId,
             SourcePolicyBindingName.ACTION to if (desiredPresent) "add" else "remove")
         try {
-            result = withTimeout(deadlineMillis) {
+            result = withSourceReadRetryBudget { withTimeout(deadlineMillis) {
             if (packageInfo.publisherIdentity !is HxpPublisherIdentity.Signed) throw SourceProjectionException(SourceFailureCodeV1.CANCELLED)
             if (!gateway.hasNativeSingleHandoffTransport) throw SourceProjectionException(SourceFailureCodeV1.UNSUPPORTED)
             if (packageInfo.sourcePolicy?.favorites?.writeIdentity != null && cookieCustody == null)
@@ -81,19 +81,28 @@ internal class SourceFavoriteWriteExecution(
                 if (before.present == desiredPresent) return@protectedTransaction SourceFavoriteWriteResult.Confirmed(lease, false, ::admission)
                 val bound = inputs + (SourcePolicyBindingName.RECORD_ID to before.record)
                 stage = "preflight"
-                sequence.preflight?.let { preflight ->
-                    val response = native.request(session, preflight.request, lease, bound, admission = ::admission)
-                    admission()
-                    secrets = NativeFavoriteSecrets.extract(preflight.response, response, lease, bound, now)
-                }
+                val response = sequence.preflight?.let { preflight ->
+                    native.request(session, preflight.request, lease, bound, admission = ::admission)
+                } ?: requireNotNull(before.response)
+                admission()
+                val id = UUID.randomUUID().toString()
+                val builderInput = SourceProjectionJsonCodec.request(lease.sourceId, id, fields = mapOf(
+                    "bookId" to JsonPrimitive(lease.bookId), "accountId" to JsonPrimitive(lease.accountId),
+                    "action" to JsonPrimitive(if (desiredPresent) "add" else "remove"), "recordId" to (before.record?.let(::JsonPrimitive) ?: JsonNull),
+                    "current" to buildJsonObject { put("observedPresent", requireNotNull(before.present)); put("recordId", before.record?.let(::JsonPrimitive) ?: JsonNull); put("complete", true) }))
+                val built = call("buildFavoriteMutationV1", SourceProjectionJsonCodec.rawResponse(response), builderInput)
+                SourceProjectionJsonCodec.failure(built, lease.sourceId, id)
+                built.exact("schemaVersion", "sourceId", "requestId", "bookId", "accountId", "action", "request")
+                SourceProjectionJsonCodec.identity(built, lease.sourceId, id, 1)
+                require(built.string("bookId") == lease.bookId && built.nullableString("accountId") == lease.accountId &&
+                    built.string("action") == if (desiredPresent) "add" else "remove")
                 stage = "mutation"
                 admission()
-                native.request(session, sequence.mutate, lease, bound, secrets, ::admission) {
+                native.mutate(session, sequence.mutate, mutationRequest(built.getValue("request").jsonObject), ::admission) {
                     admission()
                     token.accept { accepted = true }
                     admission()
                 }
-                secrets?.destroy(); secrets = null
                 stage = "verify"
                 // Independent fresh traversal, request IDs and observations. Mutation status is NOT proof.
                 admission()
@@ -105,7 +114,7 @@ internal class SourceFavoriteWriteExecution(
             }
             admission()
             outcome
-            }
+            } }
         } catch (cancelled: CancellationException) {
             val timedOut = cancelled is TimeoutCancellationException && operationContext.isActive
             if (!accepted) {
@@ -127,7 +136,6 @@ internal class SourceFavoriteWriteExecution(
             }
             result = SourceFavoriteWriteResult.Unresolved(lease, reason)
         } finally {
-            secrets?.destroy()
             // Retired authority cannot prevent captured-identity ledger settlement after acceptance.
             withContext(NonCancellable) {
                 if (accepted && !operationContext.isActive) result = SourceFavoriteWriteResult.Unresolved(lease, SourceFavoriteUnresolvedReason.CANCELLED_AFTER_ACCEPT)
@@ -147,17 +155,23 @@ internal class SourceFavoriteWriteExecution(
         val records = mutableSetOf<String>()
         val cursors = mutableSetOf<String>()
         var cursor: String? = null
-        var record: String? = null
-        var found = false
+        var absenceUnproved = false
         for (page in 1..1000) {
             admission()
             val id = UUID.randomUUID().toString()
             val request = SourceProjectionJsonCodec.request(lease.sourceId, id, fields = mapOf("bookId" to JsonPrimitive(lease.bookId), "accountId" to JsonPrimitive(lease.accountId)))
             val rawResponse = native.request(session, rule, lease, inputs + mapOf(SourcePolicyBindingName.PAGE to page.toString(), SourcePolicyBindingName.CURSOR to cursor), admission = admission)
             admission()
-            val response = SourceProjectionJsonCodec.safeView(rule, rawResponse)
+            val response = SourceProjectionJsonCodec.rawResponse(rawResponse)
             admission()
-            val proof = proof(call("parseFavoriteStateV1", response, request), lease, id)
+            val proof = try {
+                proof(call("parseFavoriteStateV1", response, request), lease, id)
+            } catch (failure: SourceProjectionException) {
+                if (failure.code != SourceFailureCodeV1.INCOMPLETE) throw failure
+                // A malformed row prevents absence proof, not a positive on this or a later page.
+                absenceUnproved = true
+                null
+            }
             admission()
             // EVERY exact state response, including a nonpaged index, proves authentication and
             // target-list identity. An unrelated account GET or page-local absence grants nothing.
@@ -173,13 +187,19 @@ internal class SourceFavoriteWriteExecution(
             val pageBooks = list.items.map { it.summary.identity.remoteBookId }
             val pageRecords = list.items.mapNotNull { it.recordId }
             require(pageBooks.none { it in books } && pageRecords.none { it in records } && pageRecords.size == pageRecords.toSet().size)
-            require(list.complete || list.items.isNotEmpty())
-            if (!paged) require(list.complete && proof.complete)
-            list.items.singleOrNull { it.summary.identity.remoteBookId == lease.bookId }?.let { found = true; record = it.recordId }
-            if (!list.complete) require(!proof.complete)
-            if (proof.complete) require(proof.present == found && proof.record == record)
+            val target = list.items.singleOrNull { it.summary.identity.remoteBookId == lease.bookId }
+            if (target != null) {
+                if (proof?.complete == true) require(proof.present == true && proof.record == target.recordId)
+                if (target.recordId == null && proof?.complete != true) throw SourceProjectionException(SourceFailureCodeV1.INCOMPLETE)
+                return Proof(true, target.recordId, true, response)
+            }
+            if (proof?.complete == true) require(list.complete && proof.present == false && proof.record == null)
+            if (list.complete) {
+                if (absenceUnproved) throw SourceProjectionException(SourceFailureCodeV1.INCOMPLETE)
+                return Proof(false, null, true, response)
+            }
+            require(paged)
             books.addAll(pageBooks); records.addAll(pageRecords)
-            if (list.complete) return Proof(found, record, true)
             val next = requireNotNull(list.nextCursor)
             require(cursors.add(next)); cursor = next
         }
@@ -196,6 +216,16 @@ internal class SourceFavoriteWriteExecution(
         require(if (complete) present != null else present == null && record == null)
         require(present != false || record == null)
         return Proof(present, record, complete)
+    }
+    private fun mutationRequest(root: JsonObject): org.tsuyomi.shared.sourcecontract.SourceNetworkRequest {
+        root.shape(setOf("url", "method", "decode", "cache"), setOf("headers", "form", "utf8Body", "semanticCacheKey", "referrerUrl", "query", "queryEncoding"))
+        for (name in listOf("url", "method", "decode", "cache")) root.string(name)
+        for (name in listOf("utf8Body", "semanticCacheKey", "referrerUrl", "queryEncoding")) root[name]?.let { if (it != JsonNull) root.string(name) }
+        for (name in listOf("headers", "form")) root[name]?.let { value -> if (value != JsonNull) value.jsonObject.values.forEach { require(it is JsonPrimitive && it.isString) } }
+        root["query"]?.let { value -> if (value != JsonNull) value.jsonArray.forEach { item ->
+            item.jsonObject.let { it.exact("name", "value"); it.string("name"); it.string("value") }
+        } }
+        return parseRequest(root)
     }
     private fun requireComplete(proof: Proof) {
         if (!proof.complete || proof.present == null) throw SourceProjectionException(SourceFailureCodeV1.INCOMPLETE)

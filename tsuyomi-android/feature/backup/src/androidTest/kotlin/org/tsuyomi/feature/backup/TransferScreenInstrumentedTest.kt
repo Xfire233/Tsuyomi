@@ -32,6 +32,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.isDisplayed
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performClick
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -77,6 +78,82 @@ class TransferScreenInstrumentedTest {
         composeRule.onNodeWithText("确认重置").performClick()
 
         assertEquals(1, resets)
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun onlyImportReadFailureOffersFileReselectionAcrossStandardAndPagedContent() {
+        var environment by mutableStateOf(standardEnvironment)
+        var state by mutableStateOf<TransferUiState>(TransferUiState.Failure("无法读取文件", TransferFailureKind.IMPORT_READ))
+        var choices = 0
+        var dismissals = 0
+        var recoveryRetries = 0
+        composeRule.setContent {
+            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(360.dp, 640.dp))) {
+                DisplayEnvironmentProvider(environment) {
+                    MaterialTheme {
+                        TransferScreen(
+                            state = state,
+                            onChooseImport = { choices++ },
+                            onConfirmImport = {},
+                            onCancelImport = {},
+                            onExport = {},
+                            onDismissResult = { dismissals++ },
+                            onRetryRecovery = { recoveryRetries++ },
+                            onAbortRecovery = {},
+                            onResetInterfacePreferences = {},
+                        )
+                    }
+                }
+            }
+        }
+        fun reveal(label: String) {
+            val node = composeRule.onNodeWithText(label)
+            if (environment.effectiveProfile == DisplayProfile.STANDARD) {
+                node.performScrollTo()
+            } else {
+                var pages = 0
+                while (!node.isDisplayed()) {
+                    composeRule.onNodeWithText("下一页").assertIsEnabled().performClick()
+                    assertTrue("Recovery action must remain reachable", ++pages < 8)
+                }
+            }
+            node.assertIsDisplayed()
+        }
+        val paged = standardEnvironment.copy(
+            preferences = standardEnvironment.preferences.copy(displayPreference = DisplayPreference.EINK),
+            effectiveProfile = DisplayProfile.EINK,
+            decisionReason = DisplayDecisionReason.MANUAL_EINK,
+            motionPolicy = MotionPolicy.INSTANT,
+        )
+        for (profile in listOf(standardEnvironment, paged)) {
+            composeRule.runOnIdle {
+                environment = profile
+                state = TransferUiState.Failure("无法读取文件", TransferFailureKind.IMPORT_READ)
+            }
+            val previousChoices = choices
+            reveal("重新选择文件")
+            composeRule.onNodeWithText("重新选择文件").performClick()
+            composeRule.runOnIdle {
+                assertEquals(previousChoices + 1, choices)
+                assertEquals(0, dismissals)
+                assertEquals(0, recoveryRetries)
+                assertTrue(state is TransferUiState.Failure)
+            }
+            // A cancelled system picker publishes no replacement state.
+            composeRule.onNodeWithText("重新选择文件").assertIsDisplayed().performClick()
+            composeRule.runOnIdle { assertEquals(previousChoices + 2, choices) }
+            for (kind in listOf(TransferFailureKind.EXPORT, TransferFailureKind.IMPORT_APPLY)) {
+                composeRule.runOnIdle { state = TransferUiState.Failure("操作失败", kind) }
+                composeRule.onNodeWithText("重新选择文件").assertDoesNotExist()
+                reveal("返回")
+            }
+            composeRule.runOnIdle {
+                state = TransferUiState.RecoveryFailure("需要恢复未完成的导入", canAbort = true, canRetryCleanup = false)
+            }
+            composeRule.onNodeWithText("重新选择文件").assertDoesNotExist()
+            composeRule.runOnIdle { assertEquals(previousChoices + 2, choices) }
+        }
     }
     @OptIn(ExperimentalTestApi::class)
     @Test

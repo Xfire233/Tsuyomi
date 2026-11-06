@@ -9,6 +9,7 @@ import android.provider.Settings
 import android.webkit.WebSettings
 import java.net.URI
 import java.nio.charset.Charset
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -17,6 +18,7 @@ import org.tsuyomi.core.network.HostHttpResponse
 import org.tsuyomi.core.network.HostHttpTransport
 import org.tsuyomi.core.network.HostHttpRequest
 import org.tsuyomi.core.network.HostNativeSingleHandoffTransport
+import org.tsuyomi.core.network.HostPublicResourceTransport
 import org.tsuyomi.core.network.DirectActionTokenRegistry
 import org.tsuyomi.core.network.HostNetworkGateway
 import org.tsuyomi.core.network.HostNetworkError
@@ -47,6 +49,11 @@ internal object Phase2SourceGateway {
     private val rejectedCredentialCovers = AtomicInteger()
     private val acceptedCredentialCovers = AtomicInteger()
 
+    /** Only the opt-in synthetic POST fixture is recorded; never stores credential headers. */
+    data class SyntheticPostSearchRequest(val sourceId: String, val url: String, val method: NetworkMethod, val body: String?)
+    private val syntheticPostSearchRequests = CopyOnWriteArrayList<SyntheticPostSearchRequest>()
+    fun syntheticPostSearchRequests(): List<SyntheticPostSearchRequest> = syntheticPostSearchRequests.toList()
+
     fun useCredentialCoverFixture(png: ByteArray, beforeResponse: (suspend () -> Unit)? = null) {
         rejectedCredentialCovers.set(0)
         acceptedCredentialCovers.set(0)
@@ -76,6 +83,7 @@ internal object Phase2SourceGateway {
         websiteMutations.set(0)
         appendedUpdateDirectory.set(false)
         shortUpdateBaselineDirectory.set(false)
+        syntheticPostSearchRequests.clear()
     }
 
     fun remoteLibraryReadCount(): Int = remoteLibraryReads.get()
@@ -136,6 +144,11 @@ internal object Phase2SourceGateway {
         val transport = HostHttpTransport { request ->
             sourceRequests.incrementAndGet()
             if (request.url.path == "/modules/article/search.php") searchRequests.incrementAndGet()
+            val syntheticPostSearch = packageInfo.manifest.sourceId.value.startsWith("org.tsuyomi.test.wenku8.search") &&
+                request.url.path == "/modules/article/search.php" && request.url.rawQuery == "fixture=read-only-post"
+            if (syntheticPostSearch) syntheticPostSearchRequests += SyntheticPostSearchRequest(
+                packageInfo.manifest.sourceId.value, request.url.toString(), request.method, request.body?.toString(Charsets.UTF_8),
+            )
             if (
                 request.url.path in setOf("/index.php", "/modules/article/toplist.php", "/modules/article/tags.php") ||
                 request.url.path.startsWith("/zt/sugoi/")
@@ -216,6 +229,8 @@ internal object Phase2SourceGateway {
             val shortBaselineDirectoryRequest = request.method == NetworkMethod.GET &&
                 request.url.toString() == APPENDED_DIRECTORY_URL
             val fixture = when {
+                syntheticPostSearch -> if (request.method == NetworkMethod.POST &&
+                    request.headers["cookie"].orEmpty().contains("fixture_session=accepted")) "search.html" else "challenge.html"
                 request.url.path == "/modules/article/addbookcase.php" -> "remote-add-applied.html"
                 request.url.path == "/modules/article/bookcase.php" && request.method == NetworkMethod.POST ->
                     "remote-add-applied.html"
@@ -252,11 +267,17 @@ internal object Phase2SourceGateway {
             }
             fixtureResponse(context, request.url, fixture)
         }
-        val sessionTransport = object : HostHttpTransport, HostNativeSingleHandoffTransport {
+        val sessionTransport = object : HostHttpTransport, HostNativeSingleHandoffTransport, HostPublicResourceTransport {
             override suspend fun execute(request: HostHttpRequest): HostHttpResponse = transport.execute(request)
             override suspend fun executeSingleHandoff(request: HostHttpRequest): HostHttpResponse {
                 if (!liveTransportMarker(context).isFile) requireNotNull(request.nativeAcceptance).invoke()
                 return transport.execute(request)
+            }
+            override suspend fun executePublicResource(request: HostHttpRequest): HostHttpResponse {
+                require(request.method == NetworkMethod.GET && request.body == null && request.referrer == null &&
+                    request.headers.keys.all { it.equals("Accept", ignoreCase = true) })
+                return if (liveTransportMarker(context).isFile) liveTransport.executePublicResource(request)
+                    else transport.execute(request)
             }
         }
         return SourceGatewayFactory.create(context, packageInfo, sessionTransport, directActionTokens)

@@ -26,42 +26,16 @@ internal fun projectionPackage(policy: JsonObject = projectionPolicy()): Verifie
 internal fun projectionJsonFavoritePolicy(): JsonObject {
     val base = projectionPolicy()
     val favorites = base.getValue("favorites").jsonObject
-    fun literal(value: String) = JsonObject(mapOf("kind" to JsonPrimitive("literal"), "value" to JsonPrimitive(value)))
-    fun query(name: String, value: JsonObject) = JsonObject(mapOf("name" to JsonPrimitive(name), "value" to value, "presence" to JsonPrimitive("required")))
-    val root = JsonObject(mapOf("origin" to JsonPrimitive("https://source.example"), "path" to JsonArray(emptyList()),
-        "query" to JsonArray(emptyList()), "queryEncoding" to JsonPrimitive("utf-8")))
-    val read = JsonObject(favorites.getValue("read").jsonObject + mapOf(
-        "path" to JsonArray(listOf("api", "mobile", "index.php").map(::literal)),
-        "query" to JsonArray(listOf(query("module", literal("myfavthread")), query("version", literal("1")),
-            query("page", JsonObject(mapOf("kind" to JsonPrimitive("binding"), "name" to JsonPrimitive("page"), "type" to JsonPrimitive("positiveInteger")))))),
-        "referrer" to root, "accept" to JsonPrimitive("application/json"),
-        "publicResponseView" to JsonObject(mapOf("version" to JsonPrimitive(1), "profile" to JsonPrimitive("discuz-mobile"))),
-    ))
-    val firstPage = JsonObject(read + ("query" to JsonArray(read.getValue("query").jsonArray.map { field ->
-        if (field.jsonObject["name"] == JsonPrimitive("page")) JsonObject(field.jsonObject + ("value" to literal("1"))) else field
-    })))
-    fun jsonPath(name: String) = JsonObject(mapOf("kind" to JsonPrimitive("jsonStringField"), "path" to JsonArray(listOf("Variables", name).map(::JsonPrimitive))))
-    val response = favorites.getValue("add").jsonObject.getValue("preflight").jsonObject.getValue("response").jsonObject
-    val slot = JsonObject(response.getValue("slots").jsonArray.single().jsonObject + ("extract" to jsonPath("formhash")))
-    val account = response.getValue("identityAssertions").jsonArray.single { it.jsonObject["binding"] == JsonPrimitive("accountId") }.jsonObject
-    val preflight = JsonObject(mapOf("nonMutating" to JsonPrimitive(true), "request" to JsonObject(firstPage - setOf("accept", "publicResponseView")),
-        "response" to JsonObject(response + mapOf("maxFields" to JsonPrimitive(2), "slots" to JsonArray(listOf(slot)),
-            "identityAssertions" to JsonArray(listOf(JsonObject(account + ("extract" to jsonPath("member_uid")))))))))
+    val read = favorites.getValue("read").jsonObject
+    val first = JsonObject(read + ("query" to JsonArray(emptyList())))
     val sequences = listOf("add", "remove").associateWith { action ->
-        val sequence = favorites.getValue(action).jsonObject
-        val mutation = sequence.getValue("mutate").jsonObject
-        val body = mutation.getValue("body").jsonObject
-        val secret = body.getValue("fields").jsonArray.single { it.jsonObject.getValue("value").jsonObject["kind"] == JsonPrimitive("secret") }
-        val fields = if (action == "add") listOf(secret) else listOf(secret,
-            JsonObject(mapOf("name" to JsonPrimitive("delfavorite"), "value" to literal("true"))),
-            JsonObject(mapOf("name" to JsonPrimitive("favorite[]"), "value" to JsonObject(mapOf("kind" to JsonPrimitive("binding"), "name" to JsonPrimitive("recordId"), "type" to JsonPrimitive("id"))))))
-        JsonObject(sequence + mapOf("stateRead" to read, "verifyRead" to read, "preflight" to preflight,
-            "mutate" to JsonObject(mutation + ("body" to JsonObject(body + ("fields" to JsonArray(fields)))))))
+        JsonObject(favorites.getValue(action).jsonObject + mapOf("stateRead" to read, "verifyRead" to read,
+            "preflight" to JsonObject(mapOf("nonMutating" to JsonPrimitive(true), "request" to first))))
     }
-    return JsonObject(base + mapOf("account" to JsonObject(mapOf("version" to JsonPrimitive(1), "read" to firstPage)),
-        "favorites" to JsonObject(favorites + sequences + mapOf("read" to read, "nativeRouting" to JsonObject(mapOf("version" to JsonPrimitive(1)))))))
+    return JsonObject(base + mapOf("account" to JsonObject(mapOf("version" to JsonPrimitive(1), "read" to first)),
+        "favorites" to JsonObject(favorites + sequences + ("nativeRouting" to JsonObject(mapOf("version" to JsonPrimitive(1)))))))
 }
-internal fun projectionSummary(book: String = "thread") = """{"sourceId":"$projectionSource","remoteBookId":"$book","title":"Novel","author":null,"coverUrl":null,"canonicalUrl":"https://source.example/book/$book"}"""
+internal fun projectionSummary(book: String = "thread") = """{"sourceId":"$projectionSource","remoteBookId":"$book","title":"Novel","author":null,"cover":null,"canonicalUrl":"https://source.example/book/$book"}"""
 internal fun projectionForum(requestId: String = "attempt", physicalPage: Int = 2, pid: String = "pid-2"): JsonObject = projectionRoot("""{
  "schemaVersion":1,"sourceId":"$projectionSource","requestId":"$requestId","remoteBookId":"thread","threadId":"thread","physicalPage":$physicalPage,"ownerId":"owner",
  "pageComplete":true,"nextPhysicalPage":null,"threadEnd":true,
@@ -72,7 +46,7 @@ internal fun projectionForum(requestId: String = "attempt", physicalPage: Int = 
 """)
 internal fun projectionResponse(url: String) = SourceNetworkResponse(200, url, emptyMap(), "synthetic fixture", null, DecodeMode.UTF8, NetworkCacheState.BYPASSED, "fixture-id")
 
-/** Raw catalogue provenance is independent of physical coverage; exclusions still need exact pin proof. */
+/** Trusted normalized catalogue metadata can refer to a source row omitted from physical content. */
 internal fun projectionCataloguePage(kind: String = "listedSecond", pid: String = "102", index: Int = 1,
     floor: Int? = 99, requestId: String = "attempt", physicalPage: Int = 1,
     posts: List<JsonObject> = listOf(projectionCataloguePost("101", floor = 1), projectionCataloguePost("103", floor = 2))): JsonObject = projectionRoot("""{
@@ -81,7 +55,7 @@ internal fun projectionCataloguePage(kind: String = "listedSecond", pid: String 
  "document":{"version":2,"kind":"threadPage","identity":{"sourceId":"$projectionSource","remoteBookId":"86420","contentId":"page-$physicalPage"},"title":"Thread","revision":"revision","contentDigest":"${"a".repeat(64)}","anchors":[],
  "blocks":${JsonArray(posts)}},
  "navigation":{"kind":"forumThreadNavigation","identity":{"sourceId":"$projectionSource","remoteBookId":"86420","threadId":"86420"},"revision":"revision","catalogueEntries":[{"entryId":"page","label":"Page","contentId":"page-$physicalPage","physicalPage":$physicalPage,"order":0,"selectionRole":"canonical"}]},
- "postPresentation":[],"candidates":[{"entryId":"chapter","label":"Chapter","startPid":"201","provenancePostId":"$pid","displayOrder":0}],"candidatesComplete":true,
+ "postPresentation":[],"candidates":[{"entryId":"chapter","label":"Chapter","startPid":"201","provenancePostId":"$pid","displayOrder":0,"nextStartPid":null}],"candidatesComplete":true,
  "catalogueSource":{"kind":"$kind","postId":"$pid","authorId":"7","listedIndex":$index,"floor":$floor},"coverEvidence":{"state":"unresolved"}}
 """)
 internal fun projectionCatalogueResponse(vararg rows: String, perPage: Int = 20, replies: Int = 2,

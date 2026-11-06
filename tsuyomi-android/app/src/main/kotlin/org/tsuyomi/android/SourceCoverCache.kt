@@ -33,6 +33,7 @@ import org.tsuyomi.source.extensionmanager.SourceReadLease
 import org.tsuyomi.shared.sourcecontract.ReaderBlock
 import org.tsuyomi.shared.sourcecontract.ReaderResourceRef
 import org.tsuyomi.shared.sourcecontract.nestedBlocks
+import org.tsuyomi.shared.sourcecontract.MediaPurpose
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.sync.Mutex
@@ -87,10 +88,10 @@ internal class SourceCoverCache(
             clear()
             return activeState
         }
+        val durableOwner = SourceGatewayFactory.durableOwner(context, packageInfo)
         val nativeCredentialRevision = if (packageInfo.sourcePolicy != null)
-            SourceGatewayFactory.mediaCredentialRevision(context, packageInfo) else null
-        val credentialRevision = capturedCredentialPartition ?: credentialAuthority ?: nativeCredentialRevision
-            ?: SourceGatewayFactory.mediaCredentialRevision(context, packageInfo)
+            SourceGatewayFactory.credentialStorageRevision(context, packageInfo) else null
+        val credentialRevision = capturedCredentialPartition ?: durableOwner
         val partition = Partition(
             sourceId = packageInfo.manifest.sourceId.value,
             packageRevision = packageInfo.packageSha256,
@@ -111,7 +112,7 @@ internal class SourceCoverCache(
         fun requireCurrentAuthority() {
             requireCurrentOwner()
             if (!isPackageTrusted(packageInfo)) throw CancellationException("Source media trust retired")
-            if (nativeCredentialRevision != null && SourceGatewayFactory.mediaCredentialRevision(context, packageInfo) != nativeCredentialRevision)
+            if (nativeCredentialRevision != null && SourceGatewayFactory.credentialStorageRevision(context, packageInfo) != nativeCredentialRevision)
                 throw CancellationException("Source media credentials retired")
         }
         suspend fun admitOwner() {
@@ -149,6 +150,7 @@ internal class SourceCoverCache(
             }
             override fun prepare(request: CoverRequest): CoverMediaFetcher {
                 val reference = request.sourceReference
+                require(request.purpose != MediaPurpose.PUBLIC || reference != null) { "Public media requires observed lineage" }
                 val book = when (reference) {
                     is SourceMediaReference.Cover -> BookIdentity.Remote(reference.sourceId, reference.remoteBookId)
                     is SourceMediaReference.Chapter -> reference.document.identity.book as? BookIdentity.Remote
@@ -159,18 +161,18 @@ internal class SourceCoverCache(
                 fun admitReference() {
                     requireCurrentOwner()
                     when (reference) {
-                        is SourceMediaReference.Cover -> require(reference.coverUrl == request.transportUrl && reference.canonicalReferrer == request.referrerUrl)
+                        is SourceMediaReference.Cover -> require(reference.coverUrl == request.transportUrl && reference.canonicalReferrer == request.referrerUrl && reference.coverPurpose == request.purpose)
                         is SourceMediaReference.Chapter -> {
                             reference.admission()
                             require(reference.document.identity.contentId == reference.chapter.chapterId && reference.chapter.url == request.referrerUrl &&
                                 reference.document.blocks.any { root -> root.nestedBlocks().any { block ->
-                                    block is ReaderBlock.Image && (block.resource as? ReaderResourceRef.RemoteHttps)?.url == request.transportUrl
+                                    block is ReaderBlock.Image && block.resource == ReaderResourceRef.RemoteHttps(request.transportUrl, request.purpose)
                                 } })
                         }
                         is SourceMediaReference.Forum -> {
                             reference.admission()
                             require(reference.canonicalReferrer == request.referrerUrl &&
-                                (reference.image.resource as? ReaderResourceRef.RemoteHttps)?.url == request.transportUrl)
+                                reference.image.resource == ReaderResourceRef.RemoteHttps(request.transportUrl, request.purpose))
                         }
                         null -> Unit // No native permission; the ordinary protected-referrer guard still applies.
                     }
@@ -228,7 +230,9 @@ internal class SourceCoverCache(
                         networkUsed = true
                         val admitNetwork: suspend () -> Unit = { admit() }
                         admitNetwork()
-                        val payload = if (book != null && packageInfo.sourcePolicy != null && referrerUrl != null) {
+                        val payload = if (request.purpose == MediaPurpose.PUBLIC) {
+                            gateway.fetchPublicMedia(grant, url, admitNetwork)
+                        } else if (book != null && packageInfo.sourcePolicy != null && referrerUrl != null) {
                             captureMediaOwner().fetch(book, chapter, url, referrerUrl, admitNetwork)
                         } else gateway.fetchSourceMedia(grant, url, referrerUrl, null, admitNetwork)
                         admitNetwork()
@@ -240,6 +244,8 @@ internal class SourceCoverCache(
         val network = packageInfo.manifest.capabilities.network
         activePartition = null
         activeState.repository?.close()
+        CoverRepositoryFactory.migrateOwnedBytes(context, partition.sourceId, partition.packageRevision,
+            SourceGatewayFactory.legacyMediaCredentialRevision(context, packageInfo), durableOwner)
         val repository = CoverRepositoryFactory.create(
             context = context,
             origins = network.origins,
@@ -248,6 +254,7 @@ internal class SourceCoverCache(
             packageRevision = partition.packageRevision,
             credentialRevision = partition.credentialRevision,
             mediaFetcher = fetcher,
+            durableOwner = durableOwner,
         )
         activePartition = partition
         activeSession = capturedSession
@@ -281,6 +288,7 @@ internal class SourceCoverPresenter : Closeable {
         val identity: BookIdentity,
         val transportUrl: String,
         val referrerUrl: String?,
+        val purpose: MediaPurpose,
     )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -363,10 +371,11 @@ internal class SourceCoverPresenter : Closeable {
                     credentialRevision = activeCredentialRevision,
                     transportUrl = key.transportUrl,
                     referrerUrl = key.referrerUrl,
+                    purpose = key.purpose,
                     targetWidthPx = SOURCE_COVER_WIDTH_PX,
                     targetHeightPx = SOURCE_COVER_HEIGHT_PX,
                     fallback = fallback,
-                    sourceReference = SourceMediaReference.Cover(book.identity.sourceId, book.identity.remoteBookId, book.coverUrl, book.canonicalUrl),
+                    sourceReference = SourceMediaReference.Cover(book.identity.sourceId, book.identity.remoteBookId, book.coverUrl, book.canonicalUrl, book.coverPurpose),
                 ),
             ).collect { next -> retain(key, preserveRenderableCover(states[key], next)) }
         }
@@ -389,7 +398,7 @@ internal class SourceCoverPresenter : Closeable {
 
     private fun SourceBookSummary.requestKey(): RequestKey? = coverUrl
         ?.takeIf(String::isNotBlank)
-        ?.let { RequestKey(identity, it, canonicalUrl) }
+        ?.let { RequestKey(identity, it, canonicalUrl, coverPurpose) }
 
     override fun close() {
         scope.cancel()

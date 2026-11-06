@@ -498,7 +498,7 @@ class HostNetworkGatewayPolicyTest {
 
         assertEquals("image/jpeg", response.contentType)
         assertEquals(3, response.bytes.size)
-        assertEquals(URI("https://www.wenku8.net/book/1234.htm"), requests.single().referrer)
+        assertEquals(null, requests.single().referrer)
         assertEquals(null, requests.single().headers["cookie"])
     }
 

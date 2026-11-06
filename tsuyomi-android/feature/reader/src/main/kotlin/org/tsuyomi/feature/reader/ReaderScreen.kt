@@ -27,6 +27,7 @@ import org.tsuyomi.core.ui.components.TsuyomiMeasuredTextPager
 import org.tsuyomi.core.ui.components.TsuyomiStateKind
 import org.tsuyomi.core.ui.components.TsuyomiTopBar
 import org.tsuyomi.reader.ui.ReaderSurface
+import org.tsuyomi.reader.engine.ReaderAdjacentNavigation
 import org.tsuyomi.reader.ui.rememberReaderAuxiliarySheetState
 import org.tsuyomi.reader.ui.rememberReaderReturnAnchorState
 import org.tsuyomi.shared.backup.PortableReaderPreferences
@@ -86,6 +87,13 @@ fun ReaderScreen(
     /** Required entry restoration is an admission barrier, unlike a mounted-document refresh. */
     presentationReady: Boolean = true,
     verificationAvailable: Boolean = true,
+    adjacentNavigation: ReaderAdjacentNavigation? = null,
+    chapterContentComplete: Boolean = true,
+    chapterCompletionEnabled: Boolean = chapterContentComplete,
+    segmentedContent: Boolean = false,
+    dualPageLeadingSkip: Int = 0,
+    onMountedLocator: ((ReaderLocator, LocatorPrecision) -> Unit)? = null,
+    contentPositionLabel: ((ReaderLocator) -> String?)? = null,
 ) {
     val auxiliarySheetState = rememberReaderAuxiliarySheetState(bookIdentity)
     val returnAnchorState = rememberReaderReturnAnchorState(bookIdentity)
@@ -114,7 +122,7 @@ fun ReaderScreen(
             },
             onMountedLocator = forum?.let { binding -> { locator, precision ->
                 binding.onAction(ForumReaderAction.ObservedLocator(binding.state.documentGeneration, document, locator, precision))
-            } },
+            } } ?: onMountedLocator,
             navigationTargets = forum?.navigationTargets(
                 physicalSectionTitle = stringResource(R.string.reader_forum_physical_directory),
                 ownerSectionTitle = stringResource(R.string.reader_forum_owner_directory),
@@ -134,9 +142,14 @@ fun ReaderScreen(
             directoryControls = if (forum != null) ({ dismissDirectory -> ForumReaderDirectoryControls(forum, dismissDirectory) }) else null,
             showPostHeaders = forum?.state?.let { it.repliesEnabled || it.ownerHeaderVisible } ?: true,
             postPresentation = forum?.state?.postPresentation.orEmpty(),
-            adjacentNavigation = forum?.adjacentNavigation(),
-            chapterContentComplete = forum?.state?.rootOnly != true,
+            adjacentNavigation = forum?.adjacentNavigation() ?: adjacentNavigation,
+            chapterContentComplete = forum?.chapterContentComplete() ?: chapterContentComplete,
+            chapterCompletionEnabled = forum?.chapterContentComplete() ?: chapterCompletionEnabled,
+            segmentedContent = segmentedContent,
+            dualPageLeadingSkip = dualPageLeadingSkip,
+            contentPositionLabel = contentPositionLabel,
             storyEndLabel = when {
+                forum != null && !forum.state.rootOnly && !forum.chapterContentComplete() -> stringResource(R.string.reader_forum_chapter_boundary_unresolved)
                 forum?.state?.storyEnded == true -> stringResource(R.string.reader_forum_story_completed)
                 forum?.state?.rootOnly == true && forum.state.storyBoundary == null -> stringResource(R.string.reader_forum_boundary_unresolved)
                 else -> null

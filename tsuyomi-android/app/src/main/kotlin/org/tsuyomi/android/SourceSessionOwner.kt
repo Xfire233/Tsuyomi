@@ -38,6 +38,8 @@ internal interface SourceFlowSession : Closeable {
     val projections: SourceExtensionClient? get() = null
     val credentialAuthority: String? get() = null
     val credentialStorageRevision: String? get() = null
+    /** Saved-content ownership only; never interchangeable with ownerGeneration or request admission. */
+    val durableOwner: String? get() = null
     suspend fun searchDescriptor(): org.tsuyomi.shared.sourcecontract.SourceSearchDescriptor? = null
     suspend fun home(
         selectedFilters: Map<String, String>,
@@ -90,8 +92,10 @@ internal class ExtensionSourceFlowSession(
     private val verifiedPageClient: suspend (CapturedVerifiedPage) -> SourceExtensionClient,
     override val credentialAuthority: String,
     override val credentialStorageRevision: String,
+    private val durableIdentity: () -> String = { "unknown" },
 ) : SourceFlowSession {
     override val projections: SourceExtensionClient get() = delegate
+    override val durableOwner: String get() = durableIdentity()
     override suspend fun searchDescriptor() = delegate.searchDescriptor()
     override suspend fun home(selectedFilters: Map<String, String>, cursor: String?, offlineOnly: Boolean, admission: (suspend () -> Unit)?) =
         delegate.home(selectedFilters, cursor, offlineOnly, admission)
@@ -681,6 +685,7 @@ internal class SourceSessionOwner(
                     ExtensionSourceFlowSession(
                         credentialAuthority = credentialAuthority,
                         credentialStorageRevision = credentialRevision,
+                        durableIdentity = { SourceGatewayFactory.durableOwner(context, packageInfo) },
                         delegate = SourceExtensionClient.open(packageInfo, native, verifiedGet,
                             nativeReadLease = { operation, book, chapter -> nativeReadLease(packageInfo, operation, book, chapter) },
                             favoriteWriteAdmission = { lease -> favoriteWriteAdmission(packageInfo, lease) }),

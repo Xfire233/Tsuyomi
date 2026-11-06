@@ -23,11 +23,14 @@ import org.tsuyomi.core.publication.PublicationOriginalStore
 import java.time.Instant
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.tsuyomi.core.database.ImportSession
 import org.tsuyomi.core.database.ImportSessionStatus
 import org.tsuyomi.core.database.RoomTransferRepository
 import org.tsuyomi.feature.backup.TransferCompletion
+import org.tsuyomi.feature.backup.TransferFailureKind
 import org.tsuyomi.feature.backup.TransferReview
 import org.tsuyomi.feature.backup.TransferUiState
 import org.tsuyomi.shared.backup.ImportKind
@@ -45,14 +48,18 @@ import org.tsuyomi.shared.backup.TransferCodec
 internal class TransferPresentationState {
     var state: TransferUiState by mutableStateOf(TransferUiState.Idle)
     var recoveryReady: Boolean by mutableStateOf(false)
+    var isolationReady: Boolean by mutableStateOf(false)
 }
 
 internal class TransferImportSessionOwner(
     context: Context,
     private val repository: RoomTransferRepository,
-    private val applyPreferenceImport: suspend (PortableReaderPreferences?, Boolean, String) -> Unit,
+    private val applyPreferenceImport: suspend (PortableReaderPreferences?, Boolean, String, String) -> Unit,
     private val presentation: TransferPresentationState,
     private val originals: () -> PublicationOriginalStore,
+    private val preferences: org.tsuyomi.core.preferences.PortableReaderPreferencesRepository? = null,
+    private val restoreArchive: (suspend (File, ImportPlan, suspend (Set<BookIdentity.Local>) -> Boolean) -> Unit)? = null,
+    private val journalCleanup: ((File) -> Boolean)? = null,
 ) {
     private val appContext = context.applicationContext
     private val planDirectory = File(appContext.noBackupFilesDir, "import-plans")
@@ -60,6 +67,9 @@ internal class TransferImportSessionOwner(
     private var pendingBasePlan: ImportPlan? = null
     private var pendingPlanBytes: ByteArray? = null
     private var pendingPlanDigest: String? = null
+    private var confirming: ConfirmedImport? = null
+
+    private data class ConfirmedImport(val id: String, val digest: String, val plan: ImportPlan, val file: File)
     val reviewedOriginals: Map<String, PublicationArchiveOriginal>
         get() = pendingBasePlan?.books.orEmpty().mapNotNull { book ->
             val identity = book.identity as? BookIdentity.Local ?: return@mapNotNull null
@@ -73,35 +83,65 @@ internal class TransferImportSessionOwner(
         recoverCurrentImport()
     }
 
+    /** Scope discovery finishes before normal mutation surfaces open, not after recovery finishes. */
+    suspend fun identifyPendingImport(explicitRetry: Boolean = false) {
+        val session = repository.pending()
+        val preferenceSession = session?.takeIf { it.status == ImportSessionStatus.PREPARED || it.status == ImportSessionStatus.ROOM_APPLIED }
+        preferences?.releaseOrphanedImport(preferenceSession?.id, preferenceSession?.planDigest)
+        sweepOrphanedJournals(session)
+        if (session != null && JSONObject(session.preferencePatchJson).optInt("isolationVersion") == 1) {
+            presentation.isolationReady = true
+        }
+        if (session != null && session.status in setOf(ImportSessionStatus.PREPARED, ImportSessionStatus.ROOM_APPLIED)) {
+            val file = checkedPlanFile(session.normalizedPlanPath)
+            val bytes = withContext(Dispatchers.IO) { file.readBytes() }
+            require(TransferCodec.digest(bytes) == session.planDigest)
+            val plan = ImportPlanCodec.decode(bytes).getOrThrow()
+            repository.restoreIsolation(session, plan)
+            preferences?.beginImport(session.id, session.planDigest, plan.readerPreferences, plan.forceManualEInk, recovering = !explicitRetry)
+        }
+        presentation.isolationReady = true
+    }
+
     suspend fun retryRecovery() {
-        recoverCurrentImport()
+        recoverCurrentImport(explicitRetry = true)
+    }
+
+    suspend fun showPendingRecovery(): Boolean {
+        val session = repository.pending() ?: return false
+        exposeRecoveryFailure(session)
+        return true
     }
 
     suspend fun pendingPreparedPublicationIds(): Set<String>? {
         val session = repository.pending()?.takeIf { it.status == ImportSessionStatus.PREPARED } ?: return null
-        return restoredPublicationIds(session).mapTo(linkedSetOf()) { it.publicationId }
+        val archive = JSONObject(session.preferencePatchJson).optJSONArray("archiveOriginals")
+        return restoredPublicationIds(session).mapTo(linkedSetOf()) { it.publicationId }.apply {
+            if (archive != null) for (index in 0 until archive.length()) add(archive.getString(index))
+        }
     }
 
     suspend fun abortRecovery() {
         val session = repository.pending() ?: run {
             presentation.state = TransferUiState.Idle
             presentation.recoveryReady = true
+            presentation.isolationReady = true
             return
         }
         if (session.status != ImportSessionStatus.PREPARED) return
 
         presentation.state = TransferUiState.Recovery(appContext.getString(R.string.transfer_recovery_working))
-        val removed = runCatching {
-            withContext(Dispatchers.IO) {
-                val file = checkedPlanPath(session.normalizedPlanPath)
-                file.delete() || !file.exists()
-            }
-        }.getOrDefault(false)
-        if (!repository.abort(session.id, session.planDigest, cleanupPending = !removed)) {
+        val removed = try {
+            abortAndCleanup(session, checkedPlanPath(session.normalizedPlanPath))
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) { false }
+        if (repository.pending()?.status == ImportSessionStatus.PREPARED) {
             exposeRecoveryFailure(session)
             return
         }
         presentation.recoveryReady = true
+        presentation.isolationReady = true
         presentation.state = if (removed) {
             TransferUiState.Idle
         } else {
@@ -122,10 +162,11 @@ internal class TransferImportSessionOwner(
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Throwable) {
+        } catch (_: Exception) {
             clearPendingPlan()
             presentation.state = TransferUiState.Failure(
                 appContext.getString(R.string.transfer_import_failed_code, "invalid-transfer"),
+                TransferFailureKind.IMPORT_READ,
             )
             return
         }
@@ -134,52 +175,89 @@ internal class TransferImportSessionOwner(
                 clearPendingPlan()
                 presentation.state = TransferUiState.Failure(
                     appContext.getString(R.string.transfer_import_failed_code, parse.safeCode),
+                    TransferFailureKind.IMPORT_READ,
                 )
             }
             is ImportParseResult.Ready -> prepareReview(parse)
         }
     }
 
-    suspend fun confirmImport(restoredPublications: Set<BookIdentity.Local> = emptySet()): Boolean {
+    /** Only publication of PREPARED joins the existing original-file mutation boundary. */
+    suspend fun prepareConfirmation(
+        archive: org.tsuyomi.core.publication.PublicationArchiveInspection? = null,
+        publish: suspend (suspend () -> Unit) -> Unit,
+    ): Boolean {
         val basePlan = pendingBasePlan ?: return false
         val reviewedPlan = pendingPlan ?: return false
         val refreshedPlan = try {
             repository.withDatabaseConflicts(basePlan)
-        } catch (_: Throwable) {
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
             clearPendingPlan()
             presentation.state = TransferUiState.Failure(
                 appContext.getString(R.string.transfer_import_failed_code, "conflict-review-failed"),
+                TransferFailureKind.IMPORT_APPLY,
             )
             return false
         }
-        if (refreshedPlan != reviewedPlan) {
-            stageReview(refreshedPlan)
-            return false
-        }
-        val plan = reviewedPlan
+        if (refreshedPlan != reviewedPlan) { stageReview(refreshedPlan); return false }
         val bytes = pendingPlanBytes ?: return false
         val digest = pendingPlanDigest ?: return false
-        presentation.state = TransferUiState.Working(appContext.getString(R.string.transfer_applying_file))
         val sessionId = UUID.randomUUID().toString()
-        val file = withContext(Dispatchers.IO) { writeNormalizedPlan(sessionId, bytes) }
+        val file = File(planDirectory, "$sessionId.json")
+        presentation.state = TransferUiState.Working(appContext.getString(R.string.transfer_applying_file))
         try {
-            repository.prepare(
-                sessionId = sessionId,
-                plan = plan,
-                planDigest = digest,
-                normalizedPlanPath = file.absolutePath,
-                preferencePatchJson = preferencePatch(plan, restoredPublications),
-                startedAt = Instant.now(),
-            )
-            applyPrepared(sessionId, digest, plan, file)
+            withContext(Dispatchers.IO) { writeNormalizedPlan(sessionId, bytes) }
+            val patch = JSONObject(preferencePatch(reviewedPlan, emptySet()))
+            if (archive != null) {
+                val archiveDigest = withContext(Dispatchers.IO) { writeArchive(file, archive) }
+                patch.put("archiveDigest", archiveDigest)
+                patch.put("archiveOriginals", JSONArray(archive.originals.map { it.publicationId }))
+            }
+            withContext(NonCancellable) {
+                publish {
+                    preferences?.beginImport(sessionId, digest, reviewedPlan.readerPreferences, reviewedPlan.forceManualEInk)
+                    repository.prepare(sessionId, reviewedPlan, digest, file.absolutePath, patch.toString(), Instant.now(), basePlan)
+                    confirming = ConfirmedImport(sessionId, digest, reviewedPlan, file)
+                }
+            }
             return true
-        } catch (_: Throwable) {
-            val status = repository.pending()?.takeIf { it.id == sessionId }?.status
-            val roomApplied = status == ImportSessionStatus.ROOM_APPLIED || status == ImportSessionStatus.PREFERENCES_APPLIED
-            settleFailedConfirmation(sessionId, digest, file)
-            clearPendingPlan()
-            return roomApplied
+        } catch (error: Exception) {
+            withContext(NonCancellable) {
+                settleFailedConfirmation(sessionId, digest, file)
+                preferences?.abandonImport(sessionId, digest)
+            }
+            if (error is org.tsuyomi.core.database.ImportReviewChanged) stageReview(error.reviewedPlan)
+            if (error is CancellationException) throw error
+            return false
         }
+    }
+
+    suspend fun applyConfirmation(): Boolean {
+        val active = confirming ?: return false
+        try {
+            applyPrepared(active.id, active.digest, active.plan, active.file)
+            return true
+        } catch (error: Exception) {
+            val roomApplied = withContext(NonCancellable) {
+                val status = repository.pending()?.takeIf { it.id == active.id }?.status
+                settleFailedConfirmation(active.id, active.digest, active.file)
+                status == ImportSessionStatus.ROOM_APPLIED || status == ImportSessionStatus.PREFERENCES_APPLIED
+            }
+            if (error is CancellationException) throw error
+            return roomApplied
+        } finally {
+            confirming = null
+            clearPendingPlan()
+        }
+    }
+
+    suspend fun cancelConfirmation() {
+        val active = confirming ?: return
+        withContext(NonCancellable) { settleFailedConfirmation(active.id, active.digest, active.file) }
+        confirming = null
+        clearPendingPlan()
     }
 
     fun cancelReview() {
@@ -196,10 +274,13 @@ internal class TransferImportSessionOwner(
         val reviewed = try {
             val plan = repository.withDatabaseConflicts(parse.plan)
             plan to withContext(Dispatchers.IO) { ImportPlanCodec.encode(plan) }
-        } catch (_: Throwable) {
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
             clearPendingPlan()
             presentation.state = TransferUiState.Failure(
                 appContext.getString(R.string.transfer_import_failed_code, "conflict-review-failed"),
+                TransferFailureKind.IMPORT_APPLY,
             )
             return
         }
@@ -220,16 +301,14 @@ internal class TransferImportSessionOwner(
     }
 
     private suspend fun settleFailedConfirmation(sessionId: String, digest: String, file: File) {
-        val active = repository.pending()?.takeIf { it.id == sessionId }
+        val active = repository.pending()?.takeIf { it.id == sessionId && it.planDigest == digest }
         when (active?.status) {
             ImportSessionStatus.PREPARED -> {
-                val removed = withContext(Dispatchers.IO) { file.delete() || !file.exists() }
-                if (!repository.abort(sessionId, digest, cleanupPending = !removed)) {
-                    exposeRecoveryFailure(repository.pending()?.takeIf { it.id == sessionId } ?: active)
-                } else if (removed) {
-                    presentation.state = TransferUiState.Failure(appContext.getString(R.string.transfer_apply_failed))
+                val removed = abortAndCleanup(active, file)
+                if (removed) {
+                    presentation.state = TransferUiState.Failure(appContext.getString(R.string.transfer_apply_failed), TransferFailureKind.IMPORT_APPLY)
                 } else {
-                    exposeRecoveryFailure(requireNotNull(repository.pending()?.takeIf { it.id == sessionId }))
+                    exposeRecoveryFailure(repository.pending()?.takeIf { it.id == sessionId } ?: active)
                 }
             }
             ImportSessionStatus.ROOM_APPLIED,
@@ -240,15 +319,31 @@ internal class TransferImportSessionOwner(
             ImportSessionStatus.ABORTED,
             null,
             -> {
-                withContext(Dispatchers.IO) { file.delete() }
-                presentation.state = TransferUiState.Failure(appContext.getString(R.string.transfer_apply_failed))
+                preferences?.abandonImport(sessionId, digest)
+                withContext(Dispatchers.IO) { deleteJournal(file) }
+                presentation.state = TransferUiState.Failure(appContext.getString(R.string.transfer_apply_failed), TransferFailureKind.IMPORT_APPLY)
             }
         }
     }
 
-    private suspend fun recoverCurrentImport() {
+    /** Caller holds the coordinator mutex. Durable outcome and scope release precede file cleanup. */
+    private suspend fun abortAndCleanup(session: ImportSession, file: File): Boolean {
+        if (!repository.abort(session.id, session.planDigest, cleanupPending = true)) return false
+        preferences?.abandonImport(session.id, session.planDigest)
+        return cleanupAborted(session, file)
+    }
+
+    private suspend fun cleanupAborted(session: ImportSession, file: File): Boolean {
+        val removed = withContext(Dispatchers.IO) { journalCleanup?.invoke(file) ?: deleteJournal(file) }
+        return removed && repository.markAbortCleanupComplete(session.id, session.planDigest)
+    }
+
+    private suspend fun recoverCurrentImport(explicitRetry: Boolean = false) {
         val pending = repository.pending()
         if (pending == null) {
+            preferences?.releaseOrphanedImport(null, null)
+            sweepOrphanedJournals(null)
+            presentation.isolationReady = true
             presentation.recoveryReady = true
             if (presentation.state is TransferUiState.Recovery || presentation.state is TransferUiState.RecoveryFailure) {
                 presentation.state = TransferUiState.Idle
@@ -257,10 +352,13 @@ internal class TransferImportSessionOwner(
         }
         presentation.state = TransferUiState.Recovery(appContext.getString(R.string.transfer_recovery_working))
         try {
+            identifyPendingImport(explicitRetry)
             resume(pending)
             presentation.recoveryReady = true
             if (presentation.state is TransferUiState.Recovery) presentation.state = TransferUiState.Idle
-        } catch (_: Throwable) {
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
             val current = repository.pending()
             if (current == null) {
                 presentation.recoveryReady = true
@@ -271,10 +369,11 @@ internal class TransferImportSessionOwner(
         }
     }
 
-    private fun exposeRecoveryFailure(session: ImportSession) {
-        presentation.recoveryReady = true
+    private suspend fun exposeRecoveryFailure(session: ImportSession) {
+        presentation.recoveryReady = false
         presentation.state = TransferUiState.RecoveryFailure(
-            safeMessage = appContext.getString(R.string.transfer_recovery_blocked),
+            safeMessage = appContext.getString(if (preferences?.legacyImportOutcomeUnknown() == true)
+                R.string.transfer_recovery_legacy_preferences else R.string.transfer_recovery_blocked),
             canAbort = session.status == ImportSessionStatus.PREPARED,
             canRetryCleanup = session.status == ImportSessionStatus.ABORTED_CLEANUP_PENDING,
         )
@@ -283,8 +382,8 @@ internal class TransferImportSessionOwner(
     private suspend fun resume(session: ImportSession) {
         if (session.status == ImportSessionStatus.ABORTED_CLEANUP_PENDING) {
             val file = checkedPlanPath(session.normalizedPlanPath)
-            val removed = withContext(Dispatchers.IO) { file.delete() || !file.exists() }
-            check(removed && repository.markAbortCleanupComplete(session.id, session.planDigest))
+            preferences?.abandonImport(session.id, session.planDigest)
+            check(cleanupAborted(session, file))
             return
         }
         val file = checkedPlanFile(session.normalizedPlanPath)
@@ -297,13 +396,28 @@ internal class TransferImportSessionOwner(
             ImportSessionStatus.PREFERENCES_APPLIED -> finish(session.id, session.planDigest, plan, file)
             ImportSessionStatus.COMPLETED,
             ImportSessionStatus.ABORTED,
-            -> withContext(Dispatchers.IO) { file.delete() }
+            -> withContext(Dispatchers.IO) { deleteJournal(file) }
             ImportSessionStatus.ABORTED_CLEANUP_PENDING -> Unit
         }
     }
 
     private suspend fun applyPrepared(sessionId: String, digest: String, plan: ImportPlan, file: File) {
         val session = checkNotNull(repository.pending()?.takeIf { it.id == sessionId })
+        val patch = JSONObject(session.preferencePatchJson)
+        val archiveDigest = patch.optString("archiveDigest").takeIf { it.isNotEmpty() }
+        if (archiveDigest != null) {
+            val archive = archiveFile(file)
+            require(archive.isFile && withContext(Dispatchers.IO) { fileDigest(archive) } == archiveDigest) { "Recovery archive is missing or changed" }
+            checkNotNull(restoreArchive)(archive, plan) { restored ->
+                patch.put("restoredPublications", JSONArray(restored.map { it.publicationId }.sorted()))
+                repository.recordRestoredOriginals(sessionId, digest, patch.toString())
+                applyRestoredPlan(checkNotNull(repository.pending()), plan, file)
+                true
+            }
+        } else applyRestoredPlan(session, plan, file)
+    }
+
+    private suspend fun applyRestoredPlan(session: ImportSession, plan: ImportPlan, file: File) {
         val restored = restoredPublicationIds(session)
         val verifiedRestored = plan.books.mapNotNullTo(linkedSetOf()) { book ->
             val identity = book.identity as? BookIdentity.Local ?: return@mapNotNullTo null
@@ -318,12 +432,12 @@ internal class TransferImportSessionOwner(
             identity.takeIf { originals().verifyOriginalForTransferRecovery(identity.publicationId, expected) }
         }
         check(verifiedRestored == restored) { "Prepared transfer originals no longer match reviewed metadata" }
-        repository.applyRoomPlan(sessionId, digest, plan, verifiedRestored)
-        applyPreferencesAndComplete(sessionId, digest, plan, file)
+        repository.applyRoomPlan(session.id, session.planDigest, plan, verifiedRestored)
+        applyPreferencesAndComplete(session.id, session.planDigest, plan, file)
     }
 
     private suspend fun applyPreferencesAndComplete(sessionId: String, digest: String, plan: ImportPlan, file: File) {
-        applyPreferenceImport(plan.readerPreferences, plan.forceManualEInk, digest)
+        applyPreferenceImport(plan.readerPreferences, plan.forceManualEInk, sessionId, digest)
         val status = repository.pending()?.takeIf { it.id == sessionId }?.status
         if (status == ImportSessionStatus.ROOM_APPLIED) check(repository.markPreferencesApplied(sessionId, digest))
         finish(sessionId, digest, plan, file)
@@ -341,7 +455,7 @@ internal class TransferImportSessionOwner(
         )
         val status = repository.pending()?.takeIf { it.id == sessionId }?.status
         if (status == ImportSessionStatus.PREFERENCES_APPLIED) check(repository.complete(sessionId, digest, summary))
-        withContext(Dispatchers.IO) { file.delete() }
+        withContext(Dispatchers.IO) { deleteJournal(file) }
         clearPendingPlan()
         presentation.state = TransferUiState.Completed(
             TransferCompletion(plan.books.size, plan.shelves.size, plan.warnings.size),
@@ -364,12 +478,64 @@ internal class TransferImportSessionOwner(
         require(planDirectory.isDirectory || planDirectory.mkdirs())
         val target = File(planDirectory, "$sessionId.json")
         val temporary = File(planDirectory, "$sessionId.tmp")
-        FileOutputStream(temporary).use { output ->
-            output.write(bytes)
-            output.fd.sync()
-        }
-        require(temporary.renameTo(target)) { "Unable to commit normalized plan" }
+        try {
+            FileOutputStream(temporary).use { output ->
+                output.write(bytes)
+                output.fd.sync()
+            }
+            require(temporary.renameTo(target)) { "Unable to commit normalized plan" }
+        } finally { temporary.delete() }
         return target
+    }
+
+    private fun archiveFile(plan: File) = File(plan.parentFile, plan.name.removeSuffix(".json") + ".zip")
+    private fun deleteJournal(plan: File): Boolean {
+        val archive = archiveFile(plan)
+        val archiveRemoved = archive.delete() || !archive.exists()
+        val planRemoved = plan.delete() || !plan.exists()
+        return archiveRemoved && planRemoved
+    }
+
+    private suspend fun sweepOrphanedJournals(session: ImportSession?) = withContext(Dispatchers.IO) {
+        val active = session?.let { checkedPlanPath(it.normalizedPlanPath) }
+        val retained = active?.let { setOf(it.name, archiveFile(it).name, it.name.removeSuffix(".json") + ".tmp", archiveFile(it).name + ".tmp") }.orEmpty()
+        planDirectory.listFiles()?.forEach { file ->
+            if (file.name !in retained && file.isFile && file.extension in setOf("json", "zip", "tmp")) file.delete()
+        }
+    }
+
+    private suspend fun writeArchive(plan: File, archive: org.tsuyomi.core.publication.PublicationArchiveInspection): String {
+        val target = archiveFile(plan)
+        val temporary = File(target.parentFile, target.name + ".tmp")
+        try {
+            archive.openArchive().use { input ->
+                FileOutputStream(temporary).use { output ->
+                    val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                    while (true) {
+                        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        output.write(buffer, 0, count)
+                    }
+                    output.fd.sync()
+                }
+            }
+            require(temporary.renameTo(target))
+            return fileDigest(target)
+        } finally { temporary.delete() }
+    }
+
+    private fun fileDigest(file: File): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+            while (true) {
+                val count = input.read(buffer)
+                if (count < 0) break
+                digest.update(buffer, 0, count)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
     }
 
     private fun readBounded(input: InputStream): ByteArray {
@@ -399,6 +565,7 @@ internal class TransferImportSessionOwner(
     }
 
     private fun preferencePatch(plan: ImportPlan, restoredPublications: Set<BookIdentity.Local>): String = JSONObject().apply {
+        put("isolationVersion", 1)
         put("reader", plan.readerPreferences != null)
         put("forceManualEInk", plan.forceManualEInk)
         put("restoredPublications", JSONArray(restoredPublications.map { it.publicationId }.sorted()))

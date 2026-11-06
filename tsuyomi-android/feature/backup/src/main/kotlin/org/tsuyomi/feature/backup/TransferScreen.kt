@@ -289,11 +289,19 @@ private fun StandardTransferContent(
             is TransferUiState.Failure -> {
                 Text(stringResource(R.string.transfer_failure_title))
                 Text(state.safeMessage)
+                if (state.kind == TransferFailureKind.IMPORT_READ) {
+                    TsuyomiButton(
+                        text = stringResource(R.string.transfer_choose_another_file_action),
+                        onClick = onChooseImport,
+                        modifier = Modifier.fillMaxWidth(),
+                        style = TsuyomiButtonStyle.PRIMARY,
+                    )
+                }
                 TsuyomiButton(
                     text = stringResource(R.string.transfer_done_action),
                     onClick = onDismissResult,
                     modifier = Modifier.fillMaxWidth(),
-                    style = TsuyomiButtonStyle.PRIMARY,
+                    style = if (state.kind == TransferFailureKind.IMPORT_READ) TsuyomiButtonStyle.SECONDARY else TsuyomiButtonStyle.PRIMARY,
                 )
             }
             is TransferUiState.RecoveryFailure -> {
@@ -462,12 +470,22 @@ private fun transferPagerItems(
         is TransferUiState.Failure -> {
             appendTransferParagraph(items, "failure:title", stringResource(R.string.transfer_failure_title), contentWidth, style, color)
             appendTransferParagraph(items, "failure:message", state.safeMessage, contentWidth, style, color)
+            if (state.kind == TransferFailureKind.IMPORT_READ) {
+                items += TransferPagerItem("failure:choose-import") {
+                    TsuyomiButton(
+                        text = stringResource(R.string.transfer_choose_another_file_action),
+                        onClick = onChooseImport,
+                        modifier = Modifier.fillMaxWidth(),
+                        style = TsuyomiButtonStyle.PRIMARY,
+                    )
+                }
+            }
             items += TransferPagerItem("failure:dismiss") {
                 TsuyomiButton(
                     text = stringResource(R.string.transfer_done_action),
                     onClick = onDismissResult,
                     modifier = Modifier.fillMaxWidth(),
-                    style = TsuyomiButtonStyle.PRIMARY,
+                    style = if (state.kind == TransferFailureKind.IMPORT_READ) TsuyomiButtonStyle.SECONDARY else TsuyomiButtonStyle.PRIMARY,
                 )
             }
         }
@@ -536,7 +554,7 @@ private fun transferPageStateKey(state: TransferUiState): String = when (state) 
     is TransferUiState.Review -> "transfer:review"
     is TransferUiState.Completed -> "transfer:completed"
     TransferUiState.Exported -> "transfer:exported"
-    is TransferUiState.Failure -> "transfer:failure"
+    is TransferUiState.Failure -> "transfer:failure:${state.kind}"
     is TransferUiState.RecoveryFailure -> "transfer:recovery-failure"
     is TransferUiState.Working -> "transfer:working"
     is TransferUiState.Recovery -> "transfer:recovery"
@@ -560,13 +578,15 @@ data class TransferCompletion(
     val originalConflicts: Int = 0,
 )
 
+enum class TransferFailureKind { IMPORT_READ, IMPORT_APPLY, EXPORT }
+
 sealed interface TransferUiState {
     data object Idle : TransferUiState
     data class Working(val message: String) : TransferUiState
     data class Review(val value: TransferReview) : TransferUiState
     data class Completed(val value: TransferCompletion) : TransferUiState
     data object Exported : TransferUiState
-    data class Failure(val safeMessage: String) : TransferUiState
+    data class Failure(val safeMessage: String, val kind: TransferFailureKind) : TransferUiState
     data class RecoveryFailure(
         val safeMessage: String,
         val canAbort: Boolean,

@@ -23,6 +23,7 @@ import org.tsuyomi.shared.sourcecontract.ReaderResourceRef
 
 private val ADMISSION_OPTIONS = PublicationOptions()
 private const val EPUB_NORMALIZER_REVISION = "normalizer-3"
+private const val EPUB_LAZY_ADMISSION_REVISION = "normalizer-3-lazy"
 private const val MOBI_PARSER_REVISION = "mobi-parser-5"
 private const val MOBI_NORMALIZER_REVISION = "publication-markup-2"
 
@@ -67,14 +68,14 @@ internal fun publicationContentRevision(format: LocalPublicationFormat, sha: Str
 internal object PublicationAdmissionCodec {
     const val MAX_BYTES = 64L * 1024 * 1024
     private const val MAGIC = 0x5459504e // TYPN
-    private const val VERSION = 1
+    private const val VERSION = 3
     private val HASH = Regex("[a-f0-9]{64}")
     private val RESOURCE_ID = Regex("[A-Za-z0-9_-]{1,128}")
     private val IMAGE_TYPES = setOf("image/png", "image/jpeg", "image/gif", "image/webp")
     private fun parserId(format: LocalPublicationFormat): String = if (format == LocalPublicationFormat.EPUB)
         "epub-native-1" else "lingo-reader@0.4.6:bc912542d9c09f144257205943c6bd3e421d8743:$MOBI_PARSER_REVISION"
-    private fun normalizerId(format: LocalPublicationFormat): String = if (format == LocalPublicationFormat.EPUB)
-        EPUB_NORMALIZER_REVISION else MOBI_NORMALIZER_REVISION
+    private fun normalizerId(format: LocalPublicationFormat, legacyEpub: Boolean = false): String = if (format == LocalPublicationFormat.EPUB)
+        if (legacyEpub) EPUB_NORMALIZER_REVISION else EPUB_LAZY_ADMISSION_REVISION else MOBI_NORMALIZER_REVISION
 
     fun write(record: PublicationAdmissionRecord, stream: OutputStream, cancelled: () -> Unit) {
         record.requireBinding(record.publicationId, record.format, record.originalSha256, record.originalSizeBytes)
@@ -85,7 +86,7 @@ internal object PublicationAdmissionCodec {
             out.writeInt(MAGIC); out.writeInt(VERSION)
             string(record.publicationId); string(record.format.name); string(record.originalSha256)
             out.writeLong(record.originalSizeBytes); string(record.contentRevision)
-            string(parserId(record.format)); string(normalizerId(record.format))
+            string(parserId(record.format)); string(normalizerId(record.format, record.epub?.lazySections == false))
             out.writeInt(0) // EPUB/MOBI have no selectable normalization options.
             findings(record.compatibility)
             if (record.epub != null) epub(record.epub) else mobi(checkNotNull(record.mobi))
@@ -99,18 +100,21 @@ internal object PublicationAdmissionCodec {
         val hashed = DigestInputStream(stream, digest)
         val reader = Reader(DataInputStream(hashed), cancelled)
         return with(reader) {
-            require(input.readInt() == MAGIC && input.readInt() == VERSION)
+            require(input.readInt() == MAGIC)
+            val version = input.readInt().also { require(it in 1..VERSION) }
             val id = string(64).also { BookIdentity.Local(it) }
             val format = LocalPublicationFormat.valueOf(string(16))
             require(format != LocalPublicationFormat.TXT)
             val sha = hash(); val size = input.readLong().also { require(it in 1..32L * 1024 * 1024) }
             val revision = hash()
-            require(string(256) == parserId(format) && string(64) == normalizerId(format))
+            require(string(256) == parserId(format))
+            val normalization = string(64)
             require(input.readInt() == 0)
             val report = findings()
             val record = if (format == LocalPublicationFormat.EPUB)
-                PublicationAdmissionRecord(id, format, sha, size, revision, report, epub = epub(id))
-            else PublicationAdmissionRecord(id, format, sha, size, revision, report, mobi = mobi(id, format))
+                PublicationAdmissionRecord(id, format, sha, size, revision, report, epub = epub(id, version))
+            else PublicationAdmissionRecord(id, format, sha, size, revision, report, mobi = mobi(id, format, version))
+            require(normalization == normalizerId(format, record.epub?.lazySections == false))
             hashed.on(false)
             val expected = ByteArray(32); input.readFully(expected)
             require(MessageDigest.isEqual(expected, digest.digest()) && input.read() == -1)
@@ -151,7 +155,9 @@ internal object PublicationAdmissionCodec {
         }
         fun toc(values: List<PublicationTocEntry>) {
             out.writeInt(values.size)
-            values.forEach { string(it.title); string(it.contentId); optional(it.fragment); toc(it.children) }
+            values.forEach {
+                string(it.title); string(it.contentId); optional(it.fragment); out.writeBoolean(it.titleIsAuthored); toc(it.children)
+            }
         }
         fun findings(value: PublicationCompatibilityReport) {
             string(value.level.name); out.writeInt(value.findings.size)
@@ -163,6 +169,7 @@ internal object PublicationAdmissionCodec {
             if (includeAnchors) anchors(value.anchors)
         }
         fun epub(value: EpubPublicationParser.EpubCatalog) {
+            out.writeBoolean(value.lazySections)
             metadata(value.metadata); toc(value.toc); string(value.readingDirection.name)
             out.writeInt(value.manifest.items.size)
             value.manifest.items.forEach { item ->
@@ -194,6 +201,8 @@ internal object PublicationAdmissionCodec {
                 }
             }
             out.writeInt(value.sections.size); value.sections.forEach { section(it, includeAnchors = false) }
+            out.writeInt(value.segmentByFragment.size)
+            value.segmentByFragment.forEach { (fragment, ordinal) -> string(fragment); out.writeInt(ordinal) }
         }
         fun mobi(value: MobiAdmissionCatalog) {
             val catalog = value.transportCatalog
@@ -259,10 +268,15 @@ internal object PublicationAdmissionCodec {
             val title = string(4096); require(title.isNotBlank() && title.codePointCount(0, title.length) <= 512)
             return PublicationMetadata(format, title, strings(64), optional(), optional(4096), reference(id))
         }
-        fun toc(depth: Int = 0): List<PublicationTocEntry> {
+        fun toc(version: Int, depth: Int = 0): List<PublicationTocEntry> {
             require(depth <= 96)
             val size = count(250_000); tocCount += size; require(tocCount <= 500_000)
-            return List(size) { PublicationTocEntry(string(), string(4096), optional(1024), toc(depth + 1)) }
+            return List(size) {
+                val title = string(); val contentId = string(4096); val fragment = optional(1024)
+                // Released v1/v2 catalogs retain their navigation, but cannot prove label provenance.
+                val titleIsAuthored = version >= 3 && input.readBoolean()
+                PublicationTocEntry(title, contentId, fragment, toc(version, depth + 1), titleIsAuthored)
+            }
         }
         fun findings(): PublicationCompatibilityReport {
             val level = PublicationCompatibilityLevel.valueOf(string(16))
@@ -289,8 +303,9 @@ internal object PublicationAdmissionCodec {
                 validateToc(row.children, sections)
             }
         }
-        fun epub(id: String): EpubPublicationParser.EpubCatalog {
-            val metadata = metadata(id, LocalPublicationFormat.EPUB); val toc = toc()
+        fun epub(id: String, version: Int): EpubPublicationParser.EpubCatalog {
+            val lazy = version >= 2 && input.readBoolean()
+            val metadata = metadata(id, LocalPublicationFormat.EPUB); val toc = toc(version)
             val direction = ReaderReadingDirection.valueOf(string(8))
             val items = List(count(PublicationXmlBudget.MAX_XML_NODES)) {
                 val key = string(16 * 1024); val href = string(16 * 1024); val mime = string(16 * 1024); val properties = strings(4096)
@@ -333,29 +348,50 @@ internal object PublicationAdmissionCodec {
                     anchors.values.all { it.blockId in imageIds })
                 EpubPublicationParser.FixedImageSequence(contentId, images, anchors, targets)
             } else null
+            require(!lazy || (fixed == null && plans.values.all { it.anchors.isEmpty() }))
             val sections = List(count(8192)) {
                 val descriptor = section(includeAnchors = false)
                 descriptor.copy(anchors = if (fixed != null) fixed.anchors else plans.getValue(descriptor.contentId).anchors)
             }
+            val segmentTargets = LinkedHashMap<String, Int>()
+            if (version >= 2) repeat(count(250_000)) {
+                val fragment = string(1024); val ordinal = input.readInt().also { require(it in 0 until plans.size) }
+                require(segmentTargets.put(fragment, ordinal) == null)
+            }
+            val segmentedFixed = lazy && plans.values.all { it.fixedLayout }
+            require(segmentedFixed || segmentTargets.isEmpty())
             require(sections.isNotEmpty() && sections.withIndex().all { it.index == it.value.ordinal } && sections.any { it.linear })
-            require(if (fixed == null) sections.map { it.contentId }.toSet() == plans.keys
-                else sections.size == 1 && sections.single().contentId == fixed.contentId && fixed.contentId in plans)
-            validateToc(toc, sections.associate { it.contentId to it.anchors })
+            require(when {
+                fixed != null -> sections.size == 1 && sections.single().contentId == fixed.contentId && fixed.contentId in plans
+                segmentedFixed -> sections.size == 1 && sections.single().contentId == plans.keys.first()
+                else -> sections.map { it.contentId }.toSet() == plans.keys
+            })
+            require(!lazy || contentIds.values.toSet() == plans.keys)
+            val sectionIds = sections.mapTo(HashSet()) { it.contentId }
+            if (lazy) {
+                fun validatePaths(rows: List<PublicationTocEntry>) {
+                    rows.forEach { row ->
+                        require(row.contentId in sectionIds && (!segmentedFixed || row.fragment in segmentTargets))
+                        validatePaths(row.children)
+                    }
+                }
+                validatePaths(toc)
+            } else validateToc(toc, sections.associate { it.contentId to it.anchors })
             return EpubPublicationParser.EpubCatalog(metadata, sections, toc, plans, contentIds,
-                EpubPublicationParser.Manifest(items, byId, byPath), resources, resources.values.toList(), direction, fixed)
+                EpubPublicationParser.Manifest(items, byId, byPath), resources, resources.values.toList(), direction, fixed, lazy, segmentTargets)
         }
         private fun safePath(value: String): String {
             require(value.isNotEmpty() && !value.startsWith('/') && '\\' !in value && '\u0000' !in value &&
                 ':' !in value.substringBefore('/') && value.split('/').none { it.isEmpty() || it == "." || it == ".." })
             return value
         }
-        fun mobi(id: String, format: LocalPublicationFormat): MobiAdmissionCatalog {
+        fun mobi(id: String, format: LocalPublicationFormat, version: Int): MobiAdmissionCatalog {
             val title = string(4096); val authors = strings(64); val language = optional(4096); val identifier = optional(4096)
             val cover = optional(128); val authored = strings(10_000).toSet()
-            val transportSections = List(count(10_000)) { section() }; val transportToc = toc()
+            val transportSections = List(count(10_000)) { section() }; val transportToc = toc(version)
             require(transportSections.all { it.anchors.isEmpty() })
             val transport = MobiPublicationCatalog(format, title, authors, language, identifier, transportSections, transportToc, cover, authored)
-            val metadata = metadata(id, format); val toc = toc()
+            val metadata = metadata(id, format); val toc = toc(version)
             val plans = LinkedHashMap<String, MobiPublicationParser.SectionPlan>()
             repeat(count(10_000)) {
                 val key = string(1024); val section = section(); val digest = hash()

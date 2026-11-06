@@ -16,6 +16,8 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.sourcecontract.HttpsOrigin
+import org.tsuyomi.shared.sourcecontract.MediaPurpose
+import org.tsuyomi.shared.sourcecontract.ReaderResourceRef
 import org.tsuyomi.shared.sourcecontract.NetworkCacheMode
 import org.tsuyomi.shared.sourcecontract.NetworkMethod
 import org.tsuyomi.shared.sourcecontract.SourceAuthorReference
@@ -35,7 +37,11 @@ class PausedSourceSearch internal constructor(
     val networkRequest: SourceNetworkRequest,
     val step: Int,
     val handleId: String,
+    internal val retryBudget: SourceReadRetryBudget? = null,
+    internal val automaticReadRecovery: Boolean = false,
 ) {
+    val automaticResumeAllowed: Boolean get() = networkRequest.method == NetworkMethod.GET
+
     override fun toString(): String = "PausedSourceSearch(sourceId=${request.sourceId}, step=$step)"
 }
 
@@ -48,8 +54,10 @@ internal object SourceSearchJsonCodec {
         return json.parseToJsonElement(text).jsonObject
     }
 
-    fun descriptor(root: JsonObject, expectedSourceId: String): SourceSearchDescriptor {
-        root.exact("schemaVersion", "sourceId", "queryKinds", "filters", "authorRequiresId", "directoryAvailable")
+    fun descriptor(root: JsonObject, expectedSourceId: String, version: Int = 1): SourceSearchDescriptor {
+        val fields = setOf("schemaVersion", "sourceId", "queryKinds", "filters", "authorRequiresId", "directoryAvailable")
+        root.shape(if (version == 2) fields + "automaticReadRecovery" else fields, emptySet())
+        require(root.integer("schemaVersion") == version)
         return SourceSearchDescriptor(
             schemaVersion = root.integer("schemaVersion"),
             sourceId = root.string("sourceId").also { require(it == expectedSourceId) { "Descriptor source mismatch" } },
@@ -72,11 +80,12 @@ internal object SourceSearchJsonCodec {
             },
             authorRequiresId = root.boolean("authorRequiresId"),
             directoryAvailable = root.boolean("directoryAvailable"),
+            automaticReadRecovery = version == 2 && root.boolean("automaticReadRecovery"),
         )
     }
 
-    fun request(request: SourceSearchRequest): JsonObject = JsonObject(linkedMapOf(
-        "schemaVersion" to JsonPrimitive(request.schemaVersion),
+    fun request(request: SourceSearchRequest, version: Int = request.schemaVersion): JsonObject = JsonObject(linkedMapOf(
+        "schemaVersion" to JsonPrimitive(version),
         "sourceId" to JsonPrimitive(request.sourceId), "requestId" to JsonPrimitive(request.requestId),
         "kind" to JsonPrimitive(request.kind.wireValue), "value" to JsonPrimitive(request.value),
         "authorId" to (request.authorId?.let(::JsonPrimitive) ?: JsonNull),
@@ -84,8 +93,9 @@ internal object SourceSearchJsonCodec {
         "cursor" to (request.cursor?.let(::JsonPrimitive) ?: JsonNull),
     ))
 
-    fun page(root: JsonObject, request: SourceSearchRequest, origins: Set<HttpsOrigin>): SourceSearchPage {
+    fun page(root: JsonObject, request: SourceSearchRequest, origins: Set<HttpsOrigin>, version: Int = 1): SourceSearchPage {
         root.exact("schemaVersion", "sourceId", "requestId", "items", "nextCursor")
+        require(root.integer("schemaVersion") == version)
         require(root.string("sourceId") == request.sourceId && root.string("requestId") == request.requestId) {
             "Search page attempt mismatch"
         }
@@ -93,23 +103,54 @@ internal object SourceSearchJsonCodec {
             sourceId = root.string("sourceId"), requestId = root.string("requestId"),
             schemaVersion = root.integer("schemaVersion"),
             items = root.array("items").also { require(it.size <= 100) }.map { element ->
-                summary(element.jsonObject, origins)
+                summary(element.jsonObject, origins, version)
             },
             nextCursor = root.nullableString("nextCursor"),
         )
     }
 
-    fun summary(root: JsonObject, origins: Set<HttpsOrigin>): SourceBookSummary {
-        root.shape(setOf("sourceId", "remoteBookId", "title", "author", "coverUrl", "canonicalUrl"),
+    fun summary(root: JsonObject, origins: Set<HttpsOrigin>, version: Int = 1): SourceBookSummary {
+        root.shape(setOf("sourceId", "remoteBookId", "title", "author", if (version == 2) "cover" else "coverUrl", "canonicalUrl"),
             setOf("remoteTargetId", "authorReference"))
+        val cover = if (version == 2) root.getValue("cover").takeUnless { it == JsonNull }?.jsonObject?.let { media(it, origins) }
+            else root.nullableString("coverUrl")?.also { admitUrl(it, origins) }?.let {
+                ReaderResourceRef.RemoteHttps(it, MediaPurpose.SOURCE_AUTHENTICATED)
+            }
         return SourceBookSummary(
             identity = BookIdentity.Remote(root.string("sourceId"), root.string("remoteBookId")),
             title = root.string("title"), author = root.nullableString("author"),
-            coverUrl = root.nullableString("coverUrl")?.also { admitUrl(it, origins) },
+            coverUrl = cover?.url,
             canonicalUrl = root.string("canonicalUrl").also { admitUrl(it, origins) },
             remoteTargetId = root.optionalString("remoteTargetId"),
             authorReference = authorReference(root["authorReference"]),
+            coverPurpose = cover?.purpose ?: if (version == 2) MediaPurpose.PUBLIC else MediaPurpose.SOURCE_AUTHENTICATED,
         )
+    }
+
+    fun media(root: JsonObject, origins: Set<HttpsOrigin>): ReaderResourceRef.RemoteHttps {
+        root.shape(setOf("url"), setOf("purpose"))
+        val purpose = root["purpose"]?.let { MediaPurpose.fromWire(root.string("purpose")) } ?: MediaPurpose.PUBLIC
+        val media = ReaderResourceRef.RemoteHttps(root.string("url"), purpose)
+        if (purpose == MediaPurpose.SOURCE_AUTHENTICATED) admitUrl(media.url, origins)
+        return media
+    }
+
+    fun admitRead(root: JsonObject, origins: Set<HttpsOrigin>): SourceNetworkRequest {
+        root.exact("request", "semantics", "automaticReadRecovery")
+        require(root.string("semantics") == "read-only")
+        root.boolean("automaticReadRecovery")
+        return admitNativeRead(root.getValue("request").jsonObject, origins)
+    }
+
+    fun admitNativeRead(root: JsonObject, origins: Set<HttpsOrigin>): SourceNetworkRequest {
+        root.shape(setOf("url", "method", "headers", "decode", "cache"),
+            setOf("query", "queryEncoding", "form", "utf8Body", "semanticCacheKey", "referrerUrl"))
+        val built = parseRequest(root)
+        require(built.method == NetworkMethod.GET || built.method == NetworkMethod.POST)
+        require(built.method != NetworkMethod.GET || built.form == null && built.utf8Body == null)
+        admitUrl(built.url, origins)
+        built.referrerUrl?.let { admitUrl(it, origins) }
+        return built.copy(cache = NetworkCacheMode.NETWORK_ONLY, semanticCacheKey = null)
     }
 
     fun authorReference(element: JsonElement?): SourceAuthorReference? {

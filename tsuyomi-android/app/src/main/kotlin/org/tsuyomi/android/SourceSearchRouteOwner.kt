@@ -810,7 +810,7 @@ internal class SearchVerificationBinding(
     val requestId: String,
     val paused: PausedSourceSearch?,
 ) {
-    val requestUrl: String? get() = paused?.networkRequest?.url
+    val requestUrl: String? get() = paused?.takeIf { it.automaticResumeAllowed }?.networkRequest?.url
     override fun toString() = "SearchVerificationBinding(redacted)"
 }
 

@@ -152,10 +152,6 @@
     <string name="remote_library_error_title">网站收藏读取失败</string>
     <string name="remote_library_error_message">请稍后重试。</string>
     <string name="remote_library_retry">重试读取</string>
-    <string name="remote_library_copy_dialog_title">复制网站收藏到本地书架</string>
-    <string name="remote_library_copy_dialog_message">将 %1$d 本书加入本地书架，已有的书不会重复添加。网站收藏保持不变。</string>
-    <string name="remote_library_copy_confirm">确认复制到本地书架</string>
-    <string name="remote_library_copy_cancel">取消</string>
     <string name="updates_settings">更新设置</string>
     <string name="updates_schedule_heading">自动检查</string>
     <string name="updates_cadence">检查频率</string>

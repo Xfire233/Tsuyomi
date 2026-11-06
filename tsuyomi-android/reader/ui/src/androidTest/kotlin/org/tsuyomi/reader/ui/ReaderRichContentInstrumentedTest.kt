@@ -37,6 +37,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
@@ -70,6 +71,7 @@ import org.tsuyomi.core.preferences.DisplayPreference
 import org.tsuyomi.core.preferences.DisplayPreferences
 import org.tsuyomi.core.ui.theme.TsuyomiTheme
 import org.tsuyomi.reader.engine.ReaderDocumentSession
+import org.tsuyomi.reader.engine.ReaderAdjacentNavigation
 import org.tsuyomi.reader.engine.ReaderPresentation
 import org.tsuyomi.shared.backup.PortableReaderPreferences
 import org.tsuyomi.shared.locator.DocumentIdentity
@@ -88,11 +90,261 @@ import org.tsuyomi.shared.sourcecontract.ReaderSpan
 import org.tsuyomi.shared.sourcecontract.ReaderTableCell
 import org.tsuyomi.shared.sourcecontract.canonicalAnchorText
 import org.tsuyomi.shared.sourcecontract.ReaderTableRow
+import org.tsuyomi.shared.sourcecontract.ReaderDocumentPresentation
 
 /** Production renderer seams, not a second proof surface or screenshot-only approval. */
 @OptIn(ExperimentalTestApi::class)
 class ReaderRichContentInstrumentedTest {
     @get:Rule val composeRule = createComposeRule()
+    @Test
+    fun segmentedFixedAppendKeepsCanonicalLocatorAndDisplaysCrossSpineDualPair() {
+        val identity = DocumentIdentity(BookIdentity.Local("00000000-0000-4000-8000-000000000001"), "epub:0:fixed", "fixed-revision")
+        val reference = ReaderResourceRef.Local("00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002", "image/png", "a".repeat(64))
+        val first = ReaderBlock.Image("image:0:0", reference, "Fixed page one", 240, 240, "page:0:0")
+        val second = ReaderBlock.Image("image:1:0", reference, "Fixed page two", 240, 240, "page:1:0")
+        val initial = ReaderDocument(identity, "Fixed sequence", listOf(first), presentation = ReaderDocumentPresentation.FIXED_IMAGE)
+        val pair = initial.copy(blocks = listOf(first, second))
+        val current = mutableStateOf(initial)
+        val origin = ReaderDocumentSession(initial, null, ReaderPresentation.DUAL_PAGE).capture()
+        val captured = AtomicReference<ReaderLocator>()
+        val navigation = AtomicInteger()
+        val bitmap = Bitmap.createBitmap(240, 240, Bitmap.Config.ARGB_8888).apply { eraseColor(android.graphics.Color.BLUE) }
+        composeRule.setContent { ReaderTestTheme {
+            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(840.dp, 680.dp))) {
+                TestReader(current.value, requestedFlow = "dual", restoredLocator = origin,
+                    imageStates = mapOf(first.blockId to CoverUiState.Ready(bitmap), second.blockId to CoverUiState.Ready(bitmap)),
+                    segmentedContent = true, chapterContentComplete = false,
+                    onToggleBookmark = captured::set,
+                    adjacentNavigation = ReaderAdjacentNavigation(false, true) { _, _ -> navigation.incrementAndGet() },
+                    onMountedLocator = { _, _ -> if (current.value.blocks.size == 1) current.value = pair })
+            }
+        } }
+        composeRule.onNodeWithContentDescription("Fixed page one").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("Fixed page two").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("添加书签").performClick()
+        assertEquals(identity, captured.get().document)
+        assertEquals("image:0:0", captured.get().blockId)
+        assertEquals(0, navigation.get())
+    }
+
+    @Test
+    fun boundedScrollIdentityFollowsViewportPreviewCancellationAndRestoredWindowWithoutGlobalProgress() {
+        val initial = document((0..8).map { ReaderBlock.Paragraph("segment-$it", "第${it}段正文。".repeat(220)) })
+        val current = mutableStateOf(initial)
+        val restored = mutableStateOf<ReaderLocator?>(null)
+        val restoration = mutableStateOf(0L)
+        val known = mutableStateOf(true)
+        val committed = AtomicReference<ReaderLocator>()
+        val writes = AtomicInteger()
+        fun label(locator: ReaderLocator) = "目录 ${locator.blockId}"
+        composeRule.setContent { ReaderTestTheme {
+            TestReader(current.value, requestedFlow = "scroll", restoredLocator = restored.value,
+                restorationGeneration = restoration.value, chapterContentComplete = false, segmentedContent = true,
+                contentPositionLabel = { locator -> if (known.value) label(locator) else null },
+                onLocatorChanged = { committed.set(it); writes.incrementAndGet() })
+        } }
+        fun identity() = composeRule.onNodeWithTag("reader-reading-info").fetchSemanticsNode()
+            .config[SemanticsProperties.StateDescription]
+        fun assertChromeIdentity(expected: String) {
+            val label = composeRule.onNode(
+                hasText(expected) and hasAnyAncestor(hasTestTag("reader-bottom-chrome")),
+                useUnmergedTree = true,
+            )
+            // This fixture uses STANDARD: reader-page-progress belongs only to EINK page controls.
+            // Wait for the actual bounded label, then prove both visible chrome and slider identity.
+            composeRule.waitUntil(5_000) { label.isDisplayed() }
+            label.assertIsDisplayed()
+            composeRule.onNodeWithTag("reader-chapter-progress-slider").assert(
+                SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, expected))
+        }
+        composeRule.waitUntil(5_000) { identity() == "目录 segment-0" }
+        val body = composeRule.onNodeWithTag("reader-document-scroll")
+        body.performScrollToIndex(2)
+        composeRule.waitUntil(5_000) { committed.get()?.blockId != null && committed.get().blockId != "segment-0" }
+        val origin = committed.get()
+        assertEquals(label(origin), identity())
+        assertChromeIdentity(label(origin))
+        val originViewport = body.fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange].value()
+        composeRule.runOnIdle { writes.set(0) }
+        val slider = composeRule.onNodeWithTag("reader-chapter-progress-slider")
+        slider.performTouchInput {
+            down(Offset(width * 0.3f, centerY))
+            moveTo(Offset(width * 0.85f, centerY))
+        }
+        composeRule.waitUntil(5_000) { identity().startsWith("目录 segment-") && identity() != label(origin) }
+        assertChromeIdentity(identity())
+        assertEquals(0, writes.get())
+        pressBack()
+        slider.performTouchInput { cancel() }
+        composeRule.waitForIdle()
+        assertEquals(label(origin), identity())
+        assertChromeIdentity(label(origin))
+        assertEquals(originViewport, body.fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange].value(), 0f)
+        assertEquals(0, writes.get())
+
+        val next = initial.copy(blocks = (9..14).map { ReaderBlock.Paragraph("segment-$it", "第${it}段正文。".repeat(220)) })
+        val target = ReaderDocumentSession(next, null, ReaderPresentation.SCROLL).navigateToBlock(2).locator
+        composeRule.runOnIdle { current.value = next; restored.value = target; restoration.value++ }
+        composeRule.waitUntil(5_000) { identity() == label(target) }
+        assertChromeIdentity(label(target))
+        assertEquals(0, writes.get())
+        composeRule.runOnIdle { known.value = false }
+        composeRule.onNodeWithTag("reader-reading-info").assert(
+            SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "当前位置未确认"))
+        assertChromeIdentity("当前位置未确认")
+        composeRule.onNodeWithTag("reader-content-surface").assertIsDisplayed()
+        assertEquals(0, writes.get())
+    }
+
+    @Test
+    fun evictedFixedPrefixRemainsPreviousPagedAndScrollTargetWhileDualKeepsCrossSpinePair() {
+        val identity = DocumentIdentity(BookIdentity.Local("00000000-0000-4000-8000-000000000001"), "epub:0:fixed", "fixed-revision")
+        val reference = ReaderResourceRef.Local("00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002", "image/png", "a".repeat(64))
+        val images = (1..3).map { index -> ReaderBlock.Image("image:$index:0", reference, "Window page $index", 240, 240, "page:$index:0") }
+        val document = ReaderDocument(identity, "Evicted fixed window", images, presentation = ReaderDocumentPresentation.FIXED_IMAGE)
+        val origin = ReaderDocumentSession(document, null, ReaderPresentation.PAGED).navigateToBlock(1).locator
+        val prefix = ReaderDocumentSession(document, null, ReaderPresentation.PAGED).navigateToBlock(0).locator
+        val restored = mutableStateOf(origin)
+        val leadingSkip = mutableStateOf(1)
+        val prefixTarget = ReaderNavigationTarget(identity.contentId, "Excluded prefix page", fragment = "page:1:0")
+        val selected = AtomicReference<ReaderNavigationTarget>()
+        val reprojected = AtomicReference<ReaderLocator>()
+        val committed = AtomicReference<ReaderLocator>()
+        val mounted = AtomicReference<ReaderLocator>()
+        val flow = mutableStateOf("paged")
+        val restoration = mutableStateOf(0L)
+        val captured = AtomicReference<ReaderLocator>()
+        val adjacent = AtomicInteger()
+        val bitmap = Bitmap.createBitmap(240, 240, Bitmap.Config.ARGB_8888).apply { eraseColor(android.graphics.Color.BLUE) }
+        composeRule.setContent { ReaderTestTheme {
+            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(840.dp, 680.dp))) {
+                TestReader(document, requestedFlow = flow.value, restoredLocator = restored.value,
+                    restorationGeneration = restoration.value,
+                    imageStates = images.associate { it.blockId to CoverUiState.Ready(bitmap) },
+                    segmentedContent = true, chapterContentComplete = false, dualPageLeadingSkip = leadingSkip.value,
+                    navigationTargets = listOf(prefixTarget), onSelectContent = selected::set,
+                    onLocatorChanged = committed::set, onMountedLocator = { locator, _ -> mounted.set(locator) },
+                    onToggleBookmark = captured::set, onSelectBookmark = reprojected::set,
+                    adjacentNavigation = ReaderAdjacentNavigation(true, true) { _, _ -> adjacent.incrementAndGet() })
+            }
+        } }
+        for (presentation in listOf("paged", "scroll", "dual")) {
+            composeRule.runOnIdle { flow.value = presentation; restoration.value++ }
+            composeRule.onNodeWithContentDescription("Window page 2").assertIsDisplayed()
+            if (presentation == "dual") {
+                composeRule.onNodeWithContentDescription("Window page 3").assertIsDisplayed()
+                composeRule.onNodeWithContentDescription("Window page 1").assertDoesNotExist()
+            } else {
+                val content = composeRule.onNodeWithTag("reader-content-surface")
+                if (presentation == "paged") {
+                    composeRule.runOnIdle { committed.set(null) }
+                    content.performTouchInput {
+                        down(Offset(width * 0.1f, centerY))
+                        moveTo(Offset(width * 0.9f, centerY))
+                    }
+                    // Keep the pointer down across a composed frame: drawing the adjacent page
+                    // must not cancel its own drag or write progress before release.
+                    composeRule.onNodeWithContentDescription("Window page 1").assertIsDisplayed()
+                    composeRule.runOnIdle { assertEquals(null, committed.get()) }
+                    content.performTouchInput { up() }
+                } else {
+                    // Start inside the scroll body, not under the overlapping top chrome.
+                    content.performTouchInput { swipeDown(startY = height * 0.3f, endY = height * 0.75f) }
+                }
+                composeRule.waitForIdle()
+                composeRule.onNodeWithContentDescription("Window page 1").assertIsDisplayed()
+                composeRule.onNodeWithContentDescription("添加书签").performClick()
+                composeRule.runOnIdle { assertEquals("image:1:0", captured.get().blockId) }
+                if (presentation == "paged") {
+                    for (sheet in listOf("目录", "设置")) for (released in listOf(false, true)) {
+                        composeRule.runOnIdle { committed.set(null) }
+                        content.performTouchInput {
+                            down(Offset(width * 0.9f, centerY))
+                            moveTo(Offset(width * 0.1f, centerY))
+                        }
+                        composeRule.onNodeWithContentDescription("Window page 2").assertIsDisplayed()
+                        try {
+                            if (released) {
+                                composeRule.mainClock.autoAdvance = false
+                                content.performTouchInput { up() }
+                                composeRule.mainClock.advanceTimeByFrame()
+                                composeRule.runOnIdle { assertEquals(null, committed.get()) }
+                            }
+                            // Accessibility/keyboard activation interrupts the still-held pointer;
+                            // a second injected touch click would reuse pointer 0's active gesture.
+                            composeRule.onNodeWithTag("reader-bottom-action-$sheet")
+                                .performSemanticsAction(SemanticsActions.OnClick) { assertTrue(it()) }
+                            if (!released) content.performTouchInput { up() }
+                        } finally {
+                            composeRule.mainClock.autoAdvance = true
+                        }
+                        composeRule.waitForIdle()
+                        pressBack()
+                        composeRule.waitForIdle()
+                        composeRule.onNodeWithContentDescription("Window page 1").assertIsDisplayed()
+                        composeRule.onNodeWithContentDescription("Window page 2").assertDoesNotExist()
+                        val restingColumn = composeRule.onNodeWithTag("reader-page-column-0").fetchSemanticsNode()
+                        assertEquals("Dismissed $sheet must not retain a drag offset (released=$released)",
+                            content.fetchSemanticsNode().boundsInRoot, restingColumn.boundsInRoot)
+                        composeRule.runOnIdle { assertEquals(null, committed.get()) }
+                        composeRule.onNodeWithContentDescription("添加书签").performClick()
+                        composeRule.runOnIdle { assertEquals(prefix.blockId, captured.get().blockId) }
+                    }
+                }
+            }
+            composeRule.runOnIdle { assertEquals(0, adjacent.get()) }
+        }
+        composeRule.runOnIdle { committed.set(null); mounted.set(null) }
+        composeRule.onNodeWithText("目录").performClick()
+        composeRule.onNodeWithText(prefixTarget.title).performClick()
+        composeRule.runOnIdle {
+            assertEquals(prefixTarget, selected.get())
+            assertEquals(null, committed.get())
+        }
+        // Host loading may be asynchronous: the origin remains visible and no hidden target commits.
+        composeRule.onNodeWithContentDescription("Window page 2").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("Window page 1").assertDoesNotExist()
+        composeRule.runOnIdle {
+            leadingSkip.value = 0
+            restored.value = prefix
+            restoration.value++
+        }
+        composeRule.onNodeWithContentDescription("Window page 1").assertIsDisplayed()
+        composeRule.waitUntil(5_000) { mounted.get()?.blockId == prefix.blockId }
+        composeRule.onNodeWithContentDescription("添加书签").performClick()
+        composeRule.runOnIdle { assertEquals(prefix.blockId, captured.get().blockId) }
+
+        // A prefix locator retained by PAGED cannot become a different visible page on switching to DUAL.
+        composeRule.runOnIdle { flow.value = "paged"; leadingSkip.value = 1; reprojected.set(null) }
+        composeRule.onNodeWithContentDescription("Window page 1").assertIsDisplayed()
+        composeRule.runOnIdle { flow.value = "dual" }
+        composeRule.onNodeWithContentDescription("Window page 1").assertIsDisplayed()
+        composeRule.waitUntil(5_000) { reprojected.get()?.blockId == prefix.blockId }
+        composeRule.onNodeWithContentDescription("添加书签").performClick()
+        composeRule.runOnIdle { assertEquals(prefix.blockId, captured.get().blockId); leadingSkip.value = 0 }
+
+        // The same owner reset is requested for an explicitly restored prefix locator.
+        composeRule.runOnIdle { leadingSkip.value = 1; restoration.value++; reprojected.set(null) }
+        composeRule.onNodeWithContentDescription("Window page 1").assertIsDisplayed()
+        composeRule.waitUntil(5_000) { reprojected.get()?.blockId == prefix.blockId }
+        composeRule.runOnIdle { leadingSkip.value = 0 }
+    }
+
+
+    @Test
+    fun unloadedSameCanonicalDirectoryFragmentRequestsHostSelection() {
+        val document = ReaderDocument(DocumentIdentity(BookIdentity.Remote("org.tsuyomi.fixture", "lazy"), "canonical", "r1"),
+            "Loaded window", listOf(ReaderBlock.Paragraph("opening", "Retained readable origin")))
+        val selected = AtomicReference<ReaderNavigationTarget>()
+        val unloaded = ReaderNavigationTarget("canonical", "Unloaded later page", fragment = "page:4:0")
+        composeRule.setContent { ReaderTestTheme {
+            TestReader(document, navigationTargets = listOf(unloaded), onSelectContent = selected::set)
+        } }
+        composeRule.onNodeWithText("目录").performClick()
+        composeRule.onNodeWithText("Unloaded later page").performClick()
+        composeRule.runOnIdle { assertEquals(unloaded, selected.get()) }
+    }
+
 
     @Test
     fun mixedRemoteGalleryUsesMeasuredPagedAndDualImagesWithoutReadingNavigation() {
@@ -1333,6 +1585,7 @@ class ReaderRichContentInstrumentedTest {
         onNavigateLink: (ReaderLinkTarget) -> Unit = {},
         onReturnToOrigin: (ReaderLocator) -> Unit = {},
         onToggleBookmark: (ReaderLocator) -> Unit = {},
+        onSelectBookmark: (ReaderLocator) -> Unit = {},
         onFlowOverrideChanged: (String?) -> Unit = {},
         onLocatorPrecisionChanged: (LocatorPrecision) -> Unit = {},
         showPostHeaders: Boolean = true,
@@ -1344,16 +1597,23 @@ class ReaderRichContentInstrumentedTest {
         onRetryImage: (ReaderBlock.Image) -> Unit = {},
         storyEndLabel: String? = null,
         returnAnchorState: ReaderReturnAnchorState? = null,
+        navigationTargets: List<ReaderNavigationTarget> = listOf(ReaderNavigationTarget(document.identity.contentId, document.title)),
+        onSelectContent: (ReaderNavigationTarget) -> Unit = {},
+        chapterContentComplete: Boolean = true,
+        segmentedContent: Boolean = false,
+        dualPageLeadingSkip: Int = 0,
+        onMountedLocator: ((ReaderLocator, LocatorPrecision) -> Unit)? = null,
+        contentPositionLabel: ((ReaderLocator) -> String?)? = null,
     ) {
         ReaderSurface(
             document = document, auxiliarySheetState = rememberReaderAuxiliarySheetState(document.identity.book),
             restoredLocator = restoredLocator, restorationGeneration = restorationGeneration,
             onLocatorChanged = { locator, precision -> onLocatorChanged(locator); onLocatorPrecisionChanged(precision) },
-            navigationTargets = listOf(ReaderNavigationTarget(document.identity.contentId, document.title)),
+            navigationTargets = navigationTargets,
             currentContentId = document.identity.contentId, bookmarks = emptyList(),
-            onToggleBookmark = onToggleBookmark, onRemoveBookmark = {}, onSelectBookmark = {},
+            onToggleBookmark = onToggleBookmark, onRemoveBookmark = {}, onSelectBookmark = onSelectBookmark,
             requestedFlow = requestedFlow, hasFlowOverride = false, onFlowOverrideChanged = onFlowOverrideChanged,
-            onSelectContent = {}, onNavigateLink = onNavigateLink, onNavigateUp = {},
+            onSelectContent = onSelectContent, onNavigateLink = onNavigateLink, onNavigateUp = {},
             onReturnToOrigin = onReturnToOrigin, imageStates = imageStates,
             returnAnchorState = returnAnchorState,
             preferences = PortableReaderPreferences(flow = requestedFlow),
@@ -1365,6 +1625,11 @@ class ReaderRichContentInstrumentedTest {
             onImageVisible = onImageVisible,
             onImageHidden = onImageHidden,
             onRetryImage = onRetryImage,
+            chapterContentComplete = chapterContentComplete,
+            segmentedContent = segmentedContent,
+            dualPageLeadingSkip = dualPageLeadingSkip,
+            onMountedLocator = onMountedLocator,
+            contentPositionLabel = contentPositionLabel,
         )
     }
 

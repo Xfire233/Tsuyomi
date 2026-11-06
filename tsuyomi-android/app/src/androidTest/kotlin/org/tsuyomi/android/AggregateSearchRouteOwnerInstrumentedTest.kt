@@ -31,6 +31,10 @@ import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.source.extensionmanager.VerifiedHxpPackage
 import java.util.concurrent.atomic.AtomicInteger
 
+private const val SYNTHETIC_POST_SEARCH_URL = "https://www.wenku8.net/modules/article/search.php?fixture=read-only-post"
+private const val SYNTHETIC_POST_SEARCH_BODY =
+    "searchtype=articlename&searchkey=fixture-post-body&page=1&fixture_token=synthetic-post-only"
+
 @RunWith(AndroidJUnit4::class)
 internal class AggregateSearchRouteOwnerInstrumentedTest : SourceFlowInstrumentedTestFixture() {
     private val tagUsage get() = SourceHomeTagUsage(context.getSharedPreferences("source-home-v2", android.content.Context.MODE_PRIVATE))
@@ -43,9 +47,13 @@ internal class AggregateSearchRouteOwnerInstrumentedTest : SourceFlowInstrumente
         packageSha256 = suffix.toString().padStart(64, '0'), publisherFingerprint = pkg.publisherFingerprint,
         publisherTrust = pkg.publisherTrust, archiveBytes = pkg.archiveBytes, entryModuleBytes = pkg.readVerifiedEntryModule())
 
-    private suspend fun installSearchFixture(installer: SourceInstallController, successfulSibling: Boolean = false, snapshotContinuation: Boolean = false): VerifiedHxpPackage {
-        val id = if (successfulSibling) "${AggregateSearchFixtureArchive.SourceId}.sibling" else AggregateSearchFixtureArchive.SourceId
-        val archive = AggregateSearchFixtureArchive.assemble(context, id, successfulSibling, snapshotContinuation)
+    private suspend fun installSearchFixture(installer: SourceInstallController, successfulSibling: Boolean = false, snapshotContinuation: Boolean = false, syntheticV2: Boolean = false): VerifiedHxpPackage {
+        val id = AggregateSearchFixtureArchive.SourceId + when {
+            successfulSibling -> ".sibling"
+            syntheticV2 -> ".v2"
+            else -> ""
+        }
+        val archive = AggregateSearchFixtureArchive.assemble(context, id, successfulSibling, snapshotContinuation, syntheticV2)
         try {
             installer.prepare(Uri.fromFile(archive), context.contentResolver)
             check(installer.state is BrowseUiState.Approval)
@@ -534,6 +542,99 @@ internal class AggregateSearchRouteOwnerInstrumentedTest : SourceFlowInstrumente
             assertTrue(search.uiState.canLoadMore)
             search.retry(firstId); assertEquals(3, Phase2SourceGateway.searchRequestCount())
             assertEquals(second.packageSha256, installer.activePackage?.packageSha256)
+        }
+    }
+
+    @Test fun installed_v2_post_challenge_rejects_browser_snapshot_without_get_or_sibling_loss() = runBlocking(Dispatchers.Main) {
+        val installer = SourceInstallController(context, library)
+        val first = installSearchFixture(installer, syntheticV2 = true)
+        val second = installSearchFixture(installer, successfulSibling = true)
+        val id = first.manifest.sourceId.value
+        val other = second.manifest.sourceId.value
+        assertEquals("Negotiation must not broaden origin, cookie, browser or write permissions",
+            second.manifest.capabilities, first.manifest.capabilities)
+        Phase2SourceGateway.resetOperationCounts()
+        owner(InstalledSourceSearchSessionProvider(context, library, installer)).use { search ->
+            search.handle(SearchAction.EditQuery("fixture-post-body")); search.submit()
+            assertEquals(2, search.uiState.sources.single { it.sourceId == id }.descriptor?.schemaVersion)
+            assertEquals(1, search.uiState.sources.single { it.sourceId == other }.descriptor?.schemaVersion)
+            val sibling = search.uiState.items.toList()
+            assertEquals(2, sibling.size)
+            assertTrue(sibling.all { it.identity.sourceId == other })
+            val binding = requireNotNull(search.verification(id))
+            val paused = requireNotNull(binding.paused)
+            assertEquals(0, paused.step)
+            assertEquals(NetworkMethod.POST, paused.networkRequest.method)
+            assertEquals(SYNTHETIC_POST_SEARCH_BODY, paused.networkRequest.utf8Body)
+            assertNull("No bodyless browser GET may be bound to the challenged POST", binding.requestUrl)
+            val transported = Phase2SourceGateway.syntheticPostSearchRequests()
+            assertEquals(listOf(Phase2SourceGateway.SyntheticPostSearchRequest(id, SYNTHETIC_POST_SEARCH_URL,
+                NetworkMethod.POST, SYNTHETIC_POST_SEARCH_BODY)), transported)
+
+            // Exercise the actual installed session and SDK, not only the route's URL guard.
+            // Even an apparently successful browser page cannot stand in for this POST response.
+            val html = context.assets.open("search.html").bufferedReader().use { it.readText() }
+            val result = search.resume(binding, CapturedVerifiedPage(paused.networkRequest.url, paused.networkRequest.url, html))
+            assertFalse(result.accepted)
+            assertEquals("post-requires-explicit-retry", result.diagnostic?.safeCode)
+            assertEquals(transported, Phase2SourceGateway.syntheticPostSearchRequests())
+            assertEquals(2, Phase2SourceGateway.searchRequestCount())
+            assertEquals(sibling, search.uiState.items)
+            assertEquals(2, search.uiState.statuses.single { it.sourceId == other }.itemCount)
+            assertNull(search.verification(id))
+            assertEquals(0, Phase2SourceGateway.liveTransportRequestCount())
+            assertEquals(0, Phase2SourceGateway.websiteMutationCount())
+        }
+    }
+
+    @Test fun installed_v2_post_login_return_requires_explicit_exact_child_retry_and_preserves_sibling() = runBlocking(Dispatchers.Main) {
+        val installer = SourceInstallController(context, library)
+        val first = installSearchFixture(installer, syntheticV2 = true)
+        val second = installSearchFixture(installer, successfulSibling = true)
+        val id = first.manifest.sourceId.value
+        val other = second.manifest.sourceId.value
+        Phase2SourceGateway.resetOperationCounts()
+        owner(InstalledSourceSearchSessionProvider(context, library, installer)).use { search ->
+            search.handle(SearchAction.EditQuery("fixture-post-body")); search.submit()
+            val binding = requireNotNull(search.verification(id))
+            val challenged = requireNotNull(binding.paused)
+            assertEquals(NetworkMethod.POST, challenged.networkRequest.method)
+            val sibling = search.uiState.items.toList()
+            assertEquals(2, sibling.size)
+            assertTrue(sibling.all { it.identity.sourceId == other })
+            val firstRequests = Phase2SourceGateway.syntheticPostSearchRequests()
+            assertEquals(listOf(Phase2SourceGateway.SyntheticPostSearchRequest(id, SYNTHETIC_POST_SEARCH_URL,
+                NetworkMethod.POST, SYNTHETIC_POST_SEARCH_BODY)), firstRequests)
+
+            putCredential(id) // Synthetic login-only return; no browser result is supplied.
+            search.credentialsReturned(binding)
+            search.revalidateLeases()
+            assertEquals("Login return must not replay either child", 2, Phase2SourceGateway.searchRequestCount())
+            assertEquals(firstRequests, Phase2SourceGateway.syntheticPostSearchRequests())
+            assertEquals(sibling, search.uiState.items)
+            val returned = search.uiState.statuses.single { it.sourceId == id }
+            assertTrue(returned.retryAvailable)
+            assertFalse(returned.verificationAvailable)
+            assertNull(returned.failureReason)
+            assertTrue(returned.message.orEmpty().contains("登录已返回"))
+            assertNull(search.verification(id))
+
+            // Changing only the draft cannot change the failed child's applied POST body.
+            search.handle(SearchAction.EditQuery("not-the-applied-post"))
+            search.handle(SearchAction.Retry(id))
+            assertEquals(3, Phase2SourceGateway.searchRequestCount())
+            assertEquals(firstRequests + firstRequests, Phase2SourceGateway.syntheticPostSearchRequests())
+            assertEquals(sibling, search.uiState.items.filter { it.identity.sourceId == other })
+            assertEquals(2, search.uiState.items.count { it.identity.sourceId == id })
+            assertEquals(4, search.uiState.items.size)
+            assertEquals("已完成", search.uiState.statuses.single { it.sourceId == id }.message)
+            assertTrue(search.uiState.canLoadMore) // The untouched V1 sibling retains its next page.
+            search.handle(SearchAction.Retry(id))
+            assertEquals(3, Phase2SourceGateway.searchRequestCount())
+            assertEquals(firstRequests + firstRequests, Phase2SourceGateway.syntheticPostSearchRequests())
+            assertEquals(second.packageSha256, installer.activePackage?.packageSha256)
+            assertEquals(0, Phase2SourceGateway.liveTransportRequestCount())
+            assertEquals(0, Phase2SourceGateway.websiteMutationCount())
         }
     }
 

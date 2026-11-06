@@ -42,4 +42,5 @@
     <string name="transfer_recovery_retry_action">重试恢复</string>
     <string name="transfer_cleanup_retry_action">重试清理</string>
     <string name="transfer_recovery_abort_action">放弃此次导入</string>
+    <string name="transfer_choose_another_file_action">重新选择文件</string>
 </resources>

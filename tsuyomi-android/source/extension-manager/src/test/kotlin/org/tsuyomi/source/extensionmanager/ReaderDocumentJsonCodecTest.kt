@@ -163,7 +163,7 @@ class ReaderDocumentJsonCodecTest {
             JsonObject(paragraph("p") + ("spans" to JsonArray(listOf(span)))),
             JsonObject(textBlock("quote", "A") + ("attribution" to JsonPrimitive(""))),
             JsonObject(mapOf("id" to JsonPrimitive("image"), "kind" to JsonPrimitive("image"),
-                "url" to JsonPrimitive("https://example.com/image.png"), "altText" to JsonPrimitive(""))),
+                "resource" to JsonObject(mapOf("url" to JsonPrimitive("https://example.com/image.png"))), "altText" to JsonPrimitive(""))),
             JsonObject(mapOf("id" to JsonPrimitive("note"), "kind" to JsonPrimitive("note"),
                 "noteId" to JsonPrimitive("n"), "label" to JsonPrimitive(""), "blocks" to JsonArray(listOf(paragraph("body"))))),
         )
@@ -213,7 +213,7 @@ class ReaderDocumentJsonCodecTest {
     @Test
     fun v2OptionalFieldsRejectWireNullWithoutChangingNullableHostCache() {
         val image = JsonObject(mapOf("id" to JsonPrimitive("image"), "kind" to JsonPrimitive("image"),
-            "url" to JsonPrimitive("https://example.com/image.png")))
+            "resource" to JsonObject(mapOf("url" to JsonPrimitive("https://example.com/image.png")))))
         val list = JsonObject(mapOf("id" to JsonPrimitive("list"), "kind" to JsonPrimitive("list"),
             "ordered" to JsonPrimitive(false), "items" to JsonArray(listOf(JsonObject(mapOf(
                 "itemId" to JsonPrimitive("item"), "blocks" to JsonArray(listOf(paragraph("body"))),
@@ -361,7 +361,7 @@ class ReaderDocumentJsonCodecTest {
                 "ordered" to JsonPrimitive(false), "items" to JsonArray(listOf(JsonObject(mapOf(
                     "itemId" to JsonPrimitive("item"), "blocks" to JsonArray(listOf(paragraph("body"))))))))), "ordered", "false"),
             Triple(JsonObject(mapOf("id" to JsonPrimitive("image"), "kind" to JsonPrimitive("image"),
-                "url" to JsonPrimitive("https://example.com/image.png"))), "width", "1"),
+                "resource" to JsonObject(mapOf("url" to JsonPrimitive("https://example.com/image.png"))))), "width", "1"),
         )) {
             assertThrows(IllegalStateException::class.java) {
                 decode(protocol(listOf(JsonObject(block + (name to JsonPrimitive(value))))))

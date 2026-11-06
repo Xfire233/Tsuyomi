@@ -47,28 +47,21 @@ fun RemoteMirrorStandardScreenshot() {
     DisplayEnvironmentProvider(environment) {
         TsuyomiTheme(environment) {
             Surface(Modifier.fillMaxSize()) {
-                RemoteLibraryScreen(
-                    sourceId = SourceId,
-                    sourceName = "文库8",
-                    books = books,
-                    selectedIds = emptySet(),
-                    state = RemoteLibraryViewState.CONTENT,
-                    message = null,
-                    copyConfirmationVisible = false,
-                    onNavigateUp = {},
-                    onRefresh = {},
-                    onToggleSelection = {},
-                    onClearSelection = {},
-                    onRequestCopy = {},
-                    onDismissCopy = {},
-                    onConfirmCopy = {},
-                    onOpenVerification = {},
-                    onOpenBook = {},
-                    targets = listOf(
-                        RemoteTarget("0", "默认书架", kind = "default"),
-                        RemoteTarget("1", "特别收藏"),
-                    ),
-                )
+                RemoteLibraryScreen(sourceId = SourceId,
+                sourceName = "文库8",
+                books = books,
+                selectedIds = emptySet(),
+                state = RemoteLibraryViewState.CONTENT,
+                message = null, onNavigateUp = {},
+                onRefresh = {},
+                onToggleSelection = {},
+                onClearSelection = {},
+                onRequestCopy = {}, onOpenVerification = {},
+                onOpenBook = {},
+                targets = listOf(
+                    RemoteTarget("0", "默认书架", kind = "default"),
+                    RemoteTarget("1", "特别收藏"),
+                ),)
             }
         }
     }

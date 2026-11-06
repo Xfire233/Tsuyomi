@@ -195,15 +195,14 @@ internal class SourceCatalogController(
         val items = snapshots.filterKeys { it in enabled }.flatMap { (id, catalog) ->
             catalog.packages.map { entry ->
                 val active = installed[entry.id]
-                val identityConflict = active?.publisherTrust == PublisherTrust.LOCAL_UNSIGNED
                 BrowseCatalogItem(
                     sourceId = entry.id, name = entry.name, version = entry.version, summary = entry.summary,
                     language = entry.language, license = entry.license, sourceUrl = entry.sourceUrl,
                     sourceRevision = entry.sourceRevision,
                     publisherFingerprint = repository(id)?.publisherKeys?.resolve(entry.publisherKeyId)?.fingerprint.orEmpty(),
                     compatible = entry.isCompatible(HxpArchiveVerifier.SUPPORTED_HOST_API_VERSION), installedVersion = active?.manifest?.version?.original,
-                    updateAvailable = !identityConflict && active != null && SemanticVersion.parse(entry.version) > active.manifest.version,
-                    identityConflict = identityConflict,
+                    updateAvailable = active != null && SemanticVersion.parse(entry.version) > active.manifest.version,
+                    identityConflict = false,
                     repositoryId = id, repositoryName = if (id == OFFICIAL_ID) context.getString(R.string.source_repository_official) else id,
                     official = id == OFFICIAL_ID, installable = id in usable,
                 )

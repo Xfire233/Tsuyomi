@@ -1,6 +1,6 @@
 ---
 name: tsuyomi-android-review
-description: Runs Tsuyomi Android UI change detection and evidence-driven Review Graph workflows with Gradle, Android CLI, Android Studio, UIAutomator2 fallback, Journeys, and human-only approval.
+description: Select affected evidence for Android UI or review-infrastructure changes; settled low-risk fixes use their known owner, broader impact uses UI-R1, and human approval stays separate.
 ---
 <!-- SPDX-FileCopyrightText: 2026 Tsuyomi Contributors -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
@@ -11,7 +11,7 @@ This is the repository's optional assistant execution procedure and a directly r
 
 ## When to use
 
-Use this Skill for any Android UI, navigation, interaction, accessibility, display-profile, screenshot, or Review Graph change in this repository. Workflow-only edits to this Skill, its policy, catalog, review scripts, or tooling registry use `UI-R1` change detection without a device pass. Runtime obligations selected by a report are not device-execution permission.
+Use this Skill for Android UI, navigation, interaction, accessibility, display-profile, screenshot or review-infrastructure changes. Choose the matching entry below, not every UI-R pass. [G0/G4](../../../tsuyomi-android/docs/process/QUALITY_GATES.md#g0-plan-and-execution-authorization) owns risk-selected planning and independent source review; this Skill adds no fixed dual-agent or full-graph ceremony. Impact reports identify evidence obligations, not permission to execute devices.
 
 ## Do not use
 
@@ -23,9 +23,10 @@ Use this Skill for any Android UI, navigation, interaction, accessibility, displ
 
 Choose the entry branch before loading platform or design tools:
 
-- **Workflow-only** — edits to review instructions, policy, catalog, scripts or tooling dispatch with no product UI change: read `review-policy.json` and the affected review infrastructure, use the existing [UI-R1](#ui-r1--detect-before-building) with the Change Packet's baseline, record the report and stop. No `android-cli`, Gradle, device, production-APK or design-source ceremony. A changed evidence mechanism may identify downstream obligations; the report does not authorize executing them.
-- **Changed UI with a known owner** — read only the affected `UI_CONSTITUTION.md` / `UI_ATLAS.md` contract and evidence sections, `review-policy.json`, affected `review-node-catalog.json` nodes, implementation and existing tests. Settled minor copy, geometry, semantics or behavior fixes proceed through the owning contract/evidence path without competing design directions or the creative source stack. Correct Android/API 29 behavior and accessibility remain required for every changed UI.
-- **Visible creation, material reshape or unresolved design** — use those affected UI inputs plus the [mandatory design source stack](#mandatory-ui-design-source-stack) and its competing-direction loop. Only this branch needs creative design exploration; it is not a prerequisite for a settled small fix.
+- **Workflow-only** — edits to review instructions, policy, catalog, scripts or tooling dispatch with no product UI change: read `review-policy.json` and affected infrastructure, use scoped [UI-R1](#ui-r1--detect-before-building) against the actual change baseline, record its affected-rule result and stop. Do not force full graph for a workflow edit. No `android-cli`, Gradle, device, production-APK or design-source ceremony; downstream obligations do not authorize execution.
+- **Settled low-risk UI with a known owner** — read only affected `UI_CONSTITUTION.md` / `UI_ATLAS.md` sections, current policy, relevant catalog nodes, implementation and existing coverage. Use G5's direct affected-node/state/evidence mapping in one concise scope/endpoint/result summary; no mandatory G0 plan packet, UI-R1 report, full graph, creative exploration or extra independent-review round. Choose necessary targeted proof, preserving Android/API 29 behavior, accessibility and any explicit contract/Phase/human requirements. Risk follows actual boundaries, not changed-line count.
+- **Shared/cross-surface or uncertain UI impact** — use UI-R0/UI-R1 to resolve affected nodes and evidence; full impact accounting is reserved for genuinely global/unknown scope or an explicit full-review request. Known accepted behavior does not require competing visual directions.
+- **Visible creation, material reshape or unresolved design** — use affected UI inputs and the [mandatory design source stack](#mandatory-ui-design-source-stack) with its competing-direction loop, plus impact-selected evidence. Only this branch needs creative exploration.
 
 [`QUALITY_GATES.md` G5](../../../tsuyomi-android/docs/process/QUALITY_GATES.md#assistant-local-execution-authorization) owns execution authorization, proof/context equivalence, continuous scope and lifecycle/approval boundaries for all branches. Read the installed `android-cli` Skill only when an Android platform/docs, SDK, IDE, AVD or device operation is actually needed; matching source files alone do not require it.
 
@@ -95,7 +96,7 @@ Use the installed `find-skills` skill for open-ecosystem discovery and Android C
 
 `review-policy.json` is the single machine-readable source for current mode, active/deferred profiles, execution stages, node prefixes, actual-online requirements, direct-change exceptions, and resume conditions.
 
-This Skill defines only the stable procedure. It must not copy the policy's current mode, stage, milestone, counts, profile partition, or prefix lists into prose. At `UI-R0`, read the file, validate it, record its SHA-256, and derive the current execution matrix from its fields.
+This Skill defines the stable procedure, not a copy of the policy's current mode, counts, profile partition or prefix lists. Read current policy once for the affected branch and reuse it while unchanged. Formal UI-R1/evidence records identify its SHA-256 and applicable selections; direct known-owner fixes record affected nodes/states without generating a full execution matrix.
 
 The policy selects evidence obligations; it does not grant local execution, Phase implementation, human approval, merge/release permission or deferred-profile readiness. Apply the owning [local authorization boundary](../../../tsuyomi-android/docs/process/QUALITY_GATES.md#assistant-local-execution-authorization) before commands or test additions/extensions. Active profiles, initial-restoration mode and `UI-R1` accounting do not override it or the Constitution's E-ink pause/major-UI trigger. Retained restoration obligations may be deferred without being passed; unexecuted required evidence remains `PENDING`. Approval outcomes remain in the owning gate/checkpoint, not this Skill or an agent-written handoff.
 
@@ -122,20 +123,22 @@ HIGH is a resource choice, not runner/AVD permission; LOW has no local runner or
 When authorized IDE assistance answers the current edit question, use the smallest interactive feedback loop:
 
 1. Run only the current mapped test method, or a class already explicitly authorized for that proof, from the editor gutter; do not launch an unrelated suite.
-2. Use production Compose Preview, Live Edit/Apply Changes, targeted debugger editor analysis, debugger, profiler or Layout Inspector only for the question each tool owns.
+2. Use production Compose Preview, Live Edit/Apply Changes, editor analysis, profiler or Layout Inspector only for the current question. [G5's diagnostic boundary](../../../tsuyomi-android/docs/process/QUALITY_GATES.md#tier-1--fast-edit-loop) owns ordinary stage logs versus targeted debugger use; debugger/JDI attachment is not a routine prerequisite.
 3. Select only the exact authorized tasks from checked-in `tsuyomi-android/.run/` configurations or the Gradle tool window. A saved app JVM-test or assemble+lint configuration is not permission to run the whole configuration; do not add another permanent configuration for a one-off module task.
 4. Android Studio output is iteration feedback. Gradle still owns compiler, lint and test proof; Layout Inspector does not replace behavioral instrumentation or accessibility review.
 
 ### UI-R0 — Reconcile
 
-1. Prefer an exact previous UI-R1 report/baseline. Without one, UI-R1 derives a content-hash baseline from Git `origin/main`, then `main`; use `--base-ref=<checkpoint-or-target>` when the active change packet starts elsewhere. Only unavailable file and Git merge-base baselines cause conservative cold-start full impact accounting, never automatic full execution.
-2. Read and validate `review-policy.json`; record its mode, active/deferred profiles, selected node stages, actual-online lane, resume conditions, and SHA-256.
-3. Confirm the standalone catalog schema/version, exact production review build ID, locale, active contracts, and the policy-derived node partition. Never compare against counts copied into this Skill.
-4. Preflight only the authorized designated AVD before deployment: observed size, density, API, orientation, locale, font scale and profile must match the contract. Stop/report drift; do not automatically repair, recreate or substitute a device outside its authorized ownership/state boundary.
+Use UI-R0 when UI-R1 or formal runtime evidence is selected; the settled low-risk branch above may select known affected nodes directly without a report.
+
+1. For UI-R1, prefer an exact previous report/baseline. Otherwise it derives a content-hash baseline from Git `origin/main`, then `main`; use `--base-ref=<checkpoint-or-target>` when the actual change starts elsewhere. Missing baselines may cause conservative full impact accounting, never full execution; do not invoke cold-start full accounting merely to document a known small fix.
+2. Reuse current policy and record the applicable node stages, profiles and online requirements in the existing summary/report; do not create a second matrix or per-node receipts.
+3. Confirm applicable catalog schema/version and contracts. Record exact production build ID/locale only for relevant build/device evidence; workflow-only reports and source-only selection do not require producing an APK.
+4. Before an authorized deployment, preflight only the designated AVD: size, density, API, orientation, locale, font scale and profile must match the contract. Report drift rather than repair/recreate/substitute a device outside the grant.
 
 ### UI-R1 — Detect before building
 
-Run from the monorepo root with the best available baseline:
+When the entry branch selects UI-R1, run from the monorepo root with the actual change baseline. These commands are not required for a settled low-risk known-owner fix:
 
 ```text
 python .agents/skills/tsuyomi-android-review/scripts/r1_change_detection.py \
@@ -153,15 +156,15 @@ UI-R1 compares content hashes, recomputes the production review build ID, applie
 
 Rules:
 
-- Product/Phase contracts, catalog schema, shared theme/scaffold or genuinely unknown Android changes expand impact accounting conservatively, not assistant execution authorization.
+- Shared contracts/theme/scaffold, catalog schema or genuinely unknown Android changes can expand impact accounting conservatively where their actual effects warrant it, not assistant execution authorization. A known low-risk contract clarification does not itself mandate full graph; use G5's affected-path branch.
 - Historical design records and review procedures select `X06`; module/file mappings select the owning surface family, and cross-cutting `X*` nodes are added only for named capabilities.
-- Workflow-only changes use the Required inputs entry and stop after UI-R1: no `android-cli`, Gradle, emulator, APK, layout, PNG or design-source work.
+- Workflow-only changes stop after their scoped UI-R1 report: no `android-cli`, Gradle, emulator, APK, layout, PNG or design-source work. A conservative full report is impact accounting, not another acceptance round or runtime proof.
 - Empty scope never upgrades pending review state.
 - `--force-full-review` means every current catalog node is impact-accounted. Policy-required runtime/actual-online lanes remain completion obligations, but commands stay within the gate-authorized mapping; required lanes not executed stay `PENDING` and block finalization rather than trigger an automatic matrix.
 
 ### UI-R2 — One build, one deploy, evidence by owner
 
-When UI-R1 identifies runtime obligations and their mapped execution is authorized by the owning gate:
+When direct affected-node selection or UI-R1 identifies necessary runtime evidence and that execution is authorized by the owning gate:
 Before changing a device display, bind its serial to `adb -s <serial> emu avd name` and record `adb -s <serial> shell wm size` **both physical and override** values. The active profile requires the prescribed *physical* size; `wm size` overrides cannot make a differently sized AVD equivalent. For a temporary narrow/large-type pass, restore the recorded pre-pass override (`wm size reset` if none, otherwise the exact prior override) and verify it again. Never infer restoration from a screenshot or hard-code `1080x2400`: an override of 1080x2400 on a physical 1080x1920 Pixel 2 previously left the bottom and right of the host emulator unclickable. Before a human touch handoff, verify real mouse input on the affected lower/right controls; ADB-injected taps and Windows hit tests cannot prove emulator mouse mapping.
 
 1. Build the affected production `online` APK once; it uses debug signing and the real transport. CI owns its separate deterministic fixture/test targets. Workflow-only edits do not require an APK build or device pass; an explicit deployment request is separate runtime scope.
@@ -273,6 +276,6 @@ Actual-online obligations use the policy-required production package and real ho
 
 ## Evidence and handoff
 
-Each UI-R1/UI-R2/UI-R3 output identifies its exact immutable source/baseline or build/artifact input, applicable policy SHA/mode, catalog/node/profile facts, exact command and process/order, observed result, primary receipts/hashes, fallbacks and limits. Device identity and installed APK facts apply only to actual device evidence; workflow-only UI-R1 must not imply a build, deployment or runtime pass. Separate source/compile, isolated/retained-union/same-process, production and human claims under G5's proof rules; one cannot substitute for another. Keep required unexecuted and qualitative human items explicit as `PENDING`.
+Use one concise summary per affected endpoint, referencing existing test output and necessary captures under [G5's evidence rules](../../../tsuyomi-android/docs/process/QUALITY_GATES.md#g5-verification), not per-key/focus receipt files or routine whole-database hashes. Identify immutable source/baseline or build/artifact inputs, applicable policy/catalog facts, command, observed result, fallbacks and limits; process/order facts are required where the claim depends on them. Device identity and installed APK facts apply only to actual device evidence; workflow-only reports must not imply a build, deployment or runtime pass. Distinguish source/compile, isolated/retained-union/same-process, production and human claims. Required unexecuted evidence and qualitative human items remain `PENDING`.
 
 Store generated evidence under ignored `.local/` or `tsuyomi-android/build/`. Version control contains only stable contracts, this skill/policy, schemas, tests, and concise Phase or checkpoint decisions.

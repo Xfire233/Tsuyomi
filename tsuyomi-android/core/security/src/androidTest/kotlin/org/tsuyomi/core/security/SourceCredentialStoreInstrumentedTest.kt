@@ -254,6 +254,37 @@ class SourceCredentialStoreInstrumentedTest {
     }
 
     @Test
+    fun durableAccountUsesProvenUidAndSurvivesOwnedCookieEvolutionButNotCredentialRetirement() = runBlocking {
+        val sessions = VerifiedBrowserSessionStore(store)
+        sessions.put(first, VerifiedBrowserSession("session=a; identity=one", "fixture-agent"))
+        val created = requireNotNull(sessions.getSnapshot(first))
+        sessions.observeDurableAccount(first, "publisher-a", "42")
+        assertEquals("42", sessions.durableAccount(first, "publisher-a"))
+        sessions.put(first, VerifiedBrowserSession("entirely-new-cookie=value", "new-agent"))
+        val evolved = requireNotNull(sessions.getSnapshot(first))
+        assertEquals(created.cachePartitionId, evolved.cachePartitionId)
+        assertNotEquals(created.storageRevision, evolved.storageRevision)
+        assertEquals("42", sessions.durableAccount(first, "publisher-a"))
+        assertNull(sessions.durableAccount(first, "publisher-b"))
+        val rollback = sessions.activationSnapshot(first)
+        store.withMutation {
+            sessions.transferDurableAccount(first, "publisher-a", "publisher-b")
+            assertEquals("42", sessions.durableAccount(first, "publisher-b"))
+            sessions.delete(first)
+            assertNull(sessions.durableAccount(first, "publisher-b"))
+            sessions.restoreActivationSnapshot(first, rollback)
+        }
+        assertEquals(evolved, sessions.getSnapshot(first))
+        assertEquals("42", sessions.durableAccount(first, "publisher-a"))
+        sessions.observeDurableAccount(first, "publisher-a", "99")
+        assertEquals("99", sessions.durableAccount(first, "publisher-a"))
+        sessions.delete(first)
+        sessions.put(first, VerifiedBrowserSession("entirely-new-cookie=value", "new-agent"))
+        assertNotEquals(created.cachePartitionId, sessions.getSnapshot(first)?.cachePartitionId)
+        assertNull(sessions.durableAccount(first, "publisher-a"))
+    }
+
+    @Test
     fun record_revision_read_failure_is_not_missing_or_corrupt_cleanup() {
         store.put(first, "session=one".encodeToByteArray())
         val record = requireNotNull(store.noBackupDirectory().listFiles())

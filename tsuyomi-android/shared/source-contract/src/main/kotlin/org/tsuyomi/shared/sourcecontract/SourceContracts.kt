@@ -168,6 +168,7 @@ data class SourceBookSummary(
     val canonicalUrl: String,
     val remoteTargetId: String? = null,
     val authorReference: SourceAuthorReference? = null,
+    val coverPurpose: MediaPurpose = MediaPurpose.SOURCE_AUTHENTICATED,
 ) {
     init {
         require(title.codePointCount(0, title.length) in 1..512) { "Invalid book title" }

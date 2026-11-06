@@ -54,15 +54,6 @@ data class VerifiedBrowserSession(
     }
 }
 
-/**
- * Identity-bearing shape of a cookie jar: the admitted names, never their values. A rotated value
- * (a refreshed challenge cookie, for example) must not reset credential-bound caches, while a login
- * or logout changes the name set and therefore legitimately starts a new cache partition.
- */
-private fun VerifiedBrowserSession.cookieNames(): List<String> = requestCookies
-    .split(';')
-    .mapNotNull { fragment -> fragment.substringBefore('=', "").trim().takeIf(String::isNotEmpty) }
-    .sorted()
 
 /** [storageRevision] is opaque authenticated-record change detection, never session authority. */
 data class VerifiedBrowserSessionSnapshot(
@@ -76,9 +67,8 @@ class VerifiedBrowserSessionStore(
     constructor(context: Context) : this(SourceCredentialStore(context))
 
     fun put(partition: SourceCredentialPartition, session: VerifiedBrowserSession): Unit = credentials.withExclusiveAccess {
-        val stored = credentials.getSnapshot(partition)?.plaintext?.let(::decode)
-        val renew = stored == null || stored.cookieNames() != session.cookieNames()
-        credentials.put(partition, encode(session), renewCachePartition = renew)
+        // Cookie names and values are request state, never evidence of server account identity.
+        credentials.put(partition, encode(session))
     }
 
     fun getSnapshot(partition: SourceCredentialPartition): VerifiedBrowserSessionSnapshot? = credentials.withSnapshotAccess {
@@ -94,6 +84,17 @@ class VerifiedBrowserSessionStore(
     fun recordRevision(partition: SourceCredentialPartition): String? = credentials.recordRevision(partition)
 
     fun delete(partition: SourceCredentialPartition): Boolean = credentials.delete(partition)
+
+    fun durableAccount(partition: SourceCredentialPartition, publisher: String): String? = credentials.durableAccount(partition, publisher)
+    fun observeDurableAccount(partition: SourceCredentialPartition, publisher: String, accountId: String) =
+        credentials.observeDurableAccount(partition, publisher, accountId)
+    fun transferDurableAccount(partition: SourceCredentialPartition, oldPublisher: String, newPublisher: String) =
+        credentials.transferDurableAccount(partition, oldPublisher, newPublisher)
+    fun activationSnapshot(partition: SourceCredentialPartition): ByteArray = credentials.activationSnapshot(partition)
+    fun restoreActivationSnapshot(partition: SourceCredentialPartition, bytes: ByteArray) = credentials.restoreActivationSnapshot(partition, bytes)
+    fun privatePartition(sourceId: String): String = credentials.privatePartition(sourceId)
+    fun restorePrivatePartition(sourceId: String, partition: String) = credentials.restorePrivatePartition(sourceId, partition)
+    fun retirePrivatePartition(sourceId: String) = credentials.retirePrivatePartition(sourceId)
 
     private fun encode(session: VerifiedBrowserSession): ByteArray {
         val cookies = session.requestCookies.toByteArray(StandardCharsets.UTF_8)

@@ -709,7 +709,7 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
         val book = summary(sourceId, "postwrite-refresh-cancel", "移除后刷新取消")
         putCredential(sourceId)
         val policy = requireNotNull(library.sourceRemotePolicy(sourceId))
-        assertTrue(library.setRemoveWritebackEnabled(sourceId, policy.capabilitySetFingerprint, true))
+        
         val writes = AtomicInteger()
         controller {
             FakeSession(removeRemote = { remoteBookId, token ->
@@ -725,18 +725,23 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
             assertTrue(owner.localState.inLibrary)
             val removedFromMirror = AtomicBoolean()
             val refreshCancelled = AtomicBoolean()
+            val confirmedBeforeRefresh = AtomicBoolean()
             val removal = async(start = CoroutineStart.LAZY) { owner.removeSelectedBookFromWebsite() }
             queryObserver = { sql ->
                 // This deletion follows confirmed REMOVE; the next availability read belongs to Detail refresh.
                 if (sql.startsWith("DELETE FROM remote_mirror_items", ignoreCase = true)) removedFromMirror.set(true)
                 if (removedFromMirror.get() && sql.startsWith("SELECT", ignoreCase = true) &&
                     sql.contains("FROM source_availability", ignoreCase = true) && refreshCancelled.compareAndSet(false, true)
-                ) removal.cancel()
+                ) {
+                    confirmedBeforeRefresh.set(owner.mutation?.phase == DetailMutationPhase.SUCCESS)
+                    removal.cancel()
+                }
             }
             try {
                 removal.start()
                 withTimeout(5_000) { removal.join() }
                 assertTrue("Cancellation must occur in the post-write selection refresh", refreshCancelled.get())
+                assertTrue("Confirmed feedback must be visible before the cancellable local refresh", confirmedBeforeRefresh.get())
                 assertTrue(removal.isCancelled)
                 assertEquals(DetailMutationOperation.REMOVE_FROM_REMOTE, owner.mutation?.operation)
                 assertEquals(DetailMutationPhase.SUCCESS, owner.mutation?.phase)
@@ -762,7 +767,7 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
         val replacementBook = summary(sourceId, "replacement-remove", "当前移除")
         putCredential(sourceId)
         val policy = requireNotNull(library.sourceRemotePolicy(sourceId))
-        assertTrue(library.setRemoveWritebackEnabled(sourceId, policy.capabilitySetFingerprint, true))
+        
         val oldEntered = CompletableDeferred<Unit>()
         val oldUnwinding = CompletableDeferred<Unit>()
         val releaseOld = CompletableDeferred<Unit>()
@@ -2096,10 +2101,7 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
             assertTrue(restored.books.isEmpty())
             assertEquals(1, reads)
 
-            assertNull(owner.requestCopy())
-            assertTrue(owner.copyConfirmationVisible)
-            assertEquals(RemoteLibraryCopyResult(total = 1, added = 1), owner.confirmCopy())
-            assertTrue(requireNotNull(library.sourceRemotePolicy(sourceId)).firstImportPromptDismissed)
+            assertEquals(RemoteLibraryCopyResult(total = 1, added = 1), owner.requestCopy())
             assertEquals(0, writes)
             assertEquals(setOf(first.identity), library.libraryEntries().map { it.book.identity }.toSet())
 
@@ -2109,7 +2111,6 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
             assertEquals(RemoteLibraryCopyResult(total = 1, added = 0), restoredAfterConfirmation.requestCopy())
             restoredAfterConfirmation.selectTarget(null)
             assertEquals(RemoteLibraryCopyResult(total = 2, added = 1), restoredAfterConfirmation.requestCopy())
-            assertEquals(false, restoredAfterConfirmation.copyConfirmationVisible)
             assertEquals(0, writes)
             assertEquals(setOf(first.identity, second.identity), library.libraryEntries().map { it.book.identity }.toSet())
         }
@@ -2786,7 +2787,6 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
         assertTrue(policy.favoritesPullEnabled)
         assertEquals(0L, policy.sourceEnabledRevision)
         assertEquals(0L, policy.favoritesPullRevision)
-        assertFalse(policy.addWritebackEnabled || policy.removeWritebackEnabled || policy.moveWritebackEnabled)
         val book = summary(sourceId, "favorite-capture-main", "Favorite capture while chapter commit is pending")
         val store = NormalizedSourceStore(context)
         val flow = withContext(Dispatchers.Main.immediate) {

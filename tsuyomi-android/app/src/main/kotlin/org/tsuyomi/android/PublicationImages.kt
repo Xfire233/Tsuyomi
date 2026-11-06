@@ -106,8 +106,6 @@ internal class PublicationImages(private val publications: LocalPublicationManag
         )) {
             is PublicationResourceFetchResult.Success -> ReaderMediaPayload(result.bytes, result.mimeType)
             is PublicationResourceFetchResult.Rejected -> throw ResourceRejected(when (result.status) {
-                PublicationResourceRejection.NO_GRANT, PublicationResourceRejection.GRANT_MISMATCH,
-                PublicationResourceRejection.ORIGIN_NOT_GRANTED, PublicationResourceRejection.REVOKED -> CoverFailureReason.ORIGIN_NOT_GRANTED
                 PublicationResourceRejection.NETWORK_FAILURE, PublicationResourceRejection.TIMEOUT -> CoverFailureReason.NETWORK
                 else -> CoverFailureReason.RESPONSE_REJECTED
             })

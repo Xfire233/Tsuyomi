@@ -1006,11 +1006,37 @@ internal fun mutationMessage(status: DetailMutationStatus): String {
         DetailMutationOperation.MOVE_REMOTE -> "移动远程分类"
         DetailMutationOperation.RECONCILE_RETRY -> "重试远端同步"
     }
+    val reason = status.reason?.let { detailMutationReasonMessage(it) }
     return when (status.phase) {
         DetailMutationPhase.WORKING -> stringResource(R.string.book_mutation_working, operation)
-        DetailMutationPhase.SUCCESS -> stringResource(R.string.book_mutation_success, operation)
-        DetailMutationPhase.ERROR -> stringResource(R.string.book_mutation_error, operation, status.safeCode.orEmpty())
+        DetailMutationPhase.SUCCESS -> when (status.reason) {
+            DetailMutationReason.CURRENT_STATE_OBSERVED, DetailMutationReason.ALREADY_PRESENT, DetailMutationReason.ALREADY_ABSENT -> requireNotNull(reason)
+            else -> stringResource(R.string.book_mutation_success, operation)
+        }
+        DetailMutationPhase.ERROR -> if (reason == null) stringResource(R.string.book_mutation_error_generic, operation)
+            else stringResource(R.string.book_mutation_error_reason, operation, reason)
     }
+}
+
+@Composable
+fun detailMutationReasonMessage(reason: DetailMutationReason): String = stringResource(detailMutationReasonResource(reason))
+
+fun detailMutationReasonResource(reason: DetailMutationReason): Int = when (reason) {
+    DetailMutationReason.LOGIN_REQUIRED -> R.string.book_mutation_reason_login
+    DetailMutationReason.VERIFICATION_REQUIRED -> R.string.book_mutation_reason_verification
+    DetailMutationReason.ACCESS_DENIED -> R.string.book_mutation_reason_access_denied
+    DetailMutationReason.NETWORK_OFFLINE -> R.string.book_mutation_reason_network
+    DetailMutationReason.NETWORK_TIMEOUT -> R.string.book_mutation_reason_timeout
+    DetailMutationReason.SOURCE_CHANGED -> R.string.book_mutation_reason_source_changed
+    DetailMutationReason.UNRESOLVED -> R.string.book_mutation_reason_unresolved
+    DetailMutationReason.CANCELLED -> R.string.book_mutation_reason_cancelled
+    DetailMutationReason.CURRENT_STATE_OBSERVED -> R.string.book_mutation_reason_current_state
+    DetailMutationReason.SOURCE_DISABLED -> R.string.book_mutation_reason_disabled
+    DetailMutationReason.FAVORITES_PULL_DISABLED -> R.string.book_mutation_reason_pull_disabled
+    DetailMutationReason.LOCAL_WRITE_FAILED -> R.string.book_mutation_reason_local_write
+    DetailMutationReason.FAILED -> R.string.book_mutation_reason_failed
+    DetailMutationReason.ALREADY_PRESENT -> R.string.book_mutation_already_present
+    DetailMutationReason.ALREADY_ABSENT -> R.string.book_mutation_already_absent
 }
 
 @Composable

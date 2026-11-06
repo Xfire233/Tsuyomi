@@ -33,6 +33,15 @@ internal data class ReaderHistoryRow(
 
 @Dao
 internal interface LibraryDao {
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertImportIsolation(rows: List<ImportIsolationEntity>)
+
+    @Query("DELETE FROM import_isolation WHERE session_id = :sessionId")
+    suspend fun releaseImportIsolation(sessionId: String)
+
+    @Query("UPDATE import_sessions SET preference_patch_json = :patch WHERE id = :sessionId AND plan_digest = :digest AND status = 'PREPARED'")
+    suspend fun updatePreparedImportPatch(sessionId: String, digest: String, patch: String): Int
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertProtectedObservation(entity: org.tsuyomi.core.database.ProtectedSourceObservationEntity)
 
@@ -89,6 +98,9 @@ internal interface LibraryDao {
     @Query("SELECT * FROM source_availability WHERE source_id = :sourceId")
     suspend fun sourceAvailability(sourceId: String): SourceAvailabilityEntity?
 
+    @Query("DELETE FROM source_availability WHERE source_id = :sourceId")
+    suspend fun deleteSourceAvailability(sourceId: String)
+
     @Query("UPDATE source_availability SET available = 0, generation = generation + 1 WHERE available = 1 AND source_id NOT IN (:installedSourceIds)")
     suspend fun markMissingSourcesUnavailable(installedSourceIds: List<String>): Int
 
@@ -98,18 +110,15 @@ internal interface LibraryDao {
     @Query("SELECT * FROM source_remote_policy WHERE source_id = :sourceId")
     suspend fun sourceRemotePolicy(sourceId: String): SourceRemotePolicyEntity?
 
+    @Query("DELETE FROM source_remote_policy WHERE source_id = :sourceId")
+    suspend fun deleteSourceRemotePolicy(sourceId: String)
+
     @Query("UPDATE source_remote_policy SET source_enabled = :enabled, source_enabled_revision = source_enabled_revision + 1 WHERE source_id = :sourceId AND source_enabled != :enabled")
     suspend fun setSourceEnabled(sourceId: String, enabled: Boolean): Int
 
     @Query("UPDATE source_remote_policy SET favorites_pull_enabled = :enabled, favorites_pull_revision = favorites_pull_revision + 1 WHERE source_id = :sourceId AND favorites_pull_enabled != :enabled")
     suspend fun setFavoritesPullEnabled(sourceId: String, enabled: Boolean): Int
 
-    @Query("UPDATE source_remote_policy SET add_writeback_enabled = :enabled WHERE source_id = :sourceId AND capability_set_fingerprint = :capabilityFingerprint")
-    suspend fun setAddWritebackEnabled(sourceId: String, capabilityFingerprint: String, enabled: Boolean): Int
-    @Query("UPDATE source_remote_policy SET remove_writeback_enabled = :enabled WHERE source_id = :sourceId AND capability_set_fingerprint = :capabilityFingerprint")
-    suspend fun setRemoveWritebackEnabled(sourceId: String, capabilityFingerprint: String, enabled: Boolean): Int
-    @Query("UPDATE source_remote_policy SET move_writeback_enabled = :enabled WHERE source_id = :sourceId AND capability_set_fingerprint = :capabilityFingerprint")
-    suspend fun setMoveWritebackEnabled(sourceId: String, capabilityFingerprint: String, enabled: Boolean): Int
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertRemoteMirrorBinding(entity: RemoteMirrorBindingEntity)
@@ -146,28 +155,24 @@ internal interface LibraryDao {
 
     @Query("SELECT COUNT(*) FROM remote_mirror_items WHERE source_id = :sourceId AND target_id = :targetId")
     suspend fun remoteMirrorTargetCount(sourceId: String, targetId: String): Int
-    @Query("UPDATE source_remote_policy SET add_writeback_enabled = 0 WHERE add_writeback_enabled = 1")
-    suspend fun disableAllAddWriteback(): Int
-    @Query("UPDATE source_remote_policy SET first_import_prompt_dismissed = 1 WHERE source_id = :sourceId AND capability_set_fingerprint = :capabilityFingerprint AND first_import_prompt_dismissed = 0")
-    suspend fun dismissFirstImportPrompt(sourceId: String, capabilityFingerprint: String): Int
 
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertReconciliation(entity: RemoteLibraryReconciliationEntity)
 
-    @Query("SELECT * FROM remote_library_reconciliation WHERE source_id = :sourceId AND remote_book_id = :remoteBookId AND state IN ('PENDING_USER_ACTION','IN_FLIGHT','UNRESOLVED') ORDER BY rowid DESC LIMIT 1")
-    suspend fun activeReconciliation(sourceId: String, remoteBookId: String): RemoteLibraryReconciliationEntity?
+    @Query("SELECT * FROM remote_library_reconciliation WHERE source_id = :sourceId AND remote_book_id = :remoteBookId AND durable_owner IS :owner AND state IN ('PENDING_USER_ACTION','IN_FLIGHT','UNRESOLVED') ORDER BY rowid DESC LIMIT 1")
+    suspend fun activeReconciliation(sourceId: String, remoteBookId: String, owner: String? = null): RemoteLibraryReconciliationEntity?
 
-    @Query("SELECT * FROM remote_library_reconciliation WHERE source_id = :sourceId AND remote_book_id = :remoteBookId ORDER BY rowid DESC LIMIT 1")
-    suspend fun latestReconciliation(sourceId: String, remoteBookId: String): RemoteLibraryReconciliationEntity?
+    @Query("SELECT * FROM remote_library_reconciliation WHERE source_id = :sourceId AND remote_book_id = :remoteBookId AND durable_owner IS :owner ORDER BY rowid DESC LIMIT 1")
+    suspend fun latestReconciliation(sourceId: String, remoteBookId: String, owner: String? = null): RemoteLibraryReconciliationEntity?
 
-    @Query("UPDATE remote_library_reconciliation SET state = :nextState, updated_at_epoch_second = :updatedAt, diagnostic_id = :diagnosticId WHERE id = :id AND state = :expectedState")
-    suspend fun transitionReconciliation(id: String, expectedState: String, nextState: String, updatedAt: Long, diagnosticId: String?): Int
+    @Query("UPDATE remote_library_reconciliation SET state = :nextState, revision = revision + 1, updated_at_epoch_second = :updatedAt, diagnostic_id = :diagnosticId WHERE id = :id AND durable_owner IS :owner AND revision = :revision AND state = :expectedState")
+    suspend fun transitionReconciliation(id: String, expectedState: String, nextState: String, updatedAt: Long, diagnosticId: String?, owner: String?, revision: Long): Int
 
-    @Query("UPDATE remote_library_reconciliation SET state = 'CONFIRMED', updated_at_epoch_second = :updatedAt, diagnostic_id = NULL WHERE source_id = :sourceId AND remote_book_id = :remoteBookId AND UPPER(operation) = UPPER(:operation) AND state = 'UNRESOLVED'")
-    suspend fun confirmUnresolvedMutations(sourceId: String, remoteBookId: String, operation: String, updatedAt: Long): Int
+    @Query("UPDATE remote_library_reconciliation SET state = 'CURRENT_STATE_OBSERVED', revision = revision + 1, updated_at_epoch_second = :updatedAt, diagnostic_id = 'prior-outcome-unknown' WHERE source_id = :sourceId AND remote_book_id = :remoteBookId AND durable_owner IS :owner AND UPPER(operation) = UPPER(:operation) AND state = 'UNRESOLVED'")
+    suspend fun confirmUnresolvedMutations(sourceId: String, remoteBookId: String, operation: String, updatedAt: Long, owner: String?): Int
 
-    @Query("UPDATE remote_library_reconciliation SET state = 'CANCELLED', updated_at_epoch_second = :updatedAt, diagnostic_id = NULL WHERE source_id = :sourceId AND remote_book_id = :remoteBookId AND UPPER(operation) = UPPER(:operation) AND state = 'UNRESOLVED'")
-    suspend fun cancelUnresolvedMutations(sourceId: String, remoteBookId: String, operation: String, updatedAt: Long): Int
+    @Query("UPDATE remote_library_reconciliation SET state = 'CURRENT_STATE_OBSERVED', revision = revision + 1, updated_at_epoch_second = :updatedAt, diagnostic_id = 'prior-outcome-unknown' WHERE source_id = :sourceId AND remote_book_id = :remoteBookId AND durable_owner IS :owner AND UPPER(operation) = UPPER(:operation) AND state = 'UNRESOLVED'")
+    suspend fun cancelUnresolvedMutations(sourceId: String, remoteBookId: String, operation: String, updatedAt: Long, owner: String?): Int
 
     @Query("SELECT * FROM remote_library_reconciliation WHERE id = :id")
     suspend fun reconciliation(id: String): RemoteLibraryReconciliationEntity?
@@ -175,8 +180,8 @@ internal interface LibraryDao {
     @Query("SELECT * FROM remote_library_reconciliation WHERE state = 'UNRESOLVED'")
     suspend fun unresolvedReconciliations(): List<RemoteLibraryReconciliationEntity>
 
-    @Query("SELECT * FROM remote_library_reconciliation WHERE source_id = :sourceId AND state = 'UNRESOLVED'")
-    suspend fun unresolvedReconciliationsForSource(sourceId: String): List<RemoteLibraryReconciliationEntity>
+    @Query("SELECT * FROM remote_library_reconciliation WHERE source_id = :sourceId AND durable_owner IS :owner AND state = 'UNRESOLVED'")
+    suspend fun unresolvedReconciliationsForSource(sourceId: String, owner: String? = null): List<RemoteLibraryReconciliationEntity>
 
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertCollection(entity: CollectionEntity)
@@ -310,8 +315,8 @@ internal interface LibraryDao {
     @Query("SELECT * FROM books WHERE identity_key = :identityKey")
     suspend fun bookByIdentityKey(identityKey: String): BookEntity?
 
-    @Query("UPDATE books SET title = :title, authors_json = :authorsJson, author_sort_key = :authorSortKey, cover_url = :coverUrl, canonical_url = :canonicalUrl, status = :status, remote_tags_json = :remoteTagsJson, source_update_key = NULL, has_unread_update = 0, metadata_updated_at_epoch_second = :metadataUpdatedAtEpochSecond, metadata_updated_at_nano = :metadataUpdatedAtNano, local_format = :localFormat, local_original_sha256 = :localOriginalSha256, local_original_size_bytes = :localOriginalSizeBytes, local_original_available = :localOriginalAvailable, local_txt_options_json = :localTxtOptionsJson, local_cover_resource_id = :localCoverResourceId WHERE identity_key = :identityKey")
-    suspend fun updateBookByIdentityKey(identityKey: String, title: String, authorsJson: String, authorSortKey: ByteArray?, coverUrl: String?, canonicalUrl: String?, status: String?, remoteTagsJson: String, metadataUpdatedAtEpochSecond: Long, metadataUpdatedAtNano: Int, localFormat: String?, localOriginalSha256: String?, localOriginalSizeBytes: Long?, localOriginalAvailable: Boolean?, localTxtOptionsJson: String?, localCoverResourceId: String?): Int
+    @Query("UPDATE books SET title = :title, authors_json = :authorsJson, author_sort_key = :authorSortKey, cover_url = :coverUrl, cover_purpose = :coverPurpose, canonical_url = :canonicalUrl, status = :status, remote_tags_json = :remoteTagsJson, source_update_key = NULL, has_unread_update = 0, metadata_updated_at_epoch_second = :metadataUpdatedAtEpochSecond, metadata_updated_at_nano = :metadataUpdatedAtNano, local_format = :localFormat, local_original_sha256 = :localOriginalSha256, local_original_size_bytes = :localOriginalSizeBytes, local_original_available = :localOriginalAvailable, local_txt_options_json = :localTxtOptionsJson, local_cover_resource_id = :localCoverResourceId WHERE identity_key = :identityKey")
+    suspend fun updateBookByIdentityKey(identityKey: String, title: String, authorsJson: String, authorSortKey: ByteArray?, coverUrl: String?, coverPurpose: String, canonicalUrl: String?, status: String?, remoteTagsJson: String, metadataUpdatedAtEpochSecond: Long, metadataUpdatedAtNano: Int, localFormat: String?, localOriginalSha256: String?, localOriginalSizeBytes: Long?, localOriginalAvailable: Boolean?, localTxtOptionsJson: String?, localCoverResourceId: String?): Int
 
     @Query("UPDATE books SET local_original_available = :available WHERE identity_key = :identityKey AND origin = 'local'")
     suspend fun setLocalOriginalAvailable(identityKey: String, available: Boolean): Int

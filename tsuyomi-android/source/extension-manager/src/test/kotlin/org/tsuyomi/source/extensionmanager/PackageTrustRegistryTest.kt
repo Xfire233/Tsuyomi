@@ -173,7 +173,7 @@ class PackageTrustRegistryTest {
     }
 
     @Test
-    fun signedPublisherTransitionAfterUninstallRequiresFreshExactLocalConsentAndRetainsHistory() {
+    fun activeSignedPublisherTransitionRequiresFreshExactLocalConsentAndRetainsHistory() {
         val root = Files.createTempDirectory("package-publisher-pin").toFile()
         try {
             val trustDirectory = File(root, "trust")
@@ -193,18 +193,14 @@ class PackageTrustRegistryTest {
             installer.activate(installed, ExtensionInstallApproval.approve(installed))
             val stateFile = File(trustDirectory, "package-trust-v1.state")
             val oldState = stateFile.readBytes()
-            assertEquals(ExtensionInstallError.KEY_ROTATION_NOT_AUTHORIZED, assertThrows(ExtensionInstallException::class.java) {
-                installer.prepare(replacement.writeToTemporaryFile())
-            }.error)
             assertEquals(installed.candidate.packageSha256, installer.readVerifiedActive(installed.candidate.manifest.sourceId)?.packageSha256)
             trust.pinInstalled(installed.candidate, originalKey)
-            assertTrue(File(root, "no-backup/extensions/active/org.tsuyomi.wenku8.hxp").delete())
 
             val foreign = installer.prepare(replacement.writeToTemporaryFile())
             assertTrue(foreign.requiresPublisherTransition)
             assertTrue(foreign.localFileImport)
             assertFalse(foreign.isLegacyMigration)
-            assertEquals(null, foreign.active)
+            assertEquals(installed.candidate.packageSha256, foreign.active?.packageSha256)
             assertThrows(PackageTrustException::class.java) {
                 trust.approve(foreign, foreignKey, retainPublisherKey = true)
             }
@@ -220,7 +216,7 @@ class PackageTrustRegistryTest {
             assertTrue(trust.isApproved(installed.candidate))
             assertFalse(trust.isApproved(foreign.candidate))
             assertEquals(null, trust.publisherKeys.resolve(foreignKey.keyId))
-            assertEquals(null, installer.readVerifiedActive(foreign.candidate.manifest.sourceId))
+            assertEquals(installed.candidate.packageSha256, installer.readVerifiedActive(foreign.candidate.manifest.sourceId)?.packageSha256)
 
             trust.approve(foreign, foreignKey, retainPublisherKey = true, allowPublisherTransition = true)
             assertEquals(ExtensionInstallError.APPROVAL_MISMATCH, assertThrows(ExtensionInstallException::class.java) {
@@ -239,16 +235,10 @@ class PackageTrustRegistryTest {
                 hostApi = RepositoryHostApi(foreign.candidate.manifest.hostApiMinInclusive, foreign.candidate.manifest.hostApiMaxExclusive),
                 legacyMigration = null,
             )
-            val repositoryCandidate = installer.prepareRepository(replacement.writeToTemporaryFile(), binding)
-            assertFalse(repositoryCandidate.localFileImport)
-            assertFalse(repositoryCandidate.isLegacyMigration)
             trust.approve(foreign, foreignKey, retainPublisherKey = true, allowPublisherTransition = true)
-            assertThrows(PackageTrustException::class.java) {
-                trust.approve(repositoryCandidate, foreignKey, allowPublisherTransition = true)
-            }
-            assertThrows(PackageTrustException::class.java) {
-                installer.activate(repositoryCandidate, ExtensionInstallApproval.approve(repositoryCandidate, allowLegacyMigration = true))
-            }
+            assertEquals(ExtensionInstallError.KEY_ROTATION_NOT_AUTHORIZED, assertThrows(ExtensionInstallException::class.java) {
+                installer.prepareRepository(replacement.writeToTemporaryFile(), binding)
+            }.error)
             assertEquals(PackageTrustError.SOURCE_IDENTITY_CONFLICT, assertThrows(PackageTrustException::class.java) {
                 trust.pinInstalled(foreign.candidate, foreignKey)
             }.error)
@@ -451,7 +441,7 @@ class PackageTrustRegistryTest {
     }
 
     @Test
-    fun pinnedSignedIdentityTransitionsOnlyAfterUninstallAndExplicitExactConsentThenCanReturn() {
+    fun pinnedSignedIdentityTransitionsInPlaceOnlyWithExplicitExactConsentThenCanReturn() {
         val root = Files.createTempDirectory("unsigned-pin-transition").toFile()
         val signed = signedFixture(version = "1.0.0")
         val signedReturn = signedFixture(version = "3.0.0")
@@ -461,11 +451,7 @@ class PackageTrustRegistryTest {
         val original = installer.prepare(signed.writeToTemporaryFile())
         trust.approve(original, key, retainPublisherKey = true)
         installer.activate(original, ExtensionInstallApproval.approve(original))
-        assertEquals(ExtensionInstallError.KEY_ROTATION_NOT_AUTHORIZED, assertThrows(ExtensionInstallException::class.java) {
-            installer.prepare(unsignedFixture().writeToTemporaryFile())
-        }.error)
-        File(root, "no-backup/extensions/active/org.tsuyomi.wenku8.hxp").delete()
-        val local = installer.prepare(unsignedFixture().writeToTemporaryFile())
+        val local = installer.prepare(unsignedFixture(version = "2.0.0").writeToTemporaryFile())
         assertTrue(local.requiresPublisherTransition)
         assertEquals(PackageTrustError.PUBLISHER_TRANSITION_REQUIRES_CONFIRMATION, assertThrows(PackageTrustException::class.java) {
             trust.approveLocalUnsigned(local, allowPublisherTransition = false)
@@ -485,7 +471,6 @@ class PackageTrustRegistryTest {
         assertTrue(restarted.isApproved(local.candidate))
         assertEquals(key.fingerprint, restarted.publisherKeys.resolve(key.keyId)?.fingerprint)
 
-        File(root, "no-backup/extensions/active/org.tsuyomi.wenku8.hxp").delete()
         val returning = installer.prepare(signedReturn.writeToTemporaryFile())
         assertTrue(returning.requiresPublisherTransition)
         assertEquals(PackageTrustError.SOURCE_IDENTITY_CONFLICT, assertThrows(PackageTrustException::class.java) {

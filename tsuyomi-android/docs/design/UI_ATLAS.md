@@ -36,7 +36,7 @@ The standalone catalog contains 28 stable nodes:
 - `M01–M07`: More/settings/data.
 - `X01–X06`: cross-cutting capabilities.
 
-Do not copy node operations or checklists into this document, Phase documents, Skills or handoffs. UI-R1 reads the catalog and selects only nodes affected by the current change packet. A product/Phase contract, catalog schema, shared theme/scaffold or genuinely unknown Android source may still require conservative full scope.
+Do not copy node operations or checklists into this document, Phase documents, Skills or handoffs. [G5's affected-change proof](../process/QUALITY_GATES.md#tier-2--affected-change-proof) owns direct affected-node selection for settled low-risk fixes and the UI-R1 trigger for shared, cross-surface or unknown impact. Routine fixes do not require a full graph. Conservative full impact accounting is not execution permission or a pass of retained restoration obligations.
 
 ## Evidence ownership
 
@@ -52,9 +52,12 @@ One observable claim has one owner:
 | Long-reading comfort, trust, wording quality, brand judgment or TalkBack experience | Human review |
 
 Do not run a Journey, screenshot, hierarchy dump and manual replay to prove the same deterministic fact. Use another owner only when the first owner lacks the required capability or reports a concrete failure.
+
+Reuse existing test output and necessary endpoint images in the concise path/result summary selected by [G0/G5](../process/QUALITY_GATES.md#g0-plan-and-execution-authorization). Prove the actual changed endpoint: a reading failure reaches body and relevant images, not just HTTP200 or Detail. Distinct consumers need their own affected endpoint coverage; one E2E is neither a universal cap nor a reason to require unrelated evidence. G5 owns the exceptions for affected-data/global integrity investigation and targeted debugging; routine per-key/focus receipt files, whole-database hashes and default debugger/JDI attachment are not UI evidence obligations.
+
 ## Shared online candidate
 
-The routine online lane uses one explicitly designated dedicated-test-account, online debug-signed candidate. Automation owns it first; after evidence and exact build/source digests are handed off, freeze it for human review of changed qualitative items only. Human review remains `PENDING` until a human completes it. CI fixture, migration, security and screenshot regression evidence stays on disposable CI devices and does not create a separate fixture walkthrough or visual round. Never perform credential-clearing setup or wipe data on the shared candidate. An extra development device is optional when iteration overlaps human review; the existing daily canonical is not repurposed without deployment authorization.
+When production-device evidence is required and authorized, use one explicitly designated dedicated-test-account, online debug-signed candidate under [G5's execution and lifecycle boundary](../process/QUALITY_GATES.md#assistant-local-execution-authorization). Automation owns it first; hand off exact source/build and installed APK identity, then freeze it for changed qualitative human items. Human review stays `PENDING` until explicitly completed. CI fixture, migration, security and screenshot evidence stays on disposable CI devices, not a second fixture walkthrough or visual round. Never clear credentials or wipe the shared candidate; overlapping iteration does not authorize another AVD or repurposing a canonical device.
 
 ## Production state inventory
 
@@ -93,14 +96,14 @@ E-ink execution follows the current pause/major-UI boundary in `UI_CONSTITUTION.
 
 ## Evidence record
 
-Each formal production device record contains:
+Reuse one formal device record for the affected path, linking existing output and captures rather than creating a receipt per node/key/focus. Apply [G5's evidence/context rules](../process/QUALITY_GATES.md#g5-verification); only actual device evidence needs these device fields:
 
-- immutable Git/change-packet input;
+- immutable Git/candidate input, including the selected worktree snapshot when applicable;
 - APK/application ID and SHA-256 when installed;
 - selected node/state/profile;
 - device/AVD name, serial at execution time, API, size, density, orientation, locale and font scale;
 - exact command or Journey;
-- result and artifact path/hash;
+- observed result/limits and primary artifact path/hash (no routine database-content hash);
 - evidence owner;
 - unresolved human-only item.
 

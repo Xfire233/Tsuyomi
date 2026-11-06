@@ -293,6 +293,17 @@ fun SearchScreen(
                     modifier = Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite })
             }
         }
+        state.statuses.forEach { status ->
+            if (!status.retryAvailable) return@forEach
+            controls += SearchControl("retry-${status.sourceId}") {
+                TsuyomiButton(
+                    text = stringResource(R.string.search_retry_source_action, status.name),
+                    onClick = { onAction(SearchAction.Retry(status.sourceId)) },
+                    enabled = !status.actionPending,
+                    style = TsuyomiButtonStyle.SECONDARY,
+                )
+            }
+        }
         if (state.phase == SearchPhase.WORKING || state.loadingMore || state.statuses.any { it.actionPending }) {
             controls += SearchControl("cancel") {
                 TsuyomiButton(stringResource(R.string.search_cancel), { onAction(SearchAction.Cancel) }, style = TsuyomiButtonStyle.SECONDARY)

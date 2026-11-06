@@ -102,6 +102,22 @@ internal class LibraryFlowController private constructor(
         sourceMirrorSnapshot = provider
     }
 
+    private var sourceReconciliationOwner: suspend (String) -> String? = { null }
+
+    fun configureSourceReconciliationOwners(provider: suspend (String) -> String?) {
+        sourceReconciliationOwner = provider
+    }
+
+    private suspend fun ownedEntries(entries: List<LibraryEntry>, owners: MutableMap<String, String?> = mutableMapOf()): List<LibraryEntry> =
+        entries.map { entry ->
+            val remote = entry.book.identity as? BookIdentity.Remote ?: return@map entry
+            val owner = if (owners.containsKey(remote.sourceId)) owners[remote.sourceId] else
+                sourceReconciliationOwner(remote.sourceId).also { owners[remote.sourceId] = it }
+            val record = owner?.let { repository.bookReconciliation(remote.sourceId, remote.remoteBookId, it) }
+            if (entry.reconciliation == record?.state && entry.reconciliationOperation == record?.operation) entry else
+                entry.copy(reconciliation = record?.state, reconciliationOperation = record?.operation)
+        }
+
     constructor(
         repository: RoomLibraryRepository,
         preferencesRepository: LibraryPreferencesRepository,
@@ -173,7 +189,7 @@ internal class LibraryFlowController private constructor(
     private var coverPublications: LocalPublicationManager? = null
     private var coverPublicationGeneration = -1L
     private val publicationCoverConcurrency = Semaphore(2)
-    private data class CoverKey(val identity: BookIdentity, val url: String?, val referrer: String?)
+    private data class CoverKey(val identity: BookIdentity, val url: String?, val referrer: String?, val purpose: org.tsuyomi.shared.sourcecontract.MediaPurpose)
     private val visibleCoverBooks = linkedMapOf<CoverKey, LibraryBook>()
     private val coverVisibilityCounts = mutableMapOf<CoverKey, Int>()
     private val requestedCoverKeys = mutableMapOf<BookIdentity, CoverKey>()
@@ -288,7 +304,7 @@ internal class LibraryFlowController private constructor(
         return coverStates[book.identity] ?: CoverUiState.Fallback(fallback)
     }
 
-    private fun LibraryBook.coverKey() = CoverKey(identity, coverUrl, canonicalUrl)
+    private fun LibraryBook.coverKey() = CoverKey(identity, coverUrl, canonicalUrl, coverPurpose)
 
     private fun isCoverVisible(identity: BookIdentity): Boolean = visibleCoverBooks.keys.any { it.identity == identity }
 
@@ -358,7 +374,8 @@ internal class LibraryFlowController private constructor(
                     targetWidthPx = 384,
                     targetHeightPx = 576,
                     fallback = fallback,
-                    sourceReference = org.tsuyomi.core.media.api.SourceMediaReference.Cover(remoteIdentity.sourceId, remoteIdentity.remoteBookId, url, book.canonicalUrl),
+                    purpose = book.coverPurpose,
+                    sourceReference = org.tsuyomi.core.media.api.SourceMediaReference.Cover(remoteIdentity.sourceId, remoteIdentity.remoteBookId, url, book.canonicalUrl, book.coverPurpose),
                 ),
             ).collect { state ->
                 context.ensureActive()
@@ -406,9 +423,10 @@ internal class LibraryFlowController private constructor(
             val presentationPreferences = preferencesRepository.preferences.first()
             tabPresentations = presentationPreferences.tabPresentations
             val nextCollections = repository.collections()
-            val nextRootEntries = repository.libraryEntries()
-            val nextContinueEntries = repository.readerHistoryEntries()
-            val nextReadLaterEntries = repository.readLaterEntries()
+            val ledgerOwners = mutableMapOf<String, String?>()
+            val nextRootEntries = ownedEntries(repository.libraryEntries(), ledgerOwners)
+            val nextContinueEntries = ownedEntries(repository.readerHistoryEntries(), ledgerOwners)
+            val nextReadLaterEntries = ownedEntries(repository.readLaterEntries(), ledgerOwners)
             val collectionCounts = nextCollections.associate { collection ->
                 collection.collectionId to repository.collectionEntries(collection.collectionId).size
             }
@@ -483,7 +501,7 @@ internal class LibraryFlowController private constructor(
                 }
             val validSelectedId = selectedId?.takeIf { id -> nextCollections.any { it.collectionId == id } }
             val nextEntries = validSelectedId?.let { id ->
-                repository.collectionEntries(id).also { collectionEntryCache[id] = it }
+                ownedEntries(repository.collectionEntries(id), ledgerOwners).also { collectionEntryCache[id] = it }
             } ?: when (state.filter) {
                 SystemLibraryFilter.CONTINUE -> nextContinueEntries
                 SystemLibraryFilter.READ_LATER -> nextReadLaterEntries
@@ -1153,7 +1171,7 @@ internal class LibraryFlowController private constructor(
 
     suspend fun resolveEntry(identity: BookIdentity?) {
         selectedEntry = identity?.let { key ->
-            repository.libraryEntries().firstOrNull { it.book.identity == key }
+            ownedEntries(repository.libraryEntries().filter { it.book.identity == key }).firstOrNull()
         }
         selectedEntry?.let { tagDraft = it.localTags.joinToString("，") }
     }

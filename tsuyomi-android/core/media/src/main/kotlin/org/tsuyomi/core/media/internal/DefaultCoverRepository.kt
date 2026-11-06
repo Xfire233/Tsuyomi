@@ -25,11 +25,12 @@ internal class DefaultCoverRepository(
     private val packageRevision: String,
     private val credentialRevision: String,
     private val mediaFetcher: CoverMediaFetcher?,
+    durableOwner: String? = null,
 ) : CoverRepository {
     private val loader = HostCoverLoader(
         context = context,
         policy = MediaOriginPolicy(origins),
-        cacheNamespace = "cover-${partitionHash(sourceId, packageRevision, credentialRevision)}",
+        cacheNamespace = "cover-${if (durableOwner == null) partitionHash(sourceId, packageRevision, credentialRevision) else ownerHash(sourceId, durableOwner)}",
         maxResponseBytes = maxResponseBytes,
         mediaFetcher = mediaFetcher,
     )
@@ -45,7 +46,7 @@ internal class DefaultCoverRepository(
         ) return null
         fetcher?.checkCurrent()
         return try {
-            loader.cached(request.transportUrl, request.targetWidthPx, request.targetHeightPx, request.mediaKind)
+            loader.cached(request.transportUrl, request.targetWidthPx, request.targetHeightPx, request.mediaKind, request.purpose)
                 ?.let(CoverUiState::Ready)
         } catch (error: MediaLoadException) {
             reportCoverFailure("cache", request.transportUrl, error.failure.name)
@@ -63,7 +64,7 @@ internal class DefaultCoverRepository(
         val fetcher = mediaFetcher?.prepare(request)
         fetcher?.admit()
         loader.cacheForOffline(request.transportUrl, request.referrerUrl, request.targetWidthPx, request.targetHeightPx,
-            request.mediaKind, sourceFetcher = fetcher) { action ->
+            request.mediaKind, sourceFetcher = fetcher, purpose = request.purpose) { action ->
             requirePartition(request)
             commit { requirePartition(request); action() }
         }
@@ -76,7 +77,7 @@ internal class DefaultCoverRepository(
         val fetcher = mediaFetcher?.prepare(request)
         fetcher?.admit()
         admission()
-        val bitmap = loader.readOffline(request.transportUrl, request.targetWidthPx, request.targetHeightPx, request.mediaKind, fetcher)
+        val bitmap = loader.readOffline(request.transportUrl, request.targetWidthPx, request.targetHeightPx, request.mediaKind, fetcher, request.purpose)
         requirePartition(request)
         admission()
         fetcher?.admit()
@@ -126,6 +127,7 @@ internal class DefaultCoverRepository(
                     request.targetHeightPx,
                     request.mediaKind,
                     fetcher,
+                    request.purpose,
                 ),
             )
         } catch (error: Throwable) {
@@ -163,6 +165,9 @@ internal class DefaultCoverRepository(
     }
 
     private companion object {
+        fun ownerHash(sourceId: String, owner: String): String = MessageDigest.getInstance("SHA-256")
+            .digest("$sourceId\u0000owner:$owner".encodeToByteArray()).take(12)
+            .joinToString("") { "%02x".format(it.toInt() and 255) }
         fun partitionHash(sourceId: String, packageRevision: String, credentialRevision: String): String =
             MessageDigest.getInstance("SHA-256")
                 .digest("$sourceId\u0000$packageRevision\u0000$credentialRevision".toByteArray(Charsets.UTF_8))

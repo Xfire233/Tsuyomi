@@ -24,6 +24,12 @@
     },
     {
       "$ref": "#/$defs/failure"
+    },
+    {
+      "$ref": "#/$defs/mutationBuildInput"
+    },
+    {
+      "$ref": "#/$defs/mutationBuildResult"
     }
   ],
   "$defs": {
@@ -40,7 +46,7 @@
       ],
       "properties": {
         "summary": {
-          "$ref": "https://tsuyomi.org/schemas/source-search-v1.schema.json#/$defs/summary"
+          "$ref": "https://tsuyomi.org/schemas/source-search-v2.schema.json#/$defs/summary"
         },
         "recordId": {
           "anyOf": [
@@ -94,8 +100,14 @@
         "accountId": {
           "description": "Real stable site account ID if present in this observation, otherwise null. Null write-state/result identity requires the explicit closed credential-bound favorite policy; a read-only lease never grants mutation.",
           "anyOf": [
-            { "type": "string", "minLength": 1, "maxLength": 1024 },
-            { "type": "null" }
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "topology": {
@@ -183,7 +195,16 @@
         },
         "accountId": {
           "description": "Null is admitted only by favorites.writeIdentity credential-bound v1; default stable-account policy requires a real nonnull ID.",
-          "anyOf": [{ "type": "string", "minLength": 1, "maxLength": 1024 }, { "type": "null" }]
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       }
     },
@@ -213,7 +234,16 @@
         },
         "accountId": {
           "description": "Exact captured real-or-null identity under policy-selected write mode, never a native credential HMAC.",
-          "anyOf": [{ "type": "string", "minLength": 1, "maxLength": 1024 }, { "type": "null" }]
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "observedPresent": {
           "anyOf": [
@@ -321,7 +351,16 @@
           "maxLength": 1024
         },
         "accountId": {
-          "anyOf": [{ "type": "string", "minLength": 1, "maxLength": 1024 }, { "type": "null" }]
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "desiredPresent": {
           "type": "boolean"
@@ -362,7 +401,16 @@
           "maxLength": 1024
         },
         "accountId": {
-          "anyOf": [{ "type": "string", "minLength": 1, "maxLength": 1024 }, { "type": "null" }]
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "desiredPresent": {
           "type": "boolean"
@@ -381,6 +429,129 @@
     },
     "failure": {
       "$ref": "https://tsuyomi.org/schemas/source-common-v1.schema.json#/$defs/failure"
+    },
+    "mutationBuildInput": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "sourceId",
+        "requestId",
+        "bookId",
+        "accountId",
+        "action",
+        "recordId",
+        "current"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "sourceId": {
+          "$ref": "https://tsuyomi.org/schemas/source-common-v1.schema.json#/$defs/sourceId"
+        },
+        "requestId": {
+          "$ref": "https://tsuyomi.org/schemas/source-common-v1.schema.json#/$defs/requestId"
+        },
+        "bookId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "accountId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "action": {
+          "enum": [
+            "add",
+            "remove"
+          ]
+        },
+        "recordId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "current": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "observedPresent",
+            "recordId",
+            "complete"
+          ],
+          "properties": {
+            "observedPresent": {
+              "type": "boolean"
+            },
+            "recordId": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            "complete": {
+              "const": true
+            }
+          }
+        }
+      }
+    },
+    "mutationBuildResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "sourceId",
+        "requestId",
+        "bookId",
+        "accountId",
+        "action",
+        "request"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "sourceId": {
+          "$ref": "https://tsuyomi.org/schemas/source-common-v1.schema.json#/$defs/sourceId"
+        },
+        "requestId": {
+          "$ref": "https://tsuyomi.org/schemas/source-common-v1.schema.json#/$defs/requestId"
+        },
+        "bookId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "accountId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "action": {
+          "enum": [
+            "add",
+            "remove"
+          ]
+        },
+        "request": {
+          "$ref": "https://tsuyomi.org/schemas/source-search-v2.schema.json#/$defs/networkRequest"
+        }
+      }
     }
   }
 }

@@ -428,6 +428,42 @@ internal class NormalizedSourceReplayInstrumentedTest : SourceFlowInstrumentedTe
     }
 
     @Test
+    fun provenDurableOwnerReadsMigratedDetailDirectoryDocumentsHomeAndEnumerationWithoutUnknownAdoption() = runBlocking {
+        val identity = BookIdentity.Remote(SOURCE_FLOW_TEST_SOURCE_ID, "durable-cache")
+        val detail = SourceBookDetail(summary(identity.sourceId, identity.remoteBookId, "Offline retained"), null, emptyList(), null)
+        val chapter = SourceChapter("chapter", "Chapter", "https://www.wenku8.net/novel/1/1/chapter.htm")
+        val directory = SourceDirectory(identity, listOf(chapter))
+        val document = ReaderDocument(DocumentIdentity(identity, chapter.chapterId), chapter.title,
+            listOf(ReaderBlock.Paragraph("p1", "Retained private text")))
+        val page = SourceHomePage("Home", 1, emptyList(), emptyMap(),
+            listOf(SourceHomeSection("books", "Books", listOf(detail.summary))), nextCursor = null, complete = true)
+        val legacy = "a".repeat(64)
+        val owner = "b".repeat(64)
+        val transferred = "c".repeat(64)
+        val stranger = "d".repeat(64)
+        val store = NormalizedSourceStore(context)
+        store.writeDetail(detail, legacy); store.writeDirectory(directory, legacy); store.writeDocument(identity, document, legacy)
+        store.writeHome(identity.sourceId, "old-package", "old-credential-revision", emptyMap(), null, page)
+        store.bindAuthority(owner, legacy)
+        store.bindHomeOwner(identity.sourceId, "old-package", "old-credential-revision", owner)
+        store.bindHomeOwner(identity.sourceId, "compatible-new-package", "evolved-cookie-revision", owner)
+        assertEquals(detail, store.readDetail(identity, owner))
+        assertEquals(directory, store.readDirectory(identity, owner))
+        assertEquals(document, store.readDocument(identity, chapter.chapterId, owner))
+        assertTrue(store.hasReadableDocument(identity, chapter.chapterId, owner))
+        assertEquals(setOf(chapter.chapterId), store.cachedDocumentIds(identity, listOf(chapter.chapterId, "missing"), owner))
+        assertEquals(page, store.readHome(identity.sourceId, "compatible-new-package", "evolved-cookie-revision", emptyMap(), null))
+        store.bindAuthority(transferred, owner)
+        store.bindHomeOwner(identity.sourceId, "explicitly-transferred-signer", "same-partition", transferred)
+        assertEquals(document, store.readDocument(identity, chapter.chapterId, transferred))
+        assertEquals(page, store.readHome(identity.sourceId, "explicitly-transferred-signer", "same-partition", emptyMap(), null))
+        assertNull(store.readDocument(identity, chapter.chapterId, stranger))
+        assertTrue(store.cachedDocumentIds(identity, listOf(chapter.chapterId), stranger).isEmpty())
+        assertNull(store.readDetail(identity))
+        assertNull(store.readHome(identity.sourceId, "unknown-new-signer", "unproven-partition", emptyMap(), null))
+    }
+
+    @Test
     fun rejected_final_replacement_preserves_prior_normalized_records() = runBlocking {
         val book = summary(SOURCE_FLOW_TEST_SOURCE_ID, "replacement-fence", "Admitted")
         val chapter = SourceChapter("chapter", "Chapter", "https://www.wenku8.net/novel/1/1/chapter.htm")

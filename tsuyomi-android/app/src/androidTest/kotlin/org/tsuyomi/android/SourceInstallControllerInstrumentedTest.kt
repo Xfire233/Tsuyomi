@@ -77,6 +77,48 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
     }
 
     @Test
+    fun compatiblePublisherUpdateAndOwnedCookieEvolutionKeepOfflineOwnerWhileAnotherUidCannotAdoptIt() = runBlocking {
+        val original = installFixture()
+        val source = original.manifest.sourceId.value
+        putCredential(source)
+        val partition = SourceCredentialPartition(source, HttpsOrigin("https://www.wenku8.net"))
+        val sessions = VerifiedBrowserSessionStore(context)
+        val before = requireNotNull(sessions.getSnapshot(partition))
+        val owner = SourceGatewayFactory.durableOwner(context, original)
+        val book = summary(source, "durable-update", "Retained offline")
+        val document = org.tsuyomi.shared.sourcecontract.ReaderDocument(
+            org.tsuyomi.shared.locator.DocumentIdentity(book.identity, "chapter"), "Retained",
+            listOf(org.tsuyomi.shared.sourcecontract.ReaderBlock.Paragraph("p1", "Private retained text")))
+        val store = NormalizedSourceStore(context)
+        store.writeDocument(book.identity, document, owner)
+        sessions.put(partition, before.session.copy(requestCookies = "different_cookie_name=owned-refresh", userAgent = "evolved-agent"))
+        assertEquals(owner, SourceGatewayFactory.durableOwner(context, original))
+        assertFalse(before.storageRevision == sessions.getSnapshot(partition)?.storageRevision)
+        val archive = assemblePendingSourceApproval()
+        try {
+            val installer = SourceInstallController(context, library)
+            installer.restoreInstalled()
+            installer.prepare(Uri.fromFile(archive), context.contentResolver)
+            val approval = installer.state as BrowseUiState.Approval
+            assertFalse(approval.requiresSessionChoice)
+            installer.approve(false, expectedPackageSha256 = approval.packageSha256)
+            val updated = requireNotNull(installer.activePackage)
+            assertEquals(original.publisherFingerprint, updated.publisherFingerprint)
+            assertFalse(original.packageSha256 == updated.packageSha256)
+            assertEquals(owner, SourceGatewayFactory.durableOwner(context, updated))
+            assertEquals(document, store.readDocument(book.identity, "chapter", owner))
+            SourceGatewayFactory.observeDurableAccount(context, updated, "42")
+            val accountOwner = SourceGatewayFactory.durableOwner(context, updated)
+            assertFalse(owner == accountOwner)
+            assertEquals(document, store.readDocument(book.identity, "chapter", accountOwner))
+            SourceGatewayFactory.observeDurableAccount(context, updated, "99")
+            val otherOwner = SourceGatewayFactory.durableOwner(context, updated)
+            assertFalse(accountOwner == otherOwner)
+            assertEquals(null, store.readDocument(book.identity, "chapter", otherOwner))
+        } finally { archive.delete() }
+    }
+
+    @Test
     fun unknownLocalPublisherRequiresVerifiedKeyAndExplicitConsentBeforeDurableExecution() = runBlocking {
         val application = context.applicationContext as TsuyomiApplication
         val trustDirectory = File(context.noBackupFilesDir, "package-trust")
@@ -217,7 +259,7 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
     }
 
     @Test
-    fun signedSourceCannotBeReplacedByUnsignedFileAndTransitionNeedsSeparateApprovalAfterUninstall() = runBlocking {
+    fun signerTransitionOffersCancelableTransferAndClearWithoutUninstallOrProgressLoss() = runBlocking {
         val signed = installFixture()
         val sourceId = signed.manifest.sourceId.value
         val book = summary(sourceId, "transition", "保留书籍")
@@ -243,24 +285,21 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
             val install = SourceInstallController(context, library)
             install.restoreInstalled()
             install.prepare(Uri.fromFile(candidate), context.contentResolver)
-            assertTrue(install.state is BrowseUiState.Failure)
-            assertEquals(BrowseInstallFailure.IDENTITY_CONFLICT, (install.state as BrowseUiState.Failure).reason)
-            assertEquals(signed.packageSha256, install.activePackage?.packageSha256)
-            assertTrue(install.uninstall(sourceId, install.managementRevision))
-            assertEquals(null, install.activePackage)
-            assertEquals(progress, library.progress(book.identity))
-            assertEquals(retainedCredentials, VerifiedBrowserSessionStore(context).getSnapshot(partition)?.session)
-
-            install.prepare(Uri.fromFile(candidate), context.contentResolver)
             val approval = install.state as BrowseUiState.Approval
             assertTrue(approval.requiresUnsignedIdentityTransition)
-            install.approve(false, allowUnsignedRisk = true, expectedPackageSha256 = approval.packageSha256)
+            assertTrue(approval.requiresSessionChoice)
+            install.approve(false, allowUnsignedRisk = true, allowUnsignedIdentityTransition = true,
+                expectedPackageSha256 = approval.packageSha256)
             assertTrue(install.state is BrowseUiState.Approval)
-            assertEquals(null, install.activePackage)
+            assertEquals(signed.packageSha256, install.activePackage?.packageSha256)
+            install.selectSessionChoice(org.tsuyomi.feature.browse.BrowseSessionChoice.CLEAR)
             install.dismissApproval()
-            assertEquals(null, install.activePackage)
+            assertEquals(signed.packageSha256, install.activePackage?.packageSha256)
+            assertEquals(retainedCredentials, VerifiedBrowserSessionStore(context).getSnapshot(partition)?.session)
+            assertEquals(progress, library.progress(book.identity))
 
             install.prepare(Uri.fromFile(candidate), context.contentResolver)
+            install.selectSessionChoice(org.tsuyomi.feature.browse.BrowseSessionChoice.TRANSFER)
             install.approve(
                 allowDowngrade = false,
                 allowUnsignedRisk = true,
@@ -276,7 +315,7 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
             val restored = SourceInstallController(context, library)
             restored.restoreInstalled()
             assertEquals(unsigned.packageSha256, restored.activePackage?.packageSha256)
-            assertTrue(restored.uninstall(sourceId, restored.managementRevision))
+            assertEquals(retainedCredentials, VerifiedBrowserSessionStore(context).getSnapshot(partition)?.session)
             val signedArchive = File.createTempFile("signed-return-", ".hxp", context.cacheDir)
             try {
                 context.assets.open("wenku8-fixture.hxp").use { input ->
@@ -287,15 +326,16 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
                 assertTrue(signedApproval.requiresSignedIdentityTransition)
                 restored.approve(false, expectedPackageSha256 = signedApproval.packageSha256)
                 assertTrue(restored.state is BrowseUiState.Approval)
-                assertEquals(null, restored.activePackage)
+                assertEquals(unsigned.packageSha256, restored.activePackage?.packageSha256)
+                restored.selectSessionChoice(org.tsuyomi.feature.browse.BrowseSessionChoice.CLEAR)
                 restored.approve(
-                    allowDowngrade = false,
+                    allowDowngrade = true,
                     allowLegacyMigration = true,
                     expectedPackageSha256 = signedApproval.packageSha256,
                 )
                 assertEquals(signed.packageSha256, restored.activePackage?.packageSha256)
                 assertEquals(progress, library.progress(book.identity))
-                assertEquals(retainedCredentials, VerifiedBrowserSessionStore(context).getSnapshot(partition)?.session)
+                assertEquals(null, VerifiedBrowserSessionStore(context).getSnapshot(partition))
             } finally {
                 signedArchive.delete()
             }
@@ -305,7 +345,7 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
     }
 
     @Test
-    fun differentSignedLocalPublisherRequiresUninstallAndIndependentExactConsentWhileRetainingHostData() = runBlocking {
+    fun differentSignedPublisherTransferIsExactCancelableAndRollbackPreservesHostData() = runBlocking {
         val signed = installFixture()
         val sourceId = signed.manifest.sourceId.value
         val book = summary(sourceId, "signed-transition", "保留的签名来源书籍")
@@ -337,17 +377,13 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
             install.prepare(Uri.fromFile(archive), context.contentResolver)
             assertTrue(install.state is BrowseUiState.PublisherKeyRequired)
             install.providePublisherKey(publicKey)
-            assertEquals(BrowseInstallFailure.IDENTITY_CONFLICT, (install.state as BrowseUiState.Failure).reason)
+            assertTrue((install.state as BrowseUiState.Approval).requiresSessionChoice)
             assertEquals(signed.packageSha256, install.activePackage?.packageSha256)
             assertEquals(null, application.packageTrust.publisherKeys.resolve(keyId))
-
-            assertTrue(install.uninstall(sourceId, install.managementRevision))
-            assertEquals(null, install.activePackage)
-            assertFalse(requireNotNull(library.sourceAvailability(sourceId)).available)
+            install.dismissApproval()
             assertEquals(retainedBook, library.book(book.identity))
             assertEquals(progress, library.progress(book.identity))
             assertEquals(retainedCredentials, VerifiedBrowserSessionStore(context).getSnapshot(partition)?.session)
-
             install.prepare(Uri.fromFile(archive), context.contentResolver)
             install.providePublisherKey(publicKey)
             val declined = install.state as BrowseUiState.Approval
@@ -362,12 +398,12 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
             assertTrue(install.state is BrowseUiState.Approval)
             install.approve(false, allowLegacyMigration = true, expectedPackageSha256 = expectedDigest)
             assertTrue(install.state is BrowseUiState.Approval)
-            assertEquals(null, install.activePackage)
+            assertEquals(signed.packageSha256, install.activePackage?.packageSha256)
             assertEquals(null, application.packageTrust.publisherKeys.resolve(keyId))
             install.dismissApproval()
             val cancelled = SourceInstallController(context, library)
             cancelled.restoreInstalled()
-            assertEquals(null, cancelled.activePackage)
+            assertEquals(signed.packageSha256, cancelled.activePackage?.packageSha256)
             assertEquals(null, application.packageTrust.publisherKeys.resolve(keyId))
 
             cancelled.prepare(Uri.fromFile(archive), context.contentResolver)
@@ -376,6 +412,19 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
             val approval = cancelled.state as BrowseUiState.Approval
             assertTrue(approval.requiresSignedIdentityTransition)
             assertEquals(expectedDigest, approval.packageSha256)
+            cancelled.selectSessionChoice(org.tsuyomi.feature.browse.BrowseSessionChoice.CLEAR)
+            val occupied = List(16) { File(context.noBackupFilesDir, "extensions/occupied-transition-$it").apply { writeText("occupied") } }
+            try {
+                cancelled.approve(false, allowLegacyMigration = true, allowNonOfficial = true, expectedPackageSha256 = expectedDigest)
+                assertTrue(cancelled.state is BrowseUiState.Failure)
+                assertEquals(signed.packageSha256, cancelled.activePackage?.packageSha256)
+                assertEquals(retainedCredentials, VerifiedBrowserSessionStore(context).getSnapshot(partition)?.session)
+                assertEquals(null, application.packageTrust.publisherKeys.resolve(keyId))
+                assertEquals(progress, library.progress(book.identity))
+            } finally { occupied.forEach { it.delete() } }
+            cancelled.prepare(Uri.fromFile(archive), context.contentResolver)
+            cancelled.providePublisherKey(publicKey)
+            cancelled.selectSessionChoice(org.tsuyomi.feature.browse.BrowseSessionChoice.TRANSFER)
             cancelled.approve(
                 allowDowngrade = false,
                 allowLegacyMigration = true,
@@ -415,14 +464,57 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
         val sourceId = descriptor.getJSONObject("manifest").getString("id")
         val unsigned = assembleUnsignedCandidate("9.9.8", sourceId)
         val signed = assembleSignedSwitchOverlay("source-user-consent")
+        val previousMediaDirectories = context.cacheDir.listFiles().orEmpty().map { it.name }.toSet()
         try {
             val install = SourceInstallController(context, library)
             install.prepare(Uri.fromFile(unsigned), context.contentResolver)
             install.approve(false, allowUnsignedRisk = true,
                 expectedPackageSha256 = (install.state as BrowseUiState.Approval).packageSha256)
             assertEquals(PublisherTrust.LOCAL_UNSIGNED, requireNotNull(install.activePackage).publisherTrust)
+            val oldPackage = requireNotNull(install.activePackage)
+            val origin = oldPackage.manifest.capabilities.cookies.origins.first()
+            val partition = SourceCredentialPartition(sourceId, origin)
+            val sessions = VerifiedBrowserSessionStore(context)
+            sessions.put(partition, org.tsuyomi.core.security.VerifiedBrowserSession("session=retained-unsigned", "transfer-agent"))
+            SourceGatewayFactory.observeDurableAccount(context, oldPackage, "42")
+            val oldSession = requireNotNull(sessions.getSnapshot(partition))
+            val oldOwner = SourceGatewayFactory.durableOwner(context, oldPackage)
+            assertEquals(oldOwner, SourceGatewayFactory.retainedSessionOwner(context, sourceId)?.owner)
+            val book = summary(sourceId, "removed-signer-offline", "Retained offline")
+            val document = org.tsuyomi.shared.sourcecontract.ReaderDocument(
+                org.tsuyomi.shared.locator.DocumentIdentity(book.identity, "chapter"), "Retained body",
+                listOf(org.tsuyomi.shared.sourcecontract.ReaderBlock.Paragraph("p1", "Private body retained across removed-package transfer")))
+            val records = NormalizedSourceStore(context)
+            records.writeDocument(book.identity, document, oldOwner)
+            val mediaOrigin = HttpsOrigin("https://media.example")
+            val mediaRequest = org.tsuyomi.core.media.api.CoverRequest(sourceId, oldPackage.packageSha256,
+                SourceGatewayFactory.mediaCredentialRevision(context, oldPackage), "https://media.example/retained.png",
+                targetWidthPx = 4, targetHeightPx = 6, fallback = org.tsuyomi.core.media.api.FallbackSpec("Retained", null))
+            val pixel = 0xff13579b.toInt()
+            val bitmap = android.graphics.Bitmap.createBitmap(4, 6, android.graphics.Bitmap.Config.ARGB_8888)
+            val encoded = try {
+                bitmap.eraseColor(pixel)
+                java.io.ByteArrayOutputStream().use { bytes ->
+                    assertTrue(bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, bytes))
+                    bytes.toByteArray()
+                }
+            } finally { bitmap.recycle() }
+            var mediaReads = 0
+            val mediaFactory = org.tsuyomi.core.media.api.CoverRepositoryFactory
+            val oldMedia = mediaFactory.create(context, setOf(mediaOrigin), 1_048_576, sourceId, oldPackage.packageSha256,
+                mediaRequest.credentialRevision, org.tsuyomi.core.media.api.CoverMediaFetcher { _, _ ->
+                    mediaReads++
+                    org.tsuyomi.core.media.api.CoverMediaPayload(encoded, "image/png")
+                }, oldOwner)
+            try {
+                oldMedia.cacheForOffline(mediaRequest) { it() }
+                assertEquals(pixel, requireNotNull(oldMedia.readOffline(mediaRequest) {}).bitmap.getPixel(0, 0))
+            } finally { oldMedia.close() }
+            assertEquals(1, mediaReads)
             assertTrue(install.uninstall(sourceId, install.managementRevision))
             assertEquals(null, application.packageTrust.publisherKeys.resolve(keyId))
+            assertEquals("42", sessions.durableAccount(partition, "local-unsigned"))
+            assertEquals(document, records.readDocument(book.identity, "chapter", oldOwner))
 
             install.prepare(Uri.fromFile(signed), context.contentResolver)
             assertTrue(install.state is BrowseUiState.PublisherKeyRequired)
@@ -434,11 +526,15 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
             install.dismissApproval()
             assertEquals(null, application.packageTrust.publisherKeys.resolve(keyId))
             assertEquals(null, install.activePackage)
+            assertEquals(oldSession.session, sessions.getSnapshot(partition)?.session)
+            assertEquals("42", sessions.durableAccount(partition, "local-unsigned"))
+            assertEquals(document, records.readDocument(book.identity, "chapter", oldOwner))
 
             install.prepare(Uri.fromFile(signed), context.contentResolver)
             install.providePublisherKey(publicKey)
             val approval = install.state as BrowseUiState.Approval
             assertEquals(null, application.packageTrust.publisherKeys.resolve(keyId))
+            install.selectSessionChoice(org.tsuyomi.feature.browse.BrowseSessionChoice.TRANSFER)
             install.approve(false, allowLegacyMigration = true, allowNonOfficial = true,
                 expectedPackageSha256 = approval.packageSha256)
             val active = requireNotNull(install.activePackage)
@@ -446,6 +542,22 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
             assertEquals(PublisherTrust.USER_ADDED, active.publisherTrust)
             assertEquals(digest(Base64.getDecoder().decode(publicKey)),
                 application.packageTrust.publisherKeys.resolve(keyId)?.fingerprint)
+            val newOwner = SourceGatewayFactory.durableOwner(context, active)
+            assertFalse(oldOwner == newOwner)
+            assertEquals("42", sessions.durableAccount(partition, requireNotNull(active.publisherFingerprint)))
+            assertEquals(oldSession.session, sessions.getSnapshot(partition)?.session)
+            assertEquals(oldSession.cachePartitionId, sessions.getSnapshot(partition)?.cachePartitionId)
+            assertEquals(document, records.readDocument(book.identity, "chapter", newOwner))
+            val offlineRequest = mediaRequest.copy(packageRevision = active.packageSha256,
+                credentialRevision = SourceGatewayFactory.mediaCredentialRevision(context, active))
+            val newMedia = mediaFactory.create(context, setOf(mediaOrigin), 1_048_576, sourceId, active.packageSha256,
+                offlineRequest.credentialRevision, org.tsuyomi.core.media.api.CoverMediaFetcher { _, _ ->
+                    throw AssertionError("Transferred offline media must not fetch")
+                }, newOwner)
+            try {
+                assertEquals(pixel, requireNotNull(newMedia.readOffline(offlineRequest) {}).bitmap.getPixel(0, 0))
+            } finally { newMedia.close() }
+            assertEquals(1, mediaReads)
             val restored = SourceInstallController(context, library)
             restored.restoreInstalled()
             assertEquals(active.packageSha256, restored.activePackage?.packageSha256)
@@ -453,6 +565,8 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
         } finally {
             unsigned.delete()
             signed.delete()
+            context.cacheDir.listFiles().orEmpty().filter { it.name.startsWith("cover-") && it.name !in previousMediaDirectories }
+                .forEach(File::deleteRecursively)
         }
     }
 
@@ -570,21 +684,20 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
     }
 
     @Test
-    fun remoteWritebackRequiresCredentialAndFailsClosedWhenCredentialDisappears() = runBlocking {
+    fun remoteCredentialReadinessTracksCredentialDisappearanceWithoutChangingPreferences() = runBlocking {
         val packageInfo = installFixture()
         val sourceId = packageInfo.manifest.sourceId.value
         val install = SourceInstallController(context, library)
         install.restoreInstalled()
 
         assertFalse(install.remoteAddCredentialReady())
-        assertFalse(install.setRemoteAddWritebackEnabled(true))
         putCredential(sourceId)
         assertTrue(install.remoteAddCredentialReady())
-        assertTrue(install.setRemoteAddWritebackEnabled(true))
+        
 
         File(context.noBackupFilesDir, "source-credentials").deleteRecursively()
-        assertFalse(requireNotNull(install.remotePolicy()).addWritebackEnabled)
-        assertFalse(requireNotNull(library.sourceRemotePolicy(sourceId)).addWritebackEnabled)
+        assertFalse(install.remoteAddCredentialReady())
+        assertEquals(library.sourceRemotePolicy(sourceId), install.remotePolicy())
         assertEquals(packageInfo.packageSha256, install.activePackage?.packageSha256)
     }
 
@@ -827,7 +940,7 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
         assertEquals(dormant, library.sourceAvailability(sourceId))
     }
     @Test
-    fun restorePreservesEveryMatchingWritebackReceipt() = runBlocking {
+    fun restorePreservesSourceOptionsWithoutOperationReceipts() = runBlocking {
         val databaseName = "source-options-installation-test.db"
         database.close()
         context.deleteDatabase(databaseName)
@@ -844,9 +957,9 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
             val policy = requireNotNull(library.sourceRemotePolicy(sourceId))
             assertTrue(policy.sourceEnabled)
             assertTrue(policy.favoritesPullEnabled)
-            assertTrue(library.setAddWritebackEnabled(sourceId, policy.capabilitySetFingerprint, true))
-            assertTrue(library.setRemoveWritebackEnabled(sourceId, policy.capabilitySetFingerprint, true))
-            assertTrue(library.setMoveWritebackEnabled(sourceId, policy.capabilitySetFingerprint, true))
+            
+            
+            
             val summary = summary(sourceId, "options-retained", "保留的书籍与镜像")
             val book = org.tsuyomi.shared.librarydomain.LibraryBook(identity = summary.identity, title = summary.title,
                 author = summary.author, coverUrl = summary.coverUrl, canonicalUrl = summary.canonicalUrl,
@@ -874,9 +987,6 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
             val restoredInstall = SourceInstallController(context, library)
             restoredInstall.restoreInstalled()
             assertEquals(optedOut, library.sourceRemotePolicy(sourceId))
-            assertTrue(requireNotNull(library.sourceRemotePolicy(sourceId)).addWritebackEnabled)
-            assertTrue(requireNotNull(library.sourceRemotePolicy(sourceId)).removeWritebackEnabled)
-            assertTrue(requireNotNull(library.sourceRemotePolicy(sourceId)).moveWritebackEnabled)
             assertEquals(optedOut, restoredInstall.sourcePolicies[sourceId])
             assertEquals(packageInfo.packageSha256, restoredInstall.activePackage?.packageSha256)
             assertEquals(null, restoredInstall.activateInstalledSource(sourceId))
@@ -914,15 +1024,15 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
     }
 
     @Test
-    fun restoreDropsMismatchedWritebackReceiptsWithoutChangingSourceOptions() = runBlocking {
+    fun restoreReplacesMismatchedAuthorityWithoutChangingSourceOptions() = runBlocking {
         val packageInfo = installFixture()
         val sourceId = packageInfo.manifest.sourceId.value
         putCredential(sourceId)
         val install = SourceInstallController(context, library).also { it.restoreInstalled() }
-        assertTrue(install.setRemoteAddWritebackEnabled(true))
+        
         val policy = requireNotNull(library.sourceRemotePolicy(sourceId))
-        assertTrue(library.setRemoveWritebackEnabled(sourceId, policy.capabilitySetFingerprint, true))
-        assertTrue(library.setMoveWritebackEnabled(sourceId, policy.capabilitySetFingerprint, true))
+        
+        
         library.setSourceEnabled(sourceId, false)
         library.setFavoritesPullEnabled(sourceId, false)
         val authorized = requireNotNull(library.sourceRemotePolicy(sourceId))
@@ -930,14 +1040,11 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
             "retired-publisher" to authorized.capabilitySetFingerprint,
             authorized.trustedPublisherFingerprint to "retired-grant",
         )) {
-            // Model a retained receipt from a different authority; never authorize that identity.
+            // Synchronization replaces authority metadata, never source-use preferences.
             library.saveSourceRemotePolicy(authorized.copy(trustedPublisherFingerprint = publisher,
                 capabilitySetFingerprint = grant))
             val restored = SourceInstallController(context, library).also { it.restoreInstalled() }
             val current = requireNotNull(library.sourceRemotePolicy(sourceId))
-            assertFalse(current.addWritebackEnabled)
-            assertFalse(current.removeWritebackEnabled)
-            assertFalse(current.moveWritebackEnabled)
             assertEquals(authorized.trustedPublisherFingerprint, current.trustedPublisherFingerprint)
             assertEquals(authorized.capabilitySetFingerprint, current.capabilitySetFingerprint)
             assertFalse(current.sourceEnabled)
@@ -949,15 +1056,15 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
     }
 
     @Test
-    fun queuedInstallerRestoreCannotResurrectRevokedWritebackReceipts() = runBlocking {
+    fun queuedInstallerRestoreCannotResurrectRetiredSourceOptions() = runBlocking {
         val packageInfo = installFixture()
         val sourceId = packageInfo.manifest.sourceId.value
         putCredential(sourceId)
         val install = SourceInstallController(context, library).also { it.restoreInstalled() }
-        assertTrue(install.setRemoteAddWritebackEnabled(true))
+        
         val policy = requireNotNull(library.sourceRemotePolicy(sourceId))
-        assertTrue(library.setRemoveWritebackEnabled(sourceId, policy.capabilitySetFingerprint, true))
-        assertTrue(library.setMoveWritebackEnabled(sourceId, policy.capabilitySetFingerprint, true))
+        
+        
         library.setSourceEnabled(sourceId, false)
         library.setFavoritesPullEnabled(sourceId, false)
         val restoringInstaller = SourceInstallController(context, library)
@@ -989,22 +1096,17 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
         try {
             withTimeout(5_000) { queued.await() }
             assertFalse("Installer must be queued after its real policy lookup", restore.isCompleted)
-            assertTrue(library.setAddWritebackEnabled(sourceId, policy.capabilitySetFingerprint, false))
-            assertTrue(library.setRemoveWritebackEnabled(sourceId, policy.capabilitySetFingerprint, false))
-            assertTrue(library.setMoveWritebackEnabled(sourceId, policy.capabilitySetFingerprint, false))
-            assertTrue(library.dismissFirstRemoteImportPrompt(sourceId, policy.capabilitySetFingerprint))
+            library.setSourceEnabled(sourceId, true)
+            library.setSourceEnabled(sourceId, false)
+            library.setFavoritesPullEnabled(sourceId, true)
             val revoked = requireNotNull(library.sourceRemotePolicy(sourceId))
-            assertFalse(revoked.addWritebackEnabled || revoked.removeWritebackEnabled || revoked.moveWritebackEnabled)
-            assertTrue(revoked.firstImportPromptDismissed)
             release.countDown()
             withTimeout(5_000) { restore.await() }
             val current = requireNotNull(library.sourceRemotePolicy(sourceId))
-            assertFalse("Queued installer persistence must not resurrect revoked ADD", current.addWritebackEnabled)
-            assertFalse("Queued installer persistence must not resurrect revoked REMOVE", current.removeWritebackEnabled)
-            assertFalse("Queued installer persistence must not resurrect revoked MOVE", current.moveWritebackEnabled)
+            assertFalse(current.sourceEnabled)
+            assertTrue(current.favoritesPullEnabled)
             assertEquals(revoked, current)
-            // The installer's returned projection can precede this later revocation;
-            // only current durable policy authorizes writes, not that cached projection.
+            // The returned projection may precede this later choice; durable options remain authoritative.
         } finally {
             release.countDown()
             restore.cancelAndJoin()

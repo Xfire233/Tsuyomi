@@ -76,6 +76,7 @@ internal fun ForumReaderRoute(
     val state = reader.state
     val bookmarks by remember(summary.identity, owner.flow) { owner.flow.observeBookmarks(summary.identity) }
         .collectAsStateWithLifecycle(initialValue = null)
+    val preferenceContext = LocalContext.current
     val preferencesRepository = (LocalContext.current.applicationContext as TsuyomiApplication).readerPreferencesRepository
     val requestedFlow by remember(summary.identity, preferencesRepository, preferences.flow) {
         preferencesRepository.requestedFlow(summary.identity, preferences)
@@ -94,7 +95,6 @@ internal fun ForumReaderRoute(
         }
     }
     val uriHandler = LocalUriHandler.current
-    var externalLink by rememberSaveable { mutableStateOf<String?>(null) }
     var externalLinkFailed by rememberSaveable { mutableStateOf(false) }
     val documentGeneration = state?.documentGeneration ?: 0L
     val imageGeneration = reader.imageGeneration
@@ -120,19 +120,20 @@ internal fun ForumReaderRoute(
         navigationTargets = emptyList(), // The typed forum binding is the sole navigation projection.
         currentContentId = state?.document?.identity?.contentId.orEmpty(),
         bookmarks = presentationBookmarks.orEmpty(),
-        onToggleBookmark = { locator -> scope.launch { owner.flow.toggleBookmark(locator) } },
+        onToggleBookmark = { locator -> scope.launch { preferenceContext.withImportMutationFeedback { owner.flow.toggleBookmark(locator) } } },
         onSelectBookmark = { locator -> reader.selectLocator(scope, locator) },
         onReturnToOrigin = { locator -> reader.selectLocator(scope, locator) },
-        onRemoveBookmark = { locator -> scope.launch { owner.flow.removeBookmark(locator) } },
+        onRemoveBookmark = { locator -> scope.launch { preferenceContext.withImportMutationFeedback { owner.flow.removeBookmark(locator) } } },
         requestedFlow = presentationFlow?.flow ?: preferences.flow ?: "scroll",
         hasFlowOverride = presentationFlow?.overridden == true,
-        onFlowOverrideChanged = { requested -> scope.launch { preferencesRepository.setFlowOverride(summary.identity, requested) } },
+        onFlowOverrideChanged = { requested -> scope.launch { preferenceContext.withImportMutationFeedback { preferencesRepository.setFlowOverride(summary.identity, requested) } } },
         onSelectContent = { target -> state?.let { snapshot ->
             ForumReaderBinding(snapshot) { action -> reader.dispatch(scope, action) }.select(target)
         } },
         onNavigateLink = { target -> when (target) {
             is ReaderLinkTarget.Internal -> reader.navigateLink(scope, target)
-            is ReaderLinkTarget.ExternalHttps -> externalLink = target.url
+            is ReaderLinkTarget.ExternalHttps -> try { uriHandler.openUri(target.url) }
+                catch (_: Exception) { externalLinkFailed = true }
         } },
         onNavigateUp = { navController.navigateUp() },
         imageStates = reader.imageStates,
@@ -142,7 +143,9 @@ internal fun ForumReaderRoute(
         onImageHidden = { reader.hideImage(it, imageGeneration) },
         onLocatorChanged = { locator, precision ->
             if (bookmarks != null && requestedFlow != null) scope.launch {
-                if (reader.saveProgress(locator, precision, documentGeneration)) owner.notifyLibraryChanged()
+                preferenceContext.withImportMutationFeedback {
+                    if (reader.saveProgress(locator, precision, documentGeneration)) owner.notifyLibraryChanged()
+                }
             }
         },
         preferences = preferences,
@@ -175,15 +178,6 @@ internal fun ForumReaderRoute(
         retryEnabled = !reader.isRetired,
         offlineCacheEnabled = !reader.isRetired,
     )
-    externalLink?.let { url -> TsuyomiDialog(
-        title = stringResource(R.string.publication_external_link_title),
-        text = stringResource(R.string.publication_external_link_scope) + "\n" + url,
-        onDismissRequest = { externalLink = null }, dismissLabel = stringResource(R.string.publication_cancel),
-        confirmLabel = stringResource(R.string.publication_open_browser), onConfirm = {
-            try { uriHandler.openUri(url); externalLink = null }
-            catch (_: Exception) { externalLink = null; externalLinkFailed = true }
-        },
-    ) }
     if (externalLinkFailed) TsuyomiDialog(
         title = stringResource(R.string.publication_external_link_title), text = stringResource(R.string.publication_external_unavailable),
         onDismissRequest = { externalLinkFailed = false }, confirmLabel = stringResource(R.string.publication_close),

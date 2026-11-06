@@ -868,6 +868,38 @@ class BookDetailInstrumentedTest {
         }
     }
 
+    @Test
+    fun mutationFeedbackSeparatesUnknownFailureCurrentObservationAndUnchangedTargets() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        var status by mutableStateOf(DetailMutationStatus(DetailMutationOperation.ADD_TAG, DetailMutationPhase.ERROR))
+        compose.setContent {
+            DisplayEnvironmentProvider(standardTestEnvironment) {
+                MaterialTheme { DetailMutationBanner(status) }
+            }
+        }
+        val generic = context.getString(R.string.book_mutation_error_generic, context.getString(R.string.book_mutation_tag))
+        compose.onNodeWithText(generic).assertIsDisplayed()
+        compose.onNodeWithText("（）", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("()", substring = true).assertDoesNotExist()
+        fun expect(reason: DetailMutationReason, phase: DetailMutationPhase, code: String? = null) {
+            compose.runOnIdle {
+                status = DetailMutationStatus(DetailMutationOperation.ADD_TO_REMOTE, phase, code, reason)
+            }
+            val message = context.getString(detailMutationReasonResource(reason))
+            val expected = if (phase == DetailMutationPhase.SUCCESS) message
+                else context.getString(R.string.book_mutation_error_reason, "加入网站收藏", message)
+            compose.onNodeWithText(expected).assertIsDisplayed()
+            code?.let { compose.onNodeWithText(it, substring = true).assertDoesNotExist() }
+        }
+        expect(DetailMutationReason.LOGIN_REQUIRED, DetailMutationPhase.ERROR, "session-expired")
+        expect(DetailMutationReason.UNRESOLVED, DetailMutationPhase.ERROR, "remote-result-unresolved")
+        expect(DetailMutationReason.CANCELLED, DetailMutationPhase.ERROR, "remote-operation-cancelled")
+        expect(DetailMutationReason.CURRENT_STATE_OBSERVED, DetailMutationPhase.SUCCESS, "current-state-observed-prior-outcome-unknown")
+        expect(DetailMutationReason.ALREADY_PRESENT, DetailMutationPhase.SUCCESS)
+        expect(DetailMutationReason.ALREADY_ABSENT, DetailMutationPhase.SUCCESS)
+        expect(DetailMutationReason.FAILED, DetailMutationPhase.ERROR, "unrecognized-diagnostic")
+    }
+
     @OptIn(ExperimentalTestApi::class)
     @Test
     fun adaptiveHeaderMovesTheWholeActionGroupAndPreservesTouchTargets() {

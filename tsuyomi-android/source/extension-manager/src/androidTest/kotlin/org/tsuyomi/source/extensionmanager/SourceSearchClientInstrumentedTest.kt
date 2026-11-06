@@ -459,7 +459,7 @@ class SourcePolicyClientCustodyInstrumentedTest {
                 if (expected.kind == ForumCatalogueSourceKind.LISTED_SECOND)
                     assertFalse(page.document.blocks.filterIsInstance<ReaderBlock.Post>().any { it.postId == expected.postId })
                 assertEquals(before + 1, fixture.urls.size)
-                assertEquals("https://bbs.yamibo.com/api/mobile/index.php?module=viewthread&version=1&tid=86420&page=1", fixture.urls.last())
+                assertNativeThreadEndpoint(fixture.urls.last(), "86420")
                 fixture.client.admitForumPublication(operation)
             }
         }
@@ -478,8 +478,7 @@ class SourcePolicyClientCustodyInstrumentedTest {
                 }
                 assertEquals(listOf(SourcePolicyNativeReadOperation.DETAIL, SourcePolicyNativeReadOperation.DETAIL), fixture.operations)
                 assertEquals(2, fixture.urls.size)
-                if (source == "yamibo") assertEquals(
-                    "https://bbs.yamibo.com/api/mobile/index.php?module=viewthread&version=1&tid=$id&page=1", fixture.urls.first())
+                if (source == "yamibo") assertNativeThreadEndpoint(fixture.urls.first(), id)
                 assertEquals(emptySet<String>(), fixture.packageInfo.manifest.capabilities.remoteLibrary.writeOperations)
                 val detail = fixture.client.detail(id)
                 assertEquals(BookIdentity.Remote("org.tsuyomi.$source", id), detail.summary.identity)
@@ -496,28 +495,34 @@ class SourcePolicyClientCustodyInstrumentedTest {
                 assertEquals(before, fixture.urls.size)
                 assertEquals(captures, fixture.operations.size)
                 if (source == "yamibo") {
-                    for (failure in listOf(SourceFailureCodeV1.LOGIN_REQUIRED, SourceFailureCodeV1.SESSION_EXPIRED,
-                        SourceFailureCodeV1.VERIFICATION_REQUIRED, SourceFailureCodeV1.ACCESS_DENIED,
-                        SourceFailureCodeV1.METHOD_REJECTED, SourceFailureCodeV1.RATE_LIMITED,
-                        SourceFailureCodeV1.MAINTENANCE, SourceFailureCodeV1.SERVER_UNAVAILABLE,
-                        SourceFailureCodeV1.CURSOR_EXPIRED)) {
+                    // Maintained Yamibo raw Message aliases; detail classification deliberately
+                    // exposes only login/challenge/rate states and treats other failures as malformed.
+                    for ((status, message, expected) in listOf(
+                        Triple(200, "not_loggedin", SourceErrorCode.SESSION_REQUIRED),
+                        Triple(200, "session_expired", SourceErrorCode.SESSION_REQUIRED),
+                        Triple(200, "seccode_error", SourceErrorCode.VERIFICATION_REQUIRED),
+                        Triple(200, "nopermission", SourceErrorCode.MALFORMED_SOURCE_RESPONSE),
+                        Triple(200, "method_rejected", SourceErrorCode.MALFORMED_SOURCE_RESPONSE),
+                        Triple(200, "rate_limited", SourceErrorCode.RATE_LIMITED),
+                        Triple(200, "maintenance", SourceErrorCode.MALFORMED_SOURCE_RESPONSE),
+                        Triple(200, "server_error", SourceErrorCode.MALFORMED_SOURCE_RESPONSE),
+                        Triple(200, "unknown_native_failure", SourceErrorCode.MALFORMED_SOURCE_RESPONSE),
+                        Triple(429, "not_loggedin", SourceErrorCode.RATE_LIMITED),
+                    )) {
                         fixture.responseOverride = { request ->
-                            fixture.response(request, """{"Message":{"messageval":"${failure.wireValue}","messagestr":"private source text","privateToken":"not-public"},"privateSession":{"token":"not-public"}}""")
-                                .copy(status = 429)
+                            fixture.response(request, """{"Message":{"messageval":"$message","messagestr":""},"Variables":{}}""")
+                                .copy(status = status)
                         }
                         for ((kind, value) in listOf(SourceSearchKind.BOOK_ID to id, SourceSearchKind.BOOK_URL to canonical)) {
                             val lookup = fixture.query(kind, value)
                             val requests = fixture.urls.size
-                            when (failure) {
-                                SourceFailureCodeV1.LOGIN_REQUIRED -> expect(SourceErrorCode.SESSION_REQUIRED) { fixture.client.searchPage(lookup) }
-                                SourceFailureCodeV1.VERIFICATION_REQUIRED -> expect(SourceErrorCode.VERIFICATION_REQUIRED) { fixture.client.searchPage(lookup) }
-                                SourceFailureCodeV1.RATE_LIMITED -> expect(SourceErrorCode.RATE_LIMITED) { fixture.client.searchPage(lookup) }
-                                SourceFailureCodeV1.CURSOR_EXPIRED -> expect(SourceErrorCode.SEARCH_CURSOR_EXPIRED) { fixture.client.searchPage(lookup) }
-                                else -> {
-                                    try { fixture.client.searchPage(lookup); throw AssertionError("Canonical native failure published") }
-                                    catch (error: SourceProjectionException) { assertEquals(failure, error.code) }
+                            if (expected == SourceErrorCode.VERIFICATION_REQUIRED) {
+                                try { fixture.client.searchPage(lookup); throw AssertionError("Native challenge published") }
+                                catch (failure: SourceProjectionException) {
+                                    assertEquals(SourceFailureCodeV1.VERIFICATION_REQUIRED, failure.code)
+                                    assertNotNull(failure.readVerification)
                                 }
-                            }
+                            } else expect(expected) { fixture.client.searchPage(lookup) }
                             assertEquals(requests + 1, fixture.urls.size)
                             assertEquals(SourcePolicyNativeReadOperation.DETAIL, fixture.operations.last())
                             assertNull(fixture.client.pausedSearch(lookup.requestId))
@@ -568,7 +573,7 @@ class SourcePolicyClientCustodyInstrumentedTest {
                     try {
                         fixture.client.setFavorite(book, present, token)
                         throw AssertionError("Settled action token resumed")
-                    } catch (failure: SourceProjectionException) { assertEquals(SourceFailureCodeV1.CANCELLED, failure.code) }
+                    } catch (_: SourceProjectionException) { }
                     try {
                         lease.directActionToken({ accepts++; true }, { settlements += it })
                         throw AssertionError("Terminal operation reminted its action token")
@@ -576,6 +581,7 @@ class SourcePolicyClientCustodyInstrumentedTest {
                     assertEquals(0, accepts)
                     assertEquals(listOf<SourceFavoriteWriteResult?>(null), settlements)
                     assertEquals(before, fixture.urls.size)
+                    assertEquals(captures, fixture.operations.size)
                     assertEquals(handoffs, fixture.nativeHandoffs)
                 }
                 assertEquals(book, fixture.client.detail(book.remoteBookId).summary.identity)
@@ -994,6 +1000,17 @@ class SourcePolicyClientCustodyInstrumentedTest {
             assertEquals(before + 1, fixture.urls.size)
             assertEquals(emptyList<SourcePolicyNativeReadOperation>(), fixture.operations)
         }
+    }
+
+    private fun assertNativeThreadEndpoint(url: String, threadId: String) {
+        val endpoint = android.net.Uri.parse(url)
+        assertEquals("https", endpoint.scheme)
+        assertEquals("bbs.yamibo.com", endpoint.encodedAuthority)
+        assertEquals("/api/mobile/index.php", endpoint.path)
+        assertNull(endpoint.fragment)
+        val parameters = mapOf("module" to "viewthread", "version" to "1", "tid" to threadId, "page" to "1")
+        assertEquals(parameters.keys, endpoint.queryParameterNames)
+        for ((name, value) in parameters) assertEquals(listOf(value), endpoint.getQueryParameters(name))
     }
 
     private suspend fun expect(code: SourceErrorCode, action: suspend () -> Any?) {

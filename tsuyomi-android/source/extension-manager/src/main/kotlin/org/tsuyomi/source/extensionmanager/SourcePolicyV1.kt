@@ -42,15 +42,16 @@ class SourcePolicyV1 internal constructor(
     val requiredExports: Set<String> = java.util.Collections.unmodifiableSet(buildSet {
         if (home != null) addAll(listOf("buildHomeRequestV2", "parseHomeV2"))
         if (account != null) add("parseAccountV1")
-        if (history != null) add("parseReadHistoryPageV1")
+        if (history != null) addAll(listOf("parseReadHistoryPageV1", "parseAccountV1"))
         if (favorites != null) {
+            add("parseAccountV1")
             add("parseFavoritesPageV1")
-            if (favorites.add != null || favorites.remove != null) add("parseFavoriteStateV1")
+            if (favorites.add != null || favorites.remove != null) addAll(listOf("parseFavoriteStateV1", "buildFavoriteMutationV1"))
         }
         if (forum != null) addAll(listOf("buildForumPageRequestV1", "parseForumPostResolutionV1", "parseForumPageV${forum.pageVersion}"))
         nativeReads?.routes?.forEach { route ->
             when (route.operation) {
-                SourcePolicyNativeReadOperation.SEARCH, SourcePolicyNativeReadOperation.SEARCH_AUTHOR -> addAll(listOf("getSearchDescriptorV1", "buildSearchRequestV1", "parseSearchStepV1", "classifyPage"))
+                SourcePolicyNativeReadOperation.SEARCH, SourcePolicyNativeReadOperation.SEARCH_AUTHOR -> add("classifyPage")
                 SourcePolicyNativeReadOperation.DETAIL -> addAll(listOf("buildDetailRequest", "parseDetail", "classifyPage"))
                 SourcePolicyNativeReadOperation.DIRECTORY -> addAll(listOf("buildDirectoryRequest", "parseDirectory", "classifyPage"))
                 SourcePolicyNativeReadOperation.UPDATE_CHECK -> addAll(listOf("buildUpdateCheckV2Request", "parseUpdateCheckV2", "classifyPage"))
@@ -95,14 +96,10 @@ class SourcePolicyNativeReadRoute internal constructor(
     val operation: SourcePolicyNativeReadOperation,
     val read: SourcePolicyRequest,
     val filters: List<SourcePolicyFilterConstraint>,
-    /** Closed family requiring independently admitted originating-book directory evidence. */
-    val directoryChapterFamily: String? = null,
     val searchKinds: List<SourceSearchKind> = emptyList(),
     /** Exact finite safe literal whose Home family collides with this native keyword/TAG query. */
     val searchValue: String? = null,
-) {
-    val directoryChapter: Boolean get() = directoryChapterFamily != null
-}
+)
 class SourcePolicyFilterConstraint internal constructor(val id: String, val value: String, val defaultValue: String)
 
 class SourcePolicyHome internal constructor() { val version: Int get() = 2 }
@@ -143,7 +140,6 @@ class SourcePolicyForumLimits internal constructor(
 enum class SourcePolicyBindingName(val wireValue: String) {
     BOOK_ID("bookId"), RECORD_ID("recordId"), ACCOUNT_ID("accountId"), AUTHOR_ID("authorId"), CURSOR("cursor"),
     PAGE("page"), THREAD_ID("threadId"), OWNER_ID("ownerId"), PID("pid"), ACTION("action"), CHAPTER_ID("chapterId"),
-    DIRECTORY_GROUP("directoryGroup"), DIRECTORY_BOOK_ID("directoryBookId"), DIRECTORY_CHAPTER_ID("directoryChapterId"),
 }
 enum class SourcePolicyBindingType(val wireValue: String) {
     ID("id"), POSITIVE_INTEGER("positiveInteger"), CURSOR("cursor"), ACTION("action"),
@@ -151,7 +147,6 @@ enum class SourcePolicyBindingType(val wireValue: String) {
 sealed interface SourcePolicyValue {
     class Literal internal constructor(val value: String) : SourcePolicyValue
     class Binding internal constructor(val name: SourcePolicyBindingName, val type: SourcePolicyBindingType) : SourcePolicyValue
-    class Secret internal constructor(val slot: String) : SourcePolicyValue
     class FilterValue internal constructor(val id: String, val defaultValue: String) : SourcePolicyValue
     class Template internal constructor(val parts: List<SourcePolicyValue>) : SourcePolicyValue
 }
@@ -170,47 +165,23 @@ class SourcePolicyUri internal constructor(
     val queryEncoding: SourcePolicyQueryEncoding,
 )
 class SourcePolicyBody internal constructor(val encoding: SourcePolicyBodyEncoding, val fields: List<SourcePolicyBodyField>)
-class SourcePolicyHeader internal constructor(val name: String, val prefix: String, val slot: String)
 class SourcePolicyRequest internal constructor(
     val destination: SourcePolicyUri,
     val method: NetworkMethod,
     val body: SourcePolicyBody?,
-    val headers: List<SourcePolicyHeader>,
+    val headers: List<Nothing>,
     val decode: DecodeMode,
     val referrer: SourcePolicyUri?,
     /** Every entry is the next exact GET destination; order is authenticated. */
     val redirects: List<SourcePolicyUri>,
     /** Optional exact non-secret Accept value; never an arbitrary read header map. */
     val accept: String? = null,
-    val publicResponseView: SourcePolicyPublicResponseView? = null,
 ) { val cache: String get() = "network-only" }
-class SourcePolicyPublicResponseView internal constructor() {
-    val version: Int get() = 1
-    val profile: String get() = "discuz-mobile"
-}
-sealed interface SourcePolicyExtraction {
-    class LiteralMarkers internal constructor(val before: String, val after: String) : SourcePolicyExtraction
-    class JsonStringField internal constructor(val path: List<String>) : SourcePolicyExtraction
-    class HtmlHiddenField internal constructor(val name: String, val formStart: String, val formEnd: String) : SourcePolicyExtraction
-    class HtmlBoundFormHiddenField internal constructor(
-        val binding: SourcePolicyBindingName, val prefix: String, val suffix: String, val name: String,
-    ) : SourcePolicyExtraction { val version: Int get() = 1 }
-}
-class SourcePolicySlot internal constructor(
-    val id: String, val extract: SourcePolicyExtraction, val maxBytes: Int, val lifetimeMs: Int,
-) { val singleUse: Boolean get() = true }
-class SourcePolicyIdentityAssertion internal constructor(
-    val binding: SourcePolicyBindingName, val extract: SourcePolicyExtraction, val maxBytes: Int,
-)
-class SourcePolicyResponse internal constructor(
-    val statuses: List<Int>, val mediaType: String, val maxBytes: Int, val maxFields: Int,
-    val slots: List<SourcePolicySlot>, val identityAssertions: List<SourcePolicyIdentityAssertion>,
-    internal val credentialBound: Boolean = false,
-)
-class SourcePolicyPreflight internal constructor(val request: SourcePolicyRequest, val response: SourcePolicyResponse) {
+class SourcePolicyPreflight internal constructor(val request: SourcePolicyRequest) {
     val nonMutating: Boolean get() = true
 }
+class SourcePolicyMutation internal constructor(val origin: HttpsOrigin, val method: NetworkMethod)
 class SourcePolicyFavoriteSequence internal constructor(
     val stateRead: SourcePolicyRequest, val verifyRead: SourcePolicyRequest,
-    val preflight: SourcePolicyPreflight?, val mutate: SourcePolicyRequest,
+    val preflight: SourcePolicyPreflight?, val mutate: SourcePolicyMutation,
 ) { val maxMutations: Int get() = 1 }

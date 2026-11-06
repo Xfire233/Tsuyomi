@@ -148,6 +148,7 @@ import org.tsuyomi.reader.engine.PreviewVisualWitness
 import org.tsuyomi.reader.engine.ReaderEpochs
 import org.tsuyomi.reader.engine.ReaderPresentation
 import org.tsuyomi.reader.engine.ReaderDocumentSession
+import org.tsuyomi.reader.engine.ReaderAdjacentNavigation
 import org.tsuyomi.reader.engine.effectiveReaderPresentation
 import org.tsuyomi.shared.locator.namesSameBookmarkPositionAs
 import org.tsuyomi.shared.backup.PortableReaderPreferences
@@ -599,6 +600,11 @@ fun ReaderSurface(
     chapterContentComplete: Boolean = true,
     /** First measured settled viewport per document session, not an ordinary reading advance. */
     onMountedLocator: ((ReaderLocator, LocatorPrecision) -> Unit)? = null,
+    chapterCompletionEnabled: Boolean = chapterContentComplete,
+    segmentedContent: Boolean = false,
+    dualPageLeadingSkip: Int = 0,
+    /** Optional host identity for a bounded local window; null results remain explicitly unknown. */
+    contentPositionLabel: ((ReaderLocator) -> String?)? = null,
 ) {
     val effectiveReturnAnchorState = returnAnchorState
         ?: rememberReaderReturnAnchorState(document.identity.book)
@@ -651,6 +657,10 @@ fun ReaderSurface(
             adjacentNavigation = adjacentNavigation,
             storyEndLabel = storyEndLabel,
             chapterContentComplete = chapterContentComplete,
+            chapterCompletionEnabled = chapterCompletionEnabled,
+            segmentedContent = segmentedContent,
+            dualPageLeadingSkip = dualPageLeadingSkip,
+            contentPositionLabel = contentPositionLabel,
             onSelectPost = onSelectPost,
             onNavigateLink = onNavigateLink,
             onNavigateUp = onNavigateUp,
@@ -739,6 +749,10 @@ private fun ReaderSurfaceContent(
     adjacentNavigation: ReaderAdjacentNavigation?,
     storyEndLabel: String?,
     chapterContentComplete: Boolean,
+    chapterCompletionEnabled: Boolean,
+    segmentedContent: Boolean,
+    dualPageLeadingSkip: Int,
+    contentPositionLabel: ((ReaderLocator) -> String?)?,
     onSelectPost: ((String) -> Unit)?,
     onNavigateLink: (ReaderLinkTarget) -> Unit,
     onNavigateUp: () -> Unit,
@@ -820,7 +834,20 @@ private fun ReaderSurfaceContent(
     var scrollStep by remember(session) { mutableStateOf(ReaderScrollStep(0L, 0)) }
     var pageTurnGeneration by remember(session) { mutableLongStateOf(0L) }
     var pageTurnTargetIndex by remember(session) { mutableIntStateOf(-1) }
-    val rawLayoutItems = rememberReaderLayoutItems(document, showPostHeaders, postPresentation)
+    val completeLayoutItems = rememberReaderLayoutItems(document, showPostHeaders, postPresentation)
+    val dualPrefixNeedsReset = effectivePresentation == ReaderPresentation.DUAL_PAGE &&
+        document.presentation == ReaderDocumentPresentation.FIXED_IMAGE && renderedBlockIndex < dualPageLeadingSkip
+    val projectedLeadingSkip = if (effectivePresentation == ReaderPresentation.DUAL_PAGE &&
+        document.presentation == ReaderDocumentPresentation.FIXED_IMAGE && !dualPrefixNeedsReset) dualPageLeadingSkip else 0
+    val rawLayoutItems = remember(completeLayoutItems, projectedLeadingSkip) {
+        if (projectedLeadingSkip > 0) completeLayoutItems.filter { it.rootBlockIndex >= projectedLeadingSkip }
+            .ifEmpty { completeLayoutItems } else completeLayoutItems
+    }
+    // Restoration or a flow change must not show a different page for the retained locator.
+    // Expose its prefix immediately while the existing host path resets the window projection.
+    LaunchedEffect(session, effectivePresentation, dualPageLeadingSkip, dualPrefixNeedsReset) {
+        if (dualPrefixNeedsReset) onSelectBookmark(session.previewPositionAtBlock(renderedBlockIndex, renderedCodePointOffset).locator)
+    }
     val rightToLeft = document.readingDirection == ReaderReadingDirection.RTL
     val physicalForward = if (rightToLeft) -1 else 1
     val artworkZoom = remember(session, previewLayoutKey) { ReaderArtworkZoom() }
@@ -910,11 +937,15 @@ private fun ReaderSurfaceContent(
     var pageDragJob by remember(session) { mutableStateOf<Job?>(null) }
     val currentPageLayout by rememberUpdatedState(pageLayout)
     val currentSession by rememberUpdatedState(session)
+    fun resetPageDrag() {
+        pageDragJob?.cancel()
+        pageDragJob = null
+        pageDragOffsetPx = 0f
+        pageDragSettling = false
+    }
     DisposableEffect(session, pageLayout, effectiveFlow) {
         onDispose {
-            pageDragJob?.cancel()
-            pageDragOffsetPx = 0f
-            pageDragSettling = false
+            resetPageDrag()
         }
     }
     val displayEnvironment = LocalDisplayEnvironment.current
@@ -949,9 +980,7 @@ private fun ReaderSurfaceContent(
     SideEffect {
         illustrations?.onOpening = {
             if (overlay != null || seekPreview != null) false else {
-                pageDragJob?.cancel()
-                pageDragOffsetPx = 0f
-                pageDragSettling = false
+                resetPageDrag()
                 true
             }
         }
@@ -973,6 +1002,7 @@ private fun ReaderSurfaceContent(
         navigationTargets.map { target ->
             if (target.contentId != currentContentId) null else {
                 val anchor = target.fragment?.let(document::targetForAnchor)
+                if (target.fragment != null && anchor == null) return@map null
                 val blockIndex = anchor?.let { value -> document.blocks.indexOfFirst { it.blockId == value.blockId } } ?: 0
                 if (blockIndex < 0) null else blockIndex to (anchor?.codePointOffset ?: 0)
             }
@@ -1046,15 +1076,18 @@ private fun ReaderSurfaceContent(
         internalNavigationGeneration++
         seekCallbackLifetime.active = false
         seekGestureGeneration++
-        pageDragJob?.cancel()
-        pageDragOffsetPx = 0f
-        pageDragSettling = false
+        resetPageDrag()
         pageTurnTargetIndex = -1
         scrollSeekPhase = ScrollSeekPhase.IDLE
         artworkZoom.reset()
     }
     fun jumpWithinDocument(blockIndex: Int, codePointOffset: Int, persist: Boolean = true) {
         val origin = committedBookmarkLocator
+        if (blockIndex < projectedLeadingSkip) {
+            returnAnchorState.requestExternalJump(origin)
+            onSelectBookmark(session.previewPositionAtBlock(blockIndex, codePointOffset).locator)
+            return
+        }
         beginInternalNavigation()
         val target = if (persist) {
             commitPosition(blockIndex, codePointOffset, ordinaryAdvance = false)
@@ -1078,13 +1111,18 @@ private fun ReaderSurfaceContent(
                         returnAnchorState.requestExternalJump(committedBookmarkLocator)
                         onNavigateLink(target)
                     } else if (target.fragment == null) {
-                        jumpWithinDocument(0, 0)
+                        if (projectedLeadingSkip == 0) jumpWithinDocument(0, 0)
+                        else {
+                            returnAnchorState.requestExternalJump(committedBookmarkLocator)
+                            onNavigateLink(target)
+                        }
                     } else {
                         val anchor = document.targetForAnchor(requireNotNull(target.fragment))
                         val targetBlockIndex = anchor?.let { value -> document.blocks.indexOfFirst { it.blockId == value.blockId } } ?: -1
-                        if (anchor != null && targetBlockIndex >= 0) {
+                        if (anchor != null && targetBlockIndex >= projectedLeadingSkip) {
                             jumpWithinDocument(targetBlockIndex, anchor.codePointOffset)
                         } else {
+                            returnAnchorState.requestExternalJump(committedBookmarkLocator)
                             onNavigateLink(target)
                         }
                     }
@@ -1121,6 +1159,12 @@ private fun ReaderSurfaceContent(
         seekPreview = null
         seekTargets.clear()
         seekGestureGeneration += 1
+    }
+
+    fun openOverlay(target: ReaderOverlay) {
+        cancelSeek()
+        resetPageDrag()
+        overlay = target
     }
 
     fun releaseScrollPreviewIfReady() {
@@ -1205,7 +1249,7 @@ private fun ReaderSurfaceContent(
     }
 
     fun reportChapterCompletion() {
-        if (chapterContentComplete && atChapterEnd && !chapterCompletionReported) {
+        if (chapterCompletionEnabled && atChapterEnd && !chapterCompletionReported) {
             chapterCompletionReported = true
             onChapterCompleted(currentContentId)
         }
@@ -1231,7 +1275,10 @@ private fun ReaderSurfaceContent(
         val target = navigationTargets.getOrNull(targetIndex) ?: return false
         val fragment = target.fragment
         if (target.contentId == currentContentId && fragment != null) {
-            val anchor = document.targetForAnchor(fragment) ?: return false
+            val anchor = document.targetForAnchor(fragment) ?: run {
+                onSelectContent(target)
+                return true
+            }
             val blockIndex = document.blocks.indexOfFirst { it.blockId == anchor.blockId }
             if (blockIndex < 0) return false
             if (edgeGesture && direction < 0) {
@@ -1281,13 +1328,15 @@ private fun ReaderSurfaceContent(
     }
 
     fun updatePageDrag(dragAmount: Float) {
-        if (!pageDragInteractive || pageDragSettling || seekPreview != null || illustrations?.selected != null || pageLayout.pages.isEmpty()) return
+        if (!pageDragInteractive || pageDragSettling || seekPreview != null || overlay != null ||
+            illustrations?.selected != null || !seekCallbackLifetime.active || pageLayout.pages.isEmpty()) return
         val proposed = (pageDragOffsetPx + dragAmount).coerceIn(-viewportSize.width.toFloat(), viewportSize.width.toFloat())
         val direction = (if (proposed < 0f) 1 else -1) * physicalForward
         pageDragOffsetPx = if (proposed == 0f || pageTarget(direction) != null) proposed else 0f
     }
 
     fun settlePageDrag(commit: Boolean) {
+        if (overlay != null || seekPreview != null || illustrations?.selected != null || !seekCallbackLifetime.active) return
         if (pageDragSettling || pageDragOffsetPx == 0f) return
         val openingOffset = pageDragOffsetPx
         val direction = (if (openingOffset < 0f) 1 else -1) * physicalForward
@@ -1299,6 +1348,7 @@ private fun ReaderSurfaceContent(
             0f
         }
         pageDragSettling = true
+        val dragOwner = seekCallbackLifetime
         pageDragJob = pageDragScope.launch {
             if (instantPageMotion) {
                 pageDragOffsetPx = targetOffset
@@ -1310,7 +1360,9 @@ private fun ReaderSurfaceContent(
                 )
             }
             currentCoroutineContext().ensureActive()
-            if (currentPageLayout !== pageLayout || currentSession !== session || illustrations?.selected != null) return@launch
+            if (currentPageLayout !== pageLayout || currentSession !== session || !dragOwner.active ||
+                currentSeekCallbackLifetime !== dragOwner || overlay != null || seekPreview != null ||
+                illustrations?.selected != null) return@launch
             if (shouldCommit) {
                 pageTurnTargetIndex = -1
                 commitPage(requireNotNull(targetPage))
@@ -1476,6 +1528,10 @@ private fun ReaderSurfaceContent(
         effectiveFlow == ReaderFlow.SCROLL -> ReaderPosition.fromPageIndex(displayBlockIndex, document.blocks.size)
         else -> previewPagePosition ?: readerPosition
     }
+    val boundedContentPositionLabel = if (!chapterContentComplete && effectiveFlow == ReaderFlow.SCROLL && contentPositionLabel != null) {
+        val locator = if (seekPreview == null) committedBookmarkLocator else seekTargets[displayBlockIndex]?.locator
+        locator?.let(contentPositionLabel) ?: stringResource(R.string.reader_position_unknown)
+    } else null
     val contentInsets = if (settings.immersive) WindowInsets.displayCutout else WindowInsets.safeDrawing
     val chromeVisibleForLayout = chromeVisible || overlay != null
     val bottomChromeOverlapPx = if (chromeVisibleForLayout) {
@@ -1550,7 +1606,9 @@ private fun ReaderSurfaceContent(
                             .onGloballyPositioned { illustrations?.canvasOrigin = it.positionInWindow() }
                             .testTag("reader-content-surface")
                             .readerTapZones(
-                                pagingEnabled = !eInk && effectiveFlow != ReaderFlow.SCROLL && seekPreview == null,
+                                gestureOwner = seekCallbackLifetime,
+                                pagingEnabled = !eInk && effectiveFlow != ReaderFlow.SCROLL && seekPreview == null &&
+                                    overlay == null && illustrations?.selected == null,
                                 tapPagingEnabled = effectiveFlow != ReaderFlow.SCROLL && seekPreview == null,
                                 onOpenImage = if (illustrations?.images?.isNotEmpty() == true) { position ->
                                     if (overlay == null && seekPreview == null) illustrations.openAt(position)
@@ -1558,7 +1616,9 @@ private fun ReaderSurfaceContent(
                                 onPrevious = { turnRenderedPage(-1) },
                                 onCenter = { chromeVisible = !chromeVisible },
                                 onNext = { turnRenderedPage(1) },
-                                onDrag = ::updatePageDrag,
+                                // Local callable-reference equality omits the captured page/layout.
+                                // A lambda lets updated callbacks track the actual rendered owner.
+                                onDrag = { amount -> updatePageDrag(amount) },
                                 onDragEnd = {
                                     settlePageDrag(
                                         abs(pageDragOffsetPx) >= viewportSize.width * ReaderPageSwipeThresholdFraction,
@@ -1571,7 +1631,8 @@ private fun ReaderSurfaceContent(
                         color = MaterialTheme.colorScheme.background,
                         contentColor = MaterialTheme.colorScheme.onBackground,
                     ) {
-                        key(session, previewLayoutKey, pageLayout, density.density, density.fontScale) {
+                        key(if (segmentedContent) document.identity else session, previewLayoutKey,
+                            if (segmentedContent) null else pageLayout, density.density, density.fontScale) {
                             val bodyNavigationGeneration = internalNavigationGeneration
                             val callbackLifetime = remember(bodyNavigationGeneration) { ReaderCallbackLifetime() }
                             DisposableEffect(callbackLifetime) { onDispose { callbackLifetime.active = false } }
@@ -1702,6 +1763,7 @@ private fun ReaderSurfaceContent(
                     continuous = effectivePresentation == ReaderPresentation.SCROLL,
                     visible = settings.progressVisible,
                     chapterContentComplete = chapterContentComplete,
+                    contentPositionLabel = boundedContentPositionLabel,
                     modifier = Modifier.onSizeChanged { readingInfoHeightPx = it.height },
                 )
             }
@@ -1725,7 +1787,7 @@ private fun ReaderSurfaceContent(
                     },
                     onOpenSearch = {
                         auxiliarySheetState.select(ReaderAuxiliaryTab.SEARCH)
-                        overlay = ReaderOverlay.AUXILIARY
+                        openOverlay(ReaderOverlay.AUXILIARY)
                     },
                 )
             }
@@ -1757,9 +1819,11 @@ private fun ReaderSurfaceContent(
                     onNextPage = { turnRenderedPage(1) },
                     continuousSeek = effectivePresentation == ReaderPresentation.SCROLL,
                     chapterContentComplete = chapterContentComplete,
+                    contentPositionLabel = boundedContentPositionLabel,
                     seekPreview = seekPreview,
                     onSeekPreview = preview@{ target ->
                         if (!seekCallbackLifetime.active || currentSeekCallbackLifetime !== seekCallbackLifetime) return@preview
+                        if (seekPreview == null) resetPageDrag()
                         if (effectivePresentation == ReaderPresentation.SCROLL) {
                             startScrollPreview(target)
                         } else {
@@ -1796,8 +1860,8 @@ private fun ReaderSurfaceContent(
                         if (seekCallbackLifetime.active && currentSeekCallbackLifetime === seekCallbackLifetime) cancelSeek()
                     },
                     onPreviousChapter = { cancelSeek(); selectAdjacentChapter(-1) },
-                    onOpenContents = { cancelSeek(); overlay = ReaderOverlay.AUXILIARY },
-                    onOpenSettings = { cancelSeek(); overlay = ReaderOverlay.SETTINGS },
+                    onOpenContents = { openOverlay(ReaderOverlay.AUXILIARY) },
+                    onOpenSettings = { openOverlay(ReaderOverlay.SETTINGS) },
                     onNextChapter = { cancelSeek(); selectAdjacentChapter(1) },
                 )
                 }
@@ -1816,7 +1880,9 @@ private fun ReaderSurfaceContent(
             onDismiss = { overlay = null },
             onSelectContent = { target ->
                 cancelSeek()
-                if (target.contentId == currentContentId && target.fragment != null) {
+                val anchor = target.fragment?.let(document::targetForAnchor)
+                val blockIndex = anchor?.let { value -> document.blocks.indexOfFirst { it.blockId == value.blockId } } ?: -1
+                if (target.contentId == currentContentId && target.fragment != null && blockIndex >= projectedLeadingSkip) {
                     dispatchInlineAction(ReaderInlineKind.Link(ReaderLinkTarget.Internal(target.contentId, target.fragment)))
                 } else {
                     returnAnchorState.requestExternalJump(committedBookmarkLocator)
@@ -2876,7 +2942,9 @@ private data class ReaderPagePresentation(
     val motionToken: Long,
 )
 
+@Composable
 private fun Modifier.readerTapZones(
+    gestureOwner: ReaderCallbackLifetime,
     pagingEnabled: Boolean,
     tapPagingEnabled: Boolean,
     onPrevious: () -> Boolean,
@@ -2888,43 +2956,49 @@ private fun Modifier.readerTapZones(
     rightToLeft: Boolean,
     onOpenImage: ((Offset) -> Unit)?,
     artworkActions: List<CustomAccessibilityAction> = emptyList(),
-): Modifier = semantics {
-    onClick(label = "显示或隐藏阅读控制") {
-        onCenter()
-        true
-    }
-    customActions = listOf(
-        CustomAccessibilityAction("上一页") { onPrevious() },
-        CustomAccessibilityAction("下一页") { onNext() },
-    ) + artworkActions
-}.then(
-    if (pagingEnabled) {
-        Modifier.pointerInput(onDrag, onDragEnd, onDragCancel) {
-            detectHorizontalDragGestures(
-                onHorizontalDrag = { change, dragAmount ->
-                    onDrag(dragAmount)
-                    change.consume()
-                },
-                onDragEnd = onDragEnd,
-                onDragCancel = onDragCancel,
-            )
-        }
-    } else {
-        Modifier
-    },
-).pointerInput(onPrevious, onCenter, onNext, tapPagingEnabled, rightToLeft, onOpenImage) {
-    detectTapGestures(onDoubleTap = onOpenImage, onLongPress = onOpenImage, onTap = { position ->
-        val fraction = (position.x / size.width).coerceIn(0f, 1f)
-        if (!tapPagingEnabled) {
+): Modifier {
+    val currentOnDrag by rememberUpdatedState(onDrag)
+    val currentOnDragEnd by rememberUpdatedState(onDragEnd)
+    val currentOnDragCancel by rememberUpdatedState(onDragCancel)
+    return semantics {
+        onClick(label = "显示或隐藏阅读控制") {
             onCenter()
-            return@detectTapGestures
+            true
         }
-        when {
-            fraction < 0.3f -> if (!(if (rightToLeft) onNext() else onPrevious())) onCenter()
-            fraction > 0.7f -> if (!(if (rightToLeft) onPrevious() else onNext())) onCenter()
-            else -> onCenter()
-        }
-    })
+        customActions = listOf(
+            CustomAccessibilityAction("上一页") { onPrevious() },
+            CustomAccessibilityAction("下一页") { onNext() },
+        ) + artworkActions
+    }.then(
+        if (pagingEnabled) {
+            // A drag changes rendering every frame; callback replacement is not a new gesture owner.
+            Modifier.pointerInput(gestureOwner) {
+                detectHorizontalDragGestures(
+                    onHorizontalDrag = { change, dragAmount ->
+                        currentOnDrag(dragAmount)
+                        change.consume()
+                    },
+                    onDragEnd = { currentOnDragEnd() },
+                    onDragCancel = { currentOnDragCancel() },
+                )
+            }
+        } else {
+            Modifier
+        },
+    ).pointerInput(onPrevious, onCenter, onNext, tapPagingEnabled, rightToLeft, onOpenImage) {
+        detectTapGestures(onDoubleTap = onOpenImage, onLongPress = onOpenImage, onTap = { position ->
+            val fraction = (position.x / size.width).coerceIn(0f, 1f)
+            if (!tapPagingEnabled) {
+                onCenter()
+                return@detectTapGestures
+            }
+            when {
+                fraction < 0.3f -> if (!(if (rightToLeft) onNext() else onPrevious())) onCenter()
+                fraction > 0.7f -> if (!(if (rightToLeft) onPrevious() else onNext())) onCenter()
+                else -> onCenter()
+            }
+        })
+    }
 }
 
 private const val ReaderPageSwipeThresholdFraction = 0.18f

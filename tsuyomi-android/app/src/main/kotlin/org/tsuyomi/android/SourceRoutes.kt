@@ -237,6 +237,7 @@ private fun NavGraphBuilder.browseRoute(navController: NavHostController, owner:
                 }
                 }
             },
+            onSessionChoice = owner.installer::selectSessionChoice,
             onApproveInstall = { allowDowngrade, allowLegacyMigration, allowNonOfficial ->
                 scope.launch {
                     if (displayedApprovalDigest != null) owner.installer.approve(
@@ -422,10 +423,11 @@ private fun NavGraphBuilder.remoteLibraryRoute(
                 val operation = if (status.operation == "remove") "从网站收藏移除" else "移动网站收藏"
                 when (val result = status.result) {
                     RemoteMutationUiResult.Confirmed -> status.targetName?.let { "已${operation}至「$it」" } ?: "已完成${operation}"
+                    RemoteMutationUiResult.CurrentStateObserved -> "已核对当前状态；先前操作结果仍未知，可发起新操作"
                     RemoteMutationUiResult.Unresolved -> "${operation}结果待确认"
                     RemoteMutationUiResult.Cancelled -> "${operation}已取消"
-                    is RemoteMutationUiResult.Failure -> if (result.safeCode == "source-disabled" || result.safeCode == "favorites-pull-disabled")
-                        modernFailureMessage(result.safeCode) else "${operation}失败：${result.safeCode}"
+                    is RemoteMutationUiResult.Failure -> "${operation}未完成。${org.tsuyomi.feature.book.detailMutationReasonMessage(
+                        org.tsuyomi.feature.book.DetailMutationReason.fromSafeCode(result.safeCode) ?: org.tsuyomi.feature.book.DetailMutationReason.FAILED)}"
                 }
             }
             else -> null
@@ -439,7 +441,6 @@ private fun NavGraphBuilder.remoteLibraryRoute(
             state = viewState,
             message = mirrorDisabledReason(owner, mirrorBindingId ?: activePackage?.manifest?.sourceId?.value)?.let { modernFailureMessage(it) } ?: message,
             refreshFailure = remote.status is RemoteLibraryRouteStatus.Failure && visibleBooks.isNotEmpty(),
-            copyConfirmationVisible = remote.copyConfirmationVisible,
             onNavigateUp = { navController.navigateUp() },
             onRefresh = {
                 scope.launch {
@@ -452,12 +453,6 @@ private fun NavGraphBuilder.remoteLibraryRoute(
             onRequestCopy = {
                 scope.launch {
                     if (remote.requestCopy() != null) owner.notifyLibraryChanged()
-                }
-            },
-            onDismissCopy = remote::dismissCopy,
-            onConfirmCopy = {
-                scope.launch {
-                    if (remote.confirmCopy() != null) owner.notifyLibraryChanged()
                 }
             },
             onOpenVerification = owner::navigateToVerification,
@@ -503,9 +498,6 @@ private fun NavGraphBuilder.remoteLibraryRoute(
                     owner.notifyLibraryChanged()
                 }
             },
-            jitPrompt = remote.jitPrompt,
-            onConfirmJitPrompt = { scope.launch { remote.confirmJitPrompt() } },
-            onDismissJitPrompt = remote::dismissJitPrompt,
             coverState = { book -> owner.flow.coverState(book) },
             onCoverVisibility = owner.flow::setCoverVisible,
         )
@@ -697,7 +689,7 @@ internal fun NavGraphBuilder.detailRoute(
             entry.savedStateHandle.getStateFlow<Boolean?>(RemoteBookMembershipKey, null)
         }.collectAsStateWithLifecycle()
         val remoteMembership = if (modernFavorites) {
-            if (packageInfo != null && summary != null) modern.favoritePresence(packageInfo, summary.identity) else null
+            if (packageInfo != null && summary != null) detail.favoritePresence(packageInfo, summary.identity) else null
         } else savedRemoteMembership
         val modernAddUnavailable = packageInfo?.takeIf { modernFavorites }?.let { modern.favoriteWriteUnavailableReason(it, true) }
         val modernAddUnavailableText = modernAddUnavailable?.let { favoriteWriteUnavailableMessage(it) }
@@ -759,19 +751,19 @@ internal fun NavGraphBuilder.detailRoute(
                 sourceSearchRouteOwner(searchEntry, owner).submitAuthor(reference)
             }
         }
-        var destinationMenuExpanded by remember { mutableStateOf(false) }
-        var destinationTargets by remember { mutableStateOf<List<org.tsuyomi.shared.sourcecontract.RemoteTarget>>(emptyList()) }
+        var destinationMenuExpanded by remember(summary?.identity, packageInfo?.packageSha256, owner.credentialGeneration, modern.authorityGeneration) { mutableStateOf(false) }
+        var destinationTargets by remember(summary?.identity, packageInfo?.packageSha256, owner.credentialGeneration, modern.authorityGeneration) { mutableStateOf<List<org.tsuyomi.shared.sourcecontract.RemoteTarget>>(emptyList()) }
         var loadingDestinationTargets by remember { mutableStateOf(false) }
         var selectedDestinationCollections by remember { mutableStateOf<Set<String>>(emptySet()) }
         var remoteRemoveConfirmationVisible by remember(summary?.identity, packageInfo?.packageSha256, owner.credentialGeneration, modern.authorityGeneration) { mutableStateOf(false) }
-        var remoteMoveTargetSelectionVisible by remember { mutableStateOf(false) }
-        var pendingRemoteMoveOnly by remember { mutableStateOf(false) }
-        var selectedWebsiteTargetId by remember { mutableStateOf<String?>(null) }
-        var destinationMessage by remember { mutableStateOf<String?>(null) }
-        var pendingWebsiteAuthorizationOperation by remember(summary?.identity, packageInfo?.packageSha256, owner.credentialGeneration, modern.authorityGeneration) { mutableStateOf<String?>(null) }
-        var pendingWebsiteTargetId by remember { mutableStateOf<String?>(null) }
-        var partialMoveTargetName by remember { mutableStateOf<String?>(null) }
-        LaunchedEffect(summary?.identity, packageInfo?.packageSha256, packageInfo?.effectiveGrantFingerprint, owner.credentialGeneration, modern.authorityGeneration, modern.favoritesObservedAt) {
+        var remoteMoveTargetSelectionVisible by remember(summary?.identity, packageInfo?.packageSha256, owner.credentialGeneration, modern.authorityGeneration) { mutableStateOf(false) }
+        var selectedWebsiteTargetId by remember(summary?.identity, packageInfo?.packageSha256, owner.credentialGeneration, modern.authorityGeneration) { mutableStateOf<String?>(null) }
+        val destinationContext = LocalContext.current
+        fun destinationFailure(code: String): String = destinationContext.getString(org.tsuyomi.feature.book.detailMutationReasonResource(
+            org.tsuyomi.feature.book.DetailMutationReason.fromSafeCode(code) ?: org.tsuyomi.feature.book.DetailMutationReason.FAILED))
+        var destinationMessage by remember(summary?.identity, packageInfo?.packageSha256, owner.credentialGeneration, modern.authorityGeneration) { mutableStateOf<String?>(null) }
+        var partialMoveTargetName by remember(summary?.identity, packageInfo?.packageSha256, owner.credentialGeneration, modern.authorityGeneration) { mutableStateOf<String?>(null) }
+        LaunchedEffect(summary?.identity, packageInfo?.packageSha256, packageInfo?.effectiveGrantFingerprint, owner.credentialGeneration, modern.authorityGeneration, modern.favoritesObservedAt, remoteMembership) {
             val identity = summary?.identity
             entry.savedStateHandle.set<Boolean?>(RemoteBookMembershipKey, null)
             if (identity == null) return@LaunchedEffect
@@ -779,7 +771,7 @@ internal fun NavGraphBuilder.detailRoute(
             if (owner.requiresExplicitNativeRead(requestedPackage)) return@LaunchedEffect
             val membership = if (requestedPackage?.sourcePolicy != null) {
                 // Retained mirror content and saved UI bits do not establish live website membership.
-                modern.favoritePresence(requestedPackage, identity) ?: return@LaunchedEffect
+                detail.favoritePresence(requestedPackage, identity) ?: return@LaunchedEffect
             } else {
                 val snapshot = requestedPackage?.let { owner.flow.remoteMirrorSnapshot(it) }
                 snapshot?.books?.any { it.book.identity == identity } == true
@@ -815,12 +807,12 @@ internal fun NavGraphBuilder.detailRoute(
             val expectedPackage = packageInfo
                 ?.takeIf { it.manifest.sourceId.value == expectedSourceId }
             if (expectedPackage == null) {
-                destinationMessage = "source-changed"
+                destinationMessage = destinationFailure("source-changed")
                 return false
             }
             val current = owner.flow.controlledBrowserOwner(expectedPackage)
             if (!current()) {
-                destinationMessage = "source-changed"
+                destinationMessage = destinationFailure("source-changed")
                 return false
             }
             if (expectedPackage.sourcePolicy != null) {
@@ -829,13 +821,13 @@ internal fun NavGraphBuilder.detailRoute(
             }
             val result = owner.flow.listRemoteTargets()
             if (!current()) {
-                destinationMessage = "source-changed"
+                destinationMessage = destinationFailure("source-changed")
                 return false
             }
             when (result) {
                 is RemoteTargetReadResult.Success -> {
                     if (result.sourceId != expectedSourceId) {
-                        destinationMessage = "source-identity-mismatch"
+                        destinationMessage = destinationFailure("source-identity-mismatch")
                         return false
                     }
                     destinationTargets = result.targets
@@ -848,7 +840,7 @@ internal fun NavGraphBuilder.detailRoute(
                 RemoteTargetReadResult.LoginRequired -> destinationMessage = "需要登录"
                 RemoteTargetReadResult.VerificationRequired -> destinationMessage = "需要完成验证"
                 RemoteTargetReadResult.Cancelled -> destinationMessage = "操作已取消"
-                is RemoteTargetReadResult.Failure -> destinationMessage = result.safeCode
+                is RemoteTargetReadResult.Failure -> destinationMessage = destinationFailure(result.safeCode)
             }
             return false
         }
@@ -856,7 +848,7 @@ internal fun NavGraphBuilder.detailRoute(
             if (remoteMoveRequest <= 0L) return@LaunchedEffect
             val sourceId = summary?.identity?.sourceId
             if (sourceId == null) {
-                destinationMessage = "source-not-open"
+                destinationMessage = destinationFailure("source-not-open")
             } else if (loadRemoteDestinationTargets(sourceId)) {
                 if (destinationTargets.isEmpty()) {
                     destinationMessage = "网站目标不可用"
@@ -922,21 +914,9 @@ internal fun NavGraphBuilder.detailRoute(
                 }
                 RemoteTargetedAddResult.Unresolved -> destinationMessage = "网站结果待确认"
                 RemoteTargetedAddResult.Cancelled -> destinationMessage = "操作已取消"
-                is RemoteTargetedAddResult.Failure -> destinationMessage = result.safeCode
+                is RemoteTargetedAddResult.Failure -> destinationMessage = destinationFailure(result.safeCode)
             }
             owner.notifyLibraryChanged()
-        }
-        suspend fun missingWebsiteAuthorization(
-            book: org.tsuyomi.shared.sourcecontract.SourceBookSummary,
-            targetId: String?,
-        ): String? {
-            if (!owner.flow.writebackAuthorized(book.identity.sourceId, "add")) return "add"
-            val target = selectedWebsiteTarget(targetId)
-            val defaultTarget = defaultRemoteTarget(destinationTargets)
-            return if (
-                websiteGroupingEnabled && target != null && defaultTarget != null && target.targetId != defaultTarget.targetId &&
-                !owner.flow.writebackAuthorized(book.identity.sourceId, "move")
-            ) "move" else null
         }
         suspend fun applyFlatFavorite(book: org.tsuyomi.shared.sourcecontract.SourceBookSummary,
             lease: org.tsuyomi.source.extensionmanager.SourceFavoriteWriteLease) {
@@ -952,12 +932,12 @@ internal fun NavGraphBuilder.detailRoute(
             val options = owner.installer.sourcePolicies[book.identity.sourceId]
             val lease = capturedLease ?: options?.let { modern.captureFavoriteAction(expectedPackage, book, true, it) }
             if (lease == null) {
-                detail.favoriteActionUnavailable(book, true, modernAddUnavailableText ?: "favorite-owner-retired")
+                detail.favoriteActionUnavailable(book, true, modernAddUnavailable ?: "favorite-owner-retired")
                 return
             }
             modernActionLease = lease
-            if (modern.favoriteWritePermissions?.addWritebackEnabled != true) pendingWebsiteAuthorizationOperation = "add"
-            else scope.launch { applyFlatFavorite(book, lease) }
+            val selection = owner.flow.favoriteSelectionOwner(book)
+            scope.launch { if (selection() && navController.currentBackStackEntry === entry) applyFlatFavorite(book, lease) }
         }
         LaunchedEffect(remoteDestinationRequest, requestedPackage.first, packageInfo?.packageSha256) {
             if (remoteDestinationRequest <= 0L || !requestedPackage.first) return@LaunchedEffect
@@ -966,7 +946,7 @@ internal fun NavGraphBuilder.detailRoute(
                 val capturedLease = summary?.let { owner.flow.takeFavoriteAction(it.identity, true) }
                 if (capturedLease != null) requestFlatFavorite(capturedLease)
                 else summary?.let { detail.favoriteActionUnavailable(it, true,
-                    modernAddUnavailableText ?: "插件或登录状态已更改，请重新请求加入网站收藏") }
+                    modernAddUnavailable ?: "favorite-owner-retired") }
                 return@LaunchedEffect
             }
             destinationMenuExpanded = true
@@ -975,7 +955,7 @@ internal fun NavGraphBuilder.detailRoute(
             val requestedTargetId = entry.savedStateHandle.remove<String>(RemoteDestinationTargetIdKey)
             try {
                 if (identity == null) {
-                    destinationMessage = "source-not-open"
+                    destinationMessage = destinationFailure("source-not-open")
                 } else {
                     val selectedCollections = selectedManualDestinations(identity)
                     if (loadRemoteDestinationTargets(identity.sourceId) && summary?.identity == identity) {
@@ -1094,7 +1074,7 @@ internal fun NavGraphBuilder.detailRoute(
                 scope.launch {
                     try {
                         if (identity == null) {
-                            destinationMessage = "source-not-open"
+                            destinationMessage = destinationFailure("source-not-open")
                         } else {
                             val selectedCollections = selectedManualDestinations(identity)
                             if (loadRemoteDestinationTargets(identity.sourceId) && summary?.identity == identity) {
@@ -1140,15 +1120,9 @@ internal fun NavGraphBuilder.detailRoute(
                     },
                     onApplyWebsite = if (modernFavorites) null else { targetId ->
                         selectedWebsiteTargetId = targetId
-                        pendingWebsiteTargetId = targetId
                         summary?.let { book ->
                             scope.launch {
-                                val missingOperation = missingWebsiteAuthorization(book, targetId)
-                                if (missingOperation != null) {
-                                    pendingWebsiteAuthorizationOperation = missingOperation
-                                } else {
-                                    applyWebsiteDestination(book, targetId)
-                                }
+                                applyWebsiteDestination(book, targetId)
                             }
                         }
                     },
@@ -1157,7 +1131,7 @@ internal fun NavGraphBuilder.detailRoute(
                     flatWebsiteUnavailableReason = modernAddUnavailableText,
                 )
             },
-            destinationMessage = destinationMessage?.let { if (it == "source-disabled" || it == "favorites-pull-disabled") modernFailureMessage(it) else it },
+            destinationMessage = destinationMessage,
             partialMoveTargetName = partialMoveTargetName.takeIf { websiteGroupingEnabled },
             onKeepDefaultLibrary = {
                 destinationMessage = null
@@ -1171,8 +1145,12 @@ internal fun NavGraphBuilder.detailRoute(
                                 destinationMessage = "已完成移动"
                                 partialMoveTargetName = null
                             }
+                            RemoteMutationUiResult.CurrentStateObserved -> {
+                                destinationMessage = "已核对当前状态；先前移动结果仍未知，可重新选择目标"
+                                partialMoveTargetName = null
+                            }
                             RemoteMutationUiResult.Unresolved -> destinationMessage = "移动结果仍待确认"
-                            RemoteMutationUiResult.Cancelled -> destinationMessage = "移动未执行，可再次重试"
+                            RemoteMutationUiResult.Cancelled -> destinationMessage = "移动已取消；请先核对网站当前状态"
                             is RemoteMutationUiResult.Failure -> destinationMessage = "移动重试失败"
                         }
                     }
@@ -1217,66 +1195,6 @@ internal fun NavGraphBuilder.detailRoute(
             },
         )
         }
-        val pendingOperation = pendingWebsiteAuthorizationOperation
-        if (pendingOperation != null && summary != null) {
-            val operationLabel = if (pendingOperation == "add") "加入网站收藏" else "移动网站收藏"
-            TsuyomiDialog(
-                onDismissRequest = {
-                    pendingWebsiteAuthorizationOperation = null
-                    pendingWebsiteTargetId = null
-                    pendingRemoteMoveOnly = false
-                },
-                title = "允许${operationLabel}？",
-                text = if (pendingOperation == "add") {
-                    if (modernFavorites) "允许 Tsuyomi 将《${summary.title}》加入网站收藏吗？以后明确点击加入时使用此授权。本地书架、收藏夹和阅读进度不变。"
-                    else "允许 Tsuyomi 将《${summary.title}》加入网站收藏吗？"
-                } else {
-                    "允许 Tsuyomi 在网站收藏中移动《${summary.title}》吗？"
-                },
-                confirmLabel = "允许",
-                dismissLabel = "取消",
-                onConfirm = {
-                        if (modernFavorites) {
-                            val lease = modernActionLease ?: return@TsuyomiDialog
-                            val expectedPackage = packageInfo ?: return@TsuyomiDialog
-                            val requestedBook = summary
-                            modernActionLease = null
-                            pendingWebsiteAuthorizationOperation = null
-                            scope.launch {
-                                if (modern.authorizeFavoriteWrite(expectedPackage, true, lease)) applyFlatFavorite(requestedBook, lease)
-                                else detail.favoriteActionUnavailable(requestedBook, true, "加入网站收藏授权未能保存；请核对账号与插件")
-                            }
-                            return@TsuyomiDialog
-                        }
-                        pendingWebsiteAuthorizationOperation = null
-                        scope.launch {
-                            if (!owner.flow.authorizeWriteback(summary.identity.sourceId, pendingOperation, true)) {
-                                destinationMessage = "$operationLabel 授权未能保存"
-                                return@launch
-                            }
-                            if (pendingRemoteMoveOnly) {
-                                val target = destinationTargets.firstOrNull { it.targetId == pendingWebsiteTargetId }
-                                pendingRemoteMoveOnly = false
-                                pendingWebsiteTargetId = null
-                                if (target == null) {
-                                    destinationMessage = "网站目标不可用"
-                                } else {
-                                    detail.moveSelectedBookOnWebsite(target.targetId, target.displayName)
-                                    owner.notifyLibraryChanged()
-                                }
-                            } else {
-                                val nextOperation = missingWebsiteAuthorization(summary, pendingWebsiteTargetId)
-                                if (nextOperation != null) {
-                                    pendingWebsiteAuthorizationOperation = nextOperation
-                                } else {
-                                    applyWebsiteDestination(summary, pendingWebsiteTargetId)
-                                    pendingWebsiteTargetId = null
-                                }
-                            }
-                        }
-                },
-            )
-        }
         if (remoteMoveTargetSelectionVisible && summary != null) {
             TsuyomiDialog(
                 onDismissRequest = { remoteMoveTargetSelectionVisible = false },
@@ -1286,17 +1204,9 @@ internal fun NavGraphBuilder.detailRoute(
                         val target = destinationTargets[index]
                         TsuyomiButton(text = target.displayName, style = TsuyomiButtonStyle.TEXT, onClick = {
                             remoteMoveTargetSelectionVisible = false
-                            pendingWebsiteTargetId = target.targetId
-                            pendingRemoteMoveOnly = true
                             scope.launch {
-                                if (!owner.flow.writebackAuthorized(summary.identity.sourceId, "move")) {
-                                    pendingWebsiteAuthorizationOperation = "move"
-                                } else {
-                                    pendingRemoteMoveOnly = false
-                                    pendingWebsiteTargetId = null
-                                    detail.moveSelectedBookOnWebsite(target.targetId, target.displayName)
-                                    owner.notifyLibraryChanged()
-                                }
+                                detail.moveSelectedBookOnWebsite(target.targetId, target.displayName)
+                                owner.notifyLibraryChanged()
                             }
                         })
                     }
@@ -1326,13 +1236,10 @@ internal fun NavGraphBuilder.detailRoute(
                         remoteRemoveConfirmationVisible = false
                         if (modernFavorites) {
                             val lease = modernActionLease ?: return@TsuyomiDialog
-                            val expectedPackage = packageInfo ?: return@TsuyomiDialog
                             modernActionLease = null
+                            val selection = owner.flow.favoriteSelectionOwner(summary)
                             scope.launch {
-                                if (!modern.authorizeFavoriteWrite(expectedPackage, false, lease)) {
-                                    detail.favoriteActionUnavailable(summary, false, "从网站收藏移除授权未能保存；请核对账号与插件")
-                                    return@launch
-                                }
+                                if (!selection() || navController.currentBackStackEntry !== entry) return@launch
                                 detail.removeSelectedBookFromWebsite(lease)
                                 if (detail.selectedBook?.identity == summary.identity && modern.canPublishFavoriteResult(summary.identity) &&
                                     detail.mutation?.operation == org.tsuyomi.feature.book.DetailMutationOperation.REMOVE_FROM_REMOTE &&
@@ -1342,15 +1249,10 @@ internal fun NavGraphBuilder.detailRoute(
                             return@TsuyomiDialog
                         }
                         scope.launch {
-                            val sourceId = summary.identity.sourceId
-                            val admitted = owner.flow.writebackAuthorized(sourceId, "remove") ||
-                                owner.flow.authorizeWriteback(sourceId, "remove", true)
-                            if (admitted) {
-                                detail.removeSelectedBookFromWebsite()
-                                owner.notifyLibraryChanged()
-                                if (detail.mutation?.phase == org.tsuyomi.feature.book.DetailMutationPhase.SUCCESS) {
-                                    entry.savedStateHandle[RemoteBookMembershipKey] = false
-                                }
+                            detail.removeSelectedBookFromWebsite()
+                            owner.notifyLibraryChanged()
+                            if (detail.mutation?.phase == org.tsuyomi.feature.book.DetailMutationPhase.SUCCESS) {
+                                entry.savedStateHandle[RemoteBookMembershipKey] = false
                             }
                         }
                 },
@@ -1389,7 +1291,6 @@ private fun NavGraphBuilder.readerRoute(
         val scope = rememberCoroutineScope()
         val resources = LocalResources.current
         val uriHandler = LocalUriHandler.current
-        var externalLink by rememberSaveable { mutableStateOf<String?>(null) }
         var externalLinkFailure by rememberSaveable { mutableStateOf<String?>(null) }
         val reader = rememberSourceReaderRouteOwner(entry, owner.flow)
         DisposableEffect(reader) {
@@ -1473,6 +1374,7 @@ private fun NavGraphBuilder.readerRoute(
         val imageGeneration = reader.imageGeneration
         val identity = document?.identity?.book ?: owner.flow.selectedBook?.identity
             ?.takeIf { reader.sourceReady && requestedPackage.first && packageInfo != null }
+        val preferenceContext = LocalContext.current
         val preferencesRepository =
             (LocalContext.current.applicationContext as TsuyomiApplication).readerPreferencesRepository
         key(identity) {
@@ -1501,14 +1403,14 @@ private fun NavGraphBuilder.readerRoute(
             } else emptyList(),
             currentContentId = reader.currentChapter?.chapterId.orEmpty(),
             bookmarks = bookmarks.orEmpty(),
-            onToggleBookmark = { locator -> scope.launch { owner.flow.toggleBookmark(locator) } },
+            onToggleBookmark = { locator -> scope.launch { preferenceContext.withImportMutationFeedback { owner.flow.toggleBookmark(locator) } } },
             onSelectBookmark = { locator -> scope.launch { reader.selectBookmark(locator) } },
             onReturnToOrigin = { locator -> scope.launch { reader.selectLocator(locator) } },
-            onRemoveBookmark = { locator -> scope.launch { owner.flow.removeBookmark(locator) } },
+            onRemoveBookmark = { locator -> scope.launch { preferenceContext.withImportMutationFeedback { owner.flow.removeBookmark(locator) } } },
             requestedFlow = requestedFlow?.flow ?: readerPreferences.flow ?: "scroll",
             hasFlowOverride = requestedFlow?.overridden == true,
             onFlowOverrideChanged = { requested ->
-                identity?.let { book -> scope.launch { preferencesRepository.setFlowOverride(book, requested) } }
+                identity?.let { book -> scope.launch { preferenceContext.withImportMutationFeedback { preferencesRepository.setFlowOverride(book, requested) } } }
             },
             onSelectContent = { target ->
                 reader.chapters.firstOrNull { it.chapterId == target.contentId }?.let { chapter ->
@@ -1523,7 +1425,8 @@ private fun NavGraphBuilder.readerRoute(
             onDismissFailure = reader::dismissFailure,
             onNavigateLink = { target -> when (target) {
                 is ReaderLinkTarget.Internal -> scope.launch { reader.navigateLink(target) }
-                is ReaderLinkTarget.ExternalHttps -> externalLink = target.url
+                is ReaderLinkTarget.ExternalHttps -> try { uriHandler.openUri(target.url) }
+                    catch (_: Exception) { externalLinkFailure = resources.getString(R.string.publication_external_unavailable) }
             } },
             onNavigateUp = { navController.navigateUp() },
             imageStates = reader.imageStates,
@@ -1549,14 +1452,16 @@ private fun NavGraphBuilder.readerRoute(
                 )
             },
             onLocatorChanged = { locator, precision ->
-                scope.launch { reader.saveProgress(locator, precision, documentGeneration) }
+                scope.launch { preferenceContext.withImportMutationFeedback { reader.saveProgress(locator, precision, documentGeneration) } }
             },
             onChapterCompleted = { chapterId ->
                 val activeDocument = reader.document ?: return@ReaderScreen
                 val identity = activeDocument.identity.book as? BookIdentity.Remote ?: return@ReaderScreen
                 scope.launch {
-                    owner.flow.markChapterCompleted(identity, chapterId)
-                    onExactChapterCompleted(identity)
+                    preferenceContext.withImportMutationFeedback {
+                        owner.flow.markChapterCompleted(identity, chapterId)
+                        onExactChapterCompleted(identity)
+                    }
                 }
             },
             preferences = readerPreferences,
@@ -1595,15 +1500,6 @@ private fun NavGraphBuilder.readerRoute(
                 )
             }
         }
-        externalLink?.let { url -> TsuyomiDialog(
-            title = stringResource(R.string.publication_external_link_title),
-            text = resources.getString(R.string.publication_external_link_scope) + "\n" + url,
-            onDismissRequest = { externalLink = null }, dismissLabel = stringResource(R.string.publication_cancel),
-            confirmLabel = stringResource(R.string.publication_open_browser), onConfirm = {
-                try { uriHandler.openUri(url); externalLink = null }
-                catch (_: Exception) { externalLinkFailure = resources.getString(R.string.publication_external_unavailable); externalLink = null }
-            },
-        ) }
         externalLinkFailure?.let { message -> TsuyomiDialog(
             title = stringResource(R.string.publication_external_link_title), text = message,
             onDismissRequest = { externalLinkFailure = null }, confirmLabel = stringResource(R.string.publication_close),
@@ -1760,7 +1656,8 @@ private fun NavGraphBuilder.verificationRoute(
                 admitRequestedPage = if (nativeRequest) ({ owner.nativeReadVerificationUrl(entry.id) }) else null,
                 onUseVerifiedPage = if (nativeRequest || packageInfo.sourcePolicy != null && operation != VerifiedPageOperation.SEARCH) null else when (operation) {
                     VerifiedPageOperation.NONE -> null
-                    VerifiedPageOperation.SEARCH -> owner.verificationSearchBinding?.paused?.let { owner::useSearchVerifiedPage }
+                    VerifiedPageOperation.SEARCH -> owner.verificationSearchBinding?.paused
+                        ?.takeIf { it.automaticResumeAllowed }?.let { owner::useSearchVerifiedPage }
                     VerifiedPageOperation.HOME -> owner::useHomeVerifiedPage
                     VerifiedPageOperation.DETAIL -> owner::useDetailVerifiedPage
                     VerifiedPageOperation.DIRECTORY -> owner::useDirectoryVerifiedPage
@@ -1778,38 +1675,36 @@ private fun NavGraphBuilder.verificationRoute(
     }
 }
 
-private val BookFailureDiagnosticStages = setOf(
-    "source", "source-session", "source-native-read", "source-policy-exports", "detail-restore",
-    "detail-network", "detail-network-request", "detail-classify", "detail-parse", "detail-admission",
-    "directory-network", "directory-network-request", "directory-classify", "directory-parse", "directory-admission",
-    "search-descriptor", "normalized-cache",
-)
-
-private val BookFailureDiagnosticCodes = buildSet {
-    org.tsuyomi.core.network.HostNetworkError.entries.forEach { add(it.name.lowercase()) }
-    org.tsuyomi.source.extensionmanager.SourceFailureCodeV1.entries.forEach { add(it.wireValue) }
-    addAll(listOf(
-        "native_unavailable", "memory_limit", "execution_limit", "js_exception", "missing_function",
-        "invalid_arguments", "non_json_result", "closed", "source-session-superseded", "source-not-open",
-        "source-untrusted-or-closed", "requested-source-unavailable", "wrong-book-identity",
-        "invalid-native-request", "native-read-network-only", "invalid-request-dto", "invalid-json-result",
-        "invalid-detail", "invalid-directory", "invalid-search-descriptor", "invalid-page-classification",
-        "wrong-page", "session-required", "expired-cursor", "client-closed", "detail-miss", "directory-miss",
-    ))
-}
 
 @Composable
-private fun <T, R> SourceBookState<T>.toBookScreenState(readVerificationAvailable: Boolean = true, transform: (T) -> R): BookScreenState<R> = when (this) {
+internal fun <T, R> SourceBookState<T>.toBookScreenState(readVerificationAvailable: Boolean = true, transform: (T) -> R): BookScreenState<R> = when (this) {
     SourceBookState.Loading -> BookScreenState.Loading
     is SourceBookState.Content -> BookScreenState.Content(transform(value))
     is SourceBookState.Failure -> BookScreenState.Failure(
         message = if (diagnostic.safeCode == "source-disabled" || diagnostic.safeCode == "favorites-pull-disabled") {
             modernFailureMessage(diagnostic.safeCode)
-        } else stringResource(
-            R.string.verification_snapshot_diagnostic,
-            diagnostic.stage.takeIf { it in BookFailureDiagnosticStages } ?: "source",
-            diagnostic.safeCode.takeIf { it in BookFailureDiagnosticCodes } ?: code.name,
-        ),
+        } else stringResource(when (org.tsuyomi.source.extensionmanager.SourceFailureCodeV1.entries.firstOrNull { it.wireValue == diagnostic.safeCode }) {
+            org.tsuyomi.source.extensionmanager.SourceFailureCodeV1.ACCESS_DENIED -> R.string.source_book_access_denied
+            org.tsuyomi.source.extensionmanager.SourceFailureCodeV1.METHOD_REJECTED -> R.string.source_book_method_rejected
+            org.tsuyomi.source.extensionmanager.SourceFailureCodeV1.UNSUPPORTED,
+            org.tsuyomi.source.extensionmanager.SourceFailureCodeV1.UPGRADE_REQUIRED,
+            org.tsuyomi.source.extensionmanager.SourceFailureCodeV1.SERVER_UNAVAILABLE,
+            org.tsuyomi.source.extensionmanager.SourceFailureCodeV1.MAINTENANCE -> R.string.source_book_unavailable
+            else -> when (code) {
+            SourceErrorCode.NETWORK_OFFLINE -> R.string.source_book_network_offline
+            SourceErrorCode.NETWORK_TIMEOUT -> R.string.source_book_network_timeout
+            SourceErrorCode.NETWORK_REDIRECT_DISALLOWED -> R.string.source_book_network_blocked
+            SourceErrorCode.ORIGIN_NOT_GRANTED -> R.string.source_book_origin_not_granted
+            SourceErrorCode.NETWORK_RESPONSE_TOO_LARGE -> R.string.source_book_response_invalid
+            SourceErrorCode.SESSION_REQUIRED -> R.string.source_book_session_required
+            SourceErrorCode.VERIFICATION_REQUIRED -> R.string.source_book_verification_required
+            SourceErrorCode.MALFORMED_SOURCE_RESPONSE, SourceErrorCode.EMPTY_SOURCE_RESPONSE -> R.string.source_book_parse_failed
+            SourceErrorCode.EXTENSION_CANCELLED -> R.string.source_book_cancelled
+            SourceErrorCode.RATE_LIMITED -> R.string.source_book_rate_limited
+            SourceErrorCode.SEARCH_UPGRADE_REQUIRED, SourceErrorCode.SEARCH_RECOVERY_EXPIRED -> R.string.source_book_unavailable
+            else -> R.string.source_book_failed
+            }
+        }),
         verificationRequired = code == SourceErrorCode.SESSION_REQUIRED || code == SourceErrorCode.VERIFICATION_REQUIRED && readVerificationAvailable,
     )
 }

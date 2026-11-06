@@ -411,8 +411,7 @@ class RoomUpdateStoreInstrumentedTest {
         ))
         val repository = RoomLibraryRepository(database)
         repository.setSourceAvailability(candidate.identity.sourceId, "1", true, 1L)
-        repository.saveSourceRemotePolicy(SourceRemotePolicy(candidate.identity.sourceId, "fixture-publisher",
-            "fixture-grant", "https://source.example", false, false))
+        repository.saveSourceRemotePolicy(SourceRemotePolicy(candidate.identity.sourceId, "fixture-publisher", "fixture-grant", "https://source.example"))
     }
     private fun publication(candidate: UpdateCandidate) = UpdatePublicationLease(candidate.identity, "1", "a".repeat(64),
         1L, "fixture-grant", { commit -> commit() }) { true }

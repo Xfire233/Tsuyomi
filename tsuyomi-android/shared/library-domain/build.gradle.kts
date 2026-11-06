@@ -10,4 +10,5 @@ dependencies {
     implementation(project(":shared:locator"))
     implementation(project(":shared:source-contract"))
     implementation(libs.kotlinx.coroutines.core)
+    testImplementation(libs.junit)
 }

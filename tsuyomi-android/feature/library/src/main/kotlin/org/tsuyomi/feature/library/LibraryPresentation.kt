@@ -44,6 +44,7 @@ import org.tsuyomi.core.ui.components.rememberTsuyomiSnackbarState
 import org.tsuyomi.core.ui.theme.instantMotion
 import org.tsuyomi.core.ui.theme.TsuyomiSpacing
 import org.tsuyomi.core.ui.theme.rememberSystemReducedMotion
+import org.tsuyomi.shared.librarydomain.CollectionKind
 import org.tsuyomi.shared.librarydomain.LibraryCollection
 import org.tsuyomi.shared.librarydomain.LibraryEntry
 import org.tsuyomi.shared.model.BookIdentity
@@ -426,28 +427,32 @@ private fun LibraryPrimaryTabPage(
                 empty = {
                     val showImport = state.isRootProjection && state.filter == SystemLibraryFilter.ALL &&
                         state.updateFilter == LibraryUpdateFilter.ALL && onImportLocalBooks != null
+                    val collection = collections.firstOrNull { it.collectionId == currentCollectionId }
                     StateView(
                         kind = TsuyomiStateKind.EMPTY,
                         title = when {
                             state.isRootProjection && state.updateFilter == LibraryUpdateFilter.UPDATES_ONLY -> "没有待处理更新"
+                            currentCollectionId != null -> "收藏夹为空"
                             state.filter == SystemLibraryFilter.CONTINUE -> "没有继续阅读的书籍"
                             state.filter == SystemLibraryFilter.READ_LATER -> "稍后再读为空"
                             else -> "书架为空"
                         },
                         message = when {
                             state.isRootProjection && state.updateFilter == LibraryUpdateFilter.UPDATES_ONLY -> "检查发现的新章节会显示在这里。"
+                            currentCollectionId != null && collection?.kind == CollectionKind.SMART -> "符合规则的书籍会自动显示在这里，可在菜单中编辑规则。"
+                            currentCollectionId != null -> "在书籍详情的收藏菜单中加入此收藏夹，或从书架拖入书籍。"
                             state.filter == SystemLibraryFilter.CONTINUE -> "开始阅读后，未完成的书籍会显示在这里。"
                             state.filter == SystemLibraryFilter.READ_LATER -> "在书籍详情中加入稍后再读。"
                             else -> "从浏览或搜索中加入书籍。"
                         },
                         actionLabel = when {
                             showImport -> stringResource(R.string.library_action_import_local_books)
-                            !state.isRootProjection -> "刷新"
+                            !state.isRootProjection && currentCollectionId == null -> "刷新"
                             else -> null
                         },
                         onAction = when {
                             showImport -> onImportLocalBooks
-                            !state.isRootProjection -> onRetry
+                            !state.isRootProjection && currentCollectionId == null -> onRetry
                             else -> null
                         },
                     )

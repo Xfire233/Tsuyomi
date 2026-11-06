@@ -28,18 +28,8 @@
     <string name="publication_delete_all_scope">删除该书的应用私有原书、资源、元数据、收藏夹关联、进度、历史和书签。此操作不可撤销，也不会删除原文件位置的文件。</string>
     <string name="publication_delete_complete">已删除</string>
     <string name="publication_reassociate">重新关联原书</string>
-    <string name="publication_resource_settings">书籍网络资源</string>
-    <string name="publication_resource_scope">默认不联网。只允许本书当前原字节从下列公开 HTTPS 网站加载 JPEG／PNG 图片，不带来源账号或凭据，也不执行脚本。授权不随备份或独立副本恢复。</string>
-    <string name="publication_resource_origins">允许的网站（每行一个 HTTPS origin）</string>
-    <string name="publication_resource_allow">允许这些图片资源</string>
-    <string name="publication_resource_revoke">撤回网络资源授权</string>
-    <string name="publication_resource_saved">网络资源授权已更新</string>
-    <string name="publication_resource_revoked">已撤回授权；原书与阅读位置保留。</string>
-    <string name="publication_resource_invalid">网站或资源类型无效；授权未改变。</string>
-    <string name="publication_external_link_title">打开外部链接？</string>
-    <string name="publication_external_link_scope">将在系统浏览器中打开此 HTTPS 链接；这不会授权书籍自动联网。</string>
+    <string name="publication_external_link_title">无法打开外部链接</string>
     <string name="publication_external_unavailable">未能打开此链接。请检查是否已安装并启用浏览器。</string>
-    <string name="publication_open_browser">打开浏览器</string>
     <string name="publication_cancel">取消</string>
     <string name="publication_confirm">确认</string>
     <string name="publication_retry">重试</string>
@@ -88,4 +78,7 @@
     <string name="publication_compatibility_css_at_rule">不支持的 CSS 规则未应用</string>
     <string name="publication_compatibility_css_selector">复杂或不支持的选择器未应用</string>
     <string name="publication_compatibility_css_malformed">格式不完整的样式规则未应用</string>
+    <string name="publication_reader_segment_position">第 %1$d 段</string>
+    <string name="publication_progress_write_failed">无法完成阅读进度保存，请稍后重试。</string>
+    <string name="publication_bookmark_write_failed">无法完成书签操作，请稍后重试。</string>
 </resources>

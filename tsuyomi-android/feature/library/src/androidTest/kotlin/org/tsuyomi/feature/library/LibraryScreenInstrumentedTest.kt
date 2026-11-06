@@ -59,6 +59,8 @@ import org.tsuyomi.core.preferences.DisplayPreference
 import org.tsuyomi.core.preferences.DisplayPreferences
 import org.tsuyomi.core.ui.theme.TsuyomiTheme
 import org.tsuyomi.core.ui.components.CoverCardPresentationProvider
+import org.tsuyomi.shared.librarydomain.CollectionKind
+import org.tsuyomi.shared.librarydomain.LibraryCollection
 import org.tsuyomi.shared.librarydomain.LocalPublicationFormat
 import org.tsuyomi.shared.librarydomain.LocalPublicationMetadata
 import org.tsuyomi.shared.librarydomain.LibraryBook
@@ -501,6 +503,67 @@ class LibraryScreenInstrumentedTest {
         composeRule.waitForIdle()
         target.assertIsDisplayed().performClick()
         assertEquals(entries[14].book.identity, openedBook)
+    }
+
+    @Test
+    fun collectionEmptyGuidanceKeepsChildFoldersAndOtherProjectionRecovery() {
+        var environment by mutableStateOf(standardEnvironment)
+        var collectionId by mutableStateOf<String?>("parent")
+        val parent = LibraryCollection("parent", CollectionKind.MANUAL, "我的收藏夹", null, 0)
+        val child = LibraryCollection("child", CollectionKind.MANUAL, "子收藏夹", "parent", 0)
+        var collections by mutableStateOf(listOf(parent))
+        var library by mutableStateOf(state(SystemLibraryFilter.ALL, emptyList()).copy(isRootProjection = false))
+        var openedCollection: String? = null
+        var imports = 0
+        var retries = 0
+        composeRule.setContent {
+            DisplayEnvironmentProvider(environment) {
+                TsuyomiTheme(environment) {
+                    LibraryScreen(
+                        state = library,
+                        collections = collections,
+                        currentCollectionId = collectionId,
+                        showNavigationNodes = false,
+                        onOpenCollection = { openedCollection = it.collectionId },
+                        onOpenBook = {},
+                        onRetry = { retries++ },
+                        onImportLocalBooks = { imports++ },
+                    )
+                }
+            }
+        }
+        for (profile in listOf(standardEnvironment, einkEnvironment)) {
+            composeRule.runOnIdle { environment = profile; collections = listOf(parent) }
+            composeRule.onNodeWithText("收藏夹为空").assertIsDisplayed()
+            composeRule.onNodeWithText("收藏菜单", substring = true).assertIsDisplayed()
+            composeRule.onNodeWithText("刷新").assertDoesNotExist()
+            composeRule.runOnIdle { collections = listOf(parent.copy(kind = CollectionKind.SMART)) }
+            composeRule.onNodeWithText("符合规则", substring = true).assertIsDisplayed()
+            composeRule.onNodeWithText("收藏菜单", substring = true).assertDoesNotExist()
+            composeRule.onNodeWithText("刷新").assertDoesNotExist()
+            composeRule.runOnIdle { collections = listOf(parent, child) }
+            composeRule.onNodeWithText("收藏夹为空").assertDoesNotExist()
+            composeRule.onNodeWithText(child.title).assertIsDisplayed().performClick()
+            composeRule.runOnIdle { assertEquals(child.collectionId, openedCollection) }
+        }
+        composeRule.runOnIdle {
+            environment = standardEnvironment
+            collectionId = null
+            collections = emptyList()
+            library = state(SystemLibraryFilter.ALL, emptyList())
+        }
+        composeRule.onNodeWithText("书架为空").assertIsDisplayed()
+        composeRule.onNodeWithText("导入书籍").performClick()
+        composeRule.runOnIdle { assertEquals(1, imports); assertEquals(0, retries) }
+        composeRule.runOnIdle { library = state(SystemLibraryFilter.CONTINUE, emptyList()) }
+        composeRule.onNodeWithText("没有继续阅读的书籍").assertIsDisplayed()
+        composeRule.runOnIdle { library = state(SystemLibraryFilter.READ_LATER, emptyList()) }
+        composeRule.onNodeWithText("稍后再读为空").assertIsDisplayed()
+        composeRule.runOnIdle {
+            library = state(SystemLibraryFilter.ALL, emptyList()).copy(updateFilter = LibraryUpdateFilter.UPDATES_ONLY)
+        }
+        composeRule.onNodeWithText("没有待处理更新").assertIsDisplayed()
+        composeRule.onNodeWithText("收藏夹为空").assertDoesNotExist()
     }
 
     @Test

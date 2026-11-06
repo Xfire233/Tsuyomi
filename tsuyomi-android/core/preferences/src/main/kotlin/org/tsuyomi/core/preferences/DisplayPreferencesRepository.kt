@@ -46,7 +46,11 @@ class DataStoreDisplayPreferencesRepository(
         .map(::toDisplayPreferences)
 
     override suspend fun setDisplayPreference(preference: DisplayPreference) {
-        dataStore.edit { it[DISPLAY_PREFERENCE] = preference.name }
+        dataStore.edit { values ->
+            val before = captureImportGuard(values)
+            values[DISPLAY_PREFERENCE] = preference.name
+            requireImportAllowsChanges(before, values)
+        }
     }
 
     override suspend fun setColorSchemePreference(preference: ColorSchemePreference) {

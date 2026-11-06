@@ -128,11 +128,40 @@ enum class DetailMutationOperation {
 
 enum class DetailMutationPhase { WORKING, SUCCESS, ERROR }
 
+enum class DetailMutationReason {
+    LOGIN_REQUIRED, VERIFICATION_REQUIRED, ACCESS_DENIED, NETWORK_OFFLINE, NETWORK_TIMEOUT,
+    SOURCE_CHANGED, UNRESOLVED, CANCELLED, CURRENT_STATE_OBSERVED, SOURCE_DISABLED,
+    FAVORITES_PULL_DISABLED, LOCAL_WRITE_FAILED, FAILED, ALREADY_PRESENT, ALREADY_ABSENT;
+
+    companion object {
+        fun fromSafeCode(code: String?): DetailMutationReason? = when (code) {
+            null, "" -> null
+            "login-required", "session-required", "session-expired", "account-unconfirmed", "favorite-account-identity-missing" -> LOGIN_REQUIRED
+            "verification-required", "cookie-metadata-required", "cookie-metadata-provider-unsupported" -> VERIFICATION_REQUIRED
+            "access-denied", "origin-not-granted", "remote-remove-not-authorized", "remote-move-not-authorized",
+            "favorite-grant-unavailable", "favorite-signed-package-required", "favorite-add-policy-unverified",
+            "favorite-remove-policy-unverified", "remote-read-not-granted", "remote-add-not-authorized" -> ACCESS_DENIED
+            "offline", "offline_miss", "network-offline", "network:OFFLINE" -> NETWORK_OFFLINE
+            "timeout", "network-timeout", "network:TIMEOUT" -> NETWORK_TIMEOUT
+            "source-not-open", "source-changed", "source-unavailable", "source-identity-mismatch", "favorite-owner-retired",
+            "remove-confirmation-retired", "book-not-selected", "captured-owner-retired" -> SOURCE_CHANGED
+            "remote-result-unresolved", "remote-mutation-blocked-unresolved" -> UNRESOLVED
+            "remote-operation-cancelled", "cancelled" -> CANCELLED
+            "current-state-observed-prior-outcome-unknown" -> CURRENT_STATE_OBSERVED
+            "source-disabled" -> SOURCE_DISABLED
+            "favorites-pull-disabled" -> FAVORITES_PULL_DISABLED
+            "local-write-failed" -> LOCAL_WRITE_FAILED
+            else -> FAILED
+        }
+    }
+}
+
 @Immutable
 data class DetailMutationStatus(
     val operation: DetailMutationOperation,
     val phase: DetailMutationPhase,
     val safeCode: String? = null,
+    val reason: DetailMutationReason? = DetailMutationReason.fromSafeCode(safeCode),
 )
 
 @Immutable

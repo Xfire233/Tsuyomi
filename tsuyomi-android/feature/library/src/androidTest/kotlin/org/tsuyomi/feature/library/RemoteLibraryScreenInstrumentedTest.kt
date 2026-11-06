@@ -91,27 +91,20 @@ class RemoteLibraryScreenInstrumentedTest {
             DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(840.dp, 900.dp))) {
             DisplayEnvironmentProvider(environment) {
                 TsuyomiTheme(environment) {
-                    RemoteLibraryScreen(
-                        sourceId = SourceId,
-                        sourceName = "文库8",
-                        books = books,
-                        selectedIds = emptySet(),
-                        state = RemoteLibraryViewState.CONTENT,
-                        message = null,
-                        copyConfirmationVisible = false,
-                        onNavigateUp = {},
-                        onRefresh = {},
-                        onToggleSelection = {},
-                        onClearSelection = {},
-                        onRequestCopy = {},
-                        onDismissCopy = {},
-                        onConfirmCopy = {},
-                        onOpenVerification = {},
-                        onOpenBook = {},
-                        targets = targets,
-                        groupingEnabled = true,
-                        onOpenTarget = { openedTarget = it },
-                    )
+                    RemoteLibraryScreen(sourceId = SourceId,
+                    sourceName = "文库8",
+                    books = books,
+                    selectedIds = emptySet(),
+                    state = RemoteLibraryViewState.CONTENT,
+                    message = null, onNavigateUp = {},
+                    onRefresh = {},
+                    onToggleSelection = {},
+                    onClearSelection = {},
+                    onRequestCopy = {}, onOpenVerification = {},
+                    onOpenBook = {},
+                    targets = targets,
+                    groupingEnabled = true,
+                    onOpenTarget = { openedTarget = it },)
                 }
             }
             }
@@ -148,11 +141,10 @@ class RemoteLibraryScreenInstrumentedTest {
                 DisplayEnvironmentProvider(currentEnvironment) {
                     TsuyomiTheme(currentEnvironment) {
                         RemoteLibraryScreen(SourceId, "文库8", listOf(book), selectedIds, RemoteLibraryViewState.CONTENT,
-                            message = (0..39).joinToString("\n") { "cause-$it" }, copyConfirmationVisible = false,
-                            onNavigateUp = {}, onRefresh = { retries++ },
-                            onToggleSelection = { selectedIds = setOf(remoteLibrarySelectionId(it)) }, onClearSelection = { selectedIds = emptySet() },
-                            onRequestCopy = { copies++ }, onDismissCopy = {}, onConfirmCopy = {}, onOpenVerification = {}, onOpenBook = { opens++ },
-                            refreshFailure = true)
+                            message = (0..39).joinToString("\n") { "cause-$it" }, onNavigateUp = {}, onRefresh = { retries++ },
+                        onToggleSelection = { selectedIds = setOf(remoteLibrarySelectionId(it)) }, onClearSelection = { selectedIds = emptySet() },
+                        onRequestCopy = { copies++ }, onOpenVerification = {}, onOpenBook = { opens++ },
+                        refreshFailure = true)
                     }
                 }
             }
@@ -198,26 +190,19 @@ class RemoteLibraryScreenInstrumentedTest {
         composeRule.setContent {
             DisplayEnvironmentProvider(environment) {
                 TsuyomiTheme(environment) {
-                    RemoteLibraryScreen(
-                        sourceId = SourceId,
-                        sourceName = "文库8",
-                        books = if (state == RemoteLibraryViewState.EMPTY) emptyList() else retained,
-                        selectedIds = emptySet(),
-                        state = state,
-                        message = if (state == RemoteLibraryViewState.CONTENT) "网络不可用。" else null,
-                        refreshFailure = state == RemoteLibraryViewState.CONTENT,
-                        unresolvedBookOperations = mapOf("1" to "ADD"),
-                        copyConfirmationVisible = false,
-                        onNavigateUp = {},
-                        onRefresh = { refreshes++; state = RemoteLibraryViewState.EMPTY },
-                        onToggleSelection = {},
-                        onClearSelection = {},
-                        onRequestCopy = {},
-                        onDismissCopy = {},
-                        onConfirmCopy = {},
-                        onOpenVerification = {},
-                        onOpenBook = {},
-                    )
+                    RemoteLibraryScreen(sourceId = SourceId,
+                    sourceName = "文库8",
+                    books = if (state == RemoteLibraryViewState.EMPTY) emptyList() else retained,
+                    selectedIds = emptySet(),
+                    state = state,
+                    message = if (state == RemoteLibraryViewState.CONTENT) "网络不可用。" else null,
+                    refreshFailure = state == RemoteLibraryViewState.CONTENT,
+                    unresolvedBookOperations = mapOf("1" to "ADD"), onNavigateUp = {},
+                    onRefresh = { refreshes++; state = RemoteLibraryViewState.EMPTY },
+                    onToggleSelection = {},
+                    onClearSelection = {},
+                    onRequestCopy = {}, onOpenVerification = {},
+                    onOpenBook = {},)
                 }
             }
         }
@@ -236,24 +221,17 @@ class RemoteLibraryScreenInstrumentedTest {
         composeRule.setContent {
             DisplayEnvironmentProvider(environment) {
                 TsuyomiTheme(environment) {
-                    RemoteLibraryScreen(
-                        sourceId = SourceId,
-                        sourceName = "文库8",
-                        books = emptyList(),
-                        selectedIds = emptySet(),
-                        state = RemoteLibraryViewState.ERROR,
-                        message = "网络不可用。",
-                        copyConfirmationVisible = false,
-                        onNavigateUp = {},
-                        onRefresh = { retries++ },
-                        onToggleSelection = {},
-                        onClearSelection = {},
-                        onRequestCopy = {},
-                        onDismissCopy = {},
-                        onConfirmCopy = {},
-                        onOpenVerification = {},
-                        onOpenBook = {},
-                    )
+                    RemoteLibraryScreen(sourceId = SourceId,
+                    sourceName = "文库8",
+                    books = emptyList(),
+                    selectedIds = emptySet(),
+                    state = RemoteLibraryViewState.ERROR,
+                    message = "网络不可用。", onNavigateUp = {},
+                    onRefresh = { retries++ },
+                    onToggleSelection = {},
+                    onClearSelection = {},
+                    onRequestCopy = {}, onOpenVerification = {},
+                    onOpenBook = {},)
                 }
             }
         }
@@ -270,27 +248,20 @@ class RemoteLibraryScreenInstrumentedTest {
         composeRule.setContent {
             DisplayEnvironmentProvider(environment) {
                 TsuyomiTheme(environment) {
-                    RemoteLibraryScreen(
-                        sourceId = SourceId,
-                        sourceName = "文库8",
-                        books = books,
-                        selectedIds = emptySet(),
-                        state = RemoteLibraryViewState.CONTENT,
-                        message = null,
-                        copyConfirmationVisible = false,
-                        onNavigateUp = {},
-                        onRefresh = {},
-                        onToggleSelection = {},
-                        onClearSelection = {},
-                        onRequestCopy = {},
-                        onDismissCopy = {},
-                        onConfirmCopy = {},
-                        onOpenVerification = {},
-                        onOpenBook = {},
-                        targets = targets,
-                        groupingEnabled = false,
-                        onGroupingEnabledChange = { groupingEnabled = it },
-                    )
+                    RemoteLibraryScreen(sourceId = SourceId,
+                    sourceName = "文库8",
+                    books = books,
+                    selectedIds = emptySet(),
+                    state = RemoteLibraryViewState.CONTENT,
+                    message = null, onNavigateUp = {},
+                    onRefresh = {},
+                    onToggleSelection = {},
+                    onClearSelection = {},
+                    onRequestCopy = {}, onOpenVerification = {},
+                    onOpenBook = {},
+                    targets = targets,
+                    groupingEnabled = false,
+                    onGroupingEnabledChange = { groupingEnabled = it },)
                 }
             }
         }
@@ -308,25 +279,18 @@ class RemoteLibraryScreenInstrumentedTest {
         composeRule.setContent {
             DisplayEnvironmentProvider(environment) {
                 TsuyomiTheme(environment) {
-                    RemoteLibraryScreen(
-                        sourceId = SourceId,
-                        sourceName = "文库8",
-                        books = books,
-                        selectedIds = books.mapTo(linkedSetOf(), ::remoteLibrarySelectionId),
-                        state = RemoteLibraryViewState.CONTENT,
-                        message = null,
-                        copyConfirmationVisible = false,
-                        onNavigateUp = {},
-                        onRefresh = {},
-                        onToggleSelection = {},
-                        onClearSelection = {},
-                        onRequestCopy = {},
-                        onDismissCopy = {},
-                        onConfirmCopy = {},
-                        onOpenVerification = {},
-                        onOpenBook = {},
-                        targets = targets,
-                    )
+                    RemoteLibraryScreen(sourceId = SourceId,
+                    sourceName = "文库8",
+                    books = books,
+                    selectedIds = books.mapTo(linkedSetOf(), ::remoteLibrarySelectionId),
+                    state = RemoteLibraryViewState.CONTENT,
+                    message = null, onNavigateUp = {},
+                    onRefresh = {},
+                    onToggleSelection = {},
+                    onClearSelection = {},
+                    onRequestCopy = {}, onOpenVerification = {},
+                    onOpenBook = {},
+                    targets = targets,)
                 }
             }
         }
@@ -341,27 +305,20 @@ class RemoteLibraryScreenInstrumentedTest {
         composeRule.setContent {
             DisplayEnvironmentProvider(environment) {
                 TsuyomiTheme(environment) {
-                    RemoteLibraryScreen(
-                        sourceId = SourceId,
-                        sourceName = "文库8",
-                        books = books,
-                        selectedIds = setOf(remoteLibrarySelectionId(books.first())),
-                        state = RemoteLibraryViewState.CONTENT,
-                        message = null,
-                        copyConfirmationVisible = false,
-                        onNavigateUp = {},
-                        onRefresh = {},
-                        onToggleSelection = {},
-                        onClearSelection = {},
-                        onRequestCopy = {},
-                        onDismissCopy = {},
-                        onConfirmCopy = {},
-                        onOpenVerification = {},
-                        onOpenBook = {},
-                        groupingEnabled = true,
-                        onRequestMoveBook = { movedBookId = it.identity.remoteBookId },
-                        onRequestRemoveBook = { removedBookId = it.identity.remoteBookId },
-                    )
+                    RemoteLibraryScreen(sourceId = SourceId,
+                    sourceName = "文库8",
+                    books = books,
+                    selectedIds = setOf(remoteLibrarySelectionId(books.first())),
+                    state = RemoteLibraryViewState.CONTENT,
+                    message = null, onNavigateUp = {},
+                    onRefresh = {},
+                    onToggleSelection = {},
+                    onClearSelection = {},
+                    onRequestCopy = {}, onOpenVerification = {},
+                    onOpenBook = {},
+                    groupingEnabled = true,
+                    onRequestMoveBook = { movedBookId = it.identity.remoteBookId },
+                    onRequestRemoveBook = { removedBookId = it.identity.remoteBookId },)
                 }
             }
         }
@@ -378,25 +335,18 @@ class RemoteLibraryScreenInstrumentedTest {
         composeRule.setContent {
             DisplayEnvironmentProvider(environment) {
                 TsuyomiTheme(environment) {
-                    RemoteLibraryScreen(
-                        sourceId = SourceId,
-                        sourceName = "文库8",
-                        books = books,
-                        selectedIds = setOf(remoteLibrarySelectionId(books.first())),
-                        state = RemoteLibraryViewState.CONTENT,
-                        message = null,
-                        copyConfirmationVisible = false,
-                        onNavigateUp = {},
-                        onRefresh = {},
-                        onToggleSelection = {},
-                        onClearSelection = {},
-                        onRequestCopy = {},
-                        onDismissCopy = {},
-                        onConfirmCopy = {},
-                        onOpenVerification = {},
-                        onOpenBook = {},
-                        groupingEnabled = false,
-                    )
+                    RemoteLibraryScreen(sourceId = SourceId,
+                    sourceName = "文库8",
+                    books = books,
+                    selectedIds = setOf(remoteLibrarySelectionId(books.first())),
+                    state = RemoteLibraryViewState.CONTENT,
+                    message = null, onNavigateUp = {},
+                    onRefresh = {},
+                    onToggleSelection = {},
+                    onClearSelection = {},
+                    onRequestCopy = {}, onOpenVerification = {},
+                    onOpenBook = {},
+                    groupingEnabled = false,)
                 }
             }
         }
@@ -408,34 +358,33 @@ class RemoteLibraryScreenInstrumentedTest {
     @Test
     fun remoteRemoveRequiresVerbAndEffectSpecificConfirmation() {
         var confirmedBookId: String? = null
+        var pendingRemoval by mutableStateOf<SourceBookSummary?>(books.first())
         composeRule.setContent {
             DisplayEnvironmentProvider(environment) {
                 TsuyomiTheme(environment) {
-                    RemoteLibraryScreen(
-                        sourceId = SourceId,
-                        sourceName = "文库8",
-                        books = books,
-                        selectedIds = emptySet(),
-                        state = RemoteLibraryViewState.CONTENT,
-                        message = null,
-                        copyConfirmationVisible = false,
-                        onNavigateUp = {},
-                        onRefresh = {},
-                        onToggleSelection = {},
-                        onClearSelection = {},
-                        onRequestCopy = {},
-                        onDismissCopy = {},
-                        onConfirmCopy = {},
-                        onOpenVerification = {},
-                        onOpenBook = {},
-                        removeConfirmationBook = books.first(),
-                        onConfirmRemove = { confirmedBookId = it.identity.remoteBookId },
-                    )
+                    RemoteLibraryScreen(sourceId = SourceId,
+                    sourceName = "文库8",
+                    books = books,
+                    selectedIds = emptySet(),
+                    state = RemoteLibraryViewState.CONTENT,
+                    message = null, onNavigateUp = {},
+                    onRefresh = {},
+                    onToggleSelection = {},
+                    onClearSelection = {},
+                    onRequestCopy = {}, onOpenVerification = {},
+                    onOpenBook = {},
+                    removeConfirmationBook = pendingRemoval,
+                    onDismissRemoveConfirmation = { pendingRemoval = null },
+                    onConfirmRemove = { confirmedBookId = it.identity.remoteBookId },)
                 }
             }
         }
 
         composeRule.onAllNodesWithText("从网站收藏移除").filterToOne(hasClickAction()).assertIsDisplayed()
+        composeRule.onNodeWithText("取消").performClick()
+        assertEquals(null, confirmedBookId)
+        composeRule.onAllNodesWithText("从网站收藏移除").filterToOne(hasClickAction()).assertDoesNotExist()
+        composeRule.runOnIdle { pendingRemoval = books.first() }
         composeRule.onAllNodesWithText("从网站收藏移除").filterToOne(hasClickAction()).performClick()
         assertEquals("1", confirmedBookId)
     }
@@ -446,31 +395,24 @@ class RemoteLibraryScreenInstrumentedTest {
         composeRule.setContent {
             DisplayEnvironmentProvider(environment) {
                 TsuyomiTheme(environment) {
-                    RemoteLibraryScreen(
-                        sourceId = SourceId,
-                        sourceName = "文库8",
-                        books = books,
-                        selectedIds = selectedIds,
-                        state = RemoteLibraryViewState.CONTENT,
-                        message = null,
-                        copyConfirmationVisible = false,
-                        onNavigateUp = {},
-                        onRefresh = {},
-                        onToggleSelection = { book ->
-                            val selectionId = remoteLibrarySelectionId(book)
-                            selectedIds = if (selectionId in selectedIds) {
-                                selectedIds - selectionId
-                            } else {
-                                selectedIds + selectionId
-                            }
-                        },
-                        onClearSelection = { selectedIds = emptySet() },
-                        onRequestCopy = {},
-                        onDismissCopy = {},
-                        onConfirmCopy = {},
-                        onOpenVerification = {},
-                        onOpenBook = {},
-                    )
+                    RemoteLibraryScreen(sourceId = SourceId,
+                    sourceName = "文库8",
+                    books = books,
+                    selectedIds = selectedIds,
+                    state = RemoteLibraryViewState.CONTENT,
+                    message = null, onNavigateUp = {},
+                    onRefresh = {},
+                    onToggleSelection = { book ->
+                        val selectionId = remoteLibrarySelectionId(book)
+                        selectedIds = if (selectionId in selectedIds) {
+                            selectedIds - selectionId
+                        } else {
+                            selectedIds + selectionId
+                        }
+                    },
+                    onClearSelection = { selectedIds = emptySet() },
+                    onRequestCopy = {}, onOpenVerification = {},
+                    onOpenBook = {},)
                 }
             }
         }
@@ -709,12 +651,11 @@ class RemoteLibraryScreenInstrumentedTest {
                 TsuyomiTheme(environment) {
                     RemoteLibraryScreen(sourceId = book.identity.sourceId, sourceName = "Yamibo", books = listOf(book),
                         selectedIds = setOf(remoteLibrarySelectionId(book)), state = RemoteLibraryViewState.CONTENT,
-                        message = null, copyConfirmationVisible = false, onNavigateUp = {}, onRefresh = {},
-                        onToggleSelection = {}, onClearSelection = {}, onRequestCopy = { copied = true },
-                        onDismissCopy = {}, onConfirmCopy = {}, onOpenVerification = {}, onOpenBook = {},
-                        groupingEnabled = false, websiteRemovalAvailable = false,
-                        onRequestMoveBook = { error("Read-only mirror cannot move website books") },
-                        onRequestRemoveBook = { error("Read-only mirror cannot remove website books") })
+                        message = null, onNavigateUp = {}, onRefresh = {},
+                    onToggleSelection = {}, onClearSelection = {}, onRequestCopy = { copied = true }, onOpenVerification = {}, onOpenBook = {},
+                    groupingEnabled = false, websiteRemovalAvailable = false,
+                    onRequestMoveBook = { error("Read-only mirror cannot move website books") },
+                    onRequestRemoveBook = { error("Read-only mirror cannot remove website books") })
                 }
             }
         }

@@ -52,6 +52,9 @@ import org.tsuyomi.shared.sourcecontract.ReaderDocumentPresentation
 import org.tsuyomi.shared.sourcecontract.ReaderNavigationTarget
 import org.tsuyomi.shared.sourcecontract.canonicalAnchorText
 import org.tsuyomi.shared.sourcecontract.targetForAnchor
+import org.tsuyomi.reader.engine.ReaderAdjacentNavigation
+import org.tsuyomi.shared.sourcecontract.MAX_READER_NESTED_BLOCKS
+import org.tsuyomi.shared.sourcecontract.nestedBlocks
 
 /** One host publication session across canonical Detail and Reader, independent of installed sources. */
 internal class LocalBookFlow(
@@ -101,8 +104,6 @@ internal class LocalBookFlow(
         private set
     var bookmarks by mutableStateOf<List<ReaderLocator>>(emptyList())
         private set
-    var resourceOrigins by mutableStateOf<Set<String>>(emptySet())
-        private set
     var mutation by mutableStateOf<DetailMutationStatus?>(null)
         private set
     val imageStates get() = images.states
@@ -117,6 +118,90 @@ internal class LocalBookFlow(
     private var requestedReaderEnd = false
     private var requestedReaderAdjacent = false
     private var mountedBoundaryLocator: ReaderLocator? = null
+    private val segmentDocuments = java.util.TreeMap<Int, ReaderDocument>()
+    private var windowLeadingSkip = 0
+    var loadedSegmentRange by mutableStateOf<IntRange?>(null)
+        private set
+    private var visibleSegmentLocator: ReaderLocator? = null
+    val dualPageLeadingSkip: Int get() = windowLeadingSkip
+    private var requestedSegment: Int? = null
+    private var requestedPassiveSegment = false
+    val segmentedContent: Boolean get() = publication?.sectionSegments?.isNotEmpty() == true
+    val chapterContentComplete: Boolean get() = !segmentedContent ||
+        (loadedSegmentRange?.first == 0 && loadedSegmentRange?.last == publication!!.sectionSegments.lastIndex)
+    val chapterCompletionEnabled: Boolean get() = !segmentedContent ||
+        loadedSegmentRange?.last == publication!!.sectionSegments.lastIndex
+    val adjacentSegments: ReaderAdjacentNavigation?
+        get() {
+            val parsed = publication ?: return null
+            val range = loadedSegmentRange ?: return null
+            if (parsed.sectionSegments.isEmpty()) return null
+            return ReaderAdjacentNavigation(range.first > 0, range.last < parsed.sectionSegments.lastIndex,
+                scrollContinuationEnabled = true, onNavigate = { forward, end -> continueSegment(forward, end) })
+        }
+
+    /** Resolve display identity from the admitted plan and mounted anchors, never the window index. */
+    fun contentPositionLabel(locator: ReaderLocator, owner: LocalPublicationManager.LocalOwner?, expectedDocument: ReaderDocument?): String? {
+        val current = document ?: return null
+        if (!isCurrentOwner(owner) || expectedDocument !== current || locator.document != current.identity) return null
+        val parsed = publication ?: return null
+        val segment = parsed.segmentForTarget(blockId = locator.blockId) ?: return null
+        val currentBlock = documentBlockIndices[locator.blockId] ?: return null
+        val currentOffset = locator.characterOffset ?: 0
+        var title: String? = null
+        var bestBlock = -1
+        var bestOffset = -1
+        fun consider(target: PublicationTocEntry) {
+            if (!target.titleIsAuthored || target.contentId != current.identity.contentId) return
+            val targetSegment = target.fragment?.let { parsed.segmentForTarget(fragment = it) } ?: if (target.fragment == null) 0 else return
+            if (targetSegment != segment) return
+            val anchor = target.fragment?.let(current::targetForAnchor)
+            val block = if (target.fragment == null) documentBlockIndices[segmentDocuments[0]?.blocks?.firstOrNull()?.blockId]
+                else documentBlockIndices[anchor?.blockId]
+            if (block == null) return
+            val offset = anchor?.codePointOffset ?: 0
+            if ((block < currentBlock || block == currentBlock && offset <= currentOffset) &&
+                (block > bestBlock || block == bestBlock && offset > bestOffset)) {
+                title = target.title
+                bestBlock = block
+                bestOffset = offset
+            }
+        }
+        fun visit(entries: List<PublicationTocEntry>) {
+            for (target in entries) {
+                consider(target)
+                visit(target.children)
+            }
+        }
+        visit(parsed.tableOfContents)
+        return title ?: application.getString(R.string.publication_reader_segment_position, parsed.sectionSegments[segment].ordinal + 1)
+    }
+
+    /** Settled native positions request only the immediately needed neighboring segment. */
+    fun observeSegment(locator: ReaderLocator, owner: LocalPublicationManager.LocalOwner? = lifecycleOwner, expectedDocument: ReaderDocument? = document) {
+        if (!isCurrentOwner(owner) || expectedDocument !== document || locator.document != document?.identity || !segmentedContent) return
+        visibleSegmentLocator = locator
+        if (loading || failure != null) return
+        val current = document ?: return
+        val index = documentBlockIndices[locator.blockId] ?: return
+        val range = loadedSegmentRange ?: return
+        val parsed = publication ?: return
+        val target = when {
+            index == current.blocks.lastIndex && range.last < parsed.sectionSegments.lastIndex -> range.last + 1
+            else -> return
+        }
+        read(current.identity.contentId, locator, owner = owner, segmentRequest = target, passiveSegment = true)
+    }
+
+    private fun continueSegment(forward: Boolean, end: Boolean) {
+        val parsed = publication ?: return
+        val range = loadedSegmentRange ?: return
+        val target = if (forward) range.last + 1 else range.first - 1
+        val segment = parsed.sectionSegments.getOrNull(target) ?: return
+        read(segment.contentId, fragment = if (end) null else segment.startAnchor,
+            sectionStart = !end, sectionEnd = end, segmentRequest = target)
+    }
+
     val navigationFragment: String?
         get() {
             val locator = entry?.progress?.locator ?: restoredLocator ?: return null
@@ -202,18 +287,22 @@ internal class LocalBookFlow(
         identity = target
         book = null
         entry = null
-        publication = null
-        navigationTargets = emptyList()
-        navigationFragments = emptyMap()
-        document = null
-        documentBlockIndices = emptyMap()
+        clearReader()
+        restoredLocator = null
+        mountedBoundaryLocator = null
+        requestedReaderContent = null
+        requestedReaderLocator = null
+        requestedReaderFragment = null
+        requestedReaderStart = false
+        requestedReaderEnd = false
+        requestedReaderAdjacent = false
+        bookmarks = emptyList()
+        completedContentIds = emptySet()
         documentGeneration++
         failure = null
         status = null
         loading = true
         mutation = null
-        images.clear()
-        imageGeneration++
         work = scope.launch(start = CoroutineStart.UNDISPATCHED) {
             var pending: PublicationParseHandle? = null
             var registered: LocalPublicationManager.LocalOwner? = null
@@ -261,27 +350,21 @@ internal class LocalBookFlow(
                         if (section.contentId !in representedSections) add(ReaderNavigationTarget(section.contentId, section.title))
                     }
                 }
-                val progress = entry?.progress?.locator?.takeIf { locator ->
-                    locator.document.book == target && locator.document.revision == parsed.contentRevision &&
-                        parsed.sections.any { it.contentId == locator.document.contentId }
+                val bound = publications.withLocalOwner(registered) { current ->
+                    if (!isCurrentOwner(registered) || token != generation ||
+                        current.localPublication?.originalSha256 != parsed.originalSha256) false
+                    else {
+                        publications.resources.bindOriginal(parsed.publicationId, parsed.originalSha256)
+                        true
+                    }
                 }
-                if (parsed.presentation == ReaderDocumentPresentation.REFLOWABLE && progress != null &&
-                    navigationTargets.any { it.contentId == progress.document.contentId && it.fragment != null }) {
-                    // Resolve current directory targets without recording a Reader visit or loading images.
-                    val loaded = withContext(Dispatchers.IO) { parsed.loadSection(progress.document.contentId, progress.document, context::ensureActive) }
-                    context.ensureActive()
-                    if (token != generation) return@launch
-                    updateDocument(loaded)
-                    restoredLocator = progress
-                    restorationGeneration++
-                }
-                resourceOrigins = publications.resources.origins(target.publicationId, parsed.originalSha256)
+                if (!bound || token != generation || !isCurrentOwner(registered)) return@launch
                 parsed.metadata.cover?.let { cover ->
                     images.load(ReaderBlock.Image(CoverKey, cover, parsed.metadata.title), parsed, scope, 512, 768)
                 }
                 context.ensureActive()
                 if (token != generation || !isCurrentOwner(registered)) return@launch
-                // Publish readiness only after native restoration and resource setup finish.
+                // Publish catalog readiness without loading the saved or any other spine body.
                 handle = pending
                 pending = null
                 publication = parsed
@@ -305,7 +388,7 @@ internal class LocalBookFlow(
         return work
     }
 
-    fun read(contentId: String? = null, locator: ReaderLocator? = null, fragment: String? = null, sectionStart: Boolean = false, sectionEnd: Boolean = false, adjacentBoundary: Boolean = false, owner: LocalPublicationManager.LocalOwner? = lifecycleOwner): Job? {
+    fun read(contentId: String? = null, locator: ReaderLocator? = null, fragment: String? = null, sectionStart: Boolean = false, sectionEnd: Boolean = false, adjacentBoundary: Boolean = false, owner: LocalPublicationManager.LocalOwner? = lifecycleOwner, segmentRequest: Int? = null, passiveSegment: Boolean = false): Job? {
         if (!isCurrentOwner(owner)) return null
         val scope = sessionScope ?: return null
         val parsed = publication ?: return null
@@ -313,14 +396,26 @@ internal class LocalBookFlow(
         val resume = locator ?: entry?.progress?.locator
         val selected = contentId ?: resume?.document?.contentId?.takeIf { id -> parsed.sections.any { it.contentId == id } }
             ?: parsed.sections.first().contentId
-        if (selected == document?.identity?.contentId && locator == null && fragment == null && !sectionStart && !sectionEnd) return null
-        val existing = document?.takeIf { it.identity.book == book && it.identity.contentId == selected && it.identity.revision == parsed.contentRevision }
+        if (selected == document?.identity?.contentId && locator == null && fragment == null && !sectionStart && !sectionEnd && segmentRequest == null) return null
+        val segmented = parsed.sectionSegments.isNotEmpty()
+        val targetSegment = if (!segmented) null else segmentRequest ?: when {
+            sectionEnd -> parsed.sectionSegments.lastIndex
+            fragment != null -> parsed.segmentForTarget(fragment = fragment) ?: -1
+            sectionStart -> 0
+            else -> parsed.segmentForTarget(blockId = resume?.blockId) ?: 0
+        }
+        val existing = document?.takeIf { current ->
+            current.identity.book == book && current.identity.contentId == selected && current.identity.revision == parsed.contentRevision &&
+                (!segmented || targetSegment != null && targetSegment in segmentDocuments && segmentRequest == null)
+        }
         requestedReaderContent = selected
         requestedReaderLocator = locator
         requestedReaderFragment = fragment
         requestedReaderStart = sectionStart
         requestedReaderEnd = sectionEnd
         requestedReaderAdjacent = adjacentBoundary
+        requestedSegment = segmentRequest
+        requestedPassiveSegment = passiveSegment
         mountedBoundaryLocator = null
         val previous = work
         previous?.cancel()
@@ -332,13 +427,45 @@ internal class LocalBookFlow(
             try {
                 previous?.join()
                 val context = currentCoroutineContext()
-                val loaded = existing ?: withContext(Dispatchers.IO) {
+                val stagedSegments = java.util.TreeMap(segmentDocuments)
+                var stagedLeadingSkip = if (segmentRequest == null && !passiveSegment) 0 else windowLeadingSkip
+                val loaded = if (segmented) {
+                    val target = checkNotNull(targetSegment)
+                    if (target !in stagedSegments) stagedSegments[target] = withContext(Dispatchers.IO) {
+                        parsed.loadSection(selected, DocumentIdentity(book, selected, parsed.contentRevision), context::ensureActive, target..target)
+                    }
+                    if (segmentDocuments.isEmpty() || stagedSegments.firstKey() < segmentDocuments.firstKey()) stagedLeadingSkip = 0
+                    val focus = if (passiveSegment) parsed.segmentForTarget(blockId = visibleSegmentLocator?.blockId) ?: target else target
+                    while (stagedSegments.size > MaxRetainedSegments) {
+                        val first = stagedSegments.firstKey()
+                        val last = stagedSegments.lastKey()
+                        if (kotlin.math.abs(first - focus) > kotlin.math.abs(last - focus)) {
+                            val removed = checkNotNull(stagedSegments.remove(first))
+                            // Pair alignment is a DUAL-only projection; retain every canonical block.
+                            stagedLeadingSkip = if (removed.presentation == ReaderDocumentPresentation.FIXED_IMAGE)
+                                (removed.blocks.size - stagedLeadingSkip) and 1 else 0
+                        } else stagedSegments.remove(last)
+                    }
+                    // A direct seek never joins non-contiguous retained bodies across an unread gap.
+                    var start = target
+                    var end = target
+                    while (start - 1 in stagedSegments) start--
+                    while (end + 1 in stagedSegments) end++
+                    val previousFirst = stagedSegments.firstKey()
+                    stagedSegments.keys.removeAll { it !in start..end }
+                    if (previousFirst != stagedSegments.firstKey()) stagedLeadingSkip = 0
+                    val parts = stagedSegments.values.toList()
+                    if (parts.any { it.presentation != ReaderDocumentPresentation.FIXED_IMAGE }) stagedLeadingSkip = 0
+                    withContext(Dispatchers.Default) { mergeSegments(parts) }
+                } else existing ?: withContext(Dispatchers.IO) {
                     parsed.loadSection(selected, DocumentIdentity(book, selected, parsed.contentRevision), context::ensureActive)
                 }
                 context.ensureActive()
                 if (!isCurrentOwner(owner) || token != generation || identity != book || captureEpoch != documentGeneration) return@launch
-                val requested = if (sectionEnd) {
-                    val block = loaded.blocks.last()
+                val requested = if (passiveSegment) {
+                    visibleSegmentLocator?.takeIf { it.document == loaded.identity && loaded.blocks.any { block -> block.blockId == it.blockId } } ?: locator
+                } else if (sectionEnd) {
+                    val block = targetSegment?.let { stagedSegments[it]?.blocks?.last() } ?: loaded.blocks.last()
                     val text = block.canonicalAnchorText()
                     val digest = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
                         .joinToString("") { "%02x".format(it.toInt() and 255) }
@@ -355,19 +482,25 @@ internal class LocalBookFlow(
                 } else if (locator != null) {
                     ReaderDocumentSession(loaded, locator, ReaderPresentation.SCROLL).capture()
                 } else resume?.takeIf { it.document.namesSameDocumentAs(loaded.identity) }
-                if (document !== loaded) {
+                if (document?.identity != loaded.identity) {
                     images.clear()
                     imageGeneration++
                 }
                 // Retire captures taken from the retained origin while this request was loading.
                 documentGeneration++
+                if (segmented) {
+                    segmentDocuments.clear()
+                    segmentDocuments.putAll(stagedSegments)
+                    windowLeadingSkip = stagedLeadingSkip
+                    loadedSegmentRange = stagedSegments.firstKey()..stagedSegments.lastKey()
+                }
                 updateDocument(loaded)
                 restoredLocator = requested
                 // Explicit navigation commits on mount; passive restoration does not stage a write.
-                if (adjacentBoundary || fragment != null || sectionStart || sectionEnd || locator != null) {
+                if (!passiveSegment && (adjacentBoundary || fragment != null || sectionStart || sectionEnd || locator != null)) {
                     mountedBoundaryLocator = requested
                 }
-                restorationGeneration++
+                if (!passiveSegment) restorationGeneration++
                 saved[ContentKey] = selected
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -382,90 +515,172 @@ internal class LocalBookFlow(
 
     fun dismissReaderFailure() { failure = null }
 
-    fun retryRead(): Job? = read(requestedReaderContent, requestedReaderLocator, requestedReaderFragment, requestedReaderStart, requestedReaderEnd, requestedReaderAdjacent)
+    fun retryRead(): Job? = read(requestedReaderContent, requestedReaderLocator, requestedReaderFragment, requestedReaderStart, requestedReaderEnd, requestedReaderAdjacent,
+        segmentRequest = requestedSegment, passiveSegment = requestedPassiveSegment)
+
+    private fun mergeSegments(parts: List<ReaderDocument>): ReaderDocument {
+        val first = parts.first()
+        var nestedCount = 0
+        val blocks = buildList {
+            for (part in parts) {
+                val body = part.blocks
+                for (index in body.indices) {
+                    val block = body[index]
+                    nestedCount += if (block is ReaderBlock.Image) 1 else block.nestedBlocks().size
+                    if (nestedCount > MAX_READER_NESTED_BLOCKS) throw IOException("Publication window block limit")
+                    add(block)
+                }
+            }
+        }
+        val anchors = buildMap {
+            for (part in parts) for ((id, target) in part.anchors) {
+                if (id !in this && size >= 50_000) throw IOException("Publication window anchor limit")
+                put(id, target)
+            }
+        }
+        return first.copy(blocks = blocks, anchors = anchors,
+            presentation = if (parts.all { it.presentation == ReaderDocumentPresentation.FIXED_IMAGE }) ReaderDocumentPresentation.FIXED_IMAGE
+                else ReaderDocumentPresentation.REFLOWABLE)
+    }
 
     private fun updateDocument(loaded: ReaderDocument) {
         if (document !== loaded) documentBlockIndices = loaded.blocks.mapIndexed { index, block -> block.blockId to index }.toMap()
+        navigationFragments = loaded.anchors.filterKeys { it.startsWith("page:") }.entries.associate { it.value.blockId to it.key }
         document = loaded
     }
 
     private fun isCurrentOwner(owner: LocalPublicationManager.LocalOwner?): Boolean =
         owner != null && lifecycleOwner === owner && owner.valid && owner.job.isActive
 
-    private suspend fun withOwner(owner: LocalPublicationManager.LocalOwner?, action: suspend (LibraryBook) -> Boolean): Boolean =
+    private suspend fun withOwner(owner: LocalPublicationManager.LocalOwner?, action: suspend (LibraryBook) -> Boolean): Boolean = try {
         publications.withLocalOwner(owner) { current ->
             if (!isCurrentOwner(owner)) false else action(current)
         }
+    } catch (error: Exception) {
+        if (!application.reportImportIsolation(error)) throw error
+        false
+    }
 
-    suspend fun mounted(expectedGeneration: Long, owner: LocalPublicationManager.LocalOwner? = lifecycleOwner): Boolean = withOwner(owner) {
-        val current = document ?: return@withOwner false
-        if (expectedGeneration != documentGeneration || loading) return@withOwner false
-        val boundary = mountedBoundaryLocator
-        repository.recordReaderVisit(current.identity.book)
-        if (expectedGeneration != documentGeneration || document !== current || loading || !isCurrentOwner(owner)) return@withOwner false
-        if (boundary != null) {
-            saveProgressWithinOwner(boundary, boundary.precision, expectedGeneration, explicitNavigation = true)
-        } else if (restoredLocator == null) {
-            saveProgressWithinOwner(
-                ReaderLocator(
-                    document = current.identity,
-                    blockId = current.blocks.first().blockId,
-                    characterOffset = 0,
-                    chapterProgress = 0.0,
-                    capturedAt = Instant.now(),
-                ),
-                LocatorPrecision.DEGRADED,
-                expectedGeneration,
-            )
+    /** Reader writes share the existing publication owner; feedback never outlives its mounted body. */
+    private suspend fun withReaderMutation(
+        owner: LocalPublicationManager.LocalOwner?,
+        expectedGeneration: Long,
+        failureMessage: Int,
+        action: suspend (ReaderDocument) -> Boolean,
+    ): Boolean {
+        currentCoroutineContext().ensureActive()
+        val current = document ?: return false
+        fun admitted() = isCurrentOwner(owner) && document === current && expectedGeneration == documentGeneration && !loading
+        if (!admitted()) return false
+        return try {
+            val applied = publications.withLocalOwner(owner) {
+                currentCoroutineContext().ensureActive()
+                if (!admitted()) false else action(current)
+            }
+            currentCoroutineContext().ensureActive()
+            applied && admitted()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            currentCoroutineContext().ensureActive()
+            withContext(Dispatchers.Main.immediate) {
+                if (!admitted()) return@withContext false
+                if (!application.reportImportIsolation(error)) {
+                    if (error !is android.database.sqlite.SQLiteException && error !is IOException) throw error
+                    android.widget.Toast.makeText(application, failureMessage, android.widget.Toast.LENGTH_LONG).show()
+                }
+                false
+            }
         }
-        if (expectedGeneration != documentGeneration || document !== current || loading || !isCurrentOwner(owner)) return@withOwner false
-        if (boundary != null && mountedBoundaryLocator === boundary) mountedBoundaryLocator = null
-        catalogGeneration++
-        true
     }
 
-    suspend fun saveProgress(locator: ReaderLocator, precision: LocatorPrecision, expectedGeneration: Long, owner: LocalPublicationManager.LocalOwner? = lifecycleOwner): Boolean = withOwner(owner) {
-        saveProgressWithinOwner(locator, precision, expectedGeneration)
-        true
-    }
+    suspend fun mounted(expectedGeneration: Long, owner: LocalPublicationManager.LocalOwner? = lifecycleOwner): Boolean =
+        withReaderMutation(owner, expectedGeneration, R.string.publication_progress_write_failed) { current ->
+            val boundary = mountedBoundaryLocator
+            repository.recordReaderVisit(current.identity.book)
+            if (expectedGeneration != documentGeneration || document !== current || loading || !isCurrentOwner(owner)) return@withReaderMutation false
+            if (boundary != null) {
+                saveProgressWithinOwner(boundary, boundary.precision, expectedGeneration, owner, explicitNavigation = true)
+            } else if (restoredLocator == null) {
+                saveProgressWithinOwner(
+                    ReaderLocator(
+                        document = current.identity,
+                        blockId = current.blocks.first().blockId,
+                        characterOffset = 0,
+                        chapterProgress = 0.0,
+                        capturedAt = Instant.now(),
+                    ),
+                    LocatorPrecision.DEGRADED,
+                    expectedGeneration,
+                    owner,
+                )
+            }
+            if (expectedGeneration != documentGeneration || document !== current || loading || !isCurrentOwner(owner)) return@withReaderMutation false
+            if (boundary != null && mountedBoundaryLocator === boundary) mountedBoundaryLocator = null
+            catalogGeneration++
+            true
+        }
 
-    private suspend fun saveProgressWithinOwner(locator: ReaderLocator, precision: LocatorPrecision, expectedGeneration: Long, explicitNavigation: Boolean = false) {
-        val current = document ?: return
-        if (expectedGeneration != documentGeneration || !locator.document.namesSameRevisionAs(current.identity) || precision != locator.precision) return
-        if (loading) return
+    suspend fun saveProgress(locator: ReaderLocator, precision: LocatorPrecision, expectedGeneration: Long, owner: LocalPublicationManager.LocalOwner? = lifecycleOwner): Boolean =
+        withReaderMutation(owner, expectedGeneration, R.string.publication_progress_write_failed) {
+            saveProgressWithinOwner(locator, precision, expectedGeneration, owner)
+        }
+
+    private suspend fun saveProgressWithinOwner(locator: ReaderLocator, precision: LocatorPrecision, expectedGeneration: Long, owner: LocalPublicationManager.LocalOwner?, explicitNavigation: Boolean = false): Boolean {
+        val current = document ?: return false
+        fun admitted() = expectedGeneration == documentGeneration && document === current && !loading && isCurrentOwner(owner)
+        if (!admitted() || !locator.document.namesSameRevisionAs(current.identity) || precision != locator.precision) return false
         val prior = entry?.progress?.locator
         // A layout/late-image fallback must not replace an existing exact capture of the same revision.
         if (!explicitNavigation && precision != LocatorPrecision.EXACT && prior?.precision == LocatorPrecision.EXACT &&
-            prior.document.namesSameRevisionAs(locator.document)) return
-        repository.saveProgress(ReadingProgress(current.identity.book, locator))
-        if (expectedGeneration == documentGeneration) refreshCatalog(current.identity.book as BookIdentity.Local)
+            prior.document.namesSameRevisionAs(locator.document)) return true
+        // A degraded block-only capture still needs an anchor after window-relative progress is removed.
+        val durable = if (segmentedContent && !chapterContentComplete) locator.copy(
+            characterOffset = locator.characterOffset ?: locator.blockId?.let { 0 },
+            chapterProgress = null,
+            bookProgress = null,
+        ) else locator
+        repository.saveProgress(ReadingProgress(current.identity.book, durable)) {
+            if (!admitted()) throw CancellationException("Local Reader document retired")
+        }
+        if (!admitted()) return false
+        refreshCatalog(current.identity.book as BookIdentity.Local, ::admitted)
+        return admitted()
     }
 
-    suspend fun toggleBookmark(locator: ReaderLocator, owner: LocalPublicationManager.LocalOwner? = lifecycleOwner): Boolean = withOwner(owner) {
-        if (locator.document.book != identity || document == null) return@withOwner false
-        repository.toggleBookmark(locator)
-        val retained = repository.bookmarks(locator.document.book)
-        if (isCurrentOwner(owner)) bookmarks = retained
-        true
-    }
-    suspend fun removeBookmark(locator: ReaderLocator, owner: LocalPublicationManager.LocalOwner? = lifecycleOwner): Boolean = withOwner(owner) {
-        if (locator.document.book != identity) return@withOwner false
-        repository.removeBookmark(locator)
-        val retained = repository.bookmarks(locator.document.book)
-        if (isCurrentOwner(owner)) bookmarks = retained
-        true
-    }
-    suspend fun complete(contentId: String, expectedGeneration: Long, owner: LocalPublicationManager.LocalOwner? = lifecycleOwner): Boolean = withOwner(owner) {
-        val current = document ?: return@withOwner false
-        if (expectedGeneration != documentGeneration || current.identity.contentId != contentId) return@withOwner false
-        repository.markChapterCompleted(current.identity.book, contentId, Instant.now())
-        val completed = repository.completedChapterIds(current.identity.book)
-        if (isCurrentOwner(owner)) {
+    suspend fun toggleBookmark(locator: ReaderLocator, owner: LocalPublicationManager.LocalOwner? = lifecycleOwner, expectedGeneration: Long = documentGeneration): Boolean =
+        withReaderMutation(owner, expectedGeneration, R.string.publication_bookmark_write_failed) { current ->
+            if (!locator.document.namesSameRevisionAs(current.identity)) return@withReaderMutation false
+            val durable = if (segmentedContent && !chapterContentComplete) locator.copy(
+                characterOffset = locator.characterOffset ?: locator.blockId?.let { 0 },
+                chapterProgress = null,
+                bookProgress = null,
+            ) else locator
+            repository.toggleBookmark(durable)
+            val retained = repository.bookmarks(locator.document.book)
+            if (!isCurrentOwner(owner) || document !== current || expectedGeneration != documentGeneration || loading) return@withReaderMutation false
+            bookmarks = retained
+            true
+        }
+    suspend fun removeBookmark(locator: ReaderLocator, owner: LocalPublicationManager.LocalOwner? = lifecycleOwner, expectedGeneration: Long = documentGeneration): Boolean =
+        withReaderMutation(owner, expectedGeneration, R.string.publication_bookmark_write_failed) { current ->
+            if (locator.document.book != current.identity.book) return@withReaderMutation false
+            repository.removeBookmark(locator)
+            val retained = repository.bookmarks(locator.document.book)
+            if (!isCurrentOwner(owner) || document !== current || expectedGeneration != documentGeneration || loading) return@withReaderMutation false
+            bookmarks = retained
+            true
+        }
+    suspend fun complete(contentId: String, expectedGeneration: Long, owner: LocalPublicationManager.LocalOwner? = lifecycleOwner): Boolean =
+        withReaderMutation(owner, expectedGeneration, R.string.publication_progress_write_failed) { current ->
+            if (current.identity.contentId != contentId || !chapterCompletionEnabled) return@withReaderMutation false
+            repository.markChapterCompleted(current.identity.book, contentId, Instant.now())
+            val completed = repository.completedChapterIds(current.identity.book)
+            if (!isCurrentOwner(owner) || document !== current || expectedGeneration != documentGeneration || loading) return@withReaderMutation false
             completedContentIds = completed
             catalogGeneration++
+            true
         }
-        true
-    }
 
     fun loadImage(block: ReaderBlock.Image, retry: Boolean = false, expectedGeneration: Long = imageGeneration, owner: LocalPublicationManager.LocalOwner? = lifecycleOwner) {
         if (!isCurrentOwner(owner) || expectedGeneration != imageGeneration) return
@@ -509,29 +724,9 @@ internal class LocalBookFlow(
         repository.setReadLater(it.identity, repository.libraryEntry(it.identity)?.readLater != true)
     }
 
-    suspend fun grantResources(origins: Set<String>, owner: LocalPublicationManager.LocalOwner? = lifecycleOwner): Boolean = withOwner(owner) { book ->
-        val current = publication ?: return@withOwner false
-        val metadata = checkNotNull(book.localPublication)
-        if (!metadata.originalAvailable || current.originalSha256 != metadata.originalSha256) return@withOwner false
-        publications.resources.grant(current.publicationId, current.originalSha256, origins, setOf("image/jpeg", "image/png"))
-        if (isCurrentOwner(owner) && publication === current) {
-            images.clear()
-            imageGeneration++
-            resourceOrigins = publications.resources.origins(current.publicationId, current.originalSha256)
-        }
-        true
-    }
-    suspend fun revokeResources(owner: LocalPublicationManager.LocalOwner? = lifecycleOwner): Boolean = withOwner(owner) { book ->
-        images.clear()
-        imageGeneration++
-        publications.resources.revoke((book.identity as BookIdentity.Local).publicationId)
-        if (isCurrentOwner(owner)) resourceOrigins = emptySet()
-        true
-    }
 
     suspend fun setFlowOverride(requested: String?, owner: LocalPublicationManager.LocalOwner? = lifecycleOwner): Boolean = withOwner(owner) { book ->
-        application.readerPreferencesRepository.setFlowOverride(book.identity, requested)
-        true
+        application.withImportMutationFeedback { application.readerPreferencesRepository.setFlowOverride(book.identity, requested) }
     }
 
     suspend fun delete(
@@ -604,7 +799,6 @@ internal class LocalBookFlow(
         restoredLocator = null
         bookmarks = emptyList()
         completedContentIds = emptySet()
-        resourceOrigins = emptySet()
         mutation = null
         if (!originalOnly) saved.remove<String>(ContentKey)
         catalogGeneration++
@@ -620,14 +814,20 @@ internal class LocalBookFlow(
         navigationFragments = emptyMap()
         document = null
         documentBlockIndices = emptyMap()
+        segmentDocuments.clear()
+        windowLeadingSkip = 0
+        loadedSegmentRange = null
+        visibleSegmentLocator = null
+        requestedSegment = null
+        requestedPassiveSegment = false
         loading = false
     }
 
-    private suspend fun refreshCatalog(target: BookIdentity.Local) {
+    private suspend fun refreshCatalog(target: BookIdentity.Local, admit: () -> Boolean = { identity == target }) {
         val entry = repository.libraryEntry(target) ?: repository.readerHistoryEntry(target)
         val bookmarks = repository.bookmarks(target)
         val completed = repository.completedChapterIds(target)
-        if (identity != target) return
+        if (identity != target || !admit()) return
         this.entry = entry
         this.bookmarks = bookmarks
         completedContentIds = completed
@@ -641,5 +841,6 @@ internal class LocalBookFlow(
     companion object {
         const val ContentKey = "publication.reader.content"
         private const val CoverKey = "publication-cover"
+        private const val MaxRetainedSegments = 3
     }
 }

@@ -19,6 +19,14 @@ The fixture set begins with an ordinary thread page and semantic post locator. P
 
 [`reader-document-v2.schema.json`](../schemas/reader-document-v2.schema.json) adds bounded Unicode-code-point inline spans, ruby annotations, internal/external links, note references, semantic lists and basic tables, together with explicit anchor targets. V1 remains immutable and supported for existing sources. Both source-wire versions use remote source/book/content identity and HTTPS-only image references: a source cannot submit a local publication identity, file/content URI, native handle or host-owned resource reference. Host-owned local publications use the shared typed Reader model behind this trust boundary; neither a fabricated source ID nor an installed extension is required.
 
+### Purpose-preserving passive media (unreleased v2)
+
+V2 images use `resource:{url,purpose?}` in place of the previous development-only `url` field. The reference is closed; `purpose` is `public|source-authenticated`, with omission meaning public only in this newly negotiated format. V1 remains URL-only and source-authenticated on legacy decode. A source cannot submit a local/host resource.
+
+Public images use anonymous HTTPS on every redirect, never source Cookie/Authorization headers or Set-Cookie mutation. Arbitrary safe CDN origins need no source grant, extra prompt or first-use approval. Authenticated media must be explicitly labelled and remains within the source credential scope on every hop; an anonymous failure never escalates credentials. Source canonical/navigation/executable admission, TLS/public-address routing, byte/decoded-image limits and cancellation remain independent.
+
+Purpose participates in cache/owner/catalogue provenance. Old URL-only persisted metadata and cached private bytes remain source-authenticated; they cannot satisfy public lookups. The host preserves purpose through offline read, redirects and portable metadata. Malformed individual source images are omitted locally without suppressing usable text or other images. The extension is trusted with bounded raw response bodies, including body-embedded credentials and the accepted possibility of exfiltration through a public media URL; see [the owning trust boundary](source-projections-v1.md#trusted-raw-response-parsing).
+
 ## Android host semantic admission
 
 Schema validation checks the versioned wire shape, not every relation or resource budget. Android applies the same Reader admission policy to validated remote results, normalized host-cache replay and direct construction of the shared typed document. Local publication parsers retain their separate archive, markup and publication-wide budgets; one document's limits are not whole-book limits.

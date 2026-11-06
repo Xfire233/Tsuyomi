@@ -99,6 +99,11 @@ class SourceInstallController(
     private var preparedPublisher: org.tsuyomi.source.extensionmanager.PublisherKey? = null
     private var preparedPublisherFromInput = false
     private var preparedInstaller: ExtensionInstaller? = null
+    private var sessionChoice: org.tsuyomi.feature.browse.BrowseSessionChoice? = null
+
+    fun selectSessionChoice(choice: org.tsuyomi.feature.browse.BrowseSessionChoice) {
+        if (!mutationMutex.isLocked && prepared != null) sessionChoice = choice
+    }
     private var pendingLocalArchive: File? = null
     private var installedLoaded = false
     var installedPackages: List<VerifiedHxpPackage> by mutableStateOf(emptyList())
@@ -157,6 +162,7 @@ class SourceInstallController(
     suspend fun activateInstalledSource(sourceId: String): VerifiedHxpPackage? {
         if (prepared != null || pendingLocalArchive != null || !mutationMutex.tryLock()) return null
         try {
+            recoverActivation()
             if (libraryRepository.sourceRemotePolicy(sourceId)?.sourceEnabled != true) return null
             catalog.restoreCache()
             val restored = try {
@@ -182,6 +188,7 @@ class SourceInstallController(
         if (prepared != null || pendingLocalArchive != null) return null
         return mutationMutex.withLock {
             if (prepared != null || pendingLocalArchive != null) return@withLock null
+            recoverActivation()
             catalog.restoreCache()
             try {
                 withContext(Dispatchers.IO) {
@@ -200,6 +207,8 @@ class SourceInstallController(
     }
 
     internal suspend fun trustedInstalledSources(): List<VerifiedHxpPackage> = withContext(Dispatchers.IO) {
+        mutationMutex.withLock {
+        recoverActivation()
         try {
             repositoryClient?.cached()
         } catch (_: org.tsuyomi.source.extensionmanager.RepositoryCatalogException) {
@@ -215,6 +224,7 @@ class SourceInstallController(
             } ?: return@mapNotNull null
             if (!OfficialRepositoryConfiguration.isTrusted(installed, publisherKeys, packageTrust)) return@mapNotNull null
             installed
+        }
         }
     }
 
@@ -287,6 +297,7 @@ class SourceInstallController(
                                 requireNotNull(publisherKeys.resolve(requireNotNull(current.manifest.publisherKeyId))))
                         }
                     }
+                    withContext(Dispatchers.IO) { rememberCompatibleContent(current) }
                 }
                 val previous = libraryRepository.sourceAvailability(sourceId)
                 markSourceUnavailable(sourceId)
@@ -424,6 +435,7 @@ class SourceInstallController(
     ) {
         if (!mutationMutex.tryLock()) return
         try {
+            recoverActivation()
             clearPreparedState()
             state = BrowseUiState.Preparing(name)
             val result = withContext(Dispatchers.IO) { load() }
@@ -460,6 +472,10 @@ class SourceInstallController(
                     result.requiresPublisherTransition,
                 requiresSignedIdentityTransition = result.candidate.publisherTrust != PublisherTrust.LOCAL_UNSIGNED &&
                     result.requiresPublisherTransition && !result.isLegacyMigration,
+                requiresSessionChoice = result.requiresPublisherTransition || result.isLegacyMigration,
+                sessionScope = (SourceGatewayFactory.retainedSessionOrigins(context, result.candidate.manifest.sourceId.value) +
+                    result.active?.manifest?.capabilities?.cookies?.origins.orEmpty() + result.candidate.manifest.capabilities.cookies.origins)
+                    .sortedBy { it.canonical }.joinToString { it.canonical }.ifEmpty { result.candidate.manifest.sourceId.value },
             )
         } catch (cancelled: CancellationException) {
             clearPreparedState()
@@ -506,6 +522,7 @@ class SourceInstallController(
             if (candidate.isDowngrade && !allowDowngrade || candidate.isLegacyMigration && !allowLegacyMigration) return
             if (!unsigned && candidate.requiresPublisherTransition && !allowLegacyMigration) return
             if (unsigned && (!allowUnsignedRisk || candidate.requiresPublisherTransition && !allowUnsignedIdentityTransition)) return
+            if ((candidate.requiresPublisherTransition || candidate.isLegacyMigration) && sessionChoice == null) return
             if (publisher?.trust == PublisherTrust.USER_ADDED && !allowNonOfficial) return
             val repository = preparedRepository
             if (repositoryInstall != null && (
@@ -514,9 +531,17 @@ class SourceInstallController(
                 return resetToFailure(BrowseInstallFailure.REPOSITORY, repositoryInstall)
             }
             withContext(NonCancellable) {
+                org.tsuyomi.core.security.SourceCredentialStore(context).withMutation {
                 state = BrowseUiState.Preparing(candidate.candidate.manifest.displayName)
                 // Retire old confirmations even if activation's byte-swap rollback later fails.
                 managementRevision = managementEpoch.incrementAndGet()
+                val activation = preparedInstaller ?: installer
+                withContext(Dispatchers.IO) { activation.beginActivation(candidate, snapshotActivationState(candidate)) }
+                try {
+                val retainedSessionOwner = withContext(Dispatchers.IO) {
+                    candidate.active?.let { rememberCompatibleContent(it) }
+                    SourceGatewayFactory.retainedSessionOwner(context, candidate.candidate.manifest.sourceId.value)
+                }
                 withContext(Dispatchers.IO) {
                     preparedRepository?.validatePreparedRepositoryInstall(candidate)
                     if (unsigned) {
@@ -534,7 +559,8 @@ class SourceInstallController(
                 }
                 activePackage = candidate.candidate
                 persistActiveSource(candidate.candidate.manifest.sourceId.value)
-                synchronizeVerifiedPackage(candidate.candidate, preserveWriteback = !candidate.isDowngrade)
+                withContext(Dispatchers.IO) { applySessionChoice(candidate, sessionChoice, retainedSessionOwner) }
+                synchronizeVerifiedPackage(candidate.candidate)
                 publishManagement((installedPackages.filterNot {
                     it.manifest.sourceId == candidate.candidate.manifest.sourceId
                 } + candidate.candidate).sortedBy { it.manifest.displayName },
@@ -543,6 +569,12 @@ class SourceInstallController(
                 clearPreparedState()
                 catalog.onInstalledPackagesChanged()
                 showInstalled(candidate.candidate)
+                withContext(Dispatchers.IO) { activation.finishActivation() }
+                } catch (error: Throwable) {
+                    withContext(NonCancellable + Dispatchers.IO) { activation.recoverActivation(::restoreActivationState) }
+                    throw error
+                }
+                }
             }
         } catch (cancelled: CancellationException) {
             clearPreparedState()
@@ -568,6 +600,7 @@ class SourceInstallController(
     }
 
     private suspend fun loadInstalledPackages() {
+        recoverActivation()
         catalog.restoreCache()
         val previousId = activePackage?.manifest?.sourceId ?: persistedActiveSourceId()
         val sourceIds = withContext(Dispatchers.IO) { store.installedSourceIds() }
@@ -586,7 +619,7 @@ class SourceInstallController(
                 unavailable += sourceId.value
                 markSourceUnavailable(sourceId.value)
             } else {
-                synchronizeVerifiedPackage(restored, preserveWriteback = true)
+                synchronizeVerifiedPackage(restored)
                 packages += restored
             }
         }
@@ -633,10 +666,6 @@ class SourceInstallController(
         val packageInfo = activePackage ?: return null
         val sourceId = packageInfo.manifest.sourceId.value
         val policy = libraryRepository.sourceRemotePolicy(sourceId) ?: return null
-        if (policy.addWritebackEnabled && !remoteAddCredentialReady()) {
-            libraryRepository.setAddWritebackEnabled(sourceId, policy.capabilitySetFingerprint, false)
-            return policy.copy(addWritebackEnabled = false)
-        }
         return policy
     }
 
@@ -651,16 +680,6 @@ class SourceInstallController(
         installer.remoteCapabilitySetFingerprint(packageInfo)
 
 
-    suspend fun setRemoteAddWritebackEnabled(enabled: Boolean): Boolean {
-        val packageInfo = activePackage ?: return false
-        val supportsAdd = packageInfo.manifest.capabilities.remoteLibrary.policies.containsKey(RemoteOperation.ADD)
-        if (enabled && (!supportsAdd || !remoteAddCredentialReady())) return false
-        return libraryRepository.setAddWritebackEnabled(
-            sourceId = packageInfo.manifest.sourceId.value,
-            capabilityFingerprint = installer.remoteCapabilitySetFingerprint(packageInfo),
-            enabled = enabled,
-        )
-    }
 
     private fun resetToFailure(
         reason: BrowseInstallFailure,
@@ -672,6 +691,7 @@ class SourceInstallController(
 
     private fun clearPreparedState() {
         prepared?.let(packageTrust::cancelApproval)
+        sessionChoice = null
         prepared = null
         preparedRepositoryInstall = null
         preparedRepository = null
@@ -763,7 +783,7 @@ class SourceInstallController(
         )
     }
 
-    private suspend fun synchronizeVerifiedPackage(packageInfo: VerifiedHxpPackage, preserveWriteback: Boolean) {
+    private suspend fun synchronizeVerifiedPackage(packageInfo: VerifiedHxpPackage) {
         val sourceId = packageInfo.manifest.sourceId.value
         val currentAvailability = libraryRepository.sourceAvailability(sourceId)
         val generation = (currentAvailability?.generation ?: 0L) + 1L
@@ -775,11 +795,127 @@ class SourceInstallController(
             trustedPublisherFingerprint = policyIdentity,
             capabilitySetFingerprint = capabilityFingerprint,
             approvedOrigin = packageInfo.sourcePolicy?.favorites?.read?.destination?.origin?.canonical ?: readPolicy?.origin?.canonical.orEmpty(),
-            preserveWriteback = preserveWriteback,
         )
         sourcePolicies = sourcePolicies + (sourceId to synchronizedPolicy)
         libraryRepository.setSourceAvailability(sourceId, packageInfo.manifest.version.original, true, generation)
         if (packageInfo.hasWebsiteFavorites) libraryRepository.ensureRemoteMirrorBinding(sourceId, packageInfo.manifest.displayName)
+        withContext(Dispatchers.IO) { SourceGatewayFactory.rememberSessionOwner(context, packageInfo) }
+    }
+
+    private suspend fun recoverActivation() = withContext(NonCancellable + Dispatchers.IO) {
+        org.tsuyomi.core.security.SourceCredentialStore(context).withMutation {
+            installer.recoverActivation(::restoreActivationState)
+        }
+    }
+
+    private suspend fun snapshotActivationState(prepared: PreparedExtensionInstall): ByteArray = withContext(Dispatchers.IO) {
+        val source = prepared.candidate.manifest.sourceId.value
+        val policy = libraryRepository.sourceRemotePolicy(source)
+        val availability = libraryRepository.sourceAvailability(source)
+        val selected = persistedActiveSourceId()?.value.orEmpty()
+        val origins = (SourceGatewayFactory.retainedSessionOrigins(context, source) + prepared.active?.manifest?.capabilities?.cookies?.origins.orEmpty() +
+            prepared.candidate.manifest.capabilities.cookies.origins).sortedBy { it.canonical }
+        java.io.ByteArrayOutputStream().use { bytes ->
+            java.io.DataOutputStream(bytes).use { data ->
+                data.writeInt(1); data.writeUTF(selected)
+                data.writeUTF(SourceGatewayFactory.privatePartition(context, source))
+                data.writeUTF(SourceGatewayFactory.sessionOwnerSnapshot(context, source).orEmpty())
+                val trust = packageTrust.activationSnapshot(); data.writeInt(trust.size); data.write(trust)
+                data.writeInt(origins.size)
+                for (origin in origins) {
+                    data.writeUTF(origin.canonical)
+                    val credential = credentialStore.activationSnapshot(SourceCredentialPartition(source, origin))
+                    data.writeInt(credential.size); data.write(credential)
+                }
+                data.writeBoolean(policy != null)
+                if (policy != null) {
+                    data.writeUTF(policy.trustedPublisherFingerprint); data.writeUTF(policy.capabilitySetFingerprint); data.writeUTF(policy.approvedOrigin)
+                    data.writeBoolean(policy.sourceEnabled); data.writeBoolean(policy.favoritesPullEnabled)
+                    data.writeLong(policy.sourceEnabledRevision); data.writeLong(policy.favoritesPullRevision)
+                }
+                data.writeBoolean(availability != null)
+                if (availability != null) {
+                    data.writeUTF(availability.verifiedVersion.orEmpty()); data.writeBoolean(availability.available); data.writeLong(availability.generation)
+                }
+            }
+            bytes.toByteArray()
+        }
+    }
+
+    private suspend fun restoreActivationState(source: org.tsuyomi.shared.sourcecontract.SourceId, bytes: ByteArray) {
+        val input = java.io.DataInputStream(java.io.ByteArrayInputStream(bytes))
+        input.use { data ->
+            require(data.readInt() == 1)
+            val selected = data.readUTF().takeIf(String::isNotEmpty)
+            SourceGatewayFactory.restorePrivatePartition(context, source.value, data.readUTF())
+            SourceGatewayFactory.restoreSessionOwnerSnapshot(context, source.value, data.readUTF().takeIf(String::isNotEmpty))
+            fun record(): ByteArray {
+                val length = data.readInt(); require(length in 0..bytes.size)
+                return ByteArray(length).also(data::readFully)
+            }
+            packageTrust.restoreActivationSnapshot(record())
+            val count = data.readInt(); require(count in 0..128)
+            repeat(count) {
+                val origin = org.tsuyomi.shared.sourcecontract.HttpsOrigin(data.readUTF())
+                credentialStore.restoreActivationSnapshot(SourceCredentialPartition(source.value, origin), record())
+            }
+            val policy = if (!data.readBoolean()) null else SourceRemotePolicy(source.value,
+                data.readUTF(), data.readUTF(), data.readUTF(), data.readBoolean(), data.readBoolean(), data.readLong(), data.readLong())
+            val availability = if (!data.readBoolean()) null else org.tsuyomi.shared.librarydomain.SourceAvailability(source.value,
+                data.readUTF().takeIf(String::isNotEmpty), data.readBoolean(), data.readLong())
+            require(data.read() == -1)
+            libraryRepository.restoreSourceActivationState(source.value, policy, availability)
+            persistActiveSource(selected)
+            sourcePolicies = if (policy == null) sourcePolicies - source.value else sourcePolicies + (source.value to policy)
+            selectedPackage = selected?.let { installer.readVerifiedActive(org.tsuyomi.shared.sourcecontract.SourceId(it)) }
+        }
+    }
+
+    private fun rememberCompatibleContent(packageInfo: VerifiedHxpPackage) {
+        SourceGatewayFactory.rememberSessionOwner(context, packageInfo)
+        val owner = SourceGatewayFactory.durableOwner(context, packageInfo)
+        val normalized = NormalizedSourceStore(context)
+        if (packageInfo.sourcePolicy != null) normalized.bindAuthority(owner, SourceSearchStore.digest(
+            "${packageInfo.packageSha256}\u0000${packageInfo.effectiveGrantFingerprint}\u0000${SourceGatewayFactory.searchCredentialAuthority(context, packageInfo)}\u0000${SourceGatewayFactory.credentialStorageRevision(context, packageInfo)}"))
+        normalized.bindHomeOwner(packageInfo.manifest.sourceId.value, packageInfo.packageSha256,
+            SourceGatewayFactory.legacyMediaCredentialRevision(context, packageInfo), owner)
+        normalized.bindHomeOwner(packageInfo.manifest.sourceId.value, packageInfo.packageSha256,
+            SourceGatewayFactory.mediaCredentialRevision(context, packageInfo), owner)
+        normalized.migrateForumOwner(packageInfo.manifest.sourceId.value, owner,
+            legacyPackage = packageInfo.packageSha256, legacyGrant = packageInfo.effectiveGrantFingerprint,
+            legacyCredential = SourceGatewayFactory.legacyMediaCredentialRevision(context, packageInfo))
+        org.tsuyomi.core.media.api.CoverRepositoryFactory.migrateOwnedBytes(context, packageInfo.manifest.sourceId.value,
+            packageInfo.packageSha256, SourceGatewayFactory.legacyMediaCredentialRevision(context, packageInfo), owner)
+    }
+
+    private fun applySessionChoice(prepared: PreparedExtensionInstall, choice: org.tsuyomi.feature.browse.BrowseSessionChoice?,
+        retained: SourceGatewayFactory.RetainedSessionOwner?) {
+        val next = prepared.candidate
+        val previous = prepared.active
+        if (!prepared.requiresPublisherTransition && !prepared.isLegacyMigration) return
+        val source = next.manifest.sourceId.value
+        val origins = SourceGatewayFactory.retainedSessionOrigins(context, source) +
+            previous?.manifest?.capabilities?.cookies?.origins.orEmpty() + next.manifest.capabilities.cookies.origins
+        when (requireNotNull(choice)) {
+            org.tsuyomi.feature.browse.BrowseSessionChoice.CLEAR -> {
+                origins.forEach { credentialStore.delete(SourceCredentialPartition(source, it)) }
+                SourceGatewayFactory.retirePrivatePartition(context, source)
+                SourceGatewayFactory.restoreSessionOwnerSnapshot(context, source, null)
+            }
+            org.tsuyomi.feature.browse.BrowseSessionChoice.TRANSFER -> {
+                val oldPublisher = previous?.publisherFingerprint ?: retained?.publisher ?: "local-unsigned"
+                val oldOwner = previous?.let { SourceGatewayFactory.durableOwner(context, it) } ?: retained?.owner
+                origins.forEach { credentialStore.transferDurableAccount(SourceCredentialPartition(source, it),
+                    oldPublisher, next.publisherFingerprint ?: "local-unsigned") }
+                if (oldOwner != null) {
+                    val newOwner = SourceGatewayFactory.durableOwner(context, next)
+                    NormalizedSourceStore(context).bindAuthority(newOwner, oldOwner)
+                    NormalizedSourceStore(context).migrateForumOwner(source, newOwner, previousOwner = oldOwner)
+                    org.tsuyomi.core.media.api.CoverRepositoryFactory.migrateOwnedBytes(context, source,
+                        previous?.packageSha256.orEmpty(), "", newOwner, previousOwner = oldOwner)
+                }
+            }
+        }
     }
     private fun copyToBoundedStaging(uri: Uri, resolver: ContentResolver): File {
         require(stagingDirectory.isDirectory || stagingDirectory.mkdirs()) { "Cannot create HXP staging directory" }

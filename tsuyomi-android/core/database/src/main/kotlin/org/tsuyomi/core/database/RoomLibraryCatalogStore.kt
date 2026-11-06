@@ -30,6 +30,7 @@ import org.tsuyomi.shared.librarydomain.LocalPublicationFormat
 import org.tsuyomi.shared.librarydomain.LocalPublicationMetadata
 import org.tsuyomi.shared.librarydomain.LocalTextHeading
 import org.tsuyomi.shared.librarydomain.LocalTextParseOptions
+import org.tsuyomi.shared.sourcecontract.MediaPurpose
 
 internal class RoomLibraryCatalogStore(
     private val database: TsuyomiDatabase,
@@ -45,6 +46,7 @@ internal class RoomLibraryCatalogStore(
                     authorsJson = entity.authorsJson,
                     authorSortKey = entity.authorSortKey,
                     coverUrl = entity.coverUrl,
+                    coverPurpose = entity.coverPurpose,
                     canonicalUrl = entity.canonicalUrl,
                     status = entity.status,
                     remoteTagsJson = entity.remoteTagsJson,
@@ -251,6 +253,7 @@ private fun LibraryBook.toEntity(): BookEntity {
         authorsJson = encodeStringSet(canonicalAuthors),
         authorSortKey = authorSortKey(canonicalAuthors),
         coverUrl = coverUrl,
+        coverPurpose = coverPurpose.name,
         canonicalUrl = canonicalUrl,
         status = status,
         remoteTagsJson = encodeStringSet(canonicalStringSet(remoteTags)),
@@ -313,6 +316,7 @@ internal fun BookEntity.toDomain(): LibraryBook {
         author = authors.firstOrNull(),
         authors = authors,
         coverUrl = coverUrl,
+        coverPurpose = MediaPurpose.valueOf(coverPurpose),
         canonicalUrl = canonicalUrl,
         status = status,
         remoteTags = decodeStringSet(remoteTagsJson),

@@ -129,6 +129,14 @@ class PackageTrustRegistry(
         snapshot = transaction { state -> state.toSnapshot() }
     }
 
+    /** Short-lived installer journal only; no new grants or publisher consent are manufactured. */
+    fun activationSnapshot(): ByteArray = transaction { it.encode().encodeToByteArray() }
+
+    fun restoreActivationSnapshot(bytes: ByteArray) {
+        val restored = PackageTrustState.decode(bytes.decodeToString()).validated()
+        snapshot = transaction { writeState(restored); restored.toSnapshot() }
+    }
+
     /**
      * Extracts only the manifest key ID through bounded archive inspection. The result is not a
      * signature verdict and must never be treated as an approval or trusted key declaration.
@@ -195,7 +203,6 @@ class PackageTrustRegistry(
             prepared.capabilityGrantFingerprint, candidate.effectiveGrantFingerprint)
         transaction { state ->
             val transitioning = state.pins.any { it.sourceId == grant.sourceId }
-            if (transitioning && prepared.active != null) throw PackageTrustException(PackageTrustError.SOURCE_IDENTITY_CONFLICT)
             if (transitioning && !allowPublisherTransition) {
                 throw PackageTrustException(PackageTrustError.PUBLISHER_TRANSITION_REQUIRES_CONFIRMATION)
             }
@@ -275,9 +282,8 @@ class PackageTrustRegistry(
             val pinChangesPublisher = pin != null &&
                 (pin.publisherKeyId != grant.publisherKeyId || pin.publisherFingerprint != grant.publisherFingerprint)
             val localTransition = unsignedOrigin || pinChangesPublisher && !prepared.isLegacyMigration
-            if (localTransition && (!prepared.localFileImport || prepared.repositoryBinding != null ||
-                prepared.active != null || !prepared.requiresPublisherTransition || !allowPublisherTransition)
-            ) throw PackageTrustException(PackageTrustError.SOURCE_IDENTITY_CONFLICT)
+            if (localTransition && (!prepared.requiresPublisherTransition || !allowPublisherTransition))
+                throw PackageTrustException(PackageTrustError.SOURCE_IDENTITY_CONFLICT)
             if (unsignedOrigin && prepared.isLegacyMigration ||
                 pinChangesPublisher && !localTransition && candidate.publisherTrust != PublisherTrust.BUILT_IN_OFFICIAL
             ) throw PackageTrustException(PackageTrustError.SOURCE_IDENTITY_CONFLICT)
@@ -501,9 +507,8 @@ class PackageTrustRegistry(
             throw PackageTrustException(PackageTrustError.SOURCE_IDENTITY_CONFLICT)
         }
         val transitioning = unsignedOrigin || changesPublisher
-        if (transitioning != prepared.requiresPublisherTransition || transitioning &&
-            (!prepared.localFileImport || prepared.repositoryBinding != null || prepared.active != null || prepared.isLegacyMigration)
-        ) throw PackageTrustException(PackageTrustError.SOURCE_IDENTITY_CONFLICT)
+        if (transitioning != prepared.requiresPublisherTransition || transitioning && prepared.isLegacyMigration)
+            throw PackageTrustException(PackageTrustError.SOURCE_IDENTITY_CONFLICT)
         if (pending.retainPublisherKey) {
             val existingKey = state.keys.singleOrNull { it.keyId == pending.publisher.keyId }
             if (existingKey != null && existingKey.publicKey != Base64.getEncoder().encodeToString(pending.publisher.publicKey)) {

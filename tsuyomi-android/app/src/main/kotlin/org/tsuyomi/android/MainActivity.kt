@@ -159,8 +159,7 @@ internal fun TsuyomiApp(
     val presentationPreferences by application.libraryPreferencesRepository.preferences
         .collectAsStateWithLifecycle(initialValue = org.tsuyomi.core.preferences.LibraryPresentationPreferences())
     val transferCoordinator = remember(application) { application.transferCoordinator }
-    LaunchedEffect(transferCoordinator) { transferCoordinator.recoverPendingImport() }
-    if (!transferCoordinator.recoveryReady) {
+    if (!transferCoordinator.isolationReady) {
         TransferScreen(
             state = transferCoordinator.state,
             onChooseImport = {},
@@ -168,8 +167,8 @@ internal fun TsuyomiApp(
             onCancelImport = {},
             onExport = {},
             onDismissResult = {},
-            onRetryRecovery = { scope.launch { transferCoordinator.retryRecovery() } },
-            onAbortRecovery = { scope.launch { transferCoordinator.abortRecovery() } },
+            onRetryRecovery = transferCoordinator::retryRecoveryFromUi,
+            onAbortRecovery = transferCoordinator::abortRecoveryFromUi,
             onResetInterfacePreferences = {},
             modifier = Modifier.fillMaxSize(),
         )
@@ -286,6 +285,14 @@ internal fun TsuyomiApp(
         }
     }
     SideEffect { libraryFlow.configureSourceMirrorSnapshots(ownedMirrorProvider) }
+    val ledgerOwnerProvider = remember<suspend (String) -> String?>(sourceOwner, application) {
+        { sourceId ->
+            sourceOwner.installer.trustedInstalledPackages.firstOrNull { it.manifest.sourceId.value == sourceId }?.let { installed ->
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { SourceGatewayFactory.durableOwner(application, installed) }
+            }
+        }
+    }
+    SideEffect { libraryFlow.configureSourceReconciliationOwners(ledgerOwnerProvider) }
     var pendingIntroductionId by rememberSaveable { mutableStateOf<String?>(null) }
     val introductionRouteId = when (currentRoute) {
         Routes.LibraryMirror, Routes.LibraryMirrorFolder -> "website-mirror"
@@ -628,7 +635,7 @@ internal fun TsuyomiApp(
         }
         val savedDetailBookInRemoteLibrary by detailRemoteMembershipFlow.collectAsStateWithLifecycle()
         val detailBookInRemoteLibrary = if (selectedPackage?.sourcePolicy != null) {
-            selectedBook?.let { sourceOwner.flow.modern.favoritePresence(selectedPackage, it.identity) }
+            selectedBook?.let { detail.favoritePresence(selectedPackage, it.identity) }
         } else savedDetailBookInRemoteLibrary
         val sameRouteSource = selectedBook != null &&
             selectedPackage?.manifest?.sourceId?.value == selectedBook.identity.sourceId
@@ -920,7 +927,7 @@ internal fun TsuyomiApp(
                         localBook = localBook,
                         publicationImports = publicationImports,
                         onReaderPreferencesChanged = { updated ->
-                            scope.launch { application.readerPreferencesRepository.update(updated) }
+                            scope.launch { context.withImportMutationFeedback { application.readerPreferencesRepository.update(updated) } }
                         },
                         onRequestRemoveFromLibrary = { detailRemoveConfirmationVisible = true },
                         detailChrome = detailChrome,

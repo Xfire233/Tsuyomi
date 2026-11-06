@@ -25,14 +25,13 @@ import org.tsuyomi.core.ui.components.TsuyomiMeasuredPager
 import org.tsuyomi.core.ui.components.TsuyomiSwitchVisual
 import org.tsuyomi.core.ui.theme.TsuyomiSpacing
 import org.tsuyomi.reader.engine.ForumAdoptionOffer
-import org.tsuyomi.reader.engine.ForumRepliesOffer
 import org.tsuyomi.reader.engine.forumRepliesContentId
 import org.tsuyomi.reader.engine.ForumCatalogueState
 import org.tsuyomi.reader.engine.ForumFailureKind
 import org.tsuyomi.reader.engine.ForumReaderState
 import org.tsuyomi.reader.engine.ForumReadingUnit
 import org.tsuyomi.reader.engine.forumOwnerContentId
-import org.tsuyomi.reader.ui.ReaderAdjacentNavigation
+import org.tsuyomi.reader.engine.ReaderAdjacentNavigation
 import org.tsuyomi.shared.locator.LocatorPrecision
 import org.tsuyomi.shared.locator.ReaderLocator
 import org.tsuyomi.shared.sourcecontract.ReaderDocument
@@ -40,6 +39,10 @@ import org.tsuyomi.shared.sourcecontract.ReaderNavigationTarget
 
 /** A single immutable route projection and typed action sink; no source/transport or second renderer. */
 data class ForumReaderBinding(val state: ForumReaderState, val onAction: (ForumReaderAction) -> Unit)
+
+/** A natural-end fallback is readable, but does not verify a missing declared chapter delimiter. */
+fun ForumReaderBinding.chapterContentComplete(): Boolean = !state.rootOnly &&
+    (state.unit as? ForumReadingUnit.OwnerChapter)?.span?.document?.kind != org.tsuyomi.shared.sourcecontract.ReaderDocumentKind.THREAD_PAGE
 
 sealed interface ForumReaderAction {
     data class ControlsVisible(val visible: Boolean) : ForumReaderAction
@@ -59,8 +62,6 @@ sealed interface ForumReaderAction {
     data class CacheOwnerChapter(val entryId: String) : ForumReaderAction
     data class Adjacent(val forward: Boolean, val landAtEnd: Boolean = false) : ForumReaderAction
     data object RequestTrailingReplies : ForumReaderAction
-    data object DismissTrailingReplies : ForumReaderAction
-    data class ConfirmTrailingReplies(val offer: ForumRepliesOffer) : ForumReaderAction
     data class ObservedLocator(val documentGeneration: Long, val document: ReaderDocument, val locator: ReaderLocator, val precision: LocatorPrecision) : ForumReaderAction
 }
 
@@ -101,28 +102,28 @@ fun ForumReaderBinding.adjacentNavigation(): ReaderAdjacentNavigation {
     val physical = unit as? ForumReadingUnit.Physical
     val owner = unit as? ForumReadingUnit.OwnerChapter
     val entries = state.acceptedCatalogue?.entries.orEmpty()
-    val index = entries.indexOfFirst { it.candidate.entryId == owner?.entryId }
+    val ownerEntry = entries.firstOrNull { it.candidate.entryId == owner?.entryId }
     val tail = unit as? ForumReadingUnit.TrailingReplies
     val previous = when {
         tail != null -> true
         physical != null -> state.navigation?.adjacent(physical.selectedEntryId, false) != null
-        else -> index > 0
+        else -> ownerEntry != null && entries.any { it.candidate.nextStartPid == ownerEntry.candidate.startPid }
     }
     val next = when {
         tail != null -> state.navigation?.canonical(tail.page + 1) != null
         state.storyEnded -> state.storyBoundary != null && state.capabilities.repliesMode
         physical != null -> state.navigation?.adjacent(physical.selectedEntryId, true) != null
-        else -> index in 0 until entries.lastIndex
+        else -> ownerEntry?.candidate?.nextStartPid != null
     }
     val available = !state.retired && !state.rootOnly && !state.loading && !state.controlsVisible &&
-        state.adoptionOffer == null && state.repliesOffer == null && state.failure == null
-    val confirmedTail = available && tail != null && state.tailConfirmed && state.repliesEnabled && state.capabilities.repliesMode &&
+        state.adoptionOffer == null && state.failure == null
+    val activeTail = available && tail != null && state.repliesEnabled && state.capabilities.repliesMode &&
         tail.boundary == state.storyBoundary && tail.boundary.lease == state.lease && tail.page >= tail.boundary.physicalPage &&
         state.document?.kind == org.tsuyomi.shared.sourcecontract.ReaderDocumentKind.THREAD_PAGE &&
         state.document?.identity?.book == state.lease.book &&
         state.document?.identity?.contentId == forumRepliesContentId(state.lease.threadId)
     return ReaderAdjacentNavigation(available && previous, available && next,
-        scrollContinuationEnabled = confirmedTail) { forward, landAtEnd ->
+        scrollContinuationEnabled = activeTail) { forward, landAtEnd ->
         onAction(ForumReaderAction.Adjacent(forward, landAtEnd))
     }
 }
@@ -176,16 +177,6 @@ internal fun ForumReaderDialogs(binding: ForumReaderBinding, sourceFailureOwnedE
             },
         )
     }
-    state.repliesOffer?.let { offer ->
-        TsuyomiDialog(
-            title = stringResource(R.string.reader_forum_view_trailing_replies),
-            text = stringResource(R.string.reader_forum_trailing_replies_confirm),
-            onDismissRequest = { binding.onAction(ForumReaderAction.DismissTrailingReplies) },
-            confirmLabel = stringResource(R.string.reader_forum_view_trailing_replies),
-            onConfirm = { binding.onAction(ForumReaderAction.ConfirmTrailingReplies(offer)) },
-            dismissLabel = stringResource(R.string.reader_forum_keep_current),
-        )
-    }
     state.adoptionOffer?.let { offer ->
         TsuyomiDialog(
             title = stringResource(R.string.reader_forum_adopt_title),
@@ -196,7 +187,7 @@ internal fun ForumReaderDialogs(binding: ForumReaderBinding, sourceFailureOwnedE
             dismissLabel = stringResource(R.string.reader_forum_keep_physical),
         )
     }
-    state.failure?.takeIf { !state.controlsVisible && state.adoptionOffer == null && state.repliesOffer == null && (!sourceFailureOwnedExternally || it.sourceFailure == null) }?.let { failure ->
+    state.failure?.takeIf { !state.controlsVisible && state.adoptionOffer == null && (!sourceFailureOwnedExternally || it.sourceFailure == null) }?.let { failure ->
         TsuyomiDialog(
             title = stringResource(R.string.reader_forum_failed),
             text = stringResource(forumFailureLabel(failure.kind)),
@@ -276,4 +267,5 @@ private fun forumFailureLabel(kind: ForumFailureKind): Int = when (kind) {
     ForumFailureKind.CAPPED -> R.string.reader_forum_capped
     ForumFailureKind.OFFLINE_MISSING -> R.string.reader_forum_offline_missing
     ForumFailureKind.STALE -> R.string.reader_forum_stale
+    ForumFailureKind.UPGRADE_REQUIRED -> R.string.reader_forum_upgrade_required
 }

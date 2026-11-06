@@ -30,7 +30,6 @@ import kotlinx.coroutines.withContext
 import okhttp3.Authenticator
 import okhttp3.Call
 import okhttp3.Callback
-import okhttp3.ConnectionPool
 import okhttp3.CookieJar
 import okhttp3.Dns
 import okhttp3.EventListener
@@ -113,11 +112,9 @@ class PinnedHttpsHostTransport internal constructor(
     private val client: OkHttpClient,
     private val resolveAddresses: (String) -> List<InetAddress> = { client.dns.lookup(it) },
     private val nanoTime: () -> Long = System::nanoTime,
-) : HostNativeSingleHandoffTransport {
+) : HostNativeSingleHandoffTransport, HostPublicResourceTransport {
     constructor() : this(DEFAULT_CLIENT)
 
-    // Shared by native handoffs and synthetic pins, isolated from ordinary/media idle reuse.
-    private val nonReusingConnectionPool = ConnectionPool(0, 1, TimeUnit.NANOSECONDS)
 
     /** Honor the configured first choice without exposing alternate proxy/direct fallback routes. */
     private val singleRouteProxySelector = object : ProxySelector() {
@@ -128,7 +125,7 @@ class PinnedHttpsHostTransport internal constructor(
     }
 
     /** Credential-free GET only, using the same configured routing and origin admission as source reads. */
-    suspend fun executePublicResource(request: HostHttpRequest): HostHttpResponse =
+    override suspend fun executePublicResource(request: HostHttpRequest): HostHttpResponse =
         executeBounded(request, null, native = false, resource = true)
 
     internal suspend fun execute(request: HostHttpRequest): HostHttpResponse =
@@ -148,6 +145,7 @@ class PinnedHttpsHostTransport internal constructor(
                 currentCoroutineContext().ensureActive()
                 trace?.begin(SourceReadTrace.Stage.NATIVE_VALIDATION)
                 val target = validateRequest(request, native, resource)
+                trace?.target(target.host)
                 trace?.pass(SourceReadTrace.Stage.NATIVE_VALIDATION)
                 val timeout = minOf(request.timeoutMs, MAX_TOTAL_TIMEOUT_MS)
                 val started = nanoTime()
@@ -170,7 +168,7 @@ class PinnedHttpsHostTransport internal constructor(
             trace?.failure(SourceReadTrace.Reason.TIMEOUT)
             throw HostNetworkException(HostNetworkError.TIMEOUT)
         } catch (failure: Throwable) {
-            trace?.failure(SourceReadTrace.reason(failure))
+            trace?.failure(failure)
             throw failure
         }
     }
@@ -202,7 +200,7 @@ class PinnedHttpsHostTransport internal constructor(
         val builder = client.newBuilder()
             .dns(dns)
             .proxySelector(singleRouteProxySelector)
-            .protocols(listOf(Protocol.HTTP_1_1))
+            .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
             .retryOnConnectionFailure(false)
             .fastFallback(false)
             .followRedirects(false)
@@ -217,20 +215,21 @@ class PinnedHttpsHostTransport internal constructor(
             .callTimeout(remainingMillis(started, timeout).coerceAtLeast(1).toLong(), TimeUnit.MILLISECONDS)
         builder.interceptors().clear()
         builder.networkInterceptors().clear()
-        if (native || pins?.synthetic == true) builder.connectionPool(nonReusingConnectionPool)
         builder.addNetworkInterceptor { chain ->
             try {
                 if (++exchanges != 1) throw HostNetworkException(HostNetworkError.TRANSPORT)
                 val connection = chain.connection() ?: throw HostNetworkException(HostNetworkError.TRANSPORT)
                 val route = connection.route()
+                trace?.connection(if (connection.protocol() == Protocol.HTTP_2) SourceReadTrace.Protocol.HTTP_2
+                    else SourceReadTrace.Protocol.HTTP_1_1, reused = connects == 0)
                 if (connection.handshake() == null || route.address.url.host != target.host || route.address.url.port != target.port) {
                     throw HostNetworkException(HostNetworkError.DISALLOWED_ORIGIN)
                 }
                 if (route.proxy.type() == Proxy.Type.DIRECT && pins?.addresses?.first()?.let { it != route.socketAddress.address } == true) {
                     throw HostNetworkException(HostNetworkError.DISALLOWED_ORIGIN)
                 }
-                // Native calls cannot reuse idle connections; ordinary calls may reuse verified TLS.
-                // Runs after TLS validation, before CallServer can write any source HTTP byte.
+                // Reused connections still require current route, TLS and per-request acceptance.
+                // Runs before CallServer writes this request's source HTTP bytes.
                 runBlocking(context) {
                     ensureRequestCurrent(started, timeout)
                     if (native) {
@@ -250,8 +249,7 @@ class PinnedHttpsHostTransport internal constructor(
                 if (response.code == 503) response.newBuilder().removeHeader("Retry-After").build() else response
             } catch (failure: Throwable) { throw ExchangeFailure(failure) }
         }
-        val wire = Request.Builder().url(target.url).headers(target.headers).header("Accept-Encoding", "identity")
-        if (pins?.synthetic == true) wire.header("Connection", "close")
+        val wire = Request.Builder().url(target.url).headers(target.headers)
         request.referrer?.let { wire.header("Referer", it.toASCIIString()) }
         if (target.accept != null && request.headers.keys.none { it.equals("Accept", true) }) wire.header("Accept", target.accept)
         val body = if (request.method == NetworkMethod.POST) object : RequestBody() {
@@ -296,7 +294,7 @@ class PinnedHttpsHostTransport internal constructor(
                 call.enqueue(object : Callback {
                     override fun onFailure(call: Call, e: IOException) {
                         val cause = if (e is ExchangeFailure) e.failure else e
-                        trace?.failure(SourceReadTrace.reason(cause))
+                        trace?.failure(cause)
                         val failure = transportFailure(cause, native)
                         continuation.resumeWith(Result.failure(failure))
                     }
@@ -305,7 +303,7 @@ class PinnedHttpsHostTransport internal constructor(
                             context.ensureActive()
                             readResponse(response, originalHeaders ?: response.headers, request, trace)
                         }.recoverCatching { failure ->
-                            trace?.failure(SourceReadTrace.reason(failure))
+                            trace?.failure(failure)
                             throw transportFailure(failure, native)
                         }
                         if (result.isFailure) call.cancel()
@@ -320,8 +318,7 @@ class PinnedHttpsHostTransport internal constructor(
             result
         } finally {
             if (!completed) call.cancel()
-            // Zero idle retention is not proof every socket has closed at this trace point.
-            // Ordinary/media connections may remain pooled; socket state remains unknown.
+            // Completion releases the response; reusable sockets remain owned by OkHttp's pool.
             trace?.cleanup(owned = true, open = null)
         }
     }
@@ -338,13 +335,21 @@ class PinnedHttpsHostTransport internal constructor(
             headers.values("Connection").any { value -> value.split(',').any { it.trim().equals("upgrade", true) } }) {
             throw HostNetworkException(HostNetworkError.TRANSPORT)
         }
-        if (response.message.length + 16 > MAX_RESPONSE_LINE_BYTES) throw HostNetworkException(HostNetworkError.RESPONSE_LIMIT)
-        val budget = HeaderBudget(response.message.length + 16)
+        val http1 = response.protocol == Protocol.HTTP_1_1
+        if (http1 && response.message.length + 16 > MAX_RESPONSE_LINE_BYTES) throw HostNetworkException(HostNetworkError.RESPONSE_LIMIT)
+        val budget = HeaderBudget(if (http1) response.message.length + 16 else 0)
         budget.admit(headers)
         val lengths = headers.values("Content-Length")
         val encodings = headers.values("Transfer-Encoding")
+        val contentEncodings = headers.values("Content-Encoding")
+        // OkHttp owns gzip streaming, CRC and encoded framing; retain raw headers for validation.
+        val gzipDecoded = contentEncodings.singleOrNull()?.equals("gzip", true) == true &&
+            response.header("Content-Encoding") == null
         if (lengths.size > 1 || lengths.isNotEmpty() && encodings.isNotEmpty() || encodings.size > 1 ||
-            encodings.any { !it.equals("chunked", true) } || headers.values("Content-Encoding").any { !it.equals("identity", true) }) {
+            (!http1 && (encodings.isNotEmpty() || headers["Connection"] != null || headers["Keep-Alive"] != null ||
+                headers["Proxy-Connection"] != null || headers["Upgrade"] != null)) ||
+            encodings.any { !it.equals("chunked", true) } ||
+            !gzipDecoded && contentEncodings.any { !it.equals("identity", true) }) {
             throw HostNetworkException(HostNetworkError.TRANSPORT)
         }
         val length = lengths.singleOrNull()?.let { value ->
@@ -365,13 +370,15 @@ class PinnedHttpsHostTransport internal constructor(
             output.write(buffer, 0, count)
         }
         if (request.method != NetworkMethod.HEAD && response.code != 204 && response.code != 304 &&
-            length != null && output.size().toLong() != length) throw HostNetworkException(HostNetworkError.OFFLINE)
+            !gzipDecoded && length != null && output.size().toLong() != length) throw HostNetworkException(HostNetworkError.OFFLINE)
         val trailers = response.trailers()
         budget.admit(trailers)
         if (trailers["Content-Length"] != null || trailers["Transfer-Encoding"] != null) throw HostNetworkException(HostNetworkError.TRANSPORT)
         trace?.pass(SourceReadTrace.Stage.BODY_READ)
+        val deliveredHeaders = if (gzipDecoded) headers.newBuilder()
+            .removeAll("Content-Encoding").removeAll("Content-Length").build() else headers
         return HostHttpResponse(response.code, request.url, HostResponseHeaders.fromEntries(
-            List(headers.size) { index -> HostResponseHeaders.Entry(headers.name(index), headers.value(index)) },
+            List(deliveredHeaders.size) { index -> HostResponseHeaders.Entry(deliveredHeaders.name(index), deliveredHeaders.value(index)) },
         ), output.toByteArray())
     }
 
@@ -528,7 +535,7 @@ class PinnedHttpsHostTransport internal constructor(
             trace.pass(SourceReadTrace.Stage.HOSTNAME_VERIFICATION)
         }
         override fun connectFailed(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy, protocol: Protocol?, ioe: IOException) {
-            trace.failure(SourceReadTrace.reason(ioe))
+            trace.failure(ioe)
         }
         override fun requestHeadersStart(call: Call) {
             trace.begin(SourceReadTrace.Stage.REQUEST_WRITE)
@@ -545,7 +552,7 @@ class PinnedHttpsHostTransport internal constructor(
             trace.begin(SourceReadTrace.Stage.HEADERS_READ)
         }
         override fun callFailed(call: Call, ioe: IOException) {
-            trace.failure(SourceReadTrace.reason(if (ioe is ExchangeFailure) ioe.failure else ioe))
+            trace.failure(if (ioe is ExchangeFailure) ioe.failure else ioe)
         }
     }
 

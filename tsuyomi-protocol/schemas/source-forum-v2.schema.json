@@ -111,7 +111,7 @@
           "minItems": 0,
           "maxItems": 256,
           "items": {
-            "$ref": "https://tsuyomi.org/schemas/source-forum-v1.schema.json#/$defs/candidate"
+            "$ref": "#/$defs/candidate"
           }
         },
         "candidatesComplete": {
@@ -293,6 +293,57 @@
           }
         }
       ]
+    },
+    "candidate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "entryId",
+        "label",
+        "startPid",
+        "provenancePostId",
+        "displayOrder",
+        "nextStartPid"
+      ],
+      "properties": {
+        "entryId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "startPid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "provenancePostId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "displayOrder": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000000
+        },
+        "nextStartPid": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
     }
   }
 }

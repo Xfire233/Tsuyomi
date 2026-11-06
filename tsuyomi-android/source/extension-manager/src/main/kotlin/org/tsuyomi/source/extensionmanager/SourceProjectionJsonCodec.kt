@@ -20,11 +20,6 @@ internal object SourceProjectionJsonCodec {
     private val json = Json { ignoreUnknownKeys = false; isLenient = false }
     private val shortId = Regex("[A-Za-z0-9._-]{1,64}")
     private val requestId = Regex("[A-Za-z0-9._:-]{1,128}")
-    private val nativePositiveId = Regex("[1-9][0-9]{0,19}")
-    private val nativePositiveFloor = Regex("[1-9][0-9]*")
-    private val nativeNonnegativeCount = Regex("[0-9]+")
-    private val nativePidAliases = arrayOf("pid", "id")
-    private val nativeFloorAliases = arrayOf("number", "position", "floor")
 
     fun decode(raw: String, physicalPage: Boolean = false): JsonObject {
         require(raw.encodeToByteArray().size <= if (physicalPage) 4 * 1024 * 1024 else 256 * 1024)
@@ -36,7 +31,7 @@ internal object SourceProjectionJsonCodec {
         return root
     }
 
-    private fun decodeObject(raw: String, maximum: Int, publicResponse: Boolean = false): JsonObject {
+    private fun decodeObject(raw: String, maximum: Int): JsonObject {
         unicode(raw)
         var depth = 0; var quoted = false; var escaped = false
         raw.forEach { c ->
@@ -46,7 +41,6 @@ internal object SourceProjectionJsonCodec {
                 '"' -> quoted = true
                 '{', '[' -> {
                     depth++
-                    if (publicResponse && depth > maximum) throw SourceProjectionException(SourceFailureCodeV1.CAPPED)
                     require(depth <= maximum)
                 }
                 '}', ']' -> { depth--; require(depth >= 0) }
@@ -67,304 +61,27 @@ internal object SourceProjectionJsonCodec {
         return root
     }
 
-    /** Only an authenticated native read declaration can select this pre-JavaScript body view. */
-    fun safeView(requestContext: SourcePolicyRequest?, response: SourceNetworkResponse): SourceNetworkResponse {
-        if (requestContext?.publicResponseView == null) return response
-        if (response.cacheState != NetworkCacheState.BYPASSED || response.bytes != null || response.text == null) {
-            throw SourceProjectionException(SourceFailureCodeV1.MALFORMED)
-        }
-        val media = response.headers["content-type"]?.substringBefore(';')?.trim()?.lowercase(java.util.Locale.ROOT)
-        return response.copy(text = safeBody(requestContext, requireNotNull(response.text), response.status, media), bytes = null)
+    /** Extension code owns site syntax; the host only bounds live/captured text and its envelope. */
+    fun rawResponse(response: SourceNetworkResponse): SourceNetworkResponse {
+        require(response.cacheState == NetworkCacheState.BYPASSED && response.bytes == null && response.text != null)
+        boundedBody(requireNotNull(response.text))
+        return response
     }
 
-    /** WebView supplies document text, not a native HTTP/cache response or trusted response headers. */
-    fun safeCapturedBody(requestContext: SourcePolicyRequest?, raw: String): String {
-        if (requestContext?.publicResponseView == null) return raw
-        val media = if (raw.trimStart().let { it.startsWith('{') || it.startsWith('[') }) "application/json" else "text/html"
-        return safeBody(requestContext, raw, 200, media)
+    fun boundedBody(raw: String): String {
+        if (raw.encodeToByteArray().size > 16 * 1024 * 1024) throw SourceProjectionException(SourceFailureCodeV1.CAPPED)
+        unicode(raw)
+        return raw
     }
 
-    private fun safeBody(requestContext: SourcePolicyRequest, raw: String, status: Int, media: String?): String {
-        try {
-            val view = requireNotNull(requestContext.publicResponseView)
-            require(view.version == 1 && view.profile == "discuz-mobile")
-            val module = requireNotNull(requestContext.destination.query.singleOrNull { it.name == "module" }?.value as? SourcePolicyValue.Literal).value
-            require(module in mobileModules)
-            if (module == "profile") {
-                val query = requestContext.destination.query
-                require(query.size == 2 && query[0].name == "module" && query[0].presence == SourcePolicyPresence.REQUIRED &&
-                    query[1].name == "version" && query[1].presence == SourcePolicyPresence.REQUIRED &&
-                    (query[1].value as? SourcePolicyValue.Literal)?.value == "1" &&
-                    requestContext.destination.queryEncoding == SourcePolicyQueryEncoding.UTF8)
-            }
-            val maximum = if (module == "viewthread") 4 * 1024 * 1024 else 256 * 1024
-            if (raw.encodeToByteArray().size > maximum) throw SourceProjectionException(SourceFailureCodeV1.CAPPED)
-            require(media == "application/json" || media == "text/html")
-            val publicBody = if (raw.trimStart().let { it.startsWith('{') || it.startsWith('[') }) {
-                // Validate every original sibling, including fields that will never enter the public tree.
-                val envelope = decodeObject(raw, 16, publicResponse = true)
-                val failure = envelope["Message"]?.let(::mobileMessageFailure) ?: httpFailure(status)
-                if (failure == SourceFailureCodeV1.MALFORMED) throw SourceProjectionException(failure)
-                if (failure != null) {
-                    mobileFailure(failure)
-                }
-                else {
-                    require(media == "application/json")
-                    buildJsonObject { put("Variables", mobileVariables(requireNotNull(envelope["Variables"]).jsonObject, module)) }
-                }
-            } else {
-                unicode(raw)
-                // Recognition is native-only: never return a scrubbed HTML body or a server message.
-                val failure = mobileHtmlFailure(raw) ?: httpFailure(status)?.takeUnless { it == SourceFailureCodeV1.MALFORMED }
-                    ?: throw SourceProjectionException(SourceFailureCodeV1.MALFORMED)
-                mobileFailure(failure)
-            }
-            return publicBody.toString()
-        } catch (_: IllegalArgumentException) {
-            throw SourceProjectionException(SourceFailureCodeV1.MALFORMED)
-        } catch (_: IllegalStateException) {
-            throw SourceProjectionException(SourceFailureCodeV1.MALFORMED)
-        }
-    }
-
-    /** Shared with the existing modern parser's HTTP failure fallback. */
-    fun httpFailure(status: Int): SourceFailureCodeV1? = when (status) {
-        in 200..299 -> null
-        401 -> SourceFailureCodeV1.LOGIN_REQUIRED
-        403 -> SourceFailureCodeV1.ACCESS_DENIED
-        405 -> SourceFailureCodeV1.METHOD_REJECTED
-        429 -> SourceFailureCodeV1.RATE_LIMITED
-        in 500..599 -> SourceFailureCodeV1.SERVER_UNAVAILABLE
+    fun httpFailure(status: Int): SourceFailureCodeV1? = when {
+        status in 200..299 -> null
+        status == 401 -> SourceFailureCodeV1.LOGIN_REQUIRED
+        status == 403 -> SourceFailureCodeV1.ACCESS_DENIED
+        status == 405 -> SourceFailureCodeV1.METHOD_REJECTED
+        status == 429 -> SourceFailureCodeV1.RATE_LIMITED
+        status in 500..599 -> SourceFailureCodeV1.SERVER_UNAVAILABLE
         else -> SourceFailureCodeV1.MALFORMED
-    }
-
-    private val mobileModules = setOf("forumdisplay", "myfavthread", "viewthread", "profile")
-    private val mobileAccountFields = setOf("member_uid", "member_username", "member_username_encode", "username")
-    private val mobileMemberFields = setOf("uid", "username", "member_username")
-    private val mobileForumFields = setOf("fid", "threads")
-    private val mobileHomeIdentities = setOf("tid", "fid", "replies", "views", "displayorder", "digest")
-    private val mobileHomeMetadata = setOf("author", "authorid", "typeid", "lastpost", "dblastpost")
-    private val mobileTitles = setOf("subject", "title")
-    private val mobileFavoriteIdentities = setOf("uid")
-    private val mobileFavoriteMetadata = setOf("id", "tid", "favid", "favId", "author", "authorid", "lastpost", "dateline")
-    private val mobileThreadFields = setOf("tid", "authorid", "subject", "author", "replies")
-    private val mobileThreadMetadata = setOf("lastpost")
-    private val mobilePostIdentities = setOf("tid", "authorid")
-    private val mobilePostMetadata = setOf("pid", "id", "number", "position", "floor", "author", "username", "dateline")
-    private val mobilePostAvatars = setOf("avatar", "avatar_middle", "avatar_small", "authoravatar")
-    private val mobilePostMessage = setOf("message")
-    private val mobileAttachmentMetadata = setOf("aid", "tid", "pid", "isimage", "readperm", "price", "width", "height")
-    private val mobileAttachmentPaths = setOf("url", "attachment")
-    private val mobileHomePaging = setOf("page", "tpp")
-    private val mobileFavoritePaging = setOf("page", "count", "perpage")
-    private val mobileThreadPaging = setOf("page", "ppp", "totalpage", "totalPage", "total_page", "maxpage")
-    private val mobileForumName = setOf("name")
-    private val mobileTypeId = Regex("[1-9][0-9]{0,19}")
-
-    private fun JsonObjectBuilder.mobileFields(source: JsonObject, names: Set<String>, nullable: Boolean = false,
-        stringsOnly: Boolean = false) {
-        for (name in names) {
-            val value = source[name] ?: continue
-            require(value == JsonNull && nullable || value is JsonPrimitive && value != JsonNull &&
-                (value.isString || !stringsOnly && mobileInteger(value)))
-            put(name, value)
-        }
-    }
-
-    private fun mobileInteger(value: JsonPrimitive): Boolean {
-        val number = value.content.toLongOrNull() ?: try {
-            // Decimal/exponent forms must be integral before any rounding can occur.
-            value.content.toBigDecimal().longValueExact()
-        } catch (_: NumberFormatException) {
-            return false
-        } catch (_: ArithmeticException) {
-            return false
-        }
-        return number in -9_007_199_254_740_991L..9_007_199_254_740_991L
-    }
-
-    private fun JsonObjectBuilder.mobileAccount(source: JsonObject) {
-        mobileFields(source, mobileAccountFields, nullable = true)
-        source["member"]?.let { value ->
-            put("member", buildJsonObject { mobileFields(value.jsonObject, mobileMemberFields, nullable = true) })
-        }
-    }
-
-    private fun mobileVariables(source: JsonObject, module: String): JsonObject = buildJsonObject {
-        when (module) {
-            "profile" -> mobileAccount(source)
-            "forumdisplay" -> {
-                mobileAccount(source)
-                mobileFields(source, mobileHomePaging)
-                source["forum"]?.let { value -> put("forum", buildJsonObject {
-                    mobileFields(value.jsonObject, mobileForumFields)
-                    mobileFields(value.jsonObject, mobileForumName, stringsOnly = true)
-                }) }
-                source["threadtypes"]?.let { value ->
-                    val types = requireNotNull(value.jsonObject["types"]).jsonObject
-                    put("threadtypes", buildJsonObject { put("types", buildJsonObject {
-                        var count = 0
-                        for ((id, label) in types) {
-                            if (!mobileTypeId.matches(id)) continue
-                            if (++count > 127) throw SourceProjectionException(SourceFailureCodeV1.CAPPED)
-                            require(label is JsonPrimitive && label.isString)
-                            put(id, label)
-                        }
-                    }) })
-                }
-                source["forum_threadlist"]?.let { value ->
-                    val rows = value.jsonArray
-                    if (rows.size > 100) throw SourceProjectionException(SourceFailureCodeV1.CAPPED)
-                    put("forum_threadlist", JsonArray(rows.map { row -> buildJsonObject {
-                        val item = row.jsonObject
-                        mobileFields(item, mobileHomeIdentities)
-                        mobileFields(item, mobileHomeMetadata, nullable = true)
-                        mobileFields(item, mobileTitles, nullable = true, stringsOnly = true)
-                    } }))
-                }
-            }
-            "myfavthread" -> {
-                mobileAccount(source)
-                mobileFields(source, mobileFavoritePaging)
-                source["list"]?.let { value ->
-                    val rows = value.jsonArray
-                    if (rows.size > 100) throw SourceProjectionException(SourceFailureCodeV1.CAPPED)
-                    put("list", JsonArray(rows.map { row -> buildJsonObject {
-                        val item = row.jsonObject
-                        mobileFields(item, mobileFavoriteIdentities)
-                        mobileFields(item, mobileFavoriteMetadata, nullable = true)
-                        mobileFields(item, mobileTitles, nullable = true, stringsOnly = true)
-                    } }))
-                }
-            }
-            "viewthread" -> {
-                mobileFields(source, mobileThreadPaging)
-                source["thread"]?.let { value -> put("thread", buildJsonObject {
-                    mobileFields(value.jsonObject, mobileThreadFields)
-                    mobileFields(value.jsonObject, mobileThreadMetadata, nullable = true)
-                }) }
-                source["postlist"]?.let { value ->
-                    val rows = value.jsonArray
-                    if (rows.size > 2000) throw SourceProjectionException(SourceFailureCodeV1.CAPPED)
-                    put("postlist", JsonArray(rows.map { row -> buildJsonObject {
-                        val item = row.jsonObject
-                        mobileFields(item, mobilePostIdentities)
-                        mobileFields(item, mobilePostMetadata, nullable = true)
-                        mobileFields(item, mobilePostMessage, stringsOnly = true)
-                        mobileFields(item, mobilePostAvatars, nullable = true, stringsOnly = true)
-                        item["attachments"]?.let { attachments ->
-                            put("attachments", buildJsonArray {
-                                if (attachments is JsonArray) require(attachments.isEmpty())
-                                else if (attachments != JsonNull) {
-                                    // JsonObject retains raw member order; JS object integer keys do not.
-                                    for ((aid, attachment) in attachments.jsonObject) {
-                                        if (!nativePositiveId.matches(aid)) continue
-                                        val fields = attachment.jsonObject
-                                        add(buildJsonObject {
-                                            put("key", aid)
-                                            mobileFields(fields, mobileAttachmentMetadata, nullable = true)
-                                            mobileFields(fields, mobileAttachmentPaths, nullable = true, stringsOnly = true)
-                                        })
-                                    }
-                                }
-                            })
-                        }
-                    } }))
-                }
-            }
-        }
-    }
-
-    private val mobileMessagePatterns = listOf(
-        SourceFailureCodeV1.VERIFICATION_REQUIRED to Regex("seccode|captcha|verification|验证|驗證", RegexOption.IGNORE_CASE),
-        SourceFailureCodeV1.SESSION_EXPIRED to Regex("session.*expired|会话.*过期|會話.*過期", RegexOption.IGNORE_CASE),
-        SourceFailureCodeV1.LOGIN_REQUIRED to Regex("not_loggedin|login|登录|登入", RegexOption.IGNORE_CASE),
-        SourceFailureCodeV1.RATE_LIMITED to Regex("rate|too.*frequent|频繁|頻繁", RegexOption.IGNORE_CASE),
-        SourceFailureCodeV1.METHOD_REJECTED to Regex("method|方法", RegexOption.IGNORE_CASE),
-        SourceFailureCodeV1.MAINTENANCE to Regex("maintenance|closed|维护|維護", RegexOption.IGNORE_CASE),
-        SourceFailureCodeV1.ACCESS_DENIED to Regex("permission|nopermission|denied|权限|權限", RegexOption.IGNORE_CASE),
-        SourceFailureCodeV1.SERVER_UNAVAILABLE to Regex("server|服务器|伺服器", RegexOption.IGNORE_CASE),
-    )
-    private val mobileFailureCodes = mobileMessagePatterns.map { it.first }.toSet() +
-        setOf(SourceFailureCodeV1.CURSOR_EXPIRED, SourceFailureCodeV1.UNSUPPORTED)
-    private val mobileCustomMissingBoard = Regex("^[A-Za-z]+:查无此区$")
-
-    private fun mobileMessageFailure(value: JsonElement): SourceFailureCodeV1 {
-        val message = value.jsonObject
-        fun scalar(name: String): String {
-            val field = requireNotNull(message[name])
-            if (field == JsonNull) return ""
-            require(field is JsonPrimitive && (field.isString || mobileInteger(field)))
-            return field.content
-        }
-        val code = scalar("messageval")
-        val description = scalar("messagestr")
-        mobileFailureCodes.firstOrNull { it.wireValue == code }?.let { return it }
-        if (code == "custom" && mobileCustomMissingBoard.matches(description)) return SourceFailureCodeV1.UNSUPPORTED
-        val evidence = "$code $description"
-        return mobileMessagePatterns.firstOrNull { it.second.containsMatchIn(evidence) }?.first
-            ?: throw SourceProjectionException(SourceFailureCodeV1.MALFORMED)
-    }
-
-    private fun mobileFailure(code: SourceFailureCodeV1): JsonObject = buildJsonObject {
-        put("Message", buildJsonObject { put("messageval", code.wireValue); put("messagestr", "") })
-    }
-
-    private val mobileHtmlStart = Regex("<html\\b", RegexOption.IGNORE_CASE)
-    private val mobileHtmlEnd = Regex("</html>\\s*$", RegexOption.IGNORE_CASE)
-    private val mobileHtmlBody = Regex("<body\\b[^>]*>([\\s\\S]*?)</body>", RegexOption.IGNORE_CASE)
-    private val mobileJsdScript = Regex("""<script\b[^>]*src=["'][^"']*/cdn-cgi/challenge-platform/scripts/jsd/[^"']*["'][^>]*>[\s\S]*?</script>""", RegexOption.IGNORE_CASE)
-    private val mobileNoxFlag = Regex("""window\.__noxImd\s*=\s*1\s*(?=;|(?i:</script\s*>)|$)""")
-    private val mobileNoxScript = Regex("""<script\b[^>]*src=["'][^"']*/static/wb/\d+(?:\.\d+)*/nox_\d+\.js["']""", RegexOption.IGNORE_CASE)
-    private val mobileGangplankScript = Regex("""<script\b[^>]*src=["'][^"']*/static/wb/\d+(?:\.\d+)*/gangplank_\d+\.js["']""", RegexOption.IGNORE_CASE)
-    private val mobileChallenge = Regex("cf-chl-|challenge-platform|g-recaptcha|h-captcha|人机验证|人機驗證|安全驗證|安全验证", RegexOption.IGNORE_CASE)
-    private val mobileRate = Regex("搜索间隔|搜尋間隔|两次搜索|兩次搜尋|操作太频繁|操作太頻繁|too many requests", RegexOption.IGNORE_CASE)
-    private val mobileExpiredSearch = Regex("搜索(?:结果|結果).{0,12}(?:过期|過期|失效)|search.{0,12}expired", RegexOption.IGNORE_CASE)
-    private val mobileExpiredSession = Regex("会话(?:已)?过期|會話(?:已)?過期|session expired", RegexOption.IGNORE_CASE)
-    private val mobileLogin = Regex("请先登录|請先登入|您需要先登录|您需要先登入|登录后.{0,8}搜索|登入後.{0,8}搜尋", RegexOption.IGNORE_CASE)
-    private val mobileLoginForm = Regex("""<form\b[^>]*id=["'](?:login|loginform)["']""", RegexOption.IGNORE_CASE)
-    private val mobileMaintenance = Regex("maintenance|维护|維護", RegexOption.IGNORE_CASE)
-    private val mobileHiddenText = Regex("""<(script|style)\b[^>]*>[\s\S]*?</\1>""", RegexOption.IGNORE_CASE)
-    private val mobileTags = Regex("<[^>]*>")
-    private val mobileWhitespace = Regex("[\\t\\n\\u000b\\f\\r \\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff]+")
-    private val mobileNumericEntities = Regex("""&#(x[0-9a-f]+|\d+);""", RegexOption.IGNORE_CASE)
-    private val mobileNamedEntities = listOf(
-        Regex("&nbsp;", RegexOption.IGNORE_CASE) to " ",
-        Regex("&quot;", RegexOption.IGNORE_CASE) to "\"",
-        Regex("&apos;|&#39;", RegexOption.IGNORE_CASE) to "'",
-        Regex("&lt;", RegexOption.IGNORE_CASE) to "<",
-        Regex("&gt;", RegexOption.IGNORE_CASE) to ">",
-        Regex("&amp;", RegexOption.IGNORE_CASE) to "&",
-    )
-
-    private fun mobileHtmlText(html: String): String {
-        val plain = mobileTags.replace(mobileHiddenText.replace(html, " "), " ")
-        var decoded = mobileNumericEntities.replace(plain) { match ->
-            val numeric = match.groupValues[1]
-            val point = if (numeric.startsWith('x', ignoreCase = true)) numeric.substring(1).toIntOrNull(16) else numeric.toIntOrNull()
-            if (point == null || point !in 1..0x10ffff || point in 0xd800..0xdfff) "\ufffd"
-            else String(Character.toChars(point))
-        }
-        for ((pattern, replacement) in mobileNamedEntities) decoded = pattern.replace(decoded, replacement)
-        return mobileWhitespace.replace(decoded, " ").trim()
-    }
-
-    private fun mobileHtmlFailure(raw: String): SourceFailureCodeV1? {
-        require(mobileHtmlStart.containsMatchIn(raw) && mobileHtmlEnd.containsMatchIn(raw))
-        val body = requireNotNull(mobileHtmlBody.find(raw)).groupValues[1]
-        val html = mobileJsdScript.replace(raw, "")
-        if (mobileHtmlText(body).isEmpty() && mobileNoxFlag.containsMatchIn(html) &&
-            mobileNoxScript.containsMatchIn(html) && mobileGangplankScript.containsMatchIn(html)) return SourceFailureCodeV1.VERIFICATION_REQUIRED
-        if (mobileChallenge.containsMatchIn(html)) return SourceFailureCodeV1.VERIFICATION_REQUIRED
-        val plain = mobileHtmlText(html)
-        return when {
-            mobileRate.containsMatchIn(plain) -> SourceFailureCodeV1.RATE_LIMITED
-            mobileExpiredSearch.containsMatchIn(plain) -> SourceFailureCodeV1.CURSOR_EXPIRED
-            mobileExpiredSession.containsMatchIn(plain) -> SourceFailureCodeV1.SESSION_EXPIRED
-            mobileLogin.containsMatchIn(plain) || mobileLoginForm.containsMatchIn(html) -> SourceFailureCodeV1.LOGIN_REQUIRED
-            mobileMaintenance.containsMatchIn(plain) -> SourceFailureCodeV1.MAINTENANCE
-            else -> null
-        }
     }
 
     fun text(value: String, maximum: Int = 1024, bytes: Boolean = false): String {
@@ -427,7 +144,7 @@ internal object SourceProjectionJsonCodec {
         return root.mapValues { (key, value) -> small(key); small(value.jsonPrimitive.also { require(it.isString) }.content) }
     }
     private fun summary(root: JsonObject, source: String, origins: Set<HttpsOrigin>, flat: Boolean = false): SourceBookSummary {
-        val summary = SourceSearchJsonCodec.summary(root, origins)
+        val summary = SourceSearchJsonCodec.summary(root, origins, version = 2)
         require(summary.identity.sourceId == source)
         id(summary.identity.remoteBookId); text(summary.title, 512)
         summary.author?.let { text(it, 256) }
@@ -589,7 +306,7 @@ internal object SourceProjectionJsonCodec {
         return SourceForumPostResolutionV1(request.sourceId, request.requestId, request.threadId, request.target.pid, page(root.integer("physicalPage")))
     }
     fun forum(root: JsonObject, request: SourceForumRequestV1, origins: Set<HttpsOrigin>, limits: SourcePolicyForumLimits,
-        pageVersion: Int = 1, nativeResponse: SourceNetworkResponse? = null): SourceForumPage {
+        pageVersion: Int = 1): SourceForumPage {
         require(pageVersion in 1..2)
         failure(root, request.sourceId, request.requestId)
         val fields = arrayOf("schemaVersion", "sourceId", "requestId", "remoteBookId", "threadId", "physicalPage", "ownerId", "pageComplete", "nextPhysicalPage", "threadEnd", "document", "navigation", "postPresentation", "candidates", "candidatesComplete", "coverEvidence")
@@ -617,7 +334,7 @@ internal object SourceProjectionJsonCodec {
         val navigation = navigation(root.obj("navigation"), request, physical, contentId)
         val allBlocks = document.blocks.flatMap { it.nestedBlocks() }.toMutableList()
         val presentations = root.array("postPresentation").also { require(it.size <= 2000) }.map { element ->
-            val item = element.jsonObject; item.exact("postId", "avatarUrl", "signature")
+            val item = element.jsonObject; item.exact("postId", "avatar", "signature")
             val pid = item.t("postId"); require(posts.any { it.postId == pid })
             val signature = item.getValue("signature").takeUnless { it == JsonNull }?.jsonArray?.let { blocks ->
                 require(blocks.size in 1..96)
@@ -628,7 +345,9 @@ internal object SourceProjectionJsonCodec {
                     allBlocks.addAll(decoded.flatMap { it.nestedBlocks() })
                 }
             }
-            SourceForumPresentationV1(pid, item.n("avatarUrl", 4096)?.also { SourceSearchJsonCodec.admitUrl(it, origins) }, signature)
+            val avatar = item.getValue("avatar").takeUnless { it == JsonNull }?.jsonObject?.let { SourceSearchJsonCodec.media(it, origins) }
+            SourceForumPresentationV1(pid, avatar?.url, signature,
+                avatar?.purpose ?: org.tsuyomi.shared.sourcecontract.MediaPurpose.PUBLIC)
         }
         unique(presentations.map { it.postId }); unique(allBlocks.map { it.blockId })
         require(allBlocks.size <= MAX_READER_NESTED_BLOCKS)
@@ -638,206 +357,77 @@ internal object SourceProjectionJsonCodec {
             val target = link?.target as? ReaderLinkTarget.ExternalHttps
             target?.let { SourceSearchJsonCodec.admitUrl(it.url, origins) }
         }
-        allBlocks.filterIsInstance<ReaderBlock.Image>().forEach { image -> SourceSearchJsonCodec.admitUrl((image.resource as ReaderResourceRef.RemoteHttps).url, origins) }
-        val native = if (pageVersion == 2 && (complete || root.array("candidates").isNotEmpty()))
-            nativeForumResponse(request, physical, owner, nativeResponse) else null
-        if (pageVersion == 2 && complete) nativeCoverage(requireNotNull(native), posts, physical, owner, end, next)
-        val catalogueSource = if (pageVersion == 2) catalogueSource(root, physical, owner, native) else null
+        allBlocks.filterIsInstance<ReaderBlock.Image>().forEach { image ->
+            val media = image.resource as ReaderResourceRef.RemoteHttps
+            if (media.purpose == org.tsuyomi.shared.sourcecontract.MediaPurpose.SOURCE_AUTHENTICATED)
+                SourceSearchJsonCodec.admitUrl(media.url, origins)
+        }
+        val catalogueSource = if (pageVersion == 2) catalogueSource(root, physical, owner, posts) else null
         val candidates = root.array("candidates").also {
             require(it.size <= 256)
             if (it.size > limits.maxCandidates) throw SourceProjectionException(SourceFailureCodeV1.CAPPED)
         }.map { element ->
-            val candidate = element.jsonObject; candidate.exact("entryId", "label", "startPid", "provenancePostId", "displayOrder")
+            val candidate = element.jsonObject
+            val candidateFields = arrayOf("entryId", "label", "startPid", "provenancePostId", "displayOrder")
+            candidate.exact(*(if (pageVersion == 2) candidateFields + "nextStartPid" else candidateFields))
             val provenance = candidate.t("provenancePostId")
             if (pageVersion == 1) require(
                 posts.getOrNull(0)?.let { it.postId == provenance && it.authorId == owner } == true ||
                     posts.getOrNull(1)?.let { it.postId == provenance && it.authorId == owner } == true)
             else require(provenance == requireNotNull(catalogueSource).postId)
-            SourceForumCandidateV1(candidate.t("entryId"), candidate.t("label", 512), candidate.t("startPid"), provenance, candidate.integer("displayOrder").also { require(it in 0..1_000_000_000) })
+            val nextStart = if (pageVersion == 2) candidate.getValue("nextStartPid").takeUnless { it == JsonNull }?.let {
+                require(it is JsonPrimitive && it.isString)
+                id(it.content)
+            } else null
+            val start = candidate.t("startPid"); require(nextStart != start)
+            SourceForumCandidateV1(candidate.t("entryId"), candidate.t("label", 512), start, provenance,
+                candidate.integer("displayOrder").also { require(it in 0..1_000_000_000) }, nextStart)
         }
         unique(candidates.map { it.entryId }); unique(candidates.map { it.startPid }); unique(candidates.map { it.displayOrder })
         val candidatesComplete = root.boolean("candidatesComplete")
+        if (pageVersion == 2 && candidatesComplete && candidates.isNotEmpty()) {
+            val byStart = candidates.associateBy { it.startPid }
+            val incoming = HashSet<String>()
+            candidates.forEach { candidate -> candidate.nextStartPid?.let { next -> require(next in byStart && incoming.add(next)) } }
+            var current = candidates.singleOrNull { it.startPid !in incoming }
+                ?: error("Catalogue must have one chronological root")
+            val seen = HashSet<String>()
+            while (true) {
+                require(seen.add(current.startPid))
+                current = current.nextStartPid?.let { byStart.getValue(it) } ?: break
+            }
+            require(seen.size == candidates.size)
+        }
         val cover = root.obj("coverEvidence").let {
             when (it.string("state")) {
-                "present" -> { it.exact("state", "url", "postId"); val pid = it.t("postId"); require(posts.any { post -> post.postId == pid }); SourceForumCoverV1.Present(it.t("url", 4096).also { url -> SourceSearchJsonCodec.admitUrl(url, origins) }, pid) }
+                "present" -> {
+                    it.exact("state", "resource", "postId"); val pid = it.t("postId")
+                    require(posts.any { post -> post.postId == pid })
+                    val media = SourceSearchJsonCodec.media(it.obj("resource"), origins)
+                    SourceForumCoverV1.Present(media.url, pid, media.purpose)
+                }
                 "absent" -> { it.exact("state"); require(complete); SourceForumCoverV1.Absent }
                 "unresolved" -> { it.exact("state"); SourceForumCoverV1.Unresolved }
                 else -> error("Invalid cover evidence")
             }
         }
         val bytes = root.toString().encodeToByteArray().size; require(bytes <= limits.maxNormalizedBytesPerOperation)
-        return SourceForumPage(request.sourceId, request.requestId, request.remoteBookId, request.threadId, physical, owner, complete, next, end, document, navigation, presentations, candidates, candidatesComplete, catalogueSource, cover, bytes)
+        return SourceForumPage(request.sourceId, request.requestId, request.remoteBookId, request.threadId, physical, owner, complete, next, end, document, navigation, presentations, candidates, candidatesComplete, catalogueSource, cover, bytes, pageVersion)
     }
 
-    private data class NativeForumPost(val pid: String, val author: String, val physicalFloor: Int?,
-        val declaredFloor: Int?, val noDeclaration: Boolean)
-    private data class NativeForumResponse(val variables: JsonObject, val thread: JsonObject, val rows: List<NativeForumPost>)
-
-    /** Called only while the exact GET response is live; no raw tree/body escapes this admission. */
-    private fun nativeForumResponse(request: SourceForumRequestV1, physical: Int, owner: String,
-        response: SourceNetworkResponse?): NativeForumResponse {
-        val native = requireNotNull(response)
-        require(native.status in 200..299 && native.status != 206 && native.cacheState == NetworkCacheState.BYPASSED && native.bytes == null)
-        val raw = requireNotNull(native.text)
-        if (raw.encodeToByteArray().size > 4 * 1024 * 1024) throw SourceProjectionException(SourceFailureCodeV1.CAPPED)
-        val variables = requireNotNull(decodeObject(raw, 16, publicResponse = true)["Variables"]).jsonObject
-        val thread = requireNotNull(variables["thread"]).jsonObject
-        require(nativeId(requireNotNull(thread["tid"])) == request.threadId && nativeId(requireNotNull(thread["authorid"])) == owner)
-        variables["page"]?.let { require(nativeFloor(it) == physical) }
-        val rows = requireNotNull(variables["postlist"]).jsonArray
-        if (rows.size > 2000) throw SourceProjectionException(SourceFailureCodeV1.CAPPED)
-        require(rows.isNotEmpty())
-        val seen = HashSet<String>(rows.size)
-        val posts = rows.map { element ->
-            val row = element.jsonObject
-            nativeAliases(row, nativePidAliases)
-            val pid = nativeId(requireNotNull(row["pid"].takeUnless { it == JsonNull } ?: row["id"]))
-            val author = nativeId(requireNotNull(row["authorid"]))
-            require(seen.add(pid))
-            row["tid"]?.let { require(nativeId(it) == request.threadId) }
-            require(row["message"] is JsonPrimitive && row.getValue("message").jsonPrimitive.isString)
-            nativeAliases(row, nativeFloorAliases)
-            var physicalFloor: Int? = null
-            for (name in nativeFloorAliases) {
-                val alias = row[name] ?: continue
-                if (alias == JsonNull || nativeScalar(alias).isEmpty()) continue
-                val number = nativeFloor(alias)
-                if (physicalFloor == null) physicalFloor = number
-            }
-            require(physicalFloor != 1 || author == owner)
-            // Position aliases bind physical content but cannot invent declared catalogue roles.
-            val declaration = row["number"].takeUnless { it == JsonNull } ?: row["floor"]
-            val floor = declaration?.takeUnless { it == JsonNull || nativeScalar(it).isEmpty() }?.let(::nativeFloor)
-            NativeForumPost(pid, author, physicalFloor, floor, nativeBlank(row["number"]) && nativeBlank(row["floor"]))
-        }
-        return NativeForumResponse(variables, thread, posts)
-    }
-
-    private fun nativeCoverage(native: NativeForumResponse, posts: List<ReaderBlock.Post>, physical: Int,
-        owner: String, end: Boolean, next: Int?) {
-        val perPage = nativeFloor(requireNotNull(native.variables["ppp"])).also { require(it <= 2000) }
-        val replies = nativeScalar(requireNotNull(native.thread["replies"]))
-        require(nativeNonnegativeCount.matches(replies))
-        val total = requireNotNull(replies.toLongOrNull()).also { require(it <= 9_007_199_254_740_991L) } + 1
-        val pages = (total + perPage - 1) / perPage
-        if (pages > 256) throw SourceProjectionException(SourceFailureCodeV1.CAPPED)
-        require(physical.toLong() <= pages)
-        for (name in arrayOf("totalpage", "totalPage", "total_page", "maxpage")) {
-            native.variables[name]?.let { require(nativeFloor(it).toLong() == pages) }
-        }
-        require(end == (physical.toLong() == pages) && next == if (end) null else physical + 1)
-        val listed = native.rows
-        var canonical = listed
-        if (physical == 1) {
-            val laterMin = IntArray(listed.size)
-            var minimum = Int.MAX_VALUE
-            for (index in listed.indices.reversed()) {
-                laterMin[index] = minimum
-                listed[index].physicalFloor?.let { minimum = minOf(minimum, it) }
-            }
-            val displaced = BooleanArray(listed.size) { index -> listed[index].physicalFloor?.let { it > laterMin[index] } == true }
-            var inOrderMax = 0
-            listed.forEachIndexed { index, post ->
-                if (!displaced[index]) post.physicalFloor?.let { inOrderMax = maxOf(inOrderMax, it) }
-            }
-            canonical = listed.filterIndexed { index, post -> !displaced[index] || requireNotNull(post.physicalFloor) <= inOrderMax }
-            // The same precise insertion proof as the producer: a proved original,
-            // contiguous raw floorless prefix and every ordinary floor in order.
-            if (listed[0].physicalFloor == 1 && listed.getOrNull(1)?.physicalFloor == null) {
-                var prefixEnd = 1
-                while (prefixEnd < listed.size && listed[prefixEnd].physicalFloor == null) prefixEnd++
-                val expected = minOf(perPage.toLong(), total).toInt()
-                if (canonical.size - prefixEnd + 1 == expected && canonical.withIndex().all { (index, post) ->
-                    index < prefixEnd || post.physicalFloor == index - prefixEnd + 2
-                }) canonical = canonical.filterIndexed { index, _ -> index == 0 || index >= prefixEnd }
-            }
-        }
-        val capacity = minOf(perPage.toLong(), total - (physical - 1L) * perPage)
-        require(canonical.isNotEmpty() && canonical.size.toLong() <= capacity)
-        if (physical == 1) require(canonical.first().let { it.author == owner && (it.physicalFloor == null || it.physicalFloor == 1) })
-        if ("page" !in native.variables) {
-            val sparseWindow = canonical.size.toLong() < capacity && !(physical == 1 && total <= perPage)
-            if (sparseWindow || physical > 1) {
-                var knownFloor = false
-                canonical.forEach { post ->
-                    val floor = post.physicalFloor
-                    if (floor == null) require(!sparseWindow) else {
-                        knownFloor = true
-                        require(floor > (physical - 1L) * perPage && floor <= physical.toLong() * perPage)
-                    }
-                }
-                require(knownFloor)
-            }
-        }
-        var previousFloor = 0
-        canonical.forEachIndexed { index, post ->
-            post.physicalFloor?.let { floor ->
-                require(floor > previousFloor)
-                previousFloor = floor
-                if (canonical.size.toLong() < capacity) {
-                    require(floor > (physical - 1L) * perPage && floor <= physical.toLong() * perPage)
-                    if (physical == 1) require(floor >= index + 1)
-                }
-            }
-        }
-        // Nominal slots bound topology/capacity, not the cardinality of source-visible rows.
-        require(posts.size == canonical.size)
-        posts.forEachIndexed { index, post ->
-            val source = canonical[index]
-            require(post.postId == source.pid && post.authorId == source.author && post.floor == source.physicalFloor)
-        }
-    }
-
-    private fun catalogueSource(root: JsonObject, physical: Int, owner: String, native: NativeForumResponse?): ForumCatalogueSource? {
+    private fun catalogueSource(root: JsonObject, physical: Int, owner: String, posts: List<ReaderBlock.Post>): ForumCatalogueSource? {
         val value = root.getValue("catalogueSource")
-        if (root.array("candidates").isEmpty() || physical != 1) {
-            require(value == JsonNull && root.array("candidates").isEmpty())
-            return null
-        }
+        if (root.array("candidates").isEmpty()) { require(value == JsonNull); return null }
+        require(physical == 1)
         val proof = value.jsonObject
         proof.exact("kind", "postId", "authorId", "listedIndex", "floor")
         val selected = ForumCatalogueSource(requireNotNull(ForumCatalogueSourceKind.entries.singleOrNull { it.wireValue == proof.string("kind") }),
             proof.t("postId"), proof.t("authorId"), proof.integer("listedIndex"), proof.ni("floor"))
-        require(selected.authorId == owner)
-        val rows = requireNotNull(native).rows
-        require(selected.listedIndex in rows.indices)
-        val source = rows[selected.listedIndex]
-        require(selected.postId == source.pid && selected.authorId == source.author && selected.floor == source.declaredFloor)
-        val firstQualified = rows.first().let { it.author == owner && (it.noDeclaration || it.declaredFloor == 1) }
-        require(when (selected.kind) {
-            ForumCatalogueSourceKind.FIRST -> firstQualified
-            ForumCatalogueSourceKind.LISTED_SECOND -> firstQualified && source.declaredFloor != 2
-            ForumCatalogueSourceKind.DECLARED_FLOOR_TWO -> source.declaredFloor == 2 && rows.count { it.author == owner && it.declaredFloor == 2 } == 1
-        })
+        require(selected.authorId == owner && selected.listedIndex >= 0)
+        posts.firstOrNull { it.postId == selected.postId }?.let { require(it.authorId == owner) }
         return selected
     }
 
-    private fun nativeScalar(value: JsonElement): String {
-        require(value is JsonPrimitive && value != JsonNull)
-        if (value.isString) return value.content
-        require(mobileInteger(value))
-        return value.content.toLongOrNull()?.toString() ?: value.content.toBigDecimal().longValueExact().toString()
-    }
-    private fun nativeId(value: JsonElement): String = nativeScalar(value).also {
-        require(nativePositiveId.matches(it))
-    }
-    private fun nativeFloor(value: JsonElement): Int {
-        val scalar = nativeScalar(value)
-        require(nativePositiveFloor.matches(scalar))
-        return requireNotNull(scalar.toIntOrNull()).also { require(it in 1..1_000_000_000) }
-    }
-    private fun nativeBlank(value: JsonElement?): Boolean = value == null || value == JsonNull || nativeScalar(value).isBlank()
-    private fun nativeAliases(row: JsonObject, names: Array<String>) {
-        var expected: String? = null
-        for (name in names) {
-            val value = row[name] ?: continue
-            if (value == JsonNull) continue
-            val scalar = nativeScalar(value)
-            if (scalar.isEmpty()) continue
-            require(expected == null || expected == scalar)
-            expected = scalar
-        }
-    }
     private fun reserveReaderBlocks(root: JsonObject) {
         var count = 0
         val pending = java.util.ArrayDeque<JsonElement>()

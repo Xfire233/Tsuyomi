@@ -29,7 +29,7 @@
       ],
       "properties": {
         "summary": {
-          "$ref": "https://tsuyomi.org/schemas/source-search-v1.schema.json#/$defs/summary"
+          "$ref": "https://tsuyomi.org/schemas/source-search-v2.schema.json#/$defs/summary"
         },
         "chapter": {
           "type": "object",
@@ -92,8 +92,14 @@
         "accountId": {
           "description": "Real stable site account ID if present in this observation, otherwise null; host separately binds a fresh account-status proof to exact credential authority and installed owner lease for read-only use.",
           "anyOf": [
-            { "type": "string", "minLength": 1, "maxLength": 1024 },
-            { "type": "null" }
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "items": {

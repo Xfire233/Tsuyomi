@@ -5,6 +5,7 @@
 package org.tsuyomi.source.extensionmanager
 
 import java.util.UUID
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.*
 import org.tsuyomi.core.network.ProtectedSourceRequestContext
@@ -25,10 +26,7 @@ internal class SourceProjectionExecution(
 ) {
     private val source get() = packageInfo.manifest.sourceId.value
     private fun attempt() = UUID.randomUUID().toString()
-    private var homeOptions: SourceHomeOptionEvidence? = null
-    // Finite option sets, not pages or producer DTOs; all entries share one captured authority.
-    private val homeOptionContexts = LinkedHashMap<Pair<String, Map<String, String>>, Set<String>>()
-    private suspend fun <T> projection(block: suspend () -> T): T = try { block() }
+    private suspend fun <T> projection(budget: SourceReadRetryBudget? = null, block: suspend () -> T): T = withSourceReadRetryBudget(budget) { try { block() }
     catch (cancelled: java.util.concurrent.CancellationException) { throw cancelled }
     catch (error: SourceProjectionException) {
         SourceReadTrace.current()?.failure(SourceReadTrace.sourceReason(error.code.wireValue))
@@ -41,7 +39,7 @@ internal class SourceProjectionExecution(
     catch (_: IllegalStateException) {
         SourceReadTrace.current()?.failure(SourceReadTrace.Reason.MALFORMED)
         throw SourceProjectionException(SourceFailureCodeV1.MALFORMED)
-    }
+    } }
 
     suspend fun account(lease: SourceReadLease, allowReadVerification: Boolean = true,
         cookieCustody: ProtectedSourceCookieCustody? = null): SourceAccountObservation =
@@ -69,20 +67,82 @@ internal class SourceProjectionExecution(
         trace?.pass(SourceReadTrace.Stage.AUTHORITY_ADMISSION)
         SourceAccountObservation(source, id, state, accountId, displayName, lease, client, custody, allowReadVerification)
     } }
-    suspend fun beginList(operation: String, observation: SourceAccountObservation): SourceListTraversal {
+    suspend fun beginList(operation: String, observation: SourceAccountObservation,
+        favoriteTargets: Set<String> = emptySet()): SourceListTraversal {
         admit(observation.lease)
         observation.cookieCustody?.admit()
-        if (observation.client !== client || observation.state != "authenticated" || observation.displayName.isNullOrBlank()) throw SourceProjectionException(SourceFailureCodeV1.LOGIN_REQUIRED)
+        if (observation.client !== client || observation.state != "authenticated") throw SourceProjectionException(SourceFailureCodeV1.LOGIN_REQUIRED)
         if (operation !in policyExecution.rules) throw SourceProjectionException(SourceFailureCodeV1.UNSUPPORTED)
-        synchronized(observation) {
-            if (observation.consumedForList) throw SourceProjectionException(SourceFailureCodeV1.INVALID_INPUT)
-            observation.consumedForList = true
-        }
         val cookieCustody = if (packageInfo.sourcePolicy?.favorites?.writeIdentity != null) {
             observation.cookieCustody ?: throw SourceProjectionException(SourceFailureCodeV1.CANCELLED)
         } else null
         val authority = cookieCustody?.authorityFor(operation, policyExecution.context(operation, null, 1).request.url)
-        return SourceListTraversal(operation, observation, cookieCustody, authority)
+        require(operation == "favorites.read" || favoriteTargets.isEmpty())
+        favoriteTargets.forEach { SourceProjectionJsonCodec.text(it, 1024, bytes = true) }
+        return SourceListTraversal(operation, observation, cookieCustody, authority, favoriteTargets = favoriteTargets)
+    }
+    suspend fun beginList(operation: String, lease: SourceReadLease, observation: SourceAccountObservation?,
+        cookieCustody: ProtectedSourceCookieCustody? = null, allowReadVerification: Boolean = true,
+        favoriteTargets: Set<String> = emptySet()): SourceListTraversal {
+        admit(lease)
+        if (observation != null) {
+            val reused = reuseAccount(lease, observation, cookieCustody)
+            if (reused != null) {
+                val current = SourceAccountObservation(source, reused.requestId, reused.state, reused.accountId,
+                    reused.displayName, lease, client, reused.cookieCustody, allowReadVerification)
+                return beginList(operation, current, favoriteTargets)
+            }
+        }
+        val custody = cookieCustody ?: if (packageInfo.sourcePolicy?.favorites?.writeIdentity != null) captureCookieCustody(operation) else null
+        custody?.admit()
+        val pending = SourceAccountObservation(source, attempt(), "unobserved", null, null, lease, client, custody, allowReadVerification)
+        if (operation !in policyExecution.rules) throw SourceProjectionException(SourceFailureCodeV1.UNSUPPORTED)
+        val authority = custody?.authorityFor(operation, policyExecution.context(operation, null, 1).request.url)
+        require(operation == "favorites.read" || favoriteTargets.isEmpty())
+        favoriteTargets.forEach { SourceProjectionJsonCodec.text(it, 1024, bytes = true) }
+        return SourceListTraversal(operation, pending, custody, authority, favoriteTargets = favoriteTargets)
+    }
+    suspend fun reuseAccount(lease: SourceReadLease, observation: SourceAccountObservation,
+        cookieCustody: ProtectedSourceCookieCustody?): SourceAccountObservation? {
+        admit(lease)
+        if (observation.client !== client || observation.state != "authenticated" || !observation.lease.sameAuthority(lease)) return null
+        try { observation.cookieCustody?.admit() }
+        catch (retired: java.util.concurrent.CancellationException) {
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            return null
+        }
+        cookieCustody?.admit()
+        admit(lease)
+        return SourceAccountObservation(source, observation.requestId, observation.state, observation.accountId,
+            observation.displayName, lease, client, cookieCustody ?: observation.cookieCustody, observation.readVerificationAllowed)
+    }
+
+    suspend fun listAccountObservation(traversal: SourceListTraversal): SourceAccountObservation {
+        admitList(traversal)
+        if (traversal.observation.state != "authenticated" || traversal.renewalContext != null) throw SourceProjectionException(SourceFailureCodeV1.INCOMPLETE)
+        return traversal.observation
+    }
+    suspend fun renewList(lease: SourceReadLease, previous: SourceListTraversal,
+        verification: SourceReadVerification): SourceListTraversal = previous.lock.withLock {
+        admit(lease)
+        val approved = verification.consumeListRenewal(previous, lease)
+        val current = policyExecution.context(previous.operation, previous.cursor, previous.page)
+        if (current.request != approved.request || current.redirects != approved.redirects)
+            throw SourceProjectionException(SourceFailureCodeV1.CURSOR_EXPIRED)
+        val custody = if (packageInfo.sourcePolicy?.favorites?.writeIdentity != null) captureCookieCustody(previous.operation) else null
+        custody?.admit()
+        val old = previous.observation
+        val expected = SourceAccountObservation(source, old.requestId, old.state, old.accountId, old.displayName, lease, client, custody, old.readVerificationAllowed)
+        val authority = custody?.authorityFor(previous.operation, current.request.url)
+        SourceListTraversal(previous.operation, expected, custody, authority, verification.retryBudget ?: previous.retryBudget,
+            previous.favoriteTargets).also {
+            it.cursor = previous.cursor; it.page = previous.page
+            it.cursors.addAll(previous.cursors); it.books.addAll(previous.books); it.recordIds.addAll(previous.recordIds)
+            it.observedFavoriteTargets.addAll(previous.observedFavoriteTargets)
+            it.absentFavoriteTargets.addAll(previous.absentFavoriteTargets)
+            it.uncertainFavoriteAbsences.addAll(previous.uncertainFavoriteAbsences)
+            it.renewalContext = approved
+        }
     }
     private suspend fun admitList(traversal: SourceListTraversal) {
         val trace = SourceReadTrace.current()
@@ -92,7 +152,8 @@ internal class SourceProjectionExecution(
         traversal.cookieCustody?.admit()
         trace?.pass(SourceReadTrace.Stage.AUTHORITY_ADMISSION)
     }
-    private class ListResponse(val id: String, val root: JsonObject, val context: ProtectedSourceRequestContext)
+    private class ListResponse(val id: String, val root: JsonObject, val context: ProtectedSourceRequestContext,
+        val raw: SourceNetworkResponse)
     private suspend fun listResponse(traversal: SourceListTraversal, operation: String, parser: String): ListResponse {
         SourceReadTrace.current()?.begin(SourceReadTrace.Stage.PROJECTION_VALIDATION)
         if (traversal.operation != operation || traversal.observation.client !== client || traversal.retired || traversal.complete) throw SourceProjectionException(SourceFailureCodeV1.INVALID_INPUT)
@@ -101,41 +162,44 @@ internal class SourceProjectionExecution(
         val request = SourceProjectionJsonCodec.request(source, id, fields = mapOf("cursor" to (traversal.cursor?.let(::JsonPrimitive) ?: JsonNull)))
         SourceReadTrace.current()?.begin(SourceReadTrace.Stage.REQUEST_POLICY)
         val context = policyExecution.context(operation, traversal.cursor, traversal.page)
+        traversal.renewalContext?.let { approved -> if (context.request != approved.request || context.redirects != approved.redirects)
+            throw SourceProjectionException(SourceFailureCodeV1.CURSOR_EXPIRED) }
         SourceReadTrace.current()?.pass(SourceReadTrace.Stage.REQUEST_POLICY)
         val response = network(traversal.observation.lease, context.request, context, traversal.cookieCustody)
-        if (operation == "favorites.read" && packageInfo.sourcePolicy?.favorites?.writeIdentity != null) {
-            admitList(traversal)
-            val accountRequest = SourceProjectionJsonCodec.request(source, id)
-            val account = withReadVerification(context.takeIf { traversal.observation.readVerificationAllowed }, traversal.observation.lease, { admitList(traversal) }) {
-                val root = call("parseAccountV1", response, accountRequest)
-                SourceProjectionJsonCodec.account(root, source, id, SourceReadTrace.current())
-            }
-            SourceReadTrace.current()?.pass(SourceReadTrace.Stage.PROJECTION_VALIDATION)
-            require(response.cacheState == NetworkCacheState.BYPASSED && response.status in 200..299 &&
-                response.finalUrl == (context.redirects.lastOrNull() ?: context.request.url) && response.decodeUsed == context.request.decode)
-            admitList(traversal)
-            SourceReadTrace.current()?.begin(SourceReadTrace.Stage.PROJECTION_VALIDATION)
-            require(account.first == "authenticated" && account.second == traversal.observation.accountId)
+        admitList(traversal)
+        val accountRequest = SourceProjectionJsonCodec.request(source, id)
+        val account = withReadVerification(context.takeIf { traversal.observation.readVerificationAllowed }, traversal.observation.lease, { admitList(traversal) }, listTraversal = traversal) {
+            val root = call("parseAccountV1", response, accountRequest)
+            SourceProjectionJsonCodec.account(root, source, id, SourceReadTrace.current())
         }
-        val root = withReadVerification(context.takeIf { traversal.observation.readVerificationAllowed }, traversal.observation.lease, { admitList(traversal) }) { call(parser, response, request) }
+        require(response.cacheState == NetworkCacheState.BYPASSED && response.status in 200..299 &&
+            response.finalUrl == (context.redirects.lastOrNull() ?: context.request.url))
+        admitList(traversal)
+        require(account.first == "authenticated")
+        val previous = traversal.observation
+        if (previous.state == "authenticated" && account.second != previous.accountId) throw SourceProjectionException(SourceFailureCodeV1.SESSION_EXPIRED)
+        traversal.observation = SourceAccountObservation(source, id, account.first, account.second, account.third, previous.lease,
+            client, traversal.cookieCustody, previous.readVerificationAllowed)
+        val root = withReadVerification(context.takeIf { traversal.observation.readVerificationAllowed }, traversal.observation.lease, { admitList(traversal) }, listTraversal = traversal) { call(parser, response, request) }
         if (packageInfo.sourcePolicy?.favorites?.writeIdentity != null) admitList(traversal)
-        return ListResponse(id, root, context)
+        return ListResponse(id, root, context, response)
     }
     private fun advance(traversal: SourceListTraversal, books: List<String>, cursor: String?, complete: Boolean) {
-        if (books.any { it in traversal.books } || !complete && books.isEmpty() || cursor != null && !traversal.cursors.add(cursor)) {
+        if (books.any { it in traversal.books } || cursor != null && !traversal.cursors.add(cursor)) {
             traversal.retired = true; throw SourceProjectionException(SourceFailureCodeV1.INCOMPLETE)
         }
         if (traversal.page >= 1000 && !complete) { traversal.retired = true; throw SourceProjectionException(SourceFailureCodeV1.CAPPED) }
         traversal.books.addAll(books); traversal.cursor = cursor; traversal.complete = complete
+        traversal.renewalContext = null
         if (!complete) traversal.page++
     }
     suspend fun history(traversal: SourceListTraversal): SourceHistoryPageV1 = traversal.lock.withLock {
         SourceReadTrace.read(SourceReadTrace.Operation.HISTORY) {
         try {
-        projection {
+        projection(traversal.retryBudget) {
             val response = listResponse(traversal, "history.read", "parseReadHistoryPageV1")
             val trace = SourceReadTrace.current()
-            val page = withReadVerification(response.context.takeIf { traversal.observation.readVerificationAllowed }, traversal.observation.lease, { admitList(traversal) }) {
+            val page = withReadVerification(response.context.takeIf { traversal.observation.readVerificationAllowed }, traversal.observation.lease, { admitList(traversal) }, listTraversal = traversal) {
                 SourceProjectionJsonCodec.history(response.root, source, response.id, traversal.observation.accountId, traversal.cursor, origins, trace)
             }
             admitList(traversal)
@@ -150,10 +214,10 @@ internal class SourceProjectionExecution(
     suspend fun favorites(traversal: SourceListTraversal): SourceFavoritesPageV1 = traversal.lock.withLock {
         SourceReadTrace.read(SourceReadTrace.Operation.FAVORITES) {
         try {
-        projection {
+        projection(traversal.retryBudget) {
             val response = listResponse(traversal, "favorites.read", "parseFavoritesPageV1")
             val trace = SourceReadTrace.current()
-            val page = withReadVerification(response.context.takeIf { traversal.observation.readVerificationAllowed }, traversal.observation.lease, { admitList(traversal) }) {
+            val page = withReadVerification(response.context.takeIf { traversal.observation.readVerificationAllowed }, traversal.observation.lease, { admitList(traversal) }, listTraversal = traversal) {
                 SourceProjectionJsonCodec.favorites(response.root, source, response.id, traversal.observation.accountId, traversal.cursor, origins, trace)
             }
             admitList(traversal)
@@ -163,6 +227,8 @@ internal class SourceProjectionExecution(
             if (records.any { it in traversal.recordIds }) {
                 traversal.retired = true; throw SourceProjectionException(SourceFailureCodeV1.INCOMPLETE)
             }
+            observeFavoriteTargets(traversal, response, page)
+            admitList(traversal)
             advance(traversal, page.items.map { it.summary.identity.remoteBookId }, page.nextCursor, page.complete)
             traversal.recordIds.addAll(records)
             trace?.pass(SourceReadTrace.Stage.PAGE_COMPLETE, count = page.items.size)
@@ -170,14 +236,64 @@ internal class SourceProjectionExecution(
         }
         } catch (cancelled: java.util.concurrent.CancellationException) { traversal.retired = true; throw cancelled }
         catch (error: Exception) {
-            if (packageInfo.sourcePolicy?.favorites?.writeIdentity != null) traversal.retired = true
+            if (packageInfo.sourcePolicy?.favorites?.writeIdentity != null || traversal.favoriteTargets.isNotEmpty()) traversal.retired = true
             throw error
         }
         }
     }
-    suspend fun listPublication(traversal: SourceListTraversal) = traversal.lock.withLock {
+    private suspend fun observeFavoriteTargets(traversal: SourceListTraversal, response: ListResponse, page: SourceFavoritesPageV1) {
+        if (traversal.favoriteTargets.isEmpty()) return
+        val listedWithoutRecord = mutableSetOf<String>()
+        for (item in page.items) {
+            val bookId = item.summary.identity.remoteBookId
+            if (bookId !in traversal.favoriteTargets) continue
+            if (item.recordId != null) traversal.observedFavoriteTargets += bookId
+            else listedWithoutRecord += bookId
+        }
+        for (bookId in traversal.favoriteTargets) {
+            if (bookId in traversal.observedFavoriteTargets) continue
+            // A real listed record already proves presence, even on a row-uncertain partial page.
+            val request = SourceProjectionJsonCodec.request(source, response.id, fields = mapOf(
+                "bookId" to JsonPrimitive(bookId), "accountId" to (page.accountId?.let(::JsonPrimitive) ?: JsonNull)))
+            val root = try {
+                withReadVerification(response.context.takeIf { traversal.observation.readVerificationAllowed },
+                    traversal.observation.lease, { admitList(traversal) }, listTraversal = traversal) {
+                    call("parseFavoriteStateV1", response.raw, request).also {
+                        SourceProjectionJsonCodec.failure(it, source, response.id)
+                    }
+                }
+            } catch (failure: SourceProjectionException) {
+                if (failure.code != SourceFailureCodeV1.INCOMPLETE) throw failure
+                traversal.uncertainFavoriteAbsences += bookId
+                continue
+            }
+            admitList(traversal)
+            SourceSearchJsonCodec.run {
+                root.exact("sourceId", "requestId", "bookId", "accountId", "observedPresent", "recordId", "complete")
+                require(root.string("sourceId") == source && root.string("requestId") == response.id &&
+                    root.string("bookId") == bookId && root.nullableString("accountId") == page.accountId)
+                val present = root.getValue("observedPresent").let { value ->
+                    if (value == JsonNull) null else requireNotNull((value as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull)
+                }
+                val record = root.nullableString("recordId")?.let { SourceProjectionJsonCodec.text(it, 1024, bytes = true) }
+                val complete = root.boolean("complete")
+                require(if (complete) present != null else present == null && record == null)
+                require(present != false || record == null)
+                if (bookId in listedWithoutRecord && complete && present == true && record == null) traversal.observedFavoriteTargets += bookId
+                else if (bookId in listedWithoutRecord || present == true) traversal.uncertainFavoriteAbsences += bookId
+                if (page.complete && complete && present == false && bookId !in traversal.uncertainFavoriteAbsences)
+                    traversal.absentFavoriteTargets += bookId
+            }
+        }
+    }
+
+    suspend fun listPublication(traversal: SourceListTraversal, targetBookId: String? = null) = traversal.lock.withLock {
         try {
-        if (traversal.observation.client !== client || traversal.retired || !traversal.complete) throw SourceProjectionException(SourceFailureCodeV1.INCOMPLETE)
+        val sufficient = if (targetBookId == null) traversal.complete else traversal.operation == "favorites.read" &&
+            targetBookId in traversal.favoriteTargets &&
+            (targetBookId in traversal.observedFavoriteTargets || targetBookId in traversal.absentFavoriteTargets)
+        if (traversal.observation.client !== client || traversal.retired || traversal.renewalContext != null || !sufficient)
+            throw SourceProjectionException(SourceFailureCodeV1.INCOMPLETE)
         SourceReadTrace.current()?.begin(SourceReadTrace.Stage.AUTHORITY_ADMISSION)
         admitList(traversal)
         SourceReadTrace.current()?.pass(SourceReadTrace.Stage.PUBLICATION_ADMISSION)
@@ -190,8 +306,7 @@ internal class SourceProjectionExecution(
         val selected = projection { SourceProjectionJsonCodec.selection(JsonObject(selectedFilters.mapValues { JsonPrimitive(it.value) })) }
         if (continuation != null && (continuation.renewalOnly || continuation.client !== client || !continuation.lease.sameAuthority(lease) ||
                 continuation.selectedFilters != selected)) throw SourceProjectionException(SourceFailureCodeV1.CANCELLED)
-        val evidence = homeSelectionEvidence(lease, selected, continuation?.optionEvidence)
-        return SourceHomeTraversal(lease, client, selected, evidence).also { traversal ->
+        return SourceHomeTraversal(lease, client, selected, continuation?.retryBudget ?: SourceReadRetryBudget()).also { traversal ->
             if (continuation != null) {
                 traversal.cursor = continuation.cursor
                 traversal.page = continuation.page
@@ -209,7 +324,7 @@ internal class SourceProjectionExecution(
     private fun captureHomeContinuation(traversal: SourceHomeTraversal) = SourceHomeContinuation(client, traversal.lease,
         java.util.Collections.unmodifiableMap(traversal.selectedFilters.toMap()), traversal.cursor,
         traversal.page, java.util.Collections.unmodifiableSet(traversal.cursors.toSet()), traversal.renewalContinuation != null,
-        traversal.optionEvidence)
+        traversal.retryBudget)
 
     suspend fun renewHome(lease: SourceReadLease, continuation: SourceHomeContinuation?,
         verification: SourceReadVerification): SourceHomeTraversal {
@@ -218,8 +333,8 @@ internal class SourceProjectionExecution(
         if (lease.sourceId != source || lease.packageSha256 != packageInfo.packageSha256 ||
             lease.effectiveGrantFingerprint != packageInfo.effectiveGrantFingerprint) throw SourceProjectionException(SourceFailureCodeV1.CANCELLED)
         val (original, context) = verification.consumeHomeRenewal(continuation, lease)
-        // This approval carries only the already-admitted failed request, never general option authority.
-        return SourceHomeTraversal(lease, client, original.selectedFilters).also { traversal ->
+        // Approval carries only the exact failed read and its remaining shared attempt allowance.
+        return SourceHomeTraversal(lease, client, original.selectedFilters, original.retryBudget).also { traversal ->
             traversal.cursor = original.cursor
             traversal.page = original.page
             traversal.cursors.addAll(original.cursors)
@@ -231,22 +346,20 @@ internal class SourceProjectionExecution(
     suspend fun home(traversal: SourceHomeTraversal): SourceHomePageV2 = traversal.lock.withLock {
         SourceReadTrace.read(SourceReadTrace.Operation.HOME) {
         try {
-        projection {
+        projection(traversal.retryBudget) {
             if (traversal.client !== client || traversal.retired || traversal.complete) throw SourceProjectionException(SourceFailureCodeV1.INVALID_INPUT)
             admit(traversal.lease)
             val renewal = traversal.renewalContinuation
-            if (renewal == null) homeSelectionEvidence(traversal.lease, traversal.selectedFilters, traversal.optionEvidence)
-            else if (traversal.renewalAttempted || traversal.selectedFilters != renewal.selectedFilters || traversal.cursor != renewal.cursor ||
-                traversal.page != renewal.page || traversal.cursors != renewal.cursors) throw SourceProjectionException(SourceFailureCodeV1.CANCELLED)
+            if (renewal != null && (traversal.renewalAttempted || traversal.selectedFilters != renewal.selectedFilters || traversal.cursor != renewal.cursor ||
+                traversal.page != renewal.page || traversal.cursors != renewal.cursors)) throw SourceProjectionException(SourceFailureCodeV1.CANCELLED)
             val id = attempt()
             val request = SourceProjectionJsonCodec.request(source, id, 2, mapOf("selectedFilters" to JsonObject(traversal.selectedFilters.mapValues { JsonPrimitive(it.value) }), "cursor" to (traversal.cursor?.let(::JsonPrimitive) ?: JsonNull)))
-            // A reopened producer may have lost its observed option map. Only a consumed exact
-            // renewal capability may supply the prior native GET for current-policy re-expansion.
+            // Exact verified continuation does not require a hidden default-filter bootstrap.
             val networkRequest = if (renewal != null) traversal.renewalContext?.request
                 ?: throw SourceProjectionException(SourceFailureCodeV1.CANCELLED)
             else {
                 val built = call("buildHomeRequestV2", null, request); SourceProjectionJsonCodec.failure(built, source, id)
-                SourceSearchJsonCodec.admitGet(built, origins)
+                SourceSearchJsonCodec.admitNativeRead(built, origins)
             }
             val context = policyExecution.builtContext(SourcePolicyNativeReadOperation.HOME, networkRequest,
                 mapOf(SourcePolicyBindingName.PAGE to traversal.page.toString(), SourcePolicyBindingName.CURSOR to traversal.cursor), traversal.selectedFilters)
@@ -266,11 +379,8 @@ internal class SourceProjectionExecution(
             admit(traversal.lease)
             SourceReadTrace.current()?.begin(SourceReadTrace.Stage.PROJECTION_VALIDATION)
             if (page.nextCursor != null && !traversal.cursors.add(page.nextCursor)) { traversal.retired = true; throw SourceProjectionException(SourceFailureCodeV1.INCOMPLETE) }
-            val options = if (context != null) captureHomeOptions(traversal.lease, page) else null
             admit(traversal.lease)
-            if (options != null) rememberHomeOptions(options)
             if (renewal != null) {
-                traversal.optionEvidence = options
                 traversal.renewalContext = null
                 traversal.renewalContinuation = null
             }
@@ -283,77 +393,6 @@ internal class SourceProjectionExecution(
         }
     }
 
-    private suspend fun homeSelectionEvidence(lease: SourceReadLease, selected: Map<String, String>,
-        captured: SourceHomeOptionEvidence? = null): SourceHomeOptionEvidence? {
-        if (lease.sourceId != source || lease.packageSha256 != packageInfo.packageSha256 ||
-            lease.effectiveGrantFingerprint != packageInfo.effectiveGrantFingerprint) throw SourceProjectionException(SourceFailureCodeV1.CANCELLED)
-        val defaults = policyExecution.homeFilterDefaults
-        if (!defaults.keys.containsAll(selected.keys)) throw SourceProjectionException(SourceFailureCodeV1.INVALID_INPUT)
-        if (selected.all { (id, value) -> defaults[id] == value }) return null
-        val evidence = captured ?: synchronized(homeOptionContexts) {
-            val latest = homeOptions ?: throw SourceProjectionException(SourceFailureCodeV1.INVALID_INPUT)
-            if (latest.client !== client || !latest.lease.sameAuthority(lease)) throw SourceProjectionException(SourceFailureCodeV1.CANCELLED)
-            if (selected.all { (id, value) -> value == defaults[id] || latest.contexts.getValue(id).all { (parent, observed) ->
-                    (selected[parent] ?: defaults[parent]) == observed
-                } }) return@synchronized latest
-            val options = mutableMapOf<String, Set<String>>()
-            val contexts = mutableMapOf<String, Map<String, String>>()
-            selected.forEach { (id, value) ->
-                if (value != defaults[id]) {
-                    val context = java.util.Collections.unmodifiableMap(latest.contexts.getValue(id).mapValues { (parent, _) ->
-                        selected[parent] ?: defaults.getValue(parent)
-                    })
-                    options[id] = homeOptionContexts[id to context] ?: throw SourceProjectionException(SourceFailureCodeV1.INVALID_INPUT)
-                    contexts[id] = context
-                }
-            }
-            SourceHomeOptionEvidence(client, lease, java.util.Collections.unmodifiableMap(options),
-                java.util.Collections.unmodifiableMap(contexts))
-        }
-        if (evidence.client !== client || !evidence.lease.sameAuthority(lease)) throw SourceProjectionException(SourceFailureCodeV1.CANCELLED)
-        admit(lease)
-        if (selected.any { (id, value) -> value != defaults[id] &&
-                (value !in evidence.options[id].orEmpty() || evidence.contexts[id].orEmpty().any { (parent, observed) ->
-                    (selected[parent] ?: defaults[parent]) != observed
-                }) }) throw SourceProjectionException(SourceFailureCodeV1.INVALID_INPUT)
-        return evidence
-    }
-
-    private fun rememberHomeOptions(evidence: SourceHomeOptionEvidence) = synchronized(homeOptionContexts) {
-        val previous = homeOptions
-        // Dependency changes cannot make a proof from an older graph applicable.
-        if (previous != null && (!previous.lease.sameAuthority(evidence.lease) ||
-                previous.contexts.any { (id, context) -> context.keys != evidence.contexts.getValue(id).keys })) {
-            homeOptionContexts.clear()
-        }
-        evidence.options.forEach { (id, values) ->
-            val key = id to evidence.contexts.getValue(id)
-            homeOptionContexts.remove(key)
-            homeOptionContexts[key] = values
-        }
-        // Replacement, including missing options, is final for each exact ancestor context.
-        while (homeOptionContexts.size > 64) {
-            val oldest = homeOptionContexts.entries.iterator()
-            oldest.next(); oldest.remove()
-        }
-        homeOptions = evidence
-    }
-
-    private fun captureHomeOptions(lease: SourceReadLease, page: SourceHomePageV2): SourceHomeOptionEvidence {
-        val defaults = policyExecution.homeFilterDefaults
-        require(page.filters.map { it.id }.toSet() == defaults.keys && page.filters.size == defaults.size)
-        val options = page.filters.associate { filter ->
-            require(filter.defaultValue == defaults[filter.id] && filter.options.any { it.value == filter.defaultValue })
-            val values = filter.options.map { it.value }.toSet()
-            require(values.size == filter.options.size)
-            filter.id to java.util.Collections.unmodifiableSet(values)
-        }
-        val contexts = page.filters.associate { filter ->
-            filter.id to java.util.Collections.unmodifiableMap(page.optionContext(filter.id))
-        }
-        return SourceHomeOptionEvidence(client, lease, java.util.Collections.unmodifiableMap(options),
-            java.util.Collections.unmodifiableMap(contexts))
-    }
     suspend fun beginForum(lease: SourceReadLease, remoteBookId: String, threadId: String, purpose: SourceForumOperationPurpose): SourceForumOperation {
         admit(lease)
         if (packageInfo.sourcePolicy?.forum == null) throw SourceProjectionException(SourceFailureCodeV1.UNSUPPORTED)
@@ -382,7 +421,7 @@ internal class SourceProjectionExecution(
 
     private suspend fun forumCaptured(operation: SourceForumOperation, target: SourceForumTargetV1): SourceForumPage {
         return operation.lock.withLock {
-            projection {
+            projection(operation.retryBudget) {
                 admitForum(operation)
                 val forumPolicy = requireNotNull(packageInfo.sourcePolicy?.forum)
                 val limits = forumPolicy.limits
@@ -394,7 +433,7 @@ internal class SourceProjectionExecution(
                     val encoded = SourceProjectionJsonCodec.forumRequest(request)
                     val built = call("buildForumPageRequestV1", null, encoded)
                     SourceProjectionJsonCodec.failure(built, source, request.requestId)
-                    val networkRequest = SourceSearchJsonCodec.admitGet(built, origins)
+                    val networkRequest = SourceSearchJsonCodec.admitNativeRead(built, origins)
                     val physicalPage = when (val target = request.target) {
                         is SourceForumTargetV1.PhysicalPage -> target.page
                         is SourceForumTargetV1.Post -> request.resolvedPhysicalPage
@@ -410,7 +449,6 @@ internal class SourceProjectionExecution(
                         SourceProjectionJsonCodec.failure(root, source, request.requestId)
                         operation.bytes += root.toString().encodeToByteArray().size
                         if (operation.bytes > limits.maxNormalizedBytesPerOperation) throw SourceProjectionException(SourceFailureCodeV1.CAPPED)
-                        // Validate selected raw provenance here, before this same-request response drops.
                         decode(root, response)
                     }
                     admitForum(operation)
@@ -422,8 +460,8 @@ internal class SourceProjectionExecution(
                     admitForum(operation)
                     request = request.copy(requestId = attempt(), resolvedPhysicalPage = resolution.physicalPage)
                 }
-                val page = get(request, false) { root, response ->
-                    SourceProjectionJsonCodec.forum(root, request, origins, limits, forumPolicy.pageVersion, response)
+                val page = get(request, false) { root, _ ->
+                    SourceProjectionJsonCodec.forum(root, request, origins, limits, forumPolicy.pageVersion)
                 }
                 operation.pages++; operation.posts += page.document.blocks.filterIsInstance<ReaderBlock.Post>().size
                 operation.candidates += page.candidates.size; operation.distinctPages.add(page.physicalPage)
@@ -440,7 +478,7 @@ internal class SourceProjectionExecution(
             if (remaining <= 0) throw SourceProjectionException(SourceFailureCodeV1.CAPPED)
             return kotlinx.coroutines.withTimeoutOrNull(remaining) {
                 operation.lock.withLock {
-                    projection {
+                    projection(operation.retryBudget) {
                         admitForum(operation)
                         require(operation.requests == 0)
                         operation.requests++
@@ -484,7 +522,7 @@ internal class SourceProjectionExecution(
                             if (++operation.requests > 3) throw SourceProjectionException(SourceFailureCodeV1.CAPPED)
                             val built = call(builder, null, encoded)
                             SourceProjectionJsonCodec.failure(built, source, id)
-                            val request = SourceSearchJsonCodec.admitGet(built, origins)
+                            val request = SourceSearchJsonCodec.admitNativeRead(built, origins)
                             val context = policyExecution.builtContext(route, request, inputs)
                             val response = network(operation.lease, context?.request ?: request, context, null)
                             admitForum(operation)

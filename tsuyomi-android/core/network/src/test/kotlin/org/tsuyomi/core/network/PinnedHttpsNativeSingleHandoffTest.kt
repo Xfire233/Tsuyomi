@@ -114,21 +114,136 @@ class PinnedHttpsNativeSingleHandoffTest {
         }
     }
 
-    @Test fun nativeGetsUseFreshConnectionsWhenKeepAlivePeerClosesOnReuse() = runBlocking {
+    @Test fun nativeReadsReuseTlsAndReadmitEachCapturedRequest() = runBlocking {
+        for (route in listOf("direct", "fake-ip", "pinned-fake-ip", "connect")) {
+            LoopbackHostTls(keepAlive = true, tunnelProxy = route == "connect").use { tls ->
+                val client = if (route == "connect") tls.client().newBuilder().proxy(loopbackProxy()).build() else tls.client()
+                val pinned = PinnedHttpsHostTransport(client, resolveAddresses = { if (route == "fake-ip") syntheticPins else pins })
+                val accepts = AtomicInteger()
+                repeat(2) { index ->
+                    val native = request { accepts.incrementAndGet() }.copy(method = NetworkMethod.GET, body = null,
+                        headers = mapOf("Cookie" to "sid=request-$index"))
+                    val response = if (route == "pinned-fake-ip") pinned.executeSingleHandoff(native, syntheticPins)
+                        else pinned.executeSingleHandoff(native)
+                    assertEquals(200, response.status)
+                    assertEquals("ok", response.bytes.decodeToString())
+                }
+                assertEquals(route, 2, accepts.get())
+                assertEquals(route, 2, tls.httpRequests.get())
+                assertEquals(route, 1, tls.connections.get())
+                assertEquals(route, 1, tls.dials.size)
+                val raw = tls.recordedRequest()
+                assertEquals(1, Regex("Cookie: sid=request-0").findAll(raw).count())
+                assertEquals(1, Regex("Cookie: sid=request-1").findAll(raw).count())
+                assertFalse(Regex("(?im)^Connection:[^\\r\\n]*\\bclose\\b").containsMatchIn(raw))
+            }
+        }
+    }
+
+    @Test fun lostReusedConnectionNeverAutomaticallyReplaysGetMutation() = runBlocking {
         LoopbackHostTls(keepAlive = true, closeOnReuse = true).use { tls ->
             val pinned = transport(tls)
-            val accepts = AtomicInteger()
-            val native = request { accepts.incrementAndGet() }.copy(method = NetworkMethod.GET, body = null)
-            repeat(2) {
-                val response = pinned.executeSingleHandoff(native, pins)
-                assertEquals(200, response.status); assertEquals("ok", response.bytes.decodeToString())
+            var accepted = 0
+            val mutation = request { accepted++ }.copy(method = NetworkMethod.GET, body = null)
+            assertEquals(200, pinned.executeSingleHandoff(mutation, pins).status)
+            rejected(HostNetworkError.TRANSPORT) { pinned.executeSingleHandoff(mutation, pins) }
+            assertEquals(2, accepted)
+            assertEquals(1, tls.dials.size)
+            assertEquals(1, tls.httpRequests.get())
+        }
+    }
+
+    @Test fun http2NegotiatesAndReusesTlsForNativeGetAndPostAcrossConfiguredRoutes() = runBlocking {
+        for (proxy in listOf(false, true)) LoopbackHostTls(http2 = true, tunnelProxy = proxy).use { tls ->
+            val client = if (proxy) tls.client().newBuilder().proxySelector(object : ProxySelector() {
+                override fun select(uri: URI): List<Proxy> = listOf(Proxy(Proxy.Type.HTTP, InetSocketAddress("proxy.example", 8888)))
+                override fun connectFailed(uri: URI?, address: SocketAddress?, failure: IOException?) = Unit
+            }).build() else tls.client()
+            val pinned = PinnedHttpsHostTransport(client, resolveAddresses = { syntheticPins })
+            var accepted = 0
+            for (method in listOf(NetworkMethod.GET, NetworkMethod.POST, NetworkMethod.GET)) {
+                val response = pinned.executeSingleHandoff(request { accepted++ }.copy(method = method,
+                    body = if (method == NetworkMethod.POST) "q=read".encodeToByteArray() else null), syntheticPins)
+                assertEquals(200, response.status)
+                assertEquals("ok", response.bytes.decodeToString())
             }
-            assertEquals(2, accepts.get()); assertEquals(2, tls.httpRequests.get())
-            assertEquals(2, tls.connections.get())
-            assertEquals(listOf("8.8.8.8" to 443, "8.8.8.8" to 443), tls.dials.toList())
-            val raw = tls.recordedRequest()
-            assertEquals(2, Regex("GET /favorite HTTP/1.1").findAll(raw).count())
-            assertFalse(Regex("(?im)^Connection:[^\\r\\n]*\\bclose\\b").containsMatchIn(raw))
+            assertEquals(3, accepted)
+            assertEquals(3, tls.httpRequests.get())
+            assertEquals(1, tls.connections.get())
+            assertEquals(1, tls.dials.size)
+            assertEquals(if (proxy) 1 else 0, tls.proxyRequests.get())
+        }
+    }
+
+    @Test fun http2DisconnectedMutationIsNotReplayedOnAnotherStreamOrConnection() = runBlocking {
+        LoopbackHostTls(http2 = true, closeOnReuse = true).use { tls ->
+            val pinned = transport(tls)
+            var accepted = 0
+            val mutation = request { accepted++ }.copy(method = NetworkMethod.GET, body = null)
+            assertEquals(200, pinned.executeSingleHandoff(mutation, pins).status)
+            rejected(HostNetworkError.TRANSPORT) { pinned.executeSingleHandoff(mutation, pins) }
+            assertEquals(2, accepted)
+            assertEquals(1, tls.httpRequests.get())
+            assertEquals(1, tls.connections.get())
+            assertEquals(1, tls.dials.size)
+        }
+    }
+
+    @Test fun gzipResponseDecodesAndPreservesOrderedHeadersWithoutReplaying503() = runBlocking {
+        val body = "{\"text\":\"" + "正文".repeat(120) + "\"}"
+        val compressed = java.io.ByteArrayOutputStream().also { bytes ->
+            java.util.zip.GZIPOutputStream(bytes).use { it.write(body.encodeToByteArray()) }
+        }.toByteArray()
+        val raw = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\n" +
+            "Content-Length: ${compressed.size}\r\nRetry-After: 0\r\nSet-Cookie: a=1; Path=/\r\nSet-Cookie: b=2; Path=/\r\n" +
+            "Connection: close\r\n\r\n" + compressed.toString(Charsets.ISO_8859_1)
+        LoopbackHostTls(raw).use { tls ->
+            var accepted = 0
+            val response = transport(tls).executeSingleHandoff(request { accepted++ }, pins)
+            assertEquals(503, response.status)
+            assertEquals(body, response.bytes.decodeToString())
+            assertNull(response.headers.first("content-encoding"))
+            assertNull(response.headers.first("content-length"))
+            assertEquals("0", response.headers.first("retry-after"))
+            val cookies = mutableListOf<String>()
+            response.headers.forEachValue("set-cookie", cookies::add)
+            assertEquals(listOf("a=1; Path=/", "b=2; Path=/"), cookies)
+            assertTrue(tls.recordedRequest().contains("Accept-Encoding: gzip\r\n"))
+            assertEquals(1, accepted)
+            assertEquals(1, tls.httpRequests.get())
+        }
+    }
+
+    @Test fun gzipExpansionCannotExceedDecodedLimitWithFixedOrChunkedFraming() = runBlocking {
+        val compressed = java.io.ByteArrayOutputStream().also { bytes ->
+            java.util.zip.GZIPOutputStream(bytes).use { it.write("a".repeat(16_384).encodeToByteArray()) }
+        }.toByteArray()
+        assertTrue(compressed.size < 1024)
+        for (chunked in listOf(false, true)) {
+            val encoded = compressed.toString(Charsets.ISO_8859_1)
+            val framing = if (chunked) "Transfer-Encoding: chunked\r\n" else "Content-Length: ${compressed.size}\r\n"
+            val wireBody = if (chunked) "${compressed.size.toString(16)}\r\n$encoded\r\n0\r\n\r\n" else encoded
+            LoopbackHostTls("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\n${framing}Connection: close\r\n\r\n$wireBody").use { tls ->
+                rejected(HostNetworkError.RESPONSE_LIMIT) { transport(tls).executeSingleHandoff(request(), pins) }
+                assertEquals(1, tls.httpRequests.get())
+            }
+        }
+    }
+
+    @Test fun corruptOrTruncatedGzipNeverPublishesPartialContentOrReplays() = runBlocking {
+        val compressed = java.io.ByteArrayOutputStream().also { bytes ->
+            java.util.zip.GZIPOutputStream(bytes).use { it.write("bounded body".encodeToByteArray()) }
+        }.toByteArray()
+        val corrupt = compressed.copyOf().also { it[it.size - 8] = (it[it.size - 8].toInt() xor 1).toByte() }
+        val truncated = compressed.copyOf(compressed.size - 4)
+        for ((bytes, declared) in listOf(corrupt to corrupt.size, truncated to truncated.size, truncated to compressed.size)) {
+            val raw = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: $declared\r\nConnection: close\r\n\r\n" +
+                bytes.toString(Charsets.ISO_8859_1)
+            LoopbackHostTls(raw).use { tls ->
+                rejected(HostNetworkError.TRANSPORT) { transport(tls).executeSingleHandoff(request(), pins) }
+                assertEquals(1, tls.httpRequests.get())
+                assertEquals(1, tls.connections.get())
+            }
         }
     }
 
@@ -599,16 +714,20 @@ class PinnedHttpsNativeSingleHandoffTest {
         }
     }
 
-    @Test fun syntheticRoutesNeverReuseConnectionsAndEveryCallValidatesCurrentPins() = runBlocking {
+    @Test fun reusedSyntheticRouteStillRejectsChangedPrivatePinsBeforeAcceptance() = runBlocking {
         LoopbackHostTls(keepAlive = true).use { tls ->
             val pinned = transport(tls)
-            val native = request()
+            var accepts = 0
+            val native = request { accepts++ }.copy(method = NetworkMethod.GET, body = null)
             repeat(2) { assertEquals(200, pinned.executeSingleHandoff(native, syntheticPins).status) }
-            assertEquals(2, tls.dials.size); assertEquals(2, tls.httpRequests.get())
+            assertEquals(1, tls.dials.size)
+            assertEquals(2, accepts)
             rejected(HostNetworkError.DISALLOWED_ORIGIN) {
                 pinned.executeSingleHandoff(native, syntheticPins + InetAddress.getByName("10.0.0.1"))
             }
-            assertEquals(2, tls.dials.size); assertEquals(2, tls.httpRequests.get())
+            assertEquals(1, tls.dials.size)
+            assertEquals(2, tls.httpRequests.get())
+            assertEquals(2, accepts)
         }
     }
 

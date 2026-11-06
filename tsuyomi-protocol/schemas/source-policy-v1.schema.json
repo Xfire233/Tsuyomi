@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://tsuyomi.org/schemas/source-policy-v1.schema.json",
   "title": "Tsuyomi authenticated companion source policy v1",
-  "description": "Fixed authenticated companion. Versioned native read/write routing never authorizes ordinary traffic. Complete favorites evidence reuse, captured author identity, native bound-form extraction and fixed public-response custody profiles are closed opt-ins. No concrete site write grant is supplied.",
+  "description": "Unreleased revision 2: generic native read admission, trusted raw-body parsing and one-use extension-built mutation requests. No site-specific native extraction or parser engine.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -12,29 +12,58 @@
     "account",
     "history",
     "favorites",
-    "forum"
+    "forum",
+    "revision"
   ],
   "properties": {
     "recognizedBookUrls": {
-      "type": "object", "additionalProperties": false,
-      "required": ["version", "routes"],
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "routes"
+      ],
       "properties": {
-        "version": { "const": 1 },
+        "version": {
+          "const": 1
+        },
         "routes": {
-          "type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": true,
-          "items": { "$ref": "#/$defs/bookUrlRule" }
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/bookUrlRule"
+          }
         }
       }
     },
     "nativeReads": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["version", "routes"],
+      "required": [
+        "version",
+        "routes"
+      ],
       "properties": {
-        "version": { "const": 1 },
+        "version": {
+          "const": 1
+        },
         "routes": {
-          "type": "array", "minItems": 1, "maxItems": 64, "uniqueItems": true,
-          "items": { "$ref": "#/$defs/nativeReadRoute" }
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "oneOf": [
+              {
+                "$ref": "#/$defs/nativeReadRoute"
+              },
+              {
+                "$ref": "#/$defs/chapterReadRoute"
+              }
+            ]
+          }
         }
       }
     },
@@ -129,12 +158,32 @@
               "const": 1
             },
             "nativeRouting": {
-              "type": "object", "additionalProperties": false, "required": ["version"],
-              "properties": { "version": { "const": 1 } }
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "version"
+              ],
+              "properties": {
+                "version": {
+                  "const": 1
+                }
+              }
             },
             "writeIdentity": {
-              "type": "object", "additionalProperties": false, "required": ["version", "mode"],
-              "properties": { "version": { "const": 1 }, "mode": { "const": "credential-bound" } }
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "version",
+                "mode"
+              ],
+              "properties": {
+                "version": {
+                  "const": 1
+                },
+                "mode": {
+                  "const": "credential-bound"
+                }
+              }
             },
             "topology": {
               "const": "flat"
@@ -202,7 +251,10 @@
               "const": 1
             },
             "pageVersion": {
-              "enum": [1, 2]
+              "enum": [
+                1,
+                2
+              ]
             },
             "ownerCatalogueCandidates": {
               "type": "boolean"
@@ -216,26 +268,51 @@
           "type": "null"
         }
       ]
+    },
+    "revision": {
+      "const": 2
     }
   },
   "$defs": {
     "bookUrlPathValue": {
       "oneOf": [
         {
-          "type": "object", "additionalProperties": false,
-          "required": ["kind", "value"],
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "value"
+          ],
           "properties": {
-            "kind": { "const": "literal" },
-            "value": { "type": "string", "pattern": "^[A-Za-z0-9._~-]{1,128}$" }
+            "kind": {
+              "const": "literal"
+            },
+            "value": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._~-]{1,128}$"
+            }
           }
         },
         {
-          "type": "object", "additionalProperties": false,
-          "required": ["kind", "prefix", "suffix"],
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "prefix",
+            "suffix"
+          ],
           "properties": {
-            "kind": { "const": "bookId" },
-            "prefix": { "type": "string", "pattern": "^[A-Za-z0-9._~-]{0,64}$" },
-            "suffix": { "type": "string", "pattern": "^[A-Za-z0-9._~-]{0,64}$" }
+            "kind": {
+              "const": "bookId"
+            },
+            "prefix": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._~-]{0,64}$"
+            },
+            "suffix": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._~-]{0,64}$"
+            }
           }
         }
       ]
@@ -243,143 +320,256 @@
     "bookUrlQueryValue": {
       "oneOf": [
         {
-          "type": "object", "additionalProperties": false,
-          "required": ["kind", "value"],
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "value"
+          ],
           "properties": {
-            "kind": { "const": "literal" },
-            "value": { "type": "string", "pattern": "^[A-Za-z0-9._~-]{1,64}$" }
+            "kind": {
+              "const": "literal"
+            },
+            "value": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._~-]{1,64}$"
+            }
           }
         },
         {
-          "type": "object", "additionalProperties": false,
-          "required": ["kind"],
-          "properties": { "kind": { "const": "bookId" } }
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "bookId"
+            }
+          }
         }
       ]
     },
     "bookUrlRule": {
       "description": "Host-only recognition of one canonical positive numeric book ID (1-20 decimal digits). No request, JavaScript permission, regex, secret or egress reservation. Exactly one bookId token total; companion credential/write path families excluded semantically.",
-      "type": "object", "additionalProperties": false,
-      "required": ["origin", "path", "query"],
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "origin",
+        "path",
+        "query"
+      ],
       "properties": {
-        "origin": { "type": "string", "maxLength": 2048, "pattern": "^https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?$" },
+        "origin": {
+          "type": "string",
+          "maxLength": 2048,
+          "pattern": "^https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?$"
+        },
         "path": {
-          "type": "array", "minItems": 1, "maxItems": 32,
-          "items": { "$ref": "#/$defs/bookUrlPathValue" }
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": {
+            "$ref": "#/$defs/bookUrlPathValue"
+          }
         },
         "query": {
-          "type": "array", "minItems": 0, "maxItems": 32,
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 32,
           "items": {
-            "type": "object", "additionalProperties": false,
-            "required": ["name", "value"],
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "value"
+            ],
             "properties": {
-              "name": { "type": "string", "pattern": "^[A-Za-z0-9._~-]{1,64}$" },
-              "value": { "$ref": "#/$defs/bookUrlQueryValue" }
+              "name": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9._~-]{1,64}$"
+              },
+              "value": {
+                "$ref": "#/$defs/bookUrlQueryValue"
+              }
             }
           }
         }
       }
     },
     "filterValue": {
-      "type": "object", "additionalProperties": false,
-      "required": ["kind", "id", "defaultValue"],
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "id",
+        "defaultValue"
+      ],
       "properties": {
-        "kind": { "const": "filterValue" },
-        "id": { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,64}$" },
-        "defaultValue": { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,64}$" }
+        "kind": {
+          "const": "filterValue"
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,64}$"
+        },
+        "defaultValue": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,64}$"
+        }
       }
     },
     "nativeReadRoute": {
-      "type": "object", "additionalProperties": false,
-      "required": ["operation", "read", "filters"],
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "operation",
+        "read",
+        "filters"
+      ],
       "properties": {
-        "operation": { "enum": ["home.read", "search.read", "search.author", "detail.read", "directory.read", "update.check", "chapter.read", "forum.page", "forum.resolve", "forum.boundary"] },
-        "searchKinds": { "type": "array", "minItems": 1, "maxItems": 2, "uniqueItems": true, "items": { "enum": ["keyword", "tag"] } },
-        "searchValue": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[A-Za-z0-9._~\\-\\p{L}\\p{N}]+$" },
-        "directoryChapter": {
-          "type": "object", "additionalProperties": false, "required": ["version", "family"],
-          "properties": { "version": { "const": 1 }, "family": { "enum": ["wenku8", "esjzone"] } }
+        "operation": {
+          "enum": [
+            "home.read",
+            "search.read",
+            "search.author",
+            "detail.read",
+            "directory.read",
+            "update.check",
+            "forum.page",
+            "forum.resolve",
+            "forum.boundary"
+          ]
         },
-        "read": { "$ref": "#/$defs/readRule" },
-        "filters": {
-          "type": "array", "minItems": 0, "maxItems": 16,
+        "searchKinds": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 2,
+          "uniqueItems": true,
           "items": {
-            "type": "object", "additionalProperties": false,
-            "required": ["id", "value", "defaultValue"],
+            "enum": [
+              "keyword",
+              "tag"
+            ]
+          }
+        },
+        "searchValue": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9._~\\-\\p{L}\\p{N}]+$"
+        },
+        "read": {
+          "$ref": "#/$defs/readRule"
+        },
+        "filters": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 16,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "value",
+              "defaultValue"
+            ],
             "properties": {
-              "id": { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,64}$" },
-              "value": { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,64}$" },
-              "defaultValue": { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,64}$" }
+              "id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9._-]{1,64}$"
+              },
+              "value": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9._-]{1,64}$"
+              },
+              "defaultValue": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9._-]{1,64}$"
+              }
             }
           }
         }
       },
-      "allOf": [{
-        "if": { "properties": { "directoryChapter": true }, "required": ["directoryChapter"] },
-        "then": { "properties": {
-          "operation": { "const": "chapter.read" }, "filters": { "type": "array", "maxItems": 0 },
-          "read": true
-        }, "allOf": [{
-          "if": { "properties": { "directoryChapter": { "type": "object", "properties": { "family": { "const": "wenku8" } } } } },
-          "then": { "properties": { "read": { "$ref": "#/$defs/directoryChapterRead" } } },
-          "else": { "properties": { "read": { "$ref": "#/$defs/directoryNativeChapterRead" } } }
-        }] }
-      }, {
-        "if": { "properties": { "operation": { "const": "search.read" } }, "required": ["operation"] },
-        "then": { "properties": { "searchKinds": true, "searchValue": true }, "required": ["searchKinds", "searchValue"] },
-        "else": { "properties": { "searchKinds": false, "searchValue": false } }
-      }, {
-        "if": { "properties": { "operation": { "const": "search.author" } }, "required": ["operation"] },
-        "then": { "properties": { "filters": { "type": "array", "maxItems": 0 }, "directoryChapter": false } }
-      }, {
-        "if": { "properties": { "operation": { "const": "update.check" } }, "required": ["operation"] },
-        "then": { "properties": { "filters": { "type": "array", "maxItems": 0 }, "directoryChapter": false,
-          "read": { "type": "object", "properties": { "redirects": { "type": "array", "maxItems": 0 } } } } }
-      }]
-    },
-    "directoryChapterRead": {
-      "description": "Closed Wenku8 chapter family. Expansion requires complete independently admitted same-source/book directory membership and exact live owner authority. Referrer origin must equal primary origin semantically; no ordinary input-map expansion.",
-      "type": "object",
-      "required": ["accept"],
-      "properties": {
-        "origin": { "enum": ["https://www.wenku8.net", "https://wenku8.net", "https://www.wenku8.cc", "https://wenku8.cc"] },
-        "path": { "const": [
-          { "kind": "literal", "value": "novel" },
-          { "kind": "binding", "name": "directoryGroup", "type": "id" },
-          { "kind": "binding", "name": "directoryBookId", "type": "id" },
-          { "kind": "template", "parts": [{ "kind": "binding", "name": "directoryChapterId", "type": "id" }, { "kind": "literal", "value": ".htm" }] }
-        ] },
-        "query": { "const": [] }, "queryEncoding": { "const": "utf-8" },
-        "decode": { "const": "gb18030" }, "accept": { "const": "text/html,application/xhtml+xml" },
-        "redirects": { "const": [] },
-        "referrer": {
-          "type": "object",
-          "properties": {
-            "path": { "const": [{ "kind": "literal", "value": "novel" }, { "kind": "binding", "name": "directoryGroup", "type": "id" }, { "kind": "binding", "name": "directoryBookId", "type": "id" }, { "kind": "literal", "value": "index.htm" }] },
-            "query": { "const": [] }, "queryEncoding": { "const": "utf-8" }
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "operation": {
+                "const": "search.read"
+              }
+            },
+            "required": [
+              "operation"
+            ]
+          },
+          "then": {
+            "properties": {
+              "searchKinds": true,
+              "searchValue": true
+            },
+            "required": [
+              "searchKinds",
+              "searchValue"
+            ]
+          },
+          "else": {
+            "properties": {
+              "searchKinds": false,
+              "searchValue": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "operation": {
+                "const": "search.author"
+              }
+            },
+            "required": [
+              "operation"
+            ]
+          },
+          "then": {
+            "properties": {
+              "filters": {
+                "type": "array",
+                "maxItems": 0
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "operation": {
+                "const": "update.check"
+              }
+            },
+            "required": [
+              "operation"
+            ]
+          },
+          "then": {
+            "properties": {
+              "filters": {
+                "type": "array",
+                "maxItems": 0
+              },
+              "read": {
+                "type": "object",
+                "properties": {
+                  "redirects": {
+                    "type": "array",
+                    "maxItems": 0
+                  }
+                }
+              }
+            }
           }
         }
-      }
-    },
-    "directoryNativeChapterRead": {
-      "description": "Closed directory-proven native transport. bookId retains originating identity; directoryBookId is independently observed membership, not an alias.",
-      "type": "object", "required": ["accept"],
-      "properties": {
-        "origin": { "const": "https://www.esjzone.one" },
-        "path": { "const": [
-          { "kind": "literal", "value": "forum" },
-          { "kind": "binding", "name": "directoryBookId", "type": "id" },
-          { "kind": "template", "parts": [{ "kind": "binding", "name": "chapterId", "type": "id" }, { "kind": "literal", "value": ".html" }] }
-        ] },
-        "query": { "const": [] }, "queryEncoding": { "const": "utf-8" },
-        "decode": { "const": "auto" }, "accept": { "const": "text/html,application/xhtml+xml" },
-        "redirects": { "const": [] },
-        "referrer": { "const": {
-          "origin": "https://www.esjzone.one", "path": [{ "kind": "literal", "value": "detail" },
-            { "kind": "template", "parts": [{ "kind": "binding", "name": "bookId", "type": "id" }, { "kind": "literal", "value": ".html" }] }],
-          "query": [], "queryEncoding": "utf-8"
-        } }
-      }
+      ]
     },
     "literal": {
       "type": "object",
@@ -423,7 +613,7 @@
             "ownerId",
             "pid",
             "action",
-            "chapterId", "directoryGroup", "directoryBookId", "directoryChapterId"
+            "chapterId"
           ]
         },
         "type": {
@@ -433,25 +623,6 @@
             "cursor",
             "action"
           ]
-        }
-      }
-    },
-    "secret": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "kind",
-        "slot"
-      ],
-      "properties": {
-        "kind": {
-          "const": "secret"
-        },
-        "slot": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 64,
-          "pattern": "^[A-Za-z0-9._-]{1,64}$"
         }
       }
     },
@@ -475,9 +646,6 @@
         },
         {
           "$ref": "#/$defs/binding"
-        },
-        {
-          "$ref": "#/$defs/secret"
         }
       ]
     },
@@ -533,15 +701,29 @@
     },
     "templatePart": {
       "oneOf": [
-        { "$ref": "#/$defs/binding" },
-        { "$ref": "#/$defs/filterValue" },
+        {
+          "$ref": "#/$defs/binding"
+        },
+        {
+          "$ref": "#/$defs/filterValue"
+        },
         {
           "type": "object",
           "additionalProperties": false,
-          "required": ["kind", "value"],
+          "required": [
+            "kind",
+            "value"
+          ],
           "properties": {
-            "kind": { "const": "literal" },
-            "value": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9._~-]+$" }
+            "kind": {
+              "const": "literal"
+            },
+            "value": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[A-Za-z0-9._~-]+$"
+            }
           }
         }
       ]
@@ -654,34 +836,6 @@
         }
       }
     },
-    "header": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "name",
-        "prefix",
-        "slot"
-      ],
-      "properties": {
-        "name": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 64,
-          "pattern": "^[A-Za-z][A-Za-z0-9-]*$"
-        },
-        "prefix": {
-          "type": "string",
-          "minLength": 0,
-          "maxLength": 64
-        },
-        "slot": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 64,
-          "pattern": "^[A-Za-z0-9._-]{1,64}$"
-        }
-      }
-    },
     "redirect": {
       "type": "object",
       "additionalProperties": false,
@@ -761,11 +915,7 @@
         },
         "headers": {
           "type": "array",
-          "minItems": 0,
-          "maxItems": 8,
-          "items": {
-            "$ref": "#/$defs/header"
-          }
+          "maxItems": 0
         },
         "decode": {
           "enum": [
@@ -836,10 +986,13 @@
         "redirects"
       ],
       "properties": {
-        "accept": { "enum": ["application/json", "text/html", "text/plain", "text/html,application/xhtml+xml"] },
-        "publicResponseView": {
-          "type": "object", "additionalProperties": false, "required": ["version", "profile"],
-          "properties": { "version": { "const": 1 }, "profile": { "const": "discuz-mobile" } }
+        "accept": {
+          "enum": [
+            "application/json",
+            "text/html",
+            "text/plain",
+            "text/html,application/xhtml+xml"
+          ]
         },
         "origin": {
           "type": "string",
@@ -877,11 +1030,7 @@
         },
         "headers": {
           "type": "array",
-          "minItems": 0,
-          "maxItems": 0,
-          "items": {
-            "$ref": "#/$defs/header"
-          }
+          "maxItems": 0
         },
         "decode": {
           "enum": [
@@ -914,237 +1063,16 @@
         }
       }
     },
-    "extract": {
-      "oneOf": [
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "kind",
-            "before",
-            "after"
-          ],
-          "properties": {
-            "kind": {
-              "const": "literalMarkers"
-            },
-            "before": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 256
-            },
-            "after": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 256
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "kind",
-            "path"
-          ],
-          "properties": {
-            "kind": {
-              "const": "jsonStringField"
-            },
-            "path": {
-              "type": "array",
-              "minItems": 1,
-              "maxItems": 8,
-              "items": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 64
-              }
-            }
-          }
-        },
-        {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "kind",
-            "name",
-            "formStart",
-            "formEnd"
-          ],
-          "properties": {
-            "kind": {
-              "const": "htmlHiddenField"
-            },
-            "name": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 64
-            },
-            "formStart": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 256
-            },
-            "formEnd": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 256
-            }
-          }
-        },
-        {
-          "type": "object", "additionalProperties": false,
-          "required": ["kind", "version", "formId", "name"],
-          "properties": {
-            "kind": { "const": "htmlBoundFormHiddenField" },
-            "version": { "const": 1 },
-            "formId": {
-              "type": "object", "additionalProperties": false, "required": ["binding", "prefix", "suffix"],
-              "properties": {
-                "binding": { "enum": ["bookId", "recordId"] },
-                "prefix": { "type": "string", "pattern": "^[A-Za-z0-9._~-]{0,64}$" },
-                "suffix": { "type": "string", "pattern": "^[A-Za-z0-9._~-]{0,64}$" }
-              }
-            },
-            "name": { "type": "string", "minLength": 1, "maxLength": 64 }
-          }
-        }
-      ]
-    },
-    "slot": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "id",
-        "extract",
-        "maxBytes",
-        "lifetimeMs",
-        "singleUse"
-      ],
-      "properties": {
-        "id": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 64,
-          "pattern": "^[A-Za-z0-9._-]{1,64}$"
-        },
-        "extract": {
-          "$ref": "#/$defs/extract"
-        },
-        "maxBytes": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 4096
-        },
-        "lifetimeMs": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 120000
-        },
-        "singleUse": {
-          "const": true
-        }
-      }
-    },
-    "identityAssertion": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "binding",
-        "extract",
-        "maxBytes"
-      ],
-      "properties": {
-        "binding": {
-          "enum": [
-            "bookId",
-            "accountId",
-            "action"
-          ]
-        },
-        "extract": {
-          "$ref": "#/$defs/extract"
-        },
-        "maxBytes": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 1024
-        }
-      }
-    },
-    "responseRule": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "statuses",
-        "mediaType",
-        "maxBytes",
-        "maxFields",
-        "slots",
-        "identityAssertions"
-      ],
-      "properties": {
-        "statuses": {
-          "type": "array",
-          "minItems": 1,
-          "maxItems": 8,
-          "items": {
-            "type": "integer",
-            "minimum": 200,
-            "maximum": 299
-          },
-          "uniqueItems": true
-        },
-        "mediaType": {
-          "enum": [
-            "text/html",
-            "application/json",
-            "text/plain"
-          ]
-        },
-        "maxBytes": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 65536
-        },
-        "maxFields": {
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 16
-        },
-        "slots": {
-          "type": "array",
-          "minItems": 1,
-          "maxItems": 8,
-          "items": {
-            "$ref": "#/$defs/slot"
-          }
-        },
-        "identityAssertions": {
-          "type": "array",
-          "minItems": 0,
-          "maxItems": 3,
-          "items": {
-            "$ref": "#/$defs/identityAssertion"
-          }
-        }
-      }
-    },
     "preflight": {
       "type": "object",
       "additionalProperties": false,
       "required": [
         "request",
-        "response",
         "nonMutating"
       ],
       "properties": {
         "request": {
           "$ref": "#/$defs/requestRule"
-        },
-        "response": {
-          "$ref": "#/$defs/responseRule"
         },
         "nonMutating": {
           "const": true
@@ -1156,16 +1084,7 @@
       "additionalProperties": false,
       "required": [
         "origin",
-        "path",
-        "query",
-        "queryEncoding",
-        "method",
-        "body",
-        "headers",
-        "decode",
-        "cache",
-        "referrer",
-        "redirects"
+        "method"
       ],
       "properties": {
         "origin": {
@@ -1173,78 +1092,11 @@
           "maxLength": 2048,
           "pattern": "^https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?$"
         },
-        "path": {
-          "type": "array",
-          "minItems": 0,
-          "maxItems": 32,
-          "items": {
-            "$ref": "#/$defs/segment"
-          }
-        },
-        "query": {
-          "type": "array",
-          "minItems": 0,
-          "maxItems": 32,
-          "items": {
-            "$ref": "#/$defs/queryField"
-          }
-        },
-        "queryEncoding": {
-          "enum": [
-            "utf-8",
-            "gb18030",
-            "big5-hkscs"
-          ]
-        },
         "method": {
-          "const": "POST"
-        },
-        "body": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/body"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "headers": {
-          "type": "array",
-          "minItems": 0,
-          "maxItems": 8,
-          "items": {
-            "$ref": "#/$defs/header"
-          }
-        },
-        "decode": {
           "enum": [
-            "auto",
-            "utf-8",
-            "gb18030",
-            "big5-hkscs"
+            "GET",
+            "POST"
           ]
-        },
-        "cache": {
-          "const": "network-only"
-        },
-        "referrer": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/uri"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "redirects": {
-          "type": "array",
-          "minItems": 0,
-          "maxItems": 0,
-          "items": {
-            "$ref": "#/$defs/redirect"
-          }
         }
       }
     },
@@ -1297,7 +1149,7 @@
       "properties": {
         "maxCandidates": {
           "type": "integer",
-          "minimum": 2,
+          "minimum": 1,
           "maximum": 256
         },
         "maxDistinctPagesPerBuild": {
@@ -1324,6 +1176,58 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 120000
+        }
+      }
+    },
+    "chapterReadRoute": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "operation",
+        "read",
+        "filters"
+      ],
+      "properties": {
+        "operation": {
+          "const": "chapter.read"
+        },
+        "filters": {
+          "type": "array",
+          "maxItems": 0
+        },
+        "read": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "origin",
+            "method",
+            "decode",
+            "cache"
+          ],
+          "properties": {
+            "origin": {
+              "type": "string",
+              "maxLength": 2048,
+              "pattern": "^https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?$"
+            },
+            "method": {
+              "enum": [
+                "GET",
+                "POST"
+              ]
+            },
+            "decode": {
+              "enum": [
+                "auto",
+                "utf-8",
+                "gb18030",
+                "big5-hkscs"
+              ]
+            },
+            "cache": {
+              "const": "network-only"
+            }
+          }
         }
       }
     }

@@ -93,14 +93,16 @@ data class ForumCatalogueCandidate(
     val startPid: String,
     val provenancePostId: String,
     val displayOrder: Int,
+    val nextStartPid: String? = null,
 ) {
     init {
         forumText(entryId, 1024); forumText(label, 512); forumText(startPid, 1024)
         forumText(provenancePostId, 1024); require(displayOrder in 0..1_000_000_000)
+        nextStartPid?.let { forumText(it, 1024); require(it != startPid) }
     }
 }
 
-/** Scalar provenance admitted against the same native public response, never retained source bodies. */
+/** Source-owned scalar catalogue provenance; native code validates normalized identity, not website bodies. */
 enum class ForumCatalogueSourceKind(val wireValue: String) {
     FIRST("first"), LISTED_SECOND("listedSecond"), DECLARED_FLOOR_TWO("declaredFloorTwo"),
 }
@@ -127,6 +129,7 @@ data class ForumPostPresentation(
     val postId: String,
     val avatarUrl: String?,
     val signature: List<ReaderBlock>?,
+    val avatarPurpose: MediaPurpose = MediaPurpose.SOURCE_AUTHENTICATED,
 ) {
     init {
         forumText(postId, 1024)
@@ -136,7 +139,8 @@ data class ForumPostPresentation(
 }
 
 sealed interface ForumCoverEvidence {
-    data class Present(val url: String, val postId: String) : ForumCoverEvidence {
+    data class Present(val url: String, val postId: String,
+        val purpose: MediaPurpose = MediaPurpose.SOURCE_AUTHENTICATED) : ForumCoverEvidence {
         init { ReaderResourceRef.RemoteHttps(url); forumText(postId, 1024) }
     }
     data object Absent : ForumCoverEvidence
@@ -160,6 +164,7 @@ data class ForumPageResult(
     val catalogueSource: ForumCatalogueSource?,
     val coverEvidence: ForumCoverEvidence,
     val normalizedBytes: Int,
+    val catalogueBoundariesAvailable: Boolean = false,
 ) {
     init {
         forumText(threadId, 1024); forumText(ownerId, 1024)
@@ -222,7 +227,7 @@ data class ForumReaderLimits(
     val deadlineMillis: Long = 120_000,
 ) {
     init {
-        require(candidateStarts in 2..256 && cataloguePages in 1..256 && spanPages in 1..128)
+        require(candidateStarts in 1..256 && cataloguePages in 1..256 && spanPages in 1..128)
         require(posts in 1..2000 && normalizedBytes in 1..16 * 1024 * 1024 && deadlineMillis in 1..120_000)
     }
 }
@@ -260,8 +265,8 @@ interface ForumReaderSource {
         admittedPostPage: suspend (String) -> Int?): ForumStoryBoundary?
     /** Resolve identity/page without decoding physical content, so an unconfirmed tail target cannot fetch its body. */
     suspend fun resolvePostPage(pid: String, remainingMillis: Long, operation: ForumReaderOperation): Int
-    /** Existing host media grant owns URL admission; neither producer evidence nor this DTO grants an origin. */
-    fun isMediaGranted(url: String): Boolean
+    /** Public media uses anonymous transport; authenticated media retains its source credential scope. */
+    fun isMediaGranted(url: String, purpose: MediaPurpose = MediaPurpose.SOURCE_AUTHENTICATED): Boolean
 }
 
 private fun forumText(value: String, max: Int) {

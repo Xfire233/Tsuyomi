@@ -24,6 +24,7 @@ object ImportPlanCodec {
     private val json = Json { explicitNulls = false }
 
     fun encode(plan: ImportPlan): ByteArray {
+        // Reuse the portable codec so cover purpose survives the prepared-plan crash boundary.
         val transfer = TransferCodec.encode(
             TransferSnapshot(plan.sourceCreatedAt, plan.books, plan.shelves, plan.readerPreferences),
         ).toString(StandardCharsets.UTF_8)

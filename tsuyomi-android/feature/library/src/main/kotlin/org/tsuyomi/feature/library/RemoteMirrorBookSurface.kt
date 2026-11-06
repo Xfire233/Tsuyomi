@@ -87,6 +87,7 @@ fun RemoteMirrorBookSurface(
                     metadataUpdatedAt = Instant.EPOCH,
                     author = summary.author,
                     coverUrl = summary.coverUrl,
+                    coverPurpose = summary.coverPurpose,
                     canonicalUrl = summary.canonicalUrl,
                 ),
                 libraryAddedAt = Instant.EPOCH,

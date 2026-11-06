@@ -246,6 +246,7 @@ internal class LoopbackHostTls(
     private val responseHeadersDelayMs: Long = 0,
     private val responseBodyDelayMs: Long = 0,
     private val closeOnReuse: Boolean = false,
+    private val http2: Boolean = false,
 ) : AutoCloseable {
     val socketCreations = AtomicInteger()
     val connections = AtomicInteger()
@@ -282,7 +283,9 @@ internal class LoopbackHostTls(
         init(managers.keyManagers, null, null)
     }
     private val clientContext = SSLContext.getInstance("TLS").apply { init(null, arrayOf(trustManager), null) }
-    private val server = (serverContext.serverSocketFactory.createServerSocket(0, 50, InetAddress.getLoopbackAddress()) as SSLServerSocket)
+    private val server = (serverContext.serverSocketFactory.createServerSocket(0, 50, InetAddress.getLoopbackAddress()) as SSLServerSocket).apply {
+        if (http2) sslParameters = sslParameters.apply { applicationProtocols = arrayOf("h2") }
+    }
     private val proxyServer = if (tunnelProxy) ServerSocket(0, 50, InetAddress.getLoopbackAddress()) else null
     private val worker = thread(isDaemon = true, name = "HostTransportLoopbackTls") {
         while (!stopping.get()) {
@@ -346,6 +349,11 @@ internal class LoopbackHostTls(
             socket.use { connection ->
                 connection.soTimeout = 5_000
                 connection.startHandshake()
+                if (http2) {
+                    assertEquals("h2", connection.applicationProtocol)
+                    serveHttp2(connection)
+                    return
+                }
                 val input = connection.inputStream
                 var responded = false
                 do {
@@ -397,6 +405,54 @@ internal class LoopbackHostTls(
             // Handshake rejection, cancellation and incomplete exchanges are scripted by tests.
         } catch (failure: Throwable) {
             workerFailure.compareAndSet(null, failure)
+        }
+    }
+
+    /** Minimal RFC 9113 peer for sequential bounded requests; HPACK status 200 is static index 8. */
+    private fun serveHttp2(connection: SSLSocket) {
+        val input = java.io.DataInputStream(connection.inputStream)
+        val output = java.io.DataOutputStream(connection.outputStream)
+        val preface = ByteArray(24).also(input::readFully)
+        assertEquals("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", preface.toString(Charsets.US_ASCII))
+        fun frame(type: Int, flags: Int, stream: Int, payload: ByteArray = byteArrayOf()) {
+            output.writeByte(payload.size ushr 16)
+            output.writeByte(payload.size ushr 8)
+            output.writeByte(payload.size)
+            output.writeByte(type)
+            output.writeByte(flags)
+            output.writeInt(stream)
+            output.write(payload)
+            output.flush()
+        }
+        frame(4, 0, 0) // SETTINGS
+        val headersSeen = mutableSetOf<Int>()
+        while (!stopping.get()) {
+            val first = input.read()
+            if (first < 0) return
+            val length = (first shl 16) or (input.readUnsignedByte() shl 8) or input.readUnsignedByte()
+            val type = input.readUnsignedByte()
+            val flags = input.readUnsignedByte()
+            val stream = input.readInt() and 0x7fffffff
+            check(length <= 16384)
+            val payload = ByteArray(length).also(input::readFully)
+            when (type) {
+                4 -> if (flags and 1 == 0) frame(4, 1, 0)
+                6 -> if (flags and 1 == 0) frame(6, 1, 0, payload)
+                7 -> return
+                1 -> {
+                    onFirstHttpByte()
+                    check(headersSeen.add(stream))
+                }
+            }
+            if ((type == 0 || type == 1) && flags and 1 != 0) {
+                check(headersSeen.remove(stream))
+                if (closeOnReuse && httpRequests.get() > 0) return
+                httpRequests.incrementAndGet()
+                requestReceived.complete(Unit)
+                if (holdResponse) continue
+                frame(1, 4, stream, byteArrayOf(0x88.toByte())) // HEADERS, END_HEADERS
+                frame(0, 1, stream, "ok".toByteArray(Charsets.US_ASCII)) // DATA, END_STREAM
+            }
         }
     }
 

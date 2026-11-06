@@ -36,6 +36,7 @@ import org.tsuyomi.shared.locator.bookmarkPositionKey
 import org.tsuyomi.shared.librarydomain.LocalPublicationFormat
 import org.tsuyomi.shared.librarydomain.LocalTextHeading
 import org.tsuyomi.shared.librarydomain.LocalTextParseOptions
+import org.tsuyomi.shared.sourcecontract.MediaPurpose
 
 object TransferCodec {
     private val json = Json { explicitNulls = false }
@@ -269,6 +270,10 @@ object TransferCodec {
         val rating = value.primitive("rating")?.doubleOrNull; require(rating == null || rating in 0.0..5.0)
         val canonicalUrl = value.string("canonicalUrl")?.also(::requireUri)
         val coverUrl = value.string("coverUrl")?.also(::requireUri)
+        val coverPurpose = if ("coverPurpose" in value) {
+            require(version == 6 && identity is BookIdentity.Remote && coverUrl != null)
+            MediaPurpose.fromWire(requireNotNull(value.strictString("coverPurpose")))
+        } else MediaPurpose.SOURCE_AUTHENTICATED
         require(identity !is BookIdentity.Local || ("canonicalUrl" !in value && "coverUrl" !in value))
         TransferBook(
             identity = identity,
@@ -293,6 +298,7 @@ object TransferCodec {
             completedChapterIds = completedChapterIds,
             bookmarks = bookmarks,
             localPublication = localPublication,
+            coverPurpose = coverPurpose,
         )
     }.getOrNull()
 
@@ -402,7 +408,10 @@ object TransferCodec {
             put("title", book.title)
             putStringSet("authors", book.authors)
             book.canonicalUrl?.let { put("canonicalUrl", it) }
-            book.coverUrl?.let { put("coverUrl", it) }
+            book.coverUrl?.let {
+                put("coverUrl", it)
+                put("coverPurpose", book.coverPurpose.wireValue)
+            }
             if (book.status != "unknown") put("status", book.status)
             putStringSet("remoteTags", book.remoteTags)
             putStringSet("localTags", book.localTags)
@@ -535,7 +544,7 @@ object TransferCodec {
     private val BOOK_FIELDS_V3 = BOOK_FIELDS_V2 + "localPin"
     private val BOOK_FIELDS_V4 = BOOK_FIELDS_V3 + "bookmarkedChapterIds"
     private val BOOK_FIELDS_V5 = BOOK_FIELDS_V3 + "bookmarks"
-    private val BOOK_FIELDS_V6 = BOOK_FIELDS_V5 + "localPublication"
+    private val BOOK_FIELDS_V6 = BOOK_FIELDS_V5 + setOf("localPublication", "coverPurpose")
     private val READER_FIELDS_V1 = setOf("flow", "fontScale", "lineHeight", "theme")
     private val READER_FIELDS_V2 = READER_FIELDS_V1 + setOf("horizontalMargin", "paragraphSpacing", "lockPortrait", "progressVisible", "immersive", "keepAwake", "volumePaging")
     private val READER_FIELDS_V4 = READER_FIELDS_V2 + setOf("fontFamily", "fontWeight", "letterSpacing", "firstLineIndent", "verticalMargin", "textAlignment", "foregroundColor", "backgroundColor")
