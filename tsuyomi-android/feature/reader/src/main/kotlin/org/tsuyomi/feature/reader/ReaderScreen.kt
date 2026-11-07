@@ -27,6 +27,7 @@ import org.tsuyomi.core.ui.components.TsuyomiMeasuredTextPager
 import org.tsuyomi.core.ui.components.TsuyomiStateKind
 import org.tsuyomi.core.ui.components.TsuyomiTopBar
 import org.tsuyomi.reader.ui.ReaderSurface
+import org.tsuyomi.shared.sourcecontract.ReaderNavigationCountUnit
 import org.tsuyomi.reader.engine.ReaderAdjacentNavigation
 import org.tsuyomi.reader.ui.rememberReaderAuxiliarySheetState
 import org.tsuyomi.reader.ui.rememberReaderReturnAnchorState
@@ -66,6 +67,7 @@ fun ReaderScreen(
     onRetryImage: (ReaderBlock.Image) -> Unit,
     onLocatorChanged: (ReaderLocator, LocatorPrecision) -> Unit,
     modifier: Modifier = Modifier,
+    navigationCountUnit: ReaderNavigationCountUnit = ReaderNavigationCountUnit.CHAPTER,
     onChapterCompleted: (String) -> Unit = {},
     preferences: PortableReaderPreferences = PortableReaderPreferences(
         flow = "scroll",
@@ -127,6 +129,7 @@ fun ReaderScreen(
                 physicalSectionTitle = stringResource(R.string.reader_forum_physical_directory),
                 ownerSectionTitle = stringResource(R.string.reader_forum_owner_directory),
             ) ?: navigationTargets,
+            navigationCountUnit = forum?.navigationCountUnit ?: navigationCountUnit,
             currentContentId = forum?.currentNavigationId() ?: currentContentId,
             bookmarks = bookmarks,
             onToggleBookmark = onToggleBookmark,

@@ -225,6 +225,30 @@ class PinnedHttpsHostTransportTest {
         }
     }
 
+    @Test
+    fun ordinary_and_media_keep_default_user_agent_when_not_captured() = runBlocking {
+        for (media in listOf(false, true)) LoopbackHostTls().use { tls ->
+            val pinned = transport(tls)
+            val response = if (media) pinned.executePublicResource(request()) else pinned.execute(request())
+            assertEquals(200, response.status)
+            val userAgents = tls.recordedRequest().lineSequence().filter { it.startsWith("User-Agent:", ignoreCase = true) }.toList()
+            assertEquals(1, userAgents.size)
+            assertTrue(userAgents.single().substringAfter(": ").startsWith("okhttp/"))
+            assertEquals(1, tls.httpRequests.get())
+        }
+    }
+
+    @Test
+    fun ordinary_preserves_supplied_user_agent_without_adding_default() = runBlocking {
+        LoopbackHostTls().use { tls ->
+            val response = transport(tls).execute(request(headers = mapOf("uSeR-aGeNt" to "exact-captured-UA/1.0 (source-session)")))
+            assertEquals(200, response.status)
+            val userAgents = tls.recordedRequest().lineSequence().filter { it.startsWith("User-Agent:", ignoreCase = true) }.toList()
+            assertEquals(listOf("uSeR-aGeNt: exact-captured-UA/1.0 (source-session)"), userAgents)
+            assertEquals(1, tls.httpRequests.get())
+        }
+    }
+
     private suspend fun assertNetworkError(error: HostNetworkError, block: suspend () -> Unit) {
         try { block(); fail("Expected $error") } catch (failure: HostNetworkException) { assertEquals(error, failure.error) }
     }

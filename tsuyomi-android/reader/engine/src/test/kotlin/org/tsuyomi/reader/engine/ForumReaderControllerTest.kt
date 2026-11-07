@@ -61,6 +61,148 @@ class ForumReaderControllerTest {
         assertEquals(1, fixture.store.pages.size)
     }
 
+    @Test fun initialCatalogueUsesChronologicalChaptersNot880PhysicalPagesWithoutUpfrontTargetReads() {
+        val f = Fixture()
+        val navigation = f.navigation.copy(catalogueEntries = (1..880).map { page ->
+            ForumNavigationEntry("page-$page", "第${page}页", "physical-$page", page, page - 1, ForumSelectionRole.CANONICAL)
+        })
+        for ((number, page) in f.pages.toMap()) f.pages[number] = page.copy(navigation = navigation,
+            nextPhysicalPage = number + 1, threadEnd = false)
+        f.open()
+        val physical = f.controller.state.document
+        runImmediate { f.controller.discoverInitialCatalogue() }
+        assertEquals(physical, f.controller.state.document)
+        assertTrue(f.source.requests.isEmpty())
+        assertTrue(f.source.resolvedPids.isEmpty())
+        assertEquals(2, f.controller.state.acceptedCatalogue!!.entries.size)
+        assertEquals(880, f.controller.state.navigation!!.catalogueEntries.size)
+        runImmediate { f.controller.preferInitialCatalogue() }
+        assertNull(f.controller.state.failure)
+        assertEquals("a", (f.controller.state.unit as ForumReadingUnit.OwnerChapter).entryId)
+        assertEquals(listOf("start-a", "middle-a"), f.controller.state.document!!.blocks.pids())
+        assertEquals(listOf(ForumPageTarget.PhysicalPage(2), ForumPageTarget.PhysicalPage(3)), f.source.requests)
+        assertTrue(f.source.resolvedPids.isEmpty())
+    }
+    @Test fun largeV2CatalogueAdoptsAndNavigatesOnlySelectedSpansThenRestoresSameLeaseOffline() {
+        val f = Fixture(limits = ForumReaderLimits(candidateStarts = 4096), verifierVersion = 2)
+        val candidates = largeCandidates()
+        f.pages[1] = f.pages.getValue(1).copy(candidates = candidates,
+            catalogueSource = ForumCatalogueSource(ForumCatalogueSourceKind.FIRST, "directory", "owner", 0, 1))
+        f.open()
+        runImmediate { f.controller.discoverInitialCatalogue() }
+        assertNull(f.controller.state.failure)
+        val catalogue = requireNotNull(f.controller.state.acceptedCatalogue)
+        assertEquals(candidates, catalogue.entries.map { it.candidate })
+        assertEquals(listOf(1), catalogue.dependencies.map { it.physicalPage })
+        assertTrue(f.source.requests.isEmpty())
+        assertTrue(f.source.resolvedPids.isEmpty())
+        runImmediate { f.controller.selectOwner("large-0") }
+        assertNull(f.controller.state.failure)
+        assertEquals(listOf("start-a", "middle-a"), f.controller.state.document!!.blocks.pids())
+        runImmediate { f.controller.cacheOwnerChapter("large-0"); f.controller.cacheOwnerChapter("large-1"); f.controller.navigateOwner(true) }
+        assertNull(f.controller.state.failure)
+        assertEquals("large-1", (f.controller.state.unit as ForumReadingUnit.OwnerChapter).entryId)
+        assertEquals(listOf("start-b"), f.controller.state.document!!.blocks.pids())
+        assertEquals(listOf(ForumPageTarget.PhysicalPage(2), ForumPageTarget.PhysicalPage(3)), f.source.requests)
+        assertTrue(f.source.resolvedPids.isEmpty())
+        val reads = f.source.requests.size
+        val restored = f.newController()
+        runImmediate { restored.restoreCatalogue(); restored.selectOwner("large-0", offlineOnly = true); restored.navigateOwner(true, offlineOnly = true) }
+        assertNull(restored.state.failure)
+        assertEquals(catalogue, restored.state.acceptedCatalogue)
+        assertEquals(f.lease, restored.state.lease)
+        assertEquals("large-1", (restored.state.unit as ForumReadingUnit.OwnerChapter).entryId)
+        assertEquals(reads, f.source.requests.size)
+
+        val narrow = ForumReaderController(f.lease, f.source, f.store, {}, ForumReaderLimits())
+        runImmediate { narrow.loadPhysical(offlineOnly = true) }
+        assertEquals(ForumFailureKind.CAPPED, narrow.state.failure!!.kind)
+        assertNull(narrow.state.document)
+        val root = f.store.pages.getValue(f.lease to 1)
+        f.store.pages[f.lease to 1] = root.copy(catalogueSource = root.catalogueSource!!.copy(floor = null))
+        val changed = f.newController()
+        runImmediate { changed.restoreCatalogue() }
+        assertEquals(ForumFailureKind.STALE, changed.state.failure!!.kind)
+        assertNull(changed.state.acceptedCatalogue)
+        assertEquals(reads, f.source.requests.size)
+    }
+
+    @Test fun largeTypedCatalogueCannotEnterV1LeaseOrUnchangedDefaultBudget() {
+        for (version in 1..2) {
+            val f = Fixture(verifierVersion = version)
+            f.pages[1] = f.pages.getValue(1).copy(candidates = largeCandidates(),
+                catalogueSource = ForumCatalogueSource(ForumCatalogueSourceKind.FIRST, "directory", "owner", 0, 1))
+            f.open()
+            assertEquals(if (version == 1) ForumFailureKind.STRUCTURAL else ForumFailureKind.CAPPED, f.controller.state.failure!!.kind)
+            assertNull(f.controller.state.acceptedCatalogue)
+            assertTrue(f.store.pages.isEmpty())
+        }
+    }
+
+    private fun largeCandidates(): List<ForumCatalogueCandidate> = (256 downTo 0).map { index ->
+        fun pid(value: Int) = when (value) { 0 -> "start-a"; 1 -> "start-b"; else -> "unrequested-pid-$value" }
+        ForumCatalogueCandidate("large-$index", "Authored chapter $index", pid(index), "directory", 256 - index,
+            if (index == 256) null else pid(index + 1))
+    }
+
+
+    @Test fun initialSingleStartIsAnActualChapterWithoutAnotherPhysicalRead() {
+        val f = Fixture()
+        f.pages[1] = f.pages.getValue(1).copy(candidates = listOf(f.candidates.single { it.entryId == "a" }.copy(nextStartPid = null)))
+        f.source.boundary = ForumStoryBoundary(f.lease, "start-a", 1, ForumStoryBoundaryKind.EXPLICIT_END)
+        f.open()
+        runImmediate { f.controller.preferInitialCatalogue() }
+        assertNull(f.controller.state.failure)
+        assertEquals(1, f.controller.state.acceptedCatalogue!!.entries.size)
+        assertEquals("a", (f.controller.state.unit as ForumReadingUnit.OwnerChapter).entryId)
+        assertEquals(listOf("start-a"), f.controller.state.document!!.blocks.pids())
+        assertTrue(f.source.requests.isEmpty())
+    }
+
+    @Test fun initialPreferenceCannotAdoptMountedSavedExactPhysicalPosition() {
+        val f = Fixture(); f.open()
+        val document = requireNotNull(f.controller.state.document)
+        val locator = ReaderDocumentSession(document, null, ReaderPresentation.SCROLL).navigateToBlock(1, 5).locator
+        f.controller.observeDisplayed(document, locator, LocatorPrecision.EXACT)
+        val before = f.controller.state
+        runImmediate { f.controller.preferInitialCatalogue() }
+        assertEquals(before, f.controller.state)
+        assertTrue(f.source.requests.isEmpty())
+        assertTrue(f.store.catalogues.isEmpty())
+    }
+
+    @Test fun rejectedInitialDiscoveryKeepsPhysicalFallbackWithTypedCatalogueFailure() {
+        val f = Fixture()
+        f.pages[1] = f.pages.getValue(1).copy(candidatesComplete = false, coverEvidence = ForumCoverEvidence.Unresolved)
+        f.open()
+        assertNull(f.controller.state.failure)
+        val origin = requireNotNull(f.controller.state.document)
+        assertTrue(f.controller.state.unit is ForumReadingUnit.Physical)
+        runImmediate { f.controller.preferInitialCatalogue() }
+        assertNull(f.controller.state.failure)
+        assertEquals(origin, f.controller.state.document)
+        assertTrue(f.controller.state.unit is ForumReadingUnit.Physical)
+        assertEquals(ForumFailureKind.INCOMPLETE, (f.controller.state.catalogue as ForumCatalogueState.Failed).failure.kind)
+        assertTrue(f.source.requests.isEmpty())
+    }
+
+    @Test fun cancelledInitialCatalogueCannotCommitOrSelectAfterLateStorageCompletion() {
+        val f = Fixture(); f.open()
+        val origin = f.controller.state.document
+        f.store.pauseCatalogueWrite = true
+        val pending = start { f.controller.preferInitialCatalogue() }
+        assertFalse(pending.finished)
+        f.controller.cancel()
+        requireNotNull(f.store.pendingCatalogueCommit).resume(Unit)
+        assertTrue(pending.finished)
+        assertTrue(pending.failure is java.util.concurrent.CancellationException)
+        assertEquals(origin, f.controller.state.document)
+        assertTrue(f.controller.state.unit is ForumReadingUnit.Physical)
+        assertNull(f.controller.state.acceptedCatalogue)
+        assertTrue(f.store.catalogues.isEmpty())
+        assertTrue(f.source.requests.isEmpty())
+    }
+
     @Test fun suspendedInitialBoundaryPublishesNoUntrimmedBodyOrTailResources() {
         val f = Fixture()
         val first = f.pages.getValue(1)
@@ -792,11 +934,20 @@ class ForumReaderControllerTest {
         val f = Fixture()
         f.open(); f.build()
         runImmediate { f.controller.cacheOwnerChapter("a") }
-        val span = f.store.spans.values.single()
+        val generated = f.store.spans.values.single()
+        // Persisted before helper extraction: SHA-256 of the original framed bytes [0x31, 0x00, 0x61].
+        // Do not derive this expected identity using the current helper under test.
+        val historicalContentId = "forum-owner:03a95b5f06d98dcab602707b0911bb8c8340ee27cd8cc89fb4e11187d35d58ca"
+        val span = generated.copy(document = generated.document.copy(identity =
+            generated.document.identity.copy(contentId = historicalContentId)))
+        f.store.spans[f.store.spans.keys.single()] = span
         val locator = ReaderDocumentSession(span.document, null, ReaderPresentation.SCROLL).navigateToBlock(1, 3).locator
         val fresh = f.newController()
         val requests = f.source.requests.size
         runImmediate { fresh.restoreCatalogue(); fresh.resume(locator, offlineOnly = true) }
+        assertNull(fresh.state.failure)
+        assertTrue(fresh.state.unit is ForumReadingUnit.OwnerChapter)
+        assertEquals(historicalContentId, fresh.state.document?.identity?.contentId)
         assertEquals(span.document, fresh.state.document)
         assertEquals(locator, fresh.state.locator)
         assertEquals(LocatorPrecision.EXACT, ReaderDocumentSession(fresh.state.document!!, fresh.state.locator, ReaderPresentation.PAGED).position.precision)
@@ -2070,9 +2221,10 @@ class ForumReaderControllerTest {
         assertEquals(2, f.source.requests.count { it == ForumPageTarget.PhysicalPage(2) })
     }
 
-    private inner class Fixture(limits: ForumReaderLimits = ForumReaderLimits(), nanoTime: () -> Long = System::nanoTime) {
+    private inner class Fixture(limits: ForumReaderLimits = ForumReaderLimits(), nanoTime: () -> Long = System::nanoTime,
+        verifierVersion: Int = 1) {
         val book = BookIdentity.Remote("org.tsuyomi.fixture", "originating-book-65")
-        val lease = ForumSourceLease(book, "thread-65", "package-1", "grant-1", "credentials-1", "a".repeat(64), "navigation-1", "owner")
+        val lease = ForumSourceLease(book, "thread-65", "package-1", "grant-1", "credentials-1", "a".repeat(64), "navigation-1", "owner", verifierVersion)
         val navigation = ForumThreadNavigation(book, lease.threadId, lease.navigationRevision, listOf(
             ForumNavigationEntry("page-1", "Physical 1", "physical-1", 1, 0, ForumSelectionRole.CANONICAL),
             ForumNavigationEntry("alias-a", "Direct chapter A post", "physical-1", 1, 1, ForumSelectionRole.ALIAS, "start-a"),

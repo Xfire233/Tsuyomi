@@ -82,7 +82,7 @@ private fun forumStartupFailure(rejected: ForumReaderFailure): SourceException =
         else -> SourceErrorCode.MALFORMED_SOURCE_RESPONSE
     }, SourceDiagnostic("forum-entry-${rejected.kind.name.lowercase()}", "forum-reader", rejected.reason))
 
-/** Detail captures installed authority and an optional opaque physical content selection. */
+/** Detail captures installed authority and an optional opaque physical or admitted owner content selection. */
 internal suspend fun openForumReader(
     navController: NavHostController, flow: SourceFlowController,
     packageInfo: VerifiedHxpPackage, summary: SourceBookSummary,
@@ -208,9 +208,11 @@ internal class ForumReaderRouteOwner(
         }
     }
 
-    suspend fun start(packageInfo: VerifiedHxpPackage?, offline: Boolean = savedState.get<Boolean>(ForumOfflineKey) == true) {
+    suspend fun start(packageInfo: VerifiedHxpPackage?, offline: Boolean = savedState.get<Boolean>(ForumOfflineKey) == true,
+        refreshInitial: Boolean = false) {
         val entryContentId = savedState.get<String>(ForumEntryContentKey)
         var entryTarget: ForumNavigationEntry? = null
+        var entryOwnerTarget: String? = null
         if (closed || initialLoading || started && !entryAdmissionPending && controller?.state?.document != null) return
         entryAdmissionPending = true
         state = null
@@ -250,19 +252,17 @@ internal class ForumReaderRouteOwner(
             require(progress == null || progress.document.book == summary.identity)
             var targetRequested = false
             val store = flow.forumStore(captured, requireNotNull(mediaCache), summary.canonicalUrl)
-            val restoring = savedState.get<String>(ForumLeaseKey) != null
-            val restoreCatalogue = savedState.get<Boolean>(ForumCatalogueKey) == true
+            val catalogueIntent = savedState.get<Boolean>(ForumCatalogueKey)
+            val restoreCatalogue = catalogueIntent == true
             val restoreReplies = savedState.get<Boolean>(ForumRepliesKey)
             val restoreHeader = savedState.get<Boolean>(ForumHeaderKey) == true
-            val cachedLease = if (offline || restoring) {
-                val savedLease = savedState.get<String>(ForumLeaseKey)?.let {
-                    runCatching { ForumCacheCodec.decodeLease(Json.parseToJsonElement(it).jsonObject) }.getOrNull()
-                }?.takeIf(captured::isCurrent)
-                savedLease ?: store.readInitialLease()?.takeIf(captured::isCurrent)
-            } else null
+            val savedLease = savedState.get<String>(ForumLeaseKey)?.let {
+                runCatching { ForumCacheCodec.decodeLease(Json.parseToJsonElement(it).jsonObject) }.getOrNull()
+            }?.takeIf(captured::isCurrent)
+            val cachedLease = savedLease ?: store.readInitialLease()?.takeIf(captured::isCurrent)
             val initialOperation = if (offline) null else captured.captureOperation()
             val initial = if (offline) null else {
-                (if (restoring && cachedLease != null) store.readPage(cachedLease, 1) else null)
+                cachedLease?.takeUnless { refreshInitial }?.let { store.readPage(it, 1) }
                     ?: captured.load(ForumPageTarget.PhysicalPage(1), false, captured.limits.deadlineMillis,
                         requireNotNull(initialOperation))
             }
@@ -281,6 +281,7 @@ internal class ForumReaderRouteOwner(
                         pauseForVerification(sourceFailure)
                     } else {
                         val targetAdmitted = targetRequested && !next.loading && next.failure == null && next.document != null && when {
+                            entryOwnerTarget != null -> (next.unit as? ForumReadingUnit.OwnerChapter)?.entryId == entryOwnerTarget
                             entryTarget != null -> (next.unit as? ForumReadingUnit.Physical)?.selectedEntryId == entryTarget?.entryId ||
                                 (next.unit as? ForumReadingUnit.TrailingReplies)?.page == entryTarget?.physicalPage
                             progress != null -> next.locator?.let { restored ->
@@ -331,11 +332,23 @@ internal class ForumReaderRouteOwner(
             if (closed || engine.state.failure != null) return
             engine.setOwnerHeaderVisible(restoreHeader)
             if (entryContentId != null) {
-                // Resolve only against the engine-admitted same-lease physical navigation, never the Detail directory.
-                val selection = forumEntrySelection(engine.state, entryContentId)
-                entryTarget = requireNotNull(engine.state.navigation?.entry(selection.entryId))
-                targetRequested = true
-                selectPhysical(engine, selection)
+                val physicalTarget = engine.state.navigation?.catalogueEntries?.any { it.contentId == entryContentId } == true
+                if (physicalTarget) {
+                    val selection = forumEntrySelection(engine.state, entryContentId)
+                    entryTarget = requireNotNull(engine.state.navigation?.entry(selection.entryId))
+                    targetRequested = true
+                    selectPhysical(engine, selection)
+                } else {
+                    // Detail owner IDs are matched only after the same normalized discovery is admitted.
+                    engine.discoverInitialCatalogue(offlineOnly = offline)
+                    engine.state.failure?.let { failure = forumStartupFailure(it); return }
+                    entryOwnerTarget = engine.state.acceptedCatalogue?.entries?.singleOrNull {
+                        forumOwnerContentId(it.candidate.entryId) == entryContentId
+                    }?.candidate?.entryId ?: throw SourceException(SourceErrorCode.MALFORMED_SOURCE_RESPONSE,
+                        SourceDiagnostic("forum-entry-target", "forum-reader", "entry-target-unknown"))
+                    targetRequested = true
+                    engine.selectOwner(requireNotNull(entryOwnerTarget), offlineOnly = offline)
+                }
                 val rejected = engine.state.failure
                 if (rejected != null) {
                     failure = forumStartupFailure(rejected)
@@ -348,12 +361,23 @@ internal class ForumReaderRouteOwner(
                 }
                 return
             }
-            val cachedCatalogue = if (captured.capabilities.ownerCatalogue) store.readCatalogue(lease) else null
-            val ownerResume = progress != null && cachedCatalogue?.entries?.any { forumOwnerContentId(it.candidate.entryId) == progress.document.contentId } == true
-            if (cachedCatalogue != null && (restoreCatalogue || ownerResume)) engine.restoreCatalogue()
+            val requiredOwnerContentId = progress?.document?.contentId?.takeIf { contentId ->
+                contentId != forumRepliesContentId(lease.threadId) &&
+                    engine.state.navigation?.catalogueEntries?.none { it.contentId == contentId } == true
+            }
+            if (captured.capabilities.ownerCatalogue && (restoreCatalogue || requiredOwnerContentId != null)) {
+                if (offline) engine.restoreCatalogue() else engine.discoverInitialCatalogue(offlineOnly = false)
+            }
+            else if (progress == null && catalogueIntent == null && restoreReplies == null) {
+                engine.preferInitialCatalogue(offlineOnly = offline)
+            }
             if (!closed && !captured.isCurrent(lease)) throw CancellationException("Forum catalogue restoration retired")
             // Reuse the admitted first response; only demanded target dependencies follow entry's online/offline policy.
             if (closed || engine.state.failure != null) return
+            if (requiredOwnerContentId != null && engine.state.acceptedCatalogue?.entries?.none {
+                    forumOwnerContentId(it.candidate.entryId) == requiredOwnerContentId
+                } != false)
+                throw forumStartupFailure(ForumReaderFailure(ForumFailureKind.INCOMPLETE, "owner-resume-content-unavailable"))
             targetRequested = true
             if (progress != null) engine.resume(progress, offlineOnly = offline)
             else publishState(engine.state)
@@ -502,7 +526,7 @@ internal class ForumReaderRouteOwner(
         operation = scope.launch {
             failure = null
             if (engine == null || engine.state.document == null || entryAdmissionPending)
-                start(packageInfo, offline)
+                start(packageInfo, offline, refreshInitial = !offline)
             else {
                 val locator = engine.state.locator
                 if (locator != null) engine.resume(locator, offline) else engine.loadPhysical(offlineOnly = offline)

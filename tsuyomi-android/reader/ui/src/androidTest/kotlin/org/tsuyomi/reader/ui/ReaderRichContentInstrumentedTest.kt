@@ -798,6 +798,145 @@ class ReaderRichContentInstrumentedTest {
     }
 
     @Test
+    fun oversizedRubyScrollSeekMountsCanonicalBaseForProseAndTableCells() {
+        val readings = List(40) { "層${it.toString().padStart(2, '0')}" + "注".repeat(240) }
+        val spans = readings.map { ReaderSpan(0, 2, ReaderInlineKind.Ruby(it)) }
+        val bodies = listOf<ReaderBlock>(
+            ReaderBlock.Paragraph("overflow-body", "漢字", spans),
+            ReaderBlock.Table("overflow-table", listOf(ReaderTableRow(listOf(ReaderTableCell("漢字", spans))))),
+        )
+        fun forum(body: ReaderBlock) = ReaderDocument(
+            DocumentIdentity(BookIdentity.Remote("org.tsuyomi.fixture", "ruby-seek"), "physical-1", "r1"),
+            "Oversized ruby body seek", listOf(ReaderBlock.Post("ruby-post", "ruby-pid", authorName = "Ruby author", blocks = listOf(body))),
+            kind = org.tsuyomi.shared.sourcecontract.ReaderDocumentKind.THREAD_PAGE)
+        val current = mutableStateOf(forum(bodies.first()))
+        val generation = mutableStateOf(0L)
+        val writes = mutableListOf<ReaderLocator>()
+        composeRule.setContent { ReaderTestTheme {
+            val doc = current.value
+            val origin = remember(doc) { ReaderDocumentSession(doc, null, ReaderPresentation.SCROLL).navigateToBlock(0, 2).locator }
+            TestReader(doc, requestedFlow = "scroll", restoredLocator = origin, restorationGeneration = generation.value,
+                onLocatorChanged = { writes += it })
+        } }
+        for (body in bodies) {
+            composeRule.runOnIdle {
+                current.value = forum(body)
+                generation.value++
+                writes.clear()
+            }
+            val slider = composeRule.onNodeWithTag("reader-chapter-progress-slider")
+            slider.performTouchInput { down(Offset(0f, centerY)) }
+            composeRule.onNodeWithText("漢字").assertIsDisplayed()
+            composeRule.runOnIdle { assertTrue("Ruby base preview must not write while held", writes.isEmpty()) }
+            slider.performTouchInput { up() }
+            composeRule.waitUntil { writes.size == 1 }
+            composeRule.runOnIdle {
+                val committed = writes.single()
+                assertEquals("ruby-pid", committed.blockId)
+                assertEquals(0, committed.characterOffset)
+                assertEquals(LocatorPrecision.EXACT, committed.precision)
+                assertTrue(committed.textAnchorDigest != null)
+            }
+            composeRule.onNodeWithText("漢字").assertIsDisplayed()
+        }
+    }
+
+    @Test
+    fun pagedAndDualInitialRubyMountReportsActualTargetPagePrecision() {
+        val readings = List(40) { "層${it.toString().padStart(2, '0')}" + "注".repeat(240) }
+        val leading = ReaderBlock.Image("exact-leading-page", ReaderResourceRef.RemoteHttps("https://forum.example/mounted-leading.png"),
+            altText = "Exact leading page", width = 1, height = 2000)
+        val body = ReaderBlock.Paragraph("mounted-overflow-body", "漢字", readings.map { ReaderSpan(0, 2, ReaderInlineKind.Ruby(it)) })
+        val doc = document(listOf(leading, body))
+        data class MountCase(val flow: String, val targetBlock: Int, val exact: Boolean)
+        val cases = listOf(MountCase("paged", 1, false), MountCase("dual", 0, true), MountCase("dual", 1, false))
+        val origins = cases.map { case -> ReaderDocumentSession(doc, null,
+            if (case.flow == "dual") ReaderPresentation.DUAL_PAGE else ReaderPresentation.PAGED).navigateToBlock(case.targetBlock, 0).locator }
+        val activeCase = mutableStateOf(0)
+        val mounted = mutableListOf<Triple<Int, ReaderLocator, LocatorPrecision>>()
+        val writes = mutableListOf<ReaderLocator>()
+        val bitmap = Bitmap.createBitmap(1, 2000, Bitmap.Config.ARGB_8888).apply { eraseColor(android.graphics.Color.BLUE) }
+        composeRule.setContent { ReaderTestTheme {
+            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(840.dp, 680.dp))) {
+                val index = activeCase.value
+                TestReader(doc, requestedFlow = cases[index].flow, restoredLocator = origins[index],
+                    restorationGeneration = index.toLong(), imageStates = mapOf(leading.blockId to CoverUiState.Ready(bitmap)),
+                    onLocatorChanged = { writes += it },
+                    onMountedLocator = { locator, precision -> mounted += Triple(index, locator, precision) })
+            }
+        } }
+        for ((index, case) in cases.withIndex()) {
+            composeRule.runOnIdle { activeCase.value = index }
+            composeRule.waitUntil { mounted.any { it.first == index } }
+            val annotation = composeRule.onNodeWithContentDescription(readings.first())
+            annotation.assertIsDisplayed().assert(hasAnyAncestor(hasTestTag(
+                if (case.flow == "dual") "reader-page-column-1" else "reader-page-column-0")))
+            composeRule.onNodeWithText("漢字").assertDoesNotExist()
+            if (case.flow == "dual") {
+                composeRule.onNodeWithContentDescription("Exact leading page").assertIsDisplayed()
+                    .assert(hasAnyAncestor(hasTestTag("reader-page-column-0")))
+            }
+            composeRule.runOnIdle {
+                val result = mounted.filter { it.first == index }.single()
+                val locator = result.second
+                val expected = if (case.exact) LocatorPrecision.EXACT else LocatorPrecision.DEGRADED
+                assertEquals(doc.blocks[case.targetBlock].blockId, locator.blockId)
+                assertEquals(expected, result.third)
+                assertEquals(expected, locator.precision)
+                if (case.exact) {
+                    assertEquals(0, locator.characterOffset)
+                    assertTrue(locator.textAnchorDigest != null)
+                } else {
+                    assertEquals(null, locator.characterOffset)
+                    assertEquals(null, locator.textAnchorDigest)
+                }
+                assertTrue("Initial mounted observation must not persist reading progress", writes.isEmpty())
+            }
+        }
+    }
+
+    @Test
+    fun measuredReplyClosingBoundariesUseFinalTextImageTableAndDividerSlices() {
+        val text = (1..40).joinToString("\n") { "Measured body line $it" }
+        val endings = listOf<ReaderBlock>(
+            ReaderBlock.Paragraph("text-ending", text),
+            ReaderBlock.Image("image-ending", ReaderResourceRef.RemoteHttps("https://forum.example/ending.png"), width = 100, height = 100),
+            ReaderBlock.Table("table-ending", listOf(ReaderTableRow(listOf(ReaderTableCell(text))))),
+            ReaderBlock.Divider("divider-ending"),
+        )
+        val forum = ReaderDocument(
+            DocumentIdentity(BookIdentity.Remote("org.tsuyomi.fixture", "closing-boundaries"), "physical-1", "r1"),
+            "Measured post boundaries", endings.mapIndexed { index, block ->
+                ReaderBlock.Post("ending-post-$index", "ending-pid-$index", authorName = "Author $index", blocks = listOf(block))
+            }, kind = org.tsuyomi.shared.sourcecontract.ReaderDocumentKind.THREAD_PAGE)
+        val plans = AtomicReference<List<ReaderPageLayout>>()
+        composeRule.setContent { ReaderTestTheme {
+            val items = rememberReaderLayoutItems(forum)
+            val settings = ReaderSettingsUiState(horizontalMargin = 0f, verticalMargin = 0f, paragraphSpacing = 0f)
+            val measured = listOf(false, true).map { dual ->
+                rememberReaderPageLayout(forum, items, emptyMap(), settings,
+                    IntSize(if (dual) 384 else 192, 128), dual = dual, enabled = true)
+            }
+            SideEffect { plans.set(measured) }
+            TestReader(forum)
+        } }
+        for (layout in composeRule.runOnIdle { requireNotNull(plans.get()) }) {
+            for (root in endings.indices) {
+                val index = layout.items.indexOfLast { it.rootBlockIndex == root && it.postGroupEnd }
+                assertTrue("Every complete post must retain its final virtualized item", index >= 0)
+                val item = layout.items[index]
+                val slices = layout.pages.flatMap { it.segments }.filter { it.itemIndex == index }
+                assertTrue(slices.isNotEmpty())
+                if (item.richText != null || item.kind == ReaderLayoutItemKind.TABLE_ROW) {
+                    assertTrue("Native long text/table must really span multiple slices", slices.size > 1)
+                }
+                assertTrue("The last measured slice must close the post", slices.last().completes(item))
+                assertTrue("Intermediate native slices must leave the same post open", slices.dropLast(1).none { it.completes(item) })
+            }
+        }
+    }
+
+    @Test
     fun rubyAndSupplementaryCharactersKeepCanonicalAnchorsAndNativePlaceholderGeometry() {
         val source = "甲😀漢字乙"
         val rich = ReaderRichText.create(source, listOf(ReaderSpan(2, 4, ReaderInlineKind.Ruby("かんじ"))))
@@ -1257,6 +1396,68 @@ class ReaderRichContentInstrumentedTest {
     }
 
     @Test
+    fun singleLongPostScrollSeekUsesLiveBodyLinesAndPreservesCancelAndSingleCommit() {
+        val prose = (1..180).joinToString("\n") { "𠮷第${it}行：正文语义位置必须跟随实际显示的这一行，不计作者、楼层或时间。" }
+        val paragraph = ReaderBlock.Paragraph("long-post-body", prose)
+        val post = ReaderBlock.Post("long-post", "long-pid", authorId = "owner", authorName = "Long-post author",
+            floor = 12, createdAt = "2026-11-06T12:34:00+08:00", blocks = listOf(paragraph))
+        val forum = ReaderDocument(
+            DocumentIdentity(BookIdentity.Remote("org.tsuyomi.fixture", "single-long-preview"), "physical-1", "r1"),
+            "Mounted single-post preview", listOf(post), kind = org.tsuyomi.shared.sourcecontract.ReaderDocumentKind.THREAD_PAGE)
+        val originOffset = prose.codePointCount(0, prose.indexOf("𠮷第16行"))
+        val origin = ReaderDocumentSession(forum, null, ReaderPresentation.SCROLL).navigateToBlock(0, originOffset).locator
+        val writes = mutableListOf<ReaderLocator>()
+        val captured = AtomicReference<ReaderLocator>()
+        composeRule.setContent { ReaderTestTheme {
+            TestReader(forum, requestedFlow = "scroll", restoredLocator = origin,
+                onLocatorChanged = { writes += it }, onToggleBookmark = captured::set)
+        } }
+        val body = composeRule.onNodeWithTag("reader-document-scroll")
+        val originViewport = body.fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange].value()
+        val originLine = mountedForumLine(forum)
+        val slider = composeRule.onNodeWithTag("reader-chapter-progress-slider")
+        slider.performTouchInput { down(Offset(width * 0.2f, centerY)); moveTo(Offset(width * 0.35f, centerY)) }
+        val earlyLine = mountedForumLine(forum)
+        slider.performTouchInput { moveTo(Offset(width * 0.75f, centerY)) }
+        val laterLine = mountedForumLine(forum)
+        assertTrue("One post must expose different live body lines during scrub", laterLine.startCodePoint > earlyLine.endCodePoint)
+        composeRule.onNodeWithContentDescription("添加书签").performSemanticsAction(SemanticsActions.OnClick) { assertTrue(it()) }
+        assertEquals(origin.bookmarkPositionKey(), captured.get().bookmarkPositionKey())
+        composeRule.runOnIdle { assertTrue("Holding seek must not write progress", writes.isEmpty()) }
+        pressBack()
+        slider.performTouchInput { up() }
+        assertEquals(originViewport, body.fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange].value(), 0f)
+        assertEquals(originLine, mountedForumLine(forum))
+        composeRule.onNodeWithContentDescription("添加书签").performClick()
+        assertEquals(origin.bookmarkPositionKey(), captured.get().bookmarkPositionKey())
+        composeRule.runOnIdle { assertTrue(writes.isEmpty()) }
+
+        slider.performTouchInput { down(Offset(width * 0.2f, centerY)); moveTo(Offset(width * 0.75f, centerY)) }
+        val releasedLine = mountedForumLine(forum)
+        composeRule.runOnIdle { assertTrue(writes.isEmpty()) }
+        slider.performTouchInput { up() }
+        composeRule.waitUntil { writes.size == 1 }
+        assertLocatorOnMountedLine(writes.single(), releasedLine)
+        assertEquals(releasedLine, mountedForumLine(forum))
+
+        // Real direct track taps also release exactly once, without needing a hold/drag.
+        slider.performTouchInput { click(Offset(width * 0.25f, centerY)) }
+        composeRule.waitUntil { writes.size == 2 }
+        val tappedEarly = mountedForumLine(forum)
+        val earlyLocator = composeRule.runOnIdle { writes.last() }
+        assertLocatorOnMountedLine(earlyLocator, tappedEarly)
+        slider.performTouchInput { click(Offset(width * 0.75f, centerY)) }
+        composeRule.waitUntil { writes.size == 3 }
+        val tappedLater = mountedForumLine(forum)
+        composeRule.runOnIdle {
+            assertLocatorOnMountedLine(writes.last(), tappedLater)
+            assertTrue(requireNotNull(writes.last().characterOffset) > requireNotNull(earlyLocator.characterOffset))
+            assertTrue(tappedLater.startCodePoint > tappedEarly.endCodePoint)
+            assertEquals(3, writes.size)
+        }
+    }
+
+    @Test
     fun forumScrollReplyPreviewReusesMountedBodyAcrossImageReadinessAndCommitsOnce() {
         val forum = forumPreviewDocument()
         val states = mutableStateOf<Map<String, CoverUiState>>(emptyMap())
@@ -1271,26 +1472,28 @@ class ReaderRichContentInstrumentedTest {
         } }
         val slider = composeRule.onNodeWithTag("reader-chapter-progress-slider")
         slider.performTouchInput { down(Offset(width * 0.15f, centerY)) }
-        var targetIndex = 0
+        var previewLine: MountedForumLine? = null
         for (fraction in listOf(0.35f, 0.65f, 0.85f)) {
             slider.performTouchInput { moveTo(Offset(width * fraction, centerY)) }
-            val progress = slider.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo].current.toInt()
-            targetIndex = ReaderPosition.fromProgress(progress, forum.blocks.size).page - 1
-            val post = forum.blocks[targetIndex] as ReaderBlock.Post
-            val body = (post.blocks.first() as ReaderBlock.Paragraph).text
-            val image = post.blocks[1] as ReaderBlock.Image
-            val bodyNode = composeRule.onNodeWithText(body).assertIsDisplayed()
+            val line = mountedForumLine(forum)
+            previewLine = line
+            val bodyNode = composeRule.onNodeWithText(line.paragraph.text).assertIsDisplayed()
             val mountedBodyId = bodyNode.fetchSemanticsNode().id
-            composeRule.waitUntil { (requests[image.blockId] ?: 0) > 0 }
-            val mountCount = composeRule.runOnIdle { requests.getValue(image.blockId) }
+            val requestedImages = composeRule.runOnIdle { requests.keys.toList() }
+            assertTrue("The real mounted stream must have requested an illustration", requestedImages.isNotEmpty())
+            val mountCounts = composeRule.runOnIdle { requests.toMap() }
             val bitmap = Bitmap.createBitmap(100, 180, Bitmap.Config.ARGB_8888)
-            composeRule.runOnIdle { states.value = states.value + (image.blockId to CoverUiState.Ready(bitmap)) }
-            bodyNode.assertIsDisplayed()
-            assertEquals(mountedBodyId, bodyNode.fetchSemanticsNode().id)
-            composeRule.runOnIdle { states.value = states.value + (image.blockId to CoverUiState.StaleReady(bitmap, "fixture")) }
+            composeRule.runOnIdle {
+                states.value = states.value + requestedImages.associateWith { CoverUiState.Ready(bitmap) }
+            }
+            assertEquals(mountedBodyId, bodyNode.assertIsDisplayed().fetchSemanticsNode().id)
+            assertEquals(line, mountedForumLine(forum))
+            composeRule.runOnIdle {
+                states.value = states.value + requestedImages.associateWith { CoverUiState.StaleReady(bitmap, "fixture") }
+            }
             assertEquals(mountedBodyId, bodyNode.assertIsDisplayed().fetchSemanticsNode().id)
             composeRule.runOnIdle {
-                assertEquals(mountCount, requests.getValue(image.blockId))
+                mountCounts.forEach { (id, count) -> assertEquals(count, requests.getValue(id)) }
                 assertTrue(writes.isEmpty())
             }
         }
@@ -1301,7 +1504,7 @@ class ReaderRichContentInstrumentedTest {
         composeRule.waitUntil { writes.size == 1 }
         composeRule.onNodeWithContentDescription("添加书签").performClick()
         composeRule.runOnIdle {
-            assertEquals((forum.blocks[targetIndex] as ReaderBlock.Post).postId, writes.single().blockId)
+            assertLocatorOnMountedLine(writes.single(), requireNotNull(previewLine))
             assertEquals(writes.single().bookmarkPositionKey(), captured.get().bookmarkPositionKey())
             assertTrue("Mounted preview must not request every admitted reply image", requests.size < forum.blocks.size)
         }
@@ -1323,9 +1526,8 @@ class ReaderRichContentInstrumentedTest {
         val slider = composeRule.onNodeWithTag("reader-chapter-progress-slider")
         repeat(2) {
             slider.performTouchInput { down(Offset(width * 0.2f, centerY)); moveTo(Offset(width * 0.75f, centerY)) }
-            val progress = slider.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo].current.toInt()
-            val target = forum.blocks[ReaderPosition.fromProgress(progress, forum.blocks.size).page - 1] as ReaderBlock.Post
-            composeRule.onNodeWithText((target.blocks.first() as ReaderBlock.Paragraph).text).assertIsDisplayed()
+            val previewLine = mountedForumLine(forum)
+            assertTrue("Preview must move to another post's canonical body", previewLine.post.postId != origin.blockId)
             pressBack()
             slider.performTouchInput { up() }
             assertEquals(originTop, composeRule.onNodeWithText(originBody).fetchSemanticsNode().positionInRoot.y, 0.5f)
@@ -1641,6 +1843,48 @@ class ReaderRichContentInstrumentedTest {
     private fun span(text: String, value: String, kind: ReaderInlineKind): ReaderSpan {
         val start = text.indexOf(value)
         return ReaderSpan(text.codePointCount(0, start), text.codePointCount(0, start + value.length), kind)
+    }
+
+    private data class MountedForumLine(
+        val post: ReaderBlock.Post,
+        val paragraph: ReaderBlock.Paragraph,
+        val startCodePoint: Int,
+        val endCodePoint: Int,
+    )
+
+    /** Observe the native mounted line, independently of the slider's target mapping. */
+    private fun mountedForumLine(forum: ReaderDocument): MountedForumLine {
+        val viewport = composeRule.onNodeWithTag("reader-document-scroll").fetchSemanticsNode().boundsInRoot
+        for (post in forum.blocks.filterIsInstance<ReaderBlock.Post>()) {
+            var bodyOffset = 0
+            for (block in post.blocks) {
+                if (block is ReaderBlock.Paragraph) {
+                    val node = composeRule.onAllNodes(hasText(block.text)).fetchSemanticsNodes().firstOrNull { node ->
+                        node.boundsInRoot.bottom > viewport.top && node.boundsInRoot.top < viewport.bottom
+                    }
+                    if (node != null) {
+                        val layouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
+                        composeRule.onNodeWithText(block.text).performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+                        val layout = layouts.single()
+                        val line = layout.getLineForVerticalPosition((viewport.top - node.positionInRoot.y).coerceAtLeast(0f))
+                        return MountedForumLine(post, block,
+                            bodyOffset + block.text.codePointCount(0, layout.getLineStart(line)),
+                            bodyOffset + block.text.codePointCount(0, layout.getLineEnd(line, visibleEnd = false)))
+                    }
+                }
+                val text = block.canonicalAnchorText()
+                bodyOffset += text.codePointCount(0, text.length) + 1
+            }
+        }
+        error("Expected an actually visible canonical forum body line")
+    }
+
+    private fun assertLocatorOnMountedLine(locator: ReaderLocator, line: MountedForumLine) {
+        assertEquals(line.post.postId, locator.blockId)
+        assertEquals(LocatorPrecision.EXACT, locator.precision)
+        val offset = requireNotNull(locator.characterOffset)
+        assertTrue("Committed canonical offset $offset must name the previewed native line ${line.startCodePoint}..${line.endCodePoint}",
+            offset in line.startCodePoint..line.endCodePoint)
     }
 
     private fun forumPreviewDocument() = ReaderDocument(

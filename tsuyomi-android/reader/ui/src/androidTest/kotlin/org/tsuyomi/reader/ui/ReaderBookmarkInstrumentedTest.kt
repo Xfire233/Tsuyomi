@@ -6,6 +6,7 @@ package org.tsuyomi.reader.ui
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.key
 import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -24,6 +25,7 @@ import androidx.compose.ui.test.DeviceConfigurationOverride
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.ForcedSize
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -34,6 +36,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.test.espresso.Espresso.pressBack
@@ -56,6 +59,7 @@ import org.tsuyomi.shared.locator.DocumentIdentity
 import org.tsuyomi.shared.locator.ReaderLocator
 import org.tsuyomi.shared.locator.bookmarkPositionKey
 import org.tsuyomi.shared.sourcecontract.ReaderNavigationTarget
+import org.tsuyomi.shared.sourcecontract.ReaderNavigationCountUnit
 import org.tsuyomi.shared.model.BookIdentity
 
 class ReaderBookmarkInstrumentedTest {
@@ -166,47 +170,83 @@ class ReaderBookmarkInstrumentedTest {
     @Test
     @OptIn(ExperimentalTestApi::class)
     fun partialDirectoryCentersItsMiddleChapterInTheActuallyVisibleViewportAndKeepsItThroughExpansion() {
-        val navigationTargets = List(25) { index ->
-            ReaderNavigationTarget("chapter-$index", "第 ${index + 1} 章")
+        val chapters = List(25) { index ->
+            ReaderNavigationTarget("chapter-${index / 2}", "第 ${index + 1} 章",
+                sectionTitle = if (index < 12) "上卷" else "下卷", fragment = "heading-$index")
         }
-        val current = navigationTargets[12]
+        val pages = List(25) { index -> ReaderNavigationTarget("page-$index", "第 ${index + 1} 页") }
+        val entries = listOf(
+            ReaderNavigationTarget("physical-1", "第 1 页", sectionTitle = "物理页"),
+            ReaderNavigationTarget("physical-2", "第 2 页", sectionTitle = "物理页"),
+            ReaderNavigationTarget("physical-2-alias", "第二页的另一个入口", sectionTitle = "物理页"),
+        ) + List(21) { index ->
+            ReaderNavigationTarget("owner-$index", "作者章节 ${index + 1}", sectionTitle = "作者目录")
+        } + ReaderNavigationTarget("trailing-replies", "后续回复", sectionTitle = "作者目录")
+        val cases = listOf(
+            Triple(ReaderNavigationCountUnit.CHAPTER, chapters, "展开全部 25 章"),
+            Triple(ReaderNavigationCountUnit.PAGE, pages, "展开全部 25 页"),
+            Triple(ReaderNavigationCountUnit.ENTRY, entries, "展开全部 25 条"),
+        )
+        val caseIndex = mutableStateOf(0)
+        val selected = mutableListOf<ReaderNavigationTarget>()
         composeRule.setContent {
-            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(360.dp, 640.dp))) {
-                ReaderAuxiliaryTestTheme {
-                    ReaderAuxiliarySheet(
-                        state = rememberReaderAuxiliarySheetState(BookIdentity.Remote("org.tsuyomi.reader.test", "directory")),
-                        navigationTargets = navigationTargets,
-                        currentContentId = current.contentId,
-                        bookmarks = emptyList(),
-                        onDismiss = {},
-                        onSelectContent = {},
-                        onSelectBookmark = {},
-                        onRemoveBookmark = {},
-                    )
+            val (unit, targets) = cases[caseIndex.value]
+            key(unit) {
+                DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(360.dp, 640.dp))) {
+                    ReaderAuxiliaryTestTheme {
+                        ReaderAuxiliarySheet(
+                            state = rememberReaderAuxiliarySheetState(BookIdentity.Remote("org.tsuyomi.reader.test", "directory")),
+                            navigationTargets = targets,
+                            navigationCountUnit = unit,
+                            currentContentId = targets[12].contentId,
+                            currentFragment = targets[12].fragment,
+                            bookmarks = emptyList(),
+                            onDismiss = {},
+                            onSelectContent = { selected += it },
+                            onSelectBookmark = {},
+                            onRemoveBookmark = {},
+                        )
+                    }
                 }
             }
         }
 
-        composeRule.onNodeWithTag("reader-expand-full-contents").assertIsDisplayed()
-        val currentRow = composeRule.onNodeWithTag("reader-chapter-row-${current.contentId}")
-        currentRow.assertIsDisplayed()
-        val currentBounds = currentRow.fetchSemanticsNode().boundsInRoot
-        val listBounds = composeRule.onNodeWithTag("reader-directory-list").fetchSemanticsNode().boundsInRoot
-        val rootBounds = composeRule.onNode(isRoot() and hasAnyDescendant(hasTestTag("reader-directory-list")))
-            .fetchSemanticsNode().boundsInRoot
-        val actualVisibleTop = maxOf(listBounds.top, rootBounds.top)
-        val actualVisibleBottom = minOf(listBounds.bottom, rootBounds.bottom)
-        assertEquals(
-            "Middle chapter must use the actual visible partial-list viewport, not hidden full-sheet height",
-            (actualVisibleTop + actualVisibleBottom) / 2f,
-            (currentBounds.top + currentBounds.bottom) / 2f,
-            8f,
-        )
+        fun rowTag(target: ReaderNavigationTarget) = "reader-chapter-row-${target.contentId}" +
+            (target.fragment?.let { "#$it" } ?: "")
+        for ((index, case) in cases.withIndex()) {
+            composeRule.runOnIdle { caseIndex.value = index; selected.clear() }
+            val (_, targets, expectedLabel) = case
+            val current = targets[12]
+            composeRule.onNodeWithTag("reader-expand-full-contents").assertIsDisplayed().assertTextEquals(expectedLabel)
+            val currentRow = composeRule.onNodeWithTag(rowTag(current))
+            currentRow.assertIsDisplayed()
+            val currentBounds = currentRow.fetchSemanticsNode().boundsInRoot
+            val listBounds = composeRule.onNodeWithTag("reader-directory-list").fetchSemanticsNode().boundsInRoot
+            val rootBounds = composeRule.onNode(isRoot() and hasAnyDescendant(hasTestTag("reader-directory-list")))
+                .fetchSemanticsNode().boundsInRoot
+            val actualVisibleTop = maxOf(listBounds.top, rootBounds.top)
+            val actualVisibleBottom = minOf(listBounds.bottom, rootBounds.bottom)
+            assertEquals(
+                "Middle target must use the actual visible partial-list viewport, not hidden full-sheet height",
+                (actualVisibleTop + actualVisibleBottom) / 2f,
+                (currentBounds.top + currentBounds.bottom) / 2f,
+                8f,
+            )
 
-        composeRule.onNodeWithTag("reader-expand-full-contents").performClick()
-        composeRule.waitForIdle()
-        composeRule.onNodeWithTag("reader-expand-full-contents").assertDoesNotExist()
-        currentRow.assertIsDisplayed()
+            composeRule.onNodeWithTag("reader-expand-full-contents").performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("reader-expand-full-contents").assertDoesNotExist()
+            currentRow.assertIsDisplayed().performClick()
+            val list = composeRule.onNodeWithTag("reader-directory-list")
+            list.performScrollToNode(hasTestTag(rowTag(targets.last())))
+            composeRule.onNodeWithTag(rowTag(targets.last())).assertIsDisplayed().performClick()
+            composeRule.runOnIdle { assertEquals(listOf(current, targets.last()), selected) }
+            if (case.first == ReaderNavigationCountUnit.ENTRY) {
+                list.performScrollToNode(hasTestTag(rowTag(targets[2])))
+                composeRule.onNodeWithTag(rowTag(targets[2])).assertIsDisplayed().performClick()
+                composeRule.runOnIdle { assertEquals(listOf(current, targets.last(), targets[2]), selected) }
+            }
+        }
     }
 
     @Test

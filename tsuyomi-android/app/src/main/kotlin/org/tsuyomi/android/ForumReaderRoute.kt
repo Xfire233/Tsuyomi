@@ -57,7 +57,9 @@ internal fun ForumReaderRoute(
         owner.beginExplicitNativeRead()
         reader.retryAfterRenewal(scope, packageInfo) { partition -> owner.coverCacheState(packageInfo, partition) }
     }
-    val cache = owner.coverCacheState(packageInfo, reader.credentialPartition)
+    // An unresolved package is not evidence that the activity's media authority disappeared.
+    val cache = if (requestedPackage.first) owner.coverCacheState(packageInfo, reader.credentialPartition)
+        else SourceCoverCacheState.Empty
     reader.bindMedia(cache)
     DisposableEffect(reader) {
         onDispose {

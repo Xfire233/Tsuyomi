@@ -262,7 +262,26 @@
             "limits": {
               "$ref": "#/$defs/forumLimits"
             }
-          }
+          },
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "pageVersion": { "const": 1 }
+                }
+              },
+              "then": {
+                "properties": {
+                  "limits": {
+                    "type": "object",
+                    "properties": {
+                      "maxCandidates": { "type": "integer", "maximum": 256 }
+                    }
+                  }
+                }
+              }
+            }
+          ]
         },
         {
           "type": "null"
@@ -1150,7 +1169,7 @@
         "maxCandidates": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 256
+          "maximum": 4096
         },
         "maxDistinctPagesPerBuild": {
           "type": "integer",

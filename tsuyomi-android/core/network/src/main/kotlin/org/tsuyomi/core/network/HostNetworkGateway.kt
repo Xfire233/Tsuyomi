@@ -220,6 +220,37 @@ class HostNetworkException(
     val diagnosticId: String = UUID.randomUUID().toString(),
 ) : Exception(error.name)
 
+/** One host-operation response, never HTTP cache authority. The caller re-admits its read lease. */
+class HostNativeReadResponseSlot internal constructor(private val owner: HostNetworkGateway) : java.io.Closeable {
+    private data class Accepted(val sourceId: String, val request: SourceNetworkRequest,
+        val cookieRevision: Long, val response: SourceNetworkResponse)
+    private var value: Accepted? = null
+    private var admitted = false
+    private var active = true
+
+    @Synchronized internal fun take(gateway: HostNetworkGateway, sourceId: String,
+        request: SourceNetworkRequest, cookieRevision: Long): SourceNetworkResponse? {
+        val stored = value
+        if (!active || gateway !== owner || !admitted || stored == null || stored.sourceId != sourceId ||
+            stored.request != request || stored.cookieRevision != cookieRevision) { clear(); return null }
+        admitted = false
+        return stored.response
+    }
+    @Synchronized internal fun stage(gateway: HostNetworkGateway, sourceId: String, request: SourceNetworkRequest,
+        cookieRevision: Long, response: SourceNetworkResponse) {
+        if (active && gateway === owner) { value = Accepted(sourceId, request, cookieRevision, response); admitted = false }
+        else clear()
+    }
+    /** Only after operation-specific classification, parsing and final publication admission succeed. */
+    @Synchronized fun admitResponse(response: SourceNetworkResponse) {
+        if (active && value?.response === response) admitted = true
+    }
+    @Synchronized fun hasAdmittedResponse(request: SourceNetworkRequest): Boolean =
+        active && admitted && value?.request == request
+    @Synchronized fun clear() { value = null; admitted = false }
+    @Synchronized override fun close() { clear(); active = false }
+}
+
 /**
  * Validates all extension-controlled fields before a host transport runs. Last-good GET pages and
  * source-scoped cookies are namespaced by source identity and credential partition, not package
@@ -236,6 +267,8 @@ class HostNetworkGateway(
     private val cookieJar = SourceCookieJar()
     val hasNativeSingleHandoffTransport: Boolean get() = nativeSingleHandoff != null
     val hasNativeCookieCustodySupport: Boolean get() = nativeSingleHandoff != null && nativeCookieAuthorityKey != null
+
+    fun nativeReadResponseSlot(): HostNativeReadResponseSlot = HostNativeReadResponseSlot(this)
 
     /** Legacy cookies remain ordinary-read-only; invalid supplied metadata never seeds guessed scope. */
     fun importSourceCookies(grant: SourceNetworkGrant, origin: HttpsOrigin, rawCookie: String, cookieInfo: List<String>?) {
@@ -566,6 +599,7 @@ class HostNetworkGateway(
         operationContext: SourceOperationContext? = null,
         protectedContext: ProtectedSourceRequestContext? = null,
         cookieCustody: ProtectedSourceCookieCustody? = null,
+        responseSlot: HostNativeReadResponseSlot? = null,
         admission: suspend () -> Unit = {},
     ): SourceNetworkResponse {
         val trace = SourceReadTrace.current()
@@ -598,6 +632,19 @@ class HostNetworkGateway(
             admission()
             cookieCustody?.admit()
             trace?.pass(SourceReadTrace.Stage.LANE_ADMISSION)
+            // Independently validate the current native operation before inspecting a same-action response.
+            val reusable = responseSlot.takeIf { protectedContext != null && cookieCustody == null &&
+                request.method == NetworkMethod.GET && request.cache == NetworkCacheMode.NETWORK_ONLY &&
+                request.semanticCacheKey == null && protectedContext.redirects.isEmpty() }
+            val cookieRevision = reusable?.let { SourceCookieJar.ResponseRevision(cookieJar.revision(grant)) }
+            if (reusable != null) {
+                reusable.take(this, grant.sourceId, request, requireNotNull(cookieRevision?.value))?.let { accepted ->
+                    admission()
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                    if (cookieRevision?.value == cookieJar.revision(grant)) return@withLock accepted
+                    reusable.clear()
+                }
+            } else responseSlot?.clear()
             val current = cacheKey?.let(cache::get)
             if (request.cache == NetworkCacheMode.DEFAULT && current != null) {
                 denyProtectedSurface(grant, parseAllowedUri(current.finalUrl, grant))
@@ -614,6 +661,7 @@ class HostNetworkGateway(
                 protectedContext = protectedContext,
                 cookieCustody = cookieCustody,
                 admission = admission,
+                responseCookieRevision = cookieRevision,
             )
             if (response.status !in 100..599) throw HostNetworkException(HostNetworkError.TRANSPORT)
             if (response.bytes.size > grant.maxResponseBytes) throw HostNetworkException(HostNetworkError.RESPONSE_LIMIT)
@@ -639,11 +687,18 @@ class HostNetworkGateway(
                 } else null,
             )
             admission()
+            val storedCookieRevision = cookieRevision?.value
+            if (reusable != null && response.status == 200 && value.finalUrl == request.url &&
+                storedCookieRevision != null && storedCookieRevision == cookieJar.revision(grant)) {
+                // Own Set-Cookie storage advances this proof; unrelated writes never do.
+                reusable.stage(this, grant.sourceId, request, storedCookieRevision, value)
+            } else responseSlot?.clear()
             if (cacheKey != null && request.method != NetworkMethod.POST && request.cache == NetworkCacheMode.DEFAULT) {
                 cache.put(cacheKey, value)
             }
             value
         } } catch (error: Throwable) {
+            responseSlot?.clear()
             cookieCustody?.invalidate()
             throw error
         }
@@ -688,6 +743,7 @@ class HostNetworkGateway(
         protectedContext: ProtectedSourceRequestContext?,
         cookieCustody: ProtectedSourceCookieCustody?,
         admission: suspend () -> Unit,
+        responseCookieRevision: SourceCookieJar.ResponseRevision? = null,
     ): HostHttpResponse {
         val trace = SourceReadTrace.current()
         val nativeUpdate = protectedContext?.rule?.operation == "update.check"
@@ -809,7 +865,7 @@ class HostNetworkGateway(
                 else cookieCustody.storeResponse(url, response.headers, acceptedCookieRevision, complete = false)
                 throw error
             }
-            if (cookieCustody == null) cookieJar.store(grant, url, response.headers)
+            if (cookieCustody == null) cookieJar.store(grant, url, response.headers, responseCookieRevision)
             else cookieCustody.storeResponse(url, response.headers, acceptedCookieRevision,
                 complete = response.bytes.size <= grant.maxResponseBytes)
             if (response.bytes.size > grant.maxResponseBytes) throw HostNetworkException(HostNetworkError.RESPONSE_LIMIT)
@@ -1128,6 +1184,14 @@ private class SourceCookieJar {
         }
     }
 
+
+    fun revision(grant: SourceNetworkGrant): Long {
+        val state = cookies.computeIfAbsent(SourceScope(grant.sourceId)) { CookieState() }
+        return synchronized(state) { expire(state, System.currentTimeMillis()); state.revision }
+    }
+    /** Advances only across the exact response store, not an intervening import or other response. */
+    class ResponseRevision(var value: Long?)
+
     fun requireMetadata(grant: SourceNetworkGrant) {
         val state = cookies[SourceScope(grant.sourceId)] ?: return
         synchronized(state) {
@@ -1396,10 +1460,15 @@ private class SourceCookieJar {
         return true
     }
 
-    fun store(grant: SourceNetworkGrant, requestUri: URI, headers: HostResponseHeaders) {
+    fun store(grant: SourceNetworkGrant, requestUri: URI, headers: HostResponseHeaders,
+        responseRevision: ResponseRevision? = null) {
         if (!grant.allowsCookies(requestUri.asHttpsOrigin())) return
         val state = cookies.computeIfAbsent(SourceScope(grant.sourceId)) { CookieState() }
-        synchronized(state) { storeLocked(state, requestUri, headers) }
+        synchronized(state) {
+            val unchanged = responseRevision?.value == state.revision
+            storeLocked(state, requestUri, headers)
+            if (responseRevision != null) responseRevision.value = if (unchanged) state.revision else null
+        }
     }
 
     private fun storeLocked(state: CookieState, requestUri: URI, headers: HostResponseHeaders,

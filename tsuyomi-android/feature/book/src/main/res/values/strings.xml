@@ -51,12 +51,14 @@
     <string name="book_collapse_introduction">收起</string>
     <string name="book_full_directory">全文目录</string>
     <string name="book_chapter_count">%1$d章</string>
+    <string name="book_page_count">%1$d页</string>
     <string name="book_unread_only">仅看未读</string>
     <string name="book_ungrouped_volume">正文</string>
     <string name="book_volume_expanded">已展开</string>
     <string name="book_volume_collapsed">已收起</string>
     <string name="book_unread_filter_active">当前筛选：仅看未读</string>
     <string name="book_unread_filter_all">当前筛选：全部章节</string>
+    <string name="book_unread_filter_all_pages">当前筛选：全部页面</string>
     <string name="book_order_ascending">当前顺序：正序，点按切换</string>
     <string name="book_order_descending">当前顺序：倒序，点按切换</string>
     <string name="book_chapter_updated">有更新</string>

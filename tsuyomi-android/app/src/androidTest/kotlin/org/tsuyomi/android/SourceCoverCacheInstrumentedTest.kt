@@ -5,6 +5,16 @@
 package org.tsuyomi.android
 
 import android.graphics.Bitmap
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.lifecycle.SavedStateHandle
+import androidx.lifecycle.ViewModelStore
+import androidx.navigation.NavHostController
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.rememberNavController
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import java.io.ByteArrayOutputStream
 import kotlinx.coroutines.CompletableDeferred
@@ -22,8 +32,22 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotSame
+import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.tsuyomi.core.display.DisplayDecisionReason
+import org.tsuyomi.core.display.DisplayEnvironment
+import org.tsuyomi.core.display.DisplayEnvironmentProvider
+import org.tsuyomi.core.display.DisplayProfile
+import org.tsuyomi.core.display.MotionPolicy
+import org.tsuyomi.core.preferences.DisplayPreference
+import org.tsuyomi.core.preferences.DisplayPreferences
+import org.tsuyomi.core.ui.layout.TsuyomiWindowSize
+import org.tsuyomi.core.ui.theme.TsuyomiTheme
+import org.tsuyomi.shared.backup.PortableReaderPreferences
+import org.tsuyomi.shared.sourcecontract.SourceDirectory
 import org.tsuyomi.core.media.api.CoverRepository
 import org.tsuyomi.core.media.api.CoverRequest
 import org.tsuyomi.core.media.api.CoverUiState
@@ -40,6 +64,125 @@ import org.tsuyomi.shared.sourcecontract.MediaPurpose
 
 @RunWith(AndroidJUnit4::class)
 internal class SourceCoverCacheInstrumentedTest : SourceFlowInstrumentedTestFixture() {
+    @get:Rule
+    val composeRule = createComposeRule()
+
+    @Test
+    fun forum_reader_loading_preserves_shared_covers_and_resolved_absence_retires_them() =
+        exerciseReaderCoverLifetime(forum = true)
+
+    @Test
+    fun ordinary_reader_loading_preserves_shared_covers_and_resolved_absence_retires_them() =
+        exerciseReaderCoverLifetime(forum = false)
+
+    private fun exerciseReaderCoverLifetime(forum: Boolean) {
+        fun <T> main(block: suspend () -> T): T = runBlocking { withContext(Dispatchers.Main.immediate) { block() } }
+        clearCoverCaches()
+        val pkg = main { installFixture().also { fixtureInstaller.restoreInstalled() } }
+        putCredential(pkg.manifest.sourceId.value)
+        val book = summary(pkg.manifest.sourceId.value, "1234", "Shared cover lifetime").copy(
+            coverUrl = "https://www.wenku8.net/files/article/image/12/1234/1234s.jpg")
+        val chapter = SourceChapter("123401", "First chapter", "https://www.wenku8.net/novel/1/1234/123401.htm")
+        val flow = main { controller { FakeSession() }.also { it.open(pkg); it.prepareBook(book) } }
+        val cache = SourceCoverCache(context, library = library, isPackageTrusted = { it.packageSha256 == pkg.packageSha256 })
+        val models = ViewModelStore()
+        val application = context.applicationContext as TsuyomiApplication
+        val localBook = main { LocalBookFlow(application, SavedStateHandle()).also { models.put("cover-local", it) } }
+        val imports = main { PublicationImportCoordinator(application, SavedStateHandle()).also { models.put("cover-imports", it) } }
+        val libraryFlow = LibraryFlowController(library, application.libraryPreferencesRepository)
+        val mounted = mutableStateOf(true)
+        val environment = DisplayEnvironment(
+            preferences = DisplayPreferences(displayPreference = DisplayPreference.STANDARD),
+            effectiveProfile = DisplayProfile.STANDARD, decisionReason = DisplayDecisionReason.MANUAL_STANDARD,
+            detectedDeviceLabel = null, dynamicColorEligible = false, dynamicColorEffective = false,
+            effectiveDarkTheme = false, motionPolicy = MotionPolicy.STANDARD, redrawEpoch = 0L)
+        lateinit var nav: NavHostController
+        lateinit var routes: SourceRouteOwner
+        Phase2SourceGateway.useCredentialCoverFixture(encodedCover())
+        try {
+            val initial = main { cache.resolve(pkg, ownerGeneration = flow.mediaOwnerGeneration, retirement = flow.mediaRetirement) }
+            val repository = requireNotNull(initial.repository)
+            val request = CoverRequest(requireNotNull(initial.sourceId), requireNotNull(initial.packageRevision),
+                requireNotNull(initial.credentialRevision), requireNotNull(book.coverUrl), book.canonicalUrl,
+                4, 6, FallbackSpec(book.title, null), sourceReference = SourceMediaReference.Cover(
+                    book.identity.sourceId, book.identity.remoteBookId, book.coverUrl, book.canonicalUrl, book.coverPurpose))
+            main { repository.observe(request).collect {}; flow.setCoverVisible(book, true) }
+            composeRule.setContent {
+                if (mounted.value) DisplayEnvironmentProvider(environment) { TsuyomiTheme(environment) {
+                    nav = rememberNavController()
+                    routes = remember(nav) { SourceRouteOwner(fixtureInstaller, flow, cache, nav, {}, library, {}) }
+                    CompositionLocalProvider(LocalDestinationScaffold provides DestinationScaffold(
+                        TsuyomiWindowSize(412, 892), true, { _, _ -> }, { _, _, _ -> })) {
+                        NavHost(nav, startDestination = "cover-origin",
+                            enterTransition = { androidx.compose.animation.EnterTransition.None },
+                            exitTransition = { androidx.compose.animation.ExitTransition.None },
+                            popEnterTransition = { androidx.compose.animation.EnterTransition.None },
+                            popExitTransition = { androidx.compose.animation.ExitTransition.None }) {
+                            composable("cover-origin") {}
+                            sourceRoutes(nav, routes, libraryFlow, PortableReaderPreferences(), {}, { _, _, _ -> },
+                                {}, {}, localBook, imports, sourceHomeList = false)
+                        }
+                    }
+                } }
+            }
+            composeRule.waitUntil(5_000) { flow.coverState(book) is CoverUiState.Ready }
+            fun enterReader(packageSha: String) = composeRule.runOnIdle {
+                nav.navigate(Routes.Reader)
+                requireNotNull(nav.currentBackStackEntry).savedStateHandle.apply {
+                    // Isolate package/media lifetime: the existing explicit-read barrier prevents body requests.
+                    set(NativeReadSessionOnlyKey, pkg.packageSha256)
+                    if (forum) {
+                        set(ForumReaderSummaryKey, SourceValueCodec.encodeSummary(book).toString())
+                        set("source.reader.forum.package", packageSha)
+                        set("source.reader.forum.grant", pkg.effectiveGrantFingerprint)
+                        set("source.reader.forum.credential", initial.credentialRevision)
+                        set("source.reader.forum.owner-generation", flow.mediaOwnerGeneration)
+                    } else {
+                        set(ReaderSourceIdKey, book.identity.sourceId)
+                        set(ReaderPackageShaKey, packageSha)
+                        set(ReaderGrantKey, pkg.effectiveGrantFingerprint.orEmpty())
+                        set(ReaderSummaryKey, SourceValueCodec.encodeSummary(book).toString())
+                        set(ReaderChapterKey, SourceValueCodec.encodeDirectory(SourceDirectory(book.identity, listOf(chapter))))
+                    }
+                }
+            }
+            enterReader(pkg.packageSha256)
+            composeRule.waitForIdle()
+            main {
+                // Checking the original instance catches a first-frame close even if resolution recreated a cache.
+                assertNotNull("Pending package resolution must not close shared media", repository.cached(request))
+                assertSame(repository, routes.coverCacheState(pkg).repository)
+            }
+            composeRule.runOnIdle { nav.popBackStack() }
+            composeRule.waitForIdle()
+            main {
+                assertNotNull("Reader disposal must not close activity media", repository.cached(request))
+                cache.clear()
+                assertTrue("Retirement must clear the mounted presenter", flow.coverState(book) is CoverUiState.Fallback)
+                assertNull(repository.cached(request))
+            }
+            val replacement = main {
+                requireNotNull(cache.resolve(pkg, ownerGeneration = flow.mediaOwnerGeneration, retirement = flow.mediaRetirement).repository)
+            }
+            assertNotSame(repository, replacement)
+            // No new visibility event: the existing visible cover must restart against the replacement repository.
+            composeRule.waitUntil(5_000) { flow.coverState(book) is CoverUiState.Ready }
+            enterReader("0".repeat(64))
+            composeRule.waitForIdle()
+            main {
+                assertNull("Resolved package mismatch must still retire shared media", replacement.cached(request))
+                assertTrue("Retirement cannot retain a ready cover", flow.coverState(book) is CoverUiState.Fallback)
+            }
+        } finally {
+            main { mounted.value = false }
+            try { composeRule.waitForIdle() } finally {
+                main { cache.clear(); models.clear(); flow.close() }
+                Phase2SourceGateway.clearCredentialCoverFixture()
+                clearCoverCaches()
+            }
+        }
+    }
+
     @Test
     fun mediaPurposeIsPartOfObservedCoverLineageAndPrivateOfflineAdmission() = runBlocking {
         clearCoverCaches()

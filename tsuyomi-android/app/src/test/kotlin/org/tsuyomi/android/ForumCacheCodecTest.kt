@@ -15,6 +15,11 @@ import org.tsuyomi.reader.engine.VerifiedForumSpan
 import org.tsuyomi.shared.locator.DocumentIdentity
 import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.sourcecontract.*
+import org.tsuyomi.source.extensionmanager.SourceForumCandidateV1
+import org.tsuyomi.source.extensionmanager.SourceForumCoverV1
+import org.tsuyomi.source.extensionmanager.SourceForumNavigationEntryV1
+import org.tsuyomi.source.extensionmanager.SourceForumNavigationV1
+import org.tsuyomi.source.extensionmanager.SourceForumPage
 
 class ForumCacheCodecTest {
     private val book = BookIdentity.Remote("org.tsuyomi.test.forum", "thread")
@@ -74,6 +79,46 @@ class ForumCacheCodecTest {
         assertEquals(MediaPurpose.SOURCE_AUTHENTICATED, old.postPresentation.single().avatarPurpose)
         assertEquals(MediaPurpose.SOURCE_AUTHENTICATED, (old.coverEvidence as ForumCoverEvidence.Present).purpose)
     }
+    @Test fun completeLargeV2CacheRetainsAllAuthoredRowsBoundariesSourceAndVerifierWithoutUpgradeByFlag() {
+        val current = lease.copy(verifierVersion = 2)
+        val entries = (4095 downTo 0).map { index -> ForumCatalogueCandidate("entry-$index", "Chapter $index", "exact-$index",
+            "raw-directory", 4095 - index, if (index == 4095) null else "exact-${index + 1}") }
+        val page = cachePage().copy(candidates = entries, catalogueBoundariesAvailable = true)
+        val encoded = ForumCacheCodec.page(current, page)
+        val sdk = SourceForumPage(book.sourceId, "attempt", book.remoteBookId, page.threadId, page.physicalPage,
+            page.ownerId, page.pageComplete, page.nextPhysicalPage, page.threadEnd, page.document,
+            SourceForumNavigationV1(book.sourceId, book.remoteBookId, page.threadId, page.navigation.revision,
+                page.navigation.catalogueEntries.map { SourceForumNavigationEntryV1(it.entryId, it.label, it.contentId,
+                    it.physicalPage, it.order, "canonical", it.postId) }), emptyList(),
+            entries.map { SourceForumCandidateV1(it.entryId, it.label, it.startPid, it.provenancePostId, it.displayOrder, it.nextStartPid) },
+            page.candidatesComplete, page.catalogueSource, SourceForumCoverV1.Absent, page.normalizedBytes, 2)
+        assertEquals(page, sdk.toReaderPage(book))
+        assertThrows(IllegalArgumentException::class.java) { sdk.copy(schemaVersion = 1).toReaderPage(book) }
+        val decoded = ForumCacheCodec.decodePage(encoded, current)
+        assertEquals(page, decoded)
+        assertEquals(entries, decoded.candidates)
+        assertEquals(page.catalogueSource, decoded.catalogueSource)
+        assertTrue(decoded.candidatesComplete)
+        assertEquals(current, ForumCacheCodec.decodeLease(encoded.getValue("lease").jsonObject))
+        assertThrows(IllegalArgumentException::class.java) { ForumCacheCodec.page(lease, page) }
+        assertThrows(IllegalArgumentException::class.java) { ForumCacheCodec.decodePage(encoded, lease) }
+        assertThrows(IllegalArgumentException::class.java) {
+            ForumCacheCodec.decodePage(JsonObject(encoded + ("catalogueSource" to JsonNull)), current)
+        }
+        assertThrows(IllegalArgumentException::class.java) { page.copy(catalogueSource = null) }
+        assertThrows(IllegalArgumentException::class.java) { page.copy(candidates = entries + entries.last().copy(entryId = "overflow", startPid = "overflow", displayOrder = 4096)) }
+        val missing = JsonObject(encoded + ("candidates" to JsonArray(encoded.getValue("candidates").jsonArray.map {
+            JsonObject(it.jsonObject - "nextStartPid")
+        })))
+        assertThrows(IllegalArgumentException::class.java) { ForumCacheCodec.decodePage(missing, current) }
+        val dependency = ForumPageDependency(1, "physical-1", "revision", "b".repeat(64))
+        val catalogue = VerifiedForumCatalogue(current, "c".repeat(64), Instant.EPOCH, entries.map { VerifiedForumEntry(it) }, listOf(dependency))
+        val stored = ForumCacheCodec.catalogue(catalogue)
+        assertEquals(catalogue, ForumCacheCodec.decodeCatalogue(stored, current))
+        assertThrows(IllegalArgumentException::class.java) { ForumCacheCodec.decodeCatalogue(stored, lease) }
+        assertThrows(IllegalArgumentException::class.java) { ForumCacheCodec.catalogue(catalogue.copy(lease = lease)) }
+    }
+
 
     @Test fun forgedCachedSourceOwnerRoleIndexFloorAndCandidateProvenanceAreRejectedWithoutLegacyFallback() {
         val encoded = ForumCacheCodec.page(lease, cachePage())

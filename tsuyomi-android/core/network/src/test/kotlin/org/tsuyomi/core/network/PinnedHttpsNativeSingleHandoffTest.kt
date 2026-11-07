@@ -284,9 +284,10 @@ class PinnedHttpsNativeSingleHandoffTest {
     @Test fun nativeGetOmitsUndeclaredAcceptAndPreservesClosedNoBodyGrammar() = runBlocking {
         LoopbackHostTls().use { tls ->
             val pinned = transport(tls)
-            pinned.executeSingleHandoff(request().copy(method = NetworkMethod.GET, body = null, headers = mapOf("User-Agent" to "exact-UA")), pins)
+            pinned.executeSingleHandoff(request().copy(method = NetworkMethod.GET, body = null, headers = emptyMap()), pins)
             val raw = tls.recordedRequest()
             assertTrue(raw.startsWith("GET /favorite HTTP/1.1")); assertFalse(raw.contains("Accept:")); assertFalse(raw.contains("Content-Length:"))
+            assertFalse(Regex("(?im)^User-Agent:").containsMatchIn(raw))
             rejected(HostNetworkError.INVALID_REQUEST) { pinned.executeSingleHandoff(request().copy(method = NetworkMethod.GET), pins) }
         }
     }

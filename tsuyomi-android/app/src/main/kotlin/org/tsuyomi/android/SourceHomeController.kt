@@ -67,6 +67,18 @@ internal class SourceHomeController : Closeable {
     val selectedFilters: Map<String, String>
         get() = activeEntry()?.selectedFilters.orEmpty()
 
+    fun adoptCover(summary: org.tsuyomi.shared.sourcecontract.SourceBookSummary) {
+        if (summary.coverUrl == null || summary.identity.sourceId != sourceIdentity) return
+        fun upgrade(page: SourceHomePage?): SourceHomePage? = page?.copy(sections = page.sections.map { section ->
+            section.copy(items = section.items.map { item ->
+                if (item.identity == summary.identity) item.copy(coverUrl = summary.coverUrl, coverPurpose = summary.coverPurpose) else item
+            })
+        })
+        cache.entries.forEach { entry ->
+            entry.setValue(entry.value.copy(page = upgrade(entry.value.page), cursorPages = entry.value.cursorPages.map { requireNotNull(upgrade(it)) }))
+        }
+        if (state is SourceHomeViewState.Content) publish()
+    }
     fun acceptVerifiedPage(page: SourceHomePage) {
         generation += 1L
         replacementJob?.cancel()
@@ -487,6 +499,15 @@ internal class SourceHomeController : Closeable {
     ) {
         val incomingPrimaryFilter = incoming.filters.firstOrNull()
         val existing = cache[requestKey]
+        val knownCovers = cache.values.asSequence().flatMap { (it.cursorPages + listOfNotNull(it.page)).asSequence() }
+            .flatMap { it.sections.asSequence() }.flatMap { it.items.asSequence() }
+            .filter { it.coverUrl != null }.associateBy { it.identity }
+        val enriched = if (knownCovers.isEmpty()) incoming else incoming.copy(sections = incoming.sections.map { section ->
+            section.copy(items = section.items.map { summary ->
+                val known = knownCovers[summary.identity]
+                if (summary.coverUrl == null && known != null) summary.copy(coverUrl = known.coverUrl, coverPurpose = known.coverPurpose) else summary
+            })
+        })
         val normalizedSelection = normalizedEntrySelection(incoming, existing?.selectedFilters.orEmpty())
         val normalizedPrimary = incomingPrimaryFilter
             ?.let { filter -> normalizedSelection[filter.id] }
@@ -510,8 +531,8 @@ internal class SourceHomeController : Closeable {
         cache[normalizedKey] = CacheEntry(
             queryKey = normalizedKey,
             selectedFilters = normalizedSelection,
-            page = incoming,
-            cursorPages = listOf(incoming),
+            page = enriched,
+            cursorPages = listOf(enriched),
             pageEpoch = ++nextPageEpoch,
             firstVisibleItemIndex = existing?.firstVisibleItemIndex ?: 0,
             firstVisibleItemScrollOffset = existing?.firstVisibleItemScrollOffset ?: 0,

@@ -116,6 +116,7 @@ import org.tsuyomi.shared.locator.ReaderLocator
 import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.locator.bookmarkPositionKey
 import org.tsuyomi.shared.sourcecontract.ReaderNavigationTarget
+import org.tsuyomi.shared.sourcecontract.ReaderNavigationCountUnit
 
 @Composable
 internal fun ReaderTopChrome(
@@ -605,6 +606,7 @@ internal fun ReaderAuxiliarySheet(
     onSelectBookmark: (ReaderLocator) -> Unit,
     onRemoveBookmark: (ReaderLocator) -> Unit,
     currentFragment: String? = null,
+    navigationCountUnit: ReaderNavigationCountUnit = ReaderNavigationCountUnit.CHAPTER,
     directoryControls: (@Composable () -> Unit)? = null,
 ) {
     val currentTargetKey = readerNavigationKey(currentContentId, currentFragment)
@@ -654,7 +656,11 @@ internal fun ReaderAuxiliarySheet(
                 horizontalArrangement = Arrangement.End,
             ) {
                 TsuyomiButton(
-                    text = stringResource(R.string.reader_expand_full_contents, navigationTargets.size),
+                    text = stringResource(when (navigationCountUnit) {
+                        ReaderNavigationCountUnit.CHAPTER -> R.string.reader_expand_full_contents
+                        ReaderNavigationCountUnit.PAGE -> R.string.reader_expand_full_pages
+                        ReaderNavigationCountUnit.ENTRY -> R.string.reader_expand_full_entries
+                    }, navigationTargets.size),
                     onClick = { scope.launch { controller.expand() } },
                     style = TsuyomiButtonStyle.TEXT,
                     modifier = Modifier.testTag("reader-expand-full-contents"),

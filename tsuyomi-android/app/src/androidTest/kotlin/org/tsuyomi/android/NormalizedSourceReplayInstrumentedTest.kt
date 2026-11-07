@@ -23,11 +23,15 @@ import org.tsuyomi.shared.sourcecontract.ReaderDocument
 import org.tsuyomi.shared.sourcecontract.SourceBookDetail
 import org.tsuyomi.shared.sourcecontract.SourceChapter
 import org.tsuyomi.shared.sourcecontract.SourceDirectory
+import org.tsuyomi.shared.sourcecontract.SourceDirectoryUnit
 import org.tsuyomi.shared.sourcecontract.SourceHomeFeature
 import org.tsuyomi.shared.sourcecontract.SourceHomeFilter
 import org.tsuyomi.shared.sourcecontract.SourceHomeFilterOption
 import org.tsuyomi.shared.sourcecontract.SourceHomePage
 import org.tsuyomi.shared.sourcecontract.SourceHomeSection
+import org.tsuyomi.shared.sourcecontract.ForumSourceLease
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
 
 internal class NormalizedSourceReplayInstrumentedTest : SourceFlowInstrumentedTestFixture() {
     @Test
@@ -40,6 +44,31 @@ internal class NormalizedSourceReplayInstrumentedTest : SourceFlowInstrumentedTe
         assertEquals(detail, store.readDetail(book.identity))
         assertEquals(author, store.readDetail(book.identity)?.summary?.authorReference)
         assertEquals(false, store.readDetail(book.identity)?.directoryAvailable)
+    }
+
+    @Test
+    fun forum_inventory_candidates_preserve_durable_partition_without_claiming_readability() = runBlocking {
+        val store = NormalizedSourceStore(context)
+        val book = BookIdentity.Remote("org.tsuyomi.test.forum.inventory", "thread")
+        val lease = ForumSourceLease(book, "thread", "package", "grant", "actor", "a".repeat(64), "navigation", "owner", 2)
+        val pages = (1..908).toSet()
+        assertTrue(store.forumPageCandidates(lease, pages).isEmpty())
+        // A nonempty but corrupt normalized record is only a candidate; normal decode must still reject it.
+        store.writeForumRecord(ForumCacheCodec.key(lease, "page:1"), "{\"kind\":\"page\"}".encodeToByteArray()) { it() }
+        store.writeForumRecord(ForumCacheCodec.key(lease, "page:2"), byteArrayOf()) { it() }
+        assertEquals(setOf(1), store.forumPageCandidates(lease, pages))
+        val corrupt = requireNotNull(store.readForumRecord(ForumCacheCodec.key(lease, "page:1")))
+        assertTrue(runCatching { ForumCacheCodec.decodePage(Json.parseToJsonElement(corrupt.decodeToString()).jsonObject, lease) }.isFailure)
+        assertEquals(setOf(1), store.forumPageCandidates(lease.copy(packageRevision = "replacement", grantRevision = "replacement-grant"), pages))
+        for (foreign in listOf(lease.copy(book = book.copy(remoteBookId = "other")),
+            lease.copy(sourceFingerprint = "b".repeat(64), credentialRevision = "other-actor"),
+            lease.copy(navigationRevision = "other-navigation"), lease.copy(ownerId = "other-owner"), lease.copy(verifierVersion = 1))) {
+            assertTrue(store.forumPageCandidates(foreign, pages).isEmpty())
+        }
+        assertTrue(store.forumPageCandidates(lease, setOf(2, 908)).isEmpty())
+        val file = File(context.noBackupFilesDir, "normalized-source-content/forum/${ForumCacheCodec.key(lease, "page:1")}.json")
+        assertTrue(file.delete())
+        assertTrue(store.forumPageCandidates(lease, pages).isEmpty())
     }
 
     @Test
@@ -387,7 +416,7 @@ internal class NormalizedSourceReplayInstrumentedTest : SourceFlowInstrumentedTe
             ),
         )
 
-        legacyDetailFile(legacyIdentity).apply {
+        legacyNormalizedFile(legacyIdentity, "detail").apply {
             parentFile?.mkdirs()
             writeText(
                 """{"schema":1,"kind":"detail","summary":{"identity":{"sourceId":"org.tsuyomi.wenku8","remoteBookId":"5678"},"title":"旧缓存详情","author":null,"coverUrl":null,"canonicalUrl":"https://www.wenku8.net/book/5678.htm"},"description":null,"tags":[],"status":null}""",
@@ -398,6 +427,82 @@ internal class NormalizedSourceReplayInstrumentedTest : SourceFlowInstrumentedTe
         val legacy = store.readDetail(legacyIdentity)
         assertEquals("旧缓存详情", legacy?.summary?.title)
         assertNull(legacy?.lastUpdatedDate)
+    }
+
+    @Test
+    fun legacy_directory_provenance_reloads_without_retiring_metadata_document_or_progress() = runBlocking {
+        val packageInfo = installFixture()
+        val authority = SourceGatewayFactory.durableOwner(context, packageInfo)
+        val identity = BookIdentity.Remote(SOURCE_FLOW_TEST_SOURCE_ID, "legacy-directory-unit")
+        val book = summary(identity.sourceId, identity.remoteBookId, "Retained metadata")
+        val detail = SourceBookDetail(book, "Retained description", emptyList(), null)
+        val chapter = SourceChapter("member", "Retained member", "https://www.wenku8.net/book/legacy-directory-unit/member")
+        val directory = SourceDirectory(identity, listOf(chapter))
+        val document = ReaderDocument(DocumentIdentity(identity, chapter.chapterId), chapter.title,
+            listOf(ReaderBlock.Paragraph("body", "Retained downloaded text")))
+        val store = NormalizedSourceStore(context)
+        store.writeDetail(detail, authority); store.writeDirectory(directory, authority); store.writeDocument(identity, document, authority)
+        val legacy = legacyNormalizedFile(identity, "directory", authority)
+        legacy.writeText(org.json.JSONObject(legacy.readText()).apply { remove("unit") }.toString())
+        val at = java.time.Instant.parse("2026-11-07T00:00:00Z")
+        library.addToLibrary(LibraryBook(identity, book.title, at, at, canonicalUrl = book.canonicalUrl))
+        val progress = org.tsuyomi.shared.librarydomain.ReadingProgress(identity,
+            ReaderLocator(document.identity, blockId = "body", characterOffset = 3, chapterProgress = 0.4, capturedAt = at))
+        library.saveProgress(progress)
+        var directoryReads = 0
+        controller { FakeSession(directoryResult = {
+            directoryReads++
+            directory
+        }) }.use { flow ->
+            flow.open(packageInfo)
+            assertTrue(flow.prepareDetail(identity))
+            assertEquals(detail, (flow.detailState as SourceBookState.Content).value)
+            assertTrue(flow.directoryState is SourceBookState.Loading)
+            assertNull(store.readDirectory(identity, authority))
+            assertEquals(document, store.readDocument(identity, chapter.chapterId, authority))
+            assertEquals(progress, library.progress(identity))
+            val refreshed = flow.requestDirectory(book) as SourceBookState.Content
+            assertEquals(1, directoryReads)
+            assertEquals(SourceDirectoryUnit.CHAPTER, refreshed.value.unit)
+            assertEquals(directory, store.readDirectory(identity, authority))
+            assertEquals(detail, store.readDetail(identity, authority))
+            assertEquals(document, store.readDocument(identity, chapter.chapterId, authority))
+            assertEquals(progress, library.progress(identity))
+        }
+    }
+
+    @Test
+    fun online_directory_refresh_replaces_cached_pages_with_chapters_under_same_authority() = runBlocking {
+        val packageInfo = installFixture()
+        val authority = SourceGatewayFactory.durableOwner(context, packageInfo)
+        val identity = BookIdentity.Remote(SOURCE_FLOW_TEST_SOURCE_ID, "page-directory-refresh")
+        val book = summary(identity.sourceId, identity.remoteBookId, "Retained metadata")
+        val detail = SourceBookDetail(book, "Retained description", emptyList(), null)
+        val page = SourceChapter("page-1", "Page 1", "https://www.wenku8.net/book/page-directory-refresh/page-1")
+        val cached = SourceDirectory(identity, listOf(page), SourceDirectoryUnit.PAGE)
+        val chapter = page.copy(chapterId = "owner-entry", title = "Author chapter")
+        val fresh = SourceDirectory(identity, listOf(chapter), SourceDirectoryUnit.CHAPTER)
+        val store = NormalizedSourceStore(context)
+        store.writeDetail(detail, authority)
+        store.writeDirectory(cached, authority)
+        var directoryReads = 0
+        controller { FakeSession(directoryResult = { directoryReads++; fresh }) }.use { flow ->
+            flow.open(packageInfo)
+            assertTrue(flow.prepareDetail(identity))
+            assertEquals(cached, (flow.directoryState as SourceBookState.Content).value)
+            assertEquals(0, directoryReads)
+            val refreshed = flow.requestDirectory(book) as SourceBookState.Content
+            assertEquals(1, directoryReads)
+            assertEquals(fresh, refreshed.value)
+            assertEquals(fresh, store.readDirectory(identity, authority))
+            assertEquals(detail, store.readDetail(identity, authority))
+        }
+        controller { FakeSession(directoryResult = { throw AssertionError("Offline replay requested a directory") }) }.use { recreated ->
+            recreated.open(packageInfo)
+            assertTrue(recreated.prepareDetail(identity))
+            assertEquals(fresh, (recreated.directoryState as SourceBookState.Content).value)
+            assertEquals(fresh, (recreated.requestDirectory(book, offlineOnly = true) as SourceBookState.Content).value)
+        }
     }
 
     @Test
@@ -500,10 +605,10 @@ internal class NormalizedSourceReplayInstrumentedTest : SourceFlowInstrumentedTe
         assertEquals(home, store.readHome(book.identity.sourceId, "package", "credentials", emptyMap(), null))
     }
 
-    private fun legacyDetailFile(identity: BookIdentity.Remote): File {
+    private fun legacyNormalizedFile(identity: BookIdentity.Remote, kind: String, authority: String? = null): File {
         val key = MessageDigest.getInstance("SHA-256")
-            .digest("${identity.sourceId}\u0000${identity.remoteBookId}\u0000".toByteArray(Charsets.UTF_8))
+            .digest(("${identity.sourceId}\u0000${identity.remoteBookId}\u0000" + (authority?.let { "\u0000$it" } ?: "")).toByteArray(Charsets.UTF_8))
             .joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
-        return File(context.noBackupFilesDir, "normalized-source-content/detail/$key.json")
+        return File(context.noBackupFilesDir, "normalized-source-content/$kind/$key.json")
     }
 }

@@ -112,6 +112,162 @@ class HostNetworkGatewayProtectedSourceTest {
         },
     )
 
+    @Test fun acceptedSameOperationResponseRechecksEachNativeContextWithoutSecondHandoff() = runBlocking {
+        val detailRule = ProtectedSourceReadRule("detail.read", surface, emptyList(), referrer)
+        val directoryRule = ProtectedSourceReadRule("directory.read", surface, emptyList(), referrer)
+        val scopedGrant = protectedGrant.copy(protectedReadRules = listOf(detailRule, directoryRule))
+        val detail = ProtectedSourceRequestContext(detailRule, exact, emptyList())
+        val directory = ProtectedSourceRequestContext(directoryRule, exact, emptyList())
+        val calls = mutableListOf<HostHttpRequest>()
+        val gateway = nativeGateway(HostHttpTransport { value -> calls += value
+            HostHttpResponse(200, value.url, responseHeaders("content-type" to "text/html; charset=utf-8"), "same page".encodeToByteArray()) })
+        val slot = gateway.nativeReadResponseSlot()
+        var admissions = 0
+        val first = gateway.request(scopedGrant, exact, protectedContext = detail, responseSlot = slot, admission = { admissions++ })
+        assertFalse(slot.hasAdmittedResponse(exact)) // Raw transport alone is not final parser admission.
+        slot.admitResponse(first)
+        val before = admissions
+        val second = gateway.request(scopedGrant, exact, protectedContext = directory, responseSlot = slot, admission = { admissions++ })
+        assertSame(first, second)
+        assertEquals(1, calls.size)
+        assertTrue(admissions > before)
+        assertFalse(slot.hasAdmittedResponse(exact)) // The second consumer must independently finish.
+        slot.admitResponse(second)
+        assertHostFailure { gateway.request(scopedGrant, exact.copy(decode = DecodeMode.AUTO), protectedContext = directory, responseSlot = slot) }
+        assertEquals(1, calls.size)
+        slot.close()
+    }
+
+    @Test fun ownResponseCookieEvolutionReusesAcrossDetailDirectoryAndForumButForeignImportDoesNot() = runBlocking {
+        val rules = listOf("detail.read", "directory.read", "forum.page").map {
+            ProtectedSourceReadRule(it, surface, emptyList(), referrer)
+        }
+        val scopedGrant = protectedGrant.copy(protectedReadRules = rules)
+        val contexts = rules.map { ProtectedSourceRequestContext(it, exact, emptyList()) }
+        val calls = mutableListOf<HostHttpRequest>()
+        val gateway = nativeGateway(HostHttpTransport { value -> calls += value
+            HostHttpResponse(200, value.url, responseHeaders("content-type" to "text/html", "set-cookie" to "visit=updated; Secure; Path=/"), "body".encodeToByteArray()) })
+        gateway.importSourceCookies(scopedGrant, origin, "sid=original", null)
+        val slot = gateway.nativeReadResponseSlot()
+        val response = gateway.request(scopedGrant, exact, protectedContext = contexts[0], responseSlot = slot)
+        assertEquals("sid=original", calls.single().headers["cookie"])
+        assertFalse(slot.hasAdmittedResponse(exact))
+        slot.admitResponse(response)
+        for (context in contexts.drop(1)) {
+            assertTrue(slot.hasAdmittedResponse(exact))
+            val reused = gateway.request(scopedGrant, exact, protectedContext = context, responseSlot = slot)
+            assertSame(response, reused)
+            assertEquals(1, calls.size)
+            assertFalse(slot.hasAdmittedResponse(exact))
+            slot.admitResponse(reused)
+        }
+        gateway.importSourceCookies(scopedGrant, origin, "sid=other", null)
+        val fresh = gateway.request(scopedGrant, exact, protectedContext = contexts[1], responseSlot = slot)
+        assertNotSame(response, fresh)
+        assertEquals(2, calls.size)
+        assertEquals("sid=other; visit=updated", calls.last().headers["cookie"])
+        slot.close()
+    }
+
+    @Test fun foreignCookieImportDuringPhysicalResponseCannotBecomeReuseBaseline() = runBlocking {
+        val readRule = ProtectedSourceReadRule("detail.read", surface, emptyList(), referrer)
+        val scopedGrant = protectedGrant.copy(protectedReadRules = listOf(readRule))
+        val context = ProtectedSourceRequestContext(readRule, exact, emptyList())
+        var calls = 0
+        lateinit var gateway: HostNetworkGateway
+        gateway = nativeGateway(HostHttpTransport { value ->
+            if (++calls == 1) gateway.importSourceCookies(scopedGrant, origin, "sid=other", null)
+            HostHttpResponse(200, value.url, responseHeaders("set-cookie" to "visit=updated; Secure; Path=/"), "body".encodeToByteArray())
+        })
+        gateway.importSourceCookies(scopedGrant, origin, "sid=original", null)
+        val slot = gateway.nativeReadResponseSlot()
+        val response = gateway.request(scopedGrant, exact, protectedContext = context, responseSlot = slot)
+        slot.admitResponse(response)
+        assertFalse(slot.hasAdmittedResponse(exact))
+        gateway.request(scopedGrant, exact, protectedContext = context, responseSlot = slot)
+        assertEquals(2, calls)
+        slot.close()
+    }
+
+    @Test fun foreignCookieResponseAfterOwnStorageCannotBecomeReuseBaseline() = runBlocking {
+        val readRule = ProtectedSourceReadRule("detail.read", surface, emptyList(), referrer)
+        val scopedGrant = protectedGrant.copy(protectedReadRules = listOf(readRule))
+        val context = ProtectedSourceRequestContext(readRule, exact, emptyList())
+        var calls = 0
+        var stored = false
+        var foreignStored = false
+        val gateway = HostNetworkGateway(HostHttpTransport { value ->
+            HostHttpResponse(200, value.url, responseHeaders("content-type" to "image/png",
+                "set-cookie" to "sid=foreign; Secure; Path=/"), byteArrayOf(1))
+        }, nativeSingleHandoff = HostNativeSingleHandoffTransport { value ->
+            requireNotNull(value.nativeAcceptance).invoke()
+            calls++
+            stored = false
+            HostHttpResponse(200, value.url, responseHeaders("set-cookie" to "visit=updated; Secure; Path=/"), "body".encodeToByteArray())
+        })
+        val slot = gateway.nativeReadResponseSlot()
+        val response = gateway.request(scopedGrant, exact, protectedContext = context, responseSlot = slot, admission = {
+            // First post-transport admission precedes storage; the next follows decode.
+            if (calls == 1 && !foreignStored) {
+                if (!stored) stored = true
+                else {
+                    foreignStored = true
+                    gateway.fetchMedia(scopedGrant, "${origin.canonical}/image.png", null)
+                }
+            }
+        })
+        assertTrue(foreignStored)
+        slot.admitResponse(response)
+        assertFalse(slot.hasAdmittedResponse(exact))
+        gateway.request(scopedGrant, exact, protectedContext = context, responseSlot = slot)
+        assertEquals(2, calls)
+        slot.close()
+    }
+
+    @Test fun retiredAdmissionAndClosedOrForeignGatewayCannotBorrowAcceptedResponse() = runBlocking {
+        val readRule = ProtectedSourceReadRule("detail.read", surface, emptyList(), referrer)
+        val scopedGrant = protectedGrant.copy(protectedReadRules = listOf(readRule))
+        val context = ProtectedSourceRequestContext(readRule, exact, emptyList())
+        var calls = 0
+        val transport = HostHttpTransport { value -> calls++
+            HostHttpResponse(200, value.url, responseHeaders("content-type" to "text/html"), "body".encodeToByteArray()) }
+        val gateway = nativeGateway(transport)
+        val slot = gateway.nativeReadResponseSlot()
+        var response = gateway.request(scopedGrant, exact, protectedContext = context, responseSlot = slot)
+        slot.admitResponse(response)
+        try {
+            gateway.request(scopedGrant, exact, protectedContext = context, responseSlot = slot,
+                admission = { throw java.util.concurrent.CancellationException("retired") })
+            fail("Retired consumer reused response")
+        } catch (_: java.util.concurrent.CancellationException) { }
+        assertEquals(1, calls)
+        assertFalse(slot.hasAdmittedResponse(exact))
+        response = gateway.request(scopedGrant, exact, protectedContext = context, responseSlot = slot)
+        slot.admitResponse(response)
+        nativeGateway(transport).request(scopedGrant, exact, protectedContext = context, responseSlot = slot)
+        slot.admitResponse(response)
+        assertFalse(slot.hasAdmittedResponse(exact))
+        slot.close()
+        gateway.request(scopedGrant, exact, protectedContext = context, responseSlot = slot)
+        assertEquals(4, calls)
+    }
+
+    @Test fun failedPhysicalReadNeverBecomesAcceptedResponse() = runBlocking {
+        val readRule = ProtectedSourceReadRule("detail.read", surface, emptyList(), referrer)
+        val scopedGrant = protectedGrant.copy(protectedReadRules = listOf(readRule))
+        val context = ProtectedSourceRequestContext(readRule, exact, emptyList())
+        var calls = 0
+        val gateway = nativeGateway(HostHttpTransport { value ->
+            if (++calls == 1) throw HostNetworkException(HostNetworkError.TRANSPORT)
+            HostHttpResponse(200, value.url, responseHeaders("content-type" to "text/html"), "body".encodeToByteArray()) })
+        val slot = gateway.nativeReadResponseSlot()
+        assertHostFailure { gateway.request(scopedGrant, exact, protectedContext = context, responseSlot = slot) }
+        assertFalse(slot.hasAdmittedResponse(exact))
+        gateway.request(scopedGrant, exact, protectedContext = context, responseSlot = slot)
+        assertEquals(2, calls)
+        slot.close()
+    }
+
     @Test fun ordinaryMethodsQueriesAndEncodedAliasesNeverReachTransport() = runBlocking {
         val transport = RecordingTransport(); val gateway = HostNetworkGateway(transport)
         for (method in NetworkMethod.entries) for (path in listOf("/private/42/favorite", "/%70rivate/42/favorite", "/private/%34%32/favorite", "/private/other/favorite")) {

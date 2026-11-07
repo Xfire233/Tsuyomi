@@ -88,6 +88,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Rule
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Ignore
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.tsuyomi.core.display.DisplayDecisionReason
@@ -107,6 +108,7 @@ import org.tsuyomi.shared.sourcecontract.ReaderNavigationTarget
 import org.tsuyomi.shared.sourcecontract.RemoteTarget
 import org.tsuyomi.shared.sourcecontract.SourceBookSummary
 import org.tsuyomi.shared.sourcecontract.SourceAuthorReference
+import org.tsuyomi.shared.sourcecontract.SourceDirectoryUnit
 import kotlin.math.abs
 
 
@@ -366,6 +368,65 @@ class BookDetailInstrumentedTest {
             order.performTouchInput { click() }
             compose.onNodeWithContentDescription(context.getString(R.string.book_order_descending)).assertIsDisplayed()
             compose.runOnIdle { assertTrue(descending && unreadOnly) }
+        }
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun directoryCountsUseAdmittedUnitsAndPreserveReadingAndRowTargets() {
+        val remote = sourceBook().identity
+        val local = BookIdentity.Local("01234567-89ab-cdef-0123-456789abcdef")
+        // Identical page-shaped labels/IDs on chapter paths ensure copy never classifies semantics.
+        val pages = (1..880).map { chapter("page-$it", "第${it}页", "同一目录") }
+        val authored = pages.take(2).mapIndexed { index, target -> target.copy(fragment = "anchor-$index") }
+        val cases = listOf(
+            BookDirectory(remote, pages, unit = SourceDirectoryUnit.PAGE),
+            BookDirectory(remote, pages.take(2), unit = SourceDirectoryUnit.CHAPTER),
+            BookDirectory(remote, pages.take(2)),
+            BookDirectory(local, authored, authoredNavigation = true),
+            BookDirectory(BookIdentity.Local("01234567-89ab-cdef-0123-456789abcdee"), pages.take(2)),
+        )
+        var directory by mutableStateOf(cases.first())
+        val selected = mutableListOf<ReaderNavigationTarget>()
+        val continued = mutableListOf<ReaderNavigationTarget>()
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        compose.setContent {
+            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(420.dp, 1100.dp))) {
+                DisplayEnvironmentProvider(standardTestEnvironment) { MaterialTheme {
+                    BookDetailScreen(
+                        state = BookScreenState.Content(BookDetailContent(directory.identity, "目录单位")),
+                        directoryState = BookScreenState.Content(directory),
+                        localState = DetailLocalState(), mutation = null,
+                        coverState = CoverUiState.Fallback(FallbackSpec("目录单位", null)),
+                        unreadOnly = false, descending = false, selectedChapterId = null,
+                        cacheState = DetailCacheState(), onCacheAction = {}, onSetRating = {},
+                        onSearchAuthor = null, onToggleUnreadOnly = {}, onToggleOrder = {},
+                        onSelectChapter = { selected += it }, onContinueReading = { continued += it },
+                        onAddToLibrary = {}, onRequestRemoveFromLibrary = {}, onRetry = {},
+                        onUseOfflineCache = {}, onOpenVerification = {}, onKeepDefaultLibrary = {},
+                    )
+                } }
+            }
+        }
+        for (candidate in cases) {
+            compose.runOnIdle { directory = candidate; selected.clear(); continued.clear() }
+            val isPage = candidate.unit == SourceDirectoryUnit.PAGE
+            val count = candidate.navigationTargets.size
+            val countLabel = context.getString(if (isPage) R.string.book_page_count else R.string.book_chapter_count, count)
+            // The full-directory total and the merged, accessible volume button both expose the unit.
+            compose.onAllNodesWithText(countLabel, useUnmergedTree = true).assertCountEquals(2)
+            compose.onAllNodesWithText(context.getString(if (isPage) R.string.book_chapter_count else R.string.book_page_count, count),
+                useUnmergedTree = true).assertCountEquals(0)
+            compose.onNodeWithText("同一目录").assert(hasStateDescription(context.getString(R.string.book_volume_expanded)))
+            compose.onNodeWithTag("detail-unread-filter").assert(hasStateDescription(context.getString(
+                if (isPage) R.string.book_unread_filter_all_pages else R.string.book_unread_filter_all)))
+            compose.onNodeWithTag("detail-reading-fab").assertIsDisplayed().performClick()
+            val target = candidate.navigationTargets[1]
+            compose.onNodeWithTag("detail-chapter-${target.contentId}").assertIsDisplayed().performClick()
+            compose.runOnIdle {
+                assertEquals(listOf(candidate.navigationTargets.first()), continued)
+                assertEquals(listOf(target), selected)
+            }
         }
     }
 
@@ -2391,6 +2452,133 @@ class BookDetailInstrumentedTest {
         compose.onNodeWithText(context.getString(R.string.book_stop_update_checks)).assertDoesNotExist()
         compose.onNodeWithText(context.getString(R.string.book_open_source_website)).performClick()
         compose.runOnIdle { assertEquals(1, websiteCalls); assertEquals(0, cacheCalls) }
+    }
+
+    @Test
+    fun readyDirectoryRemainsUsableWhileMetadataLoadsFailsAndRecoversStandard() =
+        assertReadyDirectoryMetadataRecovery(eink = false)
+
+    @Ignore("E-ink execution deferred by the 2026-10-09 pause; requires explicit affected-scope authorization")
+    @Test
+    fun readyDirectoryRemainsUsableWhileMetadataLoadsFailsAndRecoversEink() =
+        assertReadyDirectoryMetadataRecovery(eink = true)
+
+    @OptIn(ExperimentalTestApi::class)
+    private fun assertReadyDirectoryMetadataRecovery(eink: Boolean) {
+        val book = sourceBook()
+        val chapter = chapter("ready-chapter", "已缓存的真实章节", "正文")
+        var metadata: BookScreenState<BookDetailContent> by mutableStateOf(BookScreenState.Loading)
+        var metadataRetries = 0
+        var metadataVerification = 0
+        var directoryRetries = 0
+        var directoryVerification = 0
+        val selected = mutableListOf<ReaderNavigationTarget>()
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        compose.setContent {
+            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(420.dp, 900.dp))) {
+                val environment = if (eink) standardTestEnvironment.copy(
+                    preferences = standardTestEnvironment.preferences.copy(displayPreference = DisplayPreference.EINK),
+                    effectiveProfile = DisplayProfile.EINK, decisionReason = DisplayDecisionReason.MANUAL_EINK,
+                    motionPolicy = MotionPolicy.INSTANT) else standardTestEnvironment
+                DisplayEnvironmentProvider(environment) { MaterialTheme {
+                    BookDetailScreen(state = metadata, selectedSummary = book,
+                        directoryState = BookScreenState.Content(BookDirectory(book.identity, listOf(chapter))),
+                        localState = DetailLocalState(progressChapterId = chapter.contentId), mutation = null,
+                        coverState = CoverUiState.Fallback(FallbackSpec(book.title, null)), unreadOnly = false,
+                        descending = false, selectedChapterId = chapter.contentId, cacheState = DetailCacheState(),
+                        onCacheAction = {}, onSetRating = {}, onSearchAuthor = null, onToggleUnreadOnly = {}, onToggleOrder = {},
+                        onSelectChapter = { selected += it }, onContinueReading = {}, onAddToLibrary = {}, onRequestRemoveFromLibrary = {},
+                        onRetry = { metadataRetries++ }, onRetryDirectory = { directoryRetries++ }, onUseOfflineCache = {},
+                        onOpenVerification = { metadataVerification++ }, onOpenDirectoryVerification = { directoryVerification++ },
+                        onKeepDefaultLibrary = {})
+                } }
+            }
+        }
+        compose.onNodeWithText(book.title).assertIsDisplayed()
+        compose.onNodeWithText(context.getString(R.string.book_loading_detail)).assertIsDisplayed()
+        compose.onNodeWithText(chapter.title).assertIsDisplayed().performClick()
+        compose.onNodeWithText(context.getString(R.string.book_introduction)).assertDoesNotExist()
+        compose.runOnIdle { metadata = BookScreenState.Failure("详情会话需要验证", verificationRequired = true,
+            offlineCacheAvailable = false, retryLabel = "恢复详情会话") }
+        compose.onNodeWithText("详情会话需要验证").assertIsDisplayed()
+        compose.onNodeWithText(chapter.title).assertIsDisplayed().performClick()
+        compose.onNodeWithText("恢复详情会话").performClick()
+        compose.runOnIdle { metadata = BookScreenState.Failure("详情请求超时", offlineCacheAvailable = false, retryLabel = "重试详情") }
+        compose.onNodeWithText("重试详情").performClick()
+        compose.runOnIdle {
+            assertEquals(1, metadataRetries)
+            assertEquals(1, metadataVerification)
+            assertEquals(0, directoryRetries)
+            assertEquals(0, directoryVerification)
+            assertEquals(listOf(chapter, chapter), selected)
+            metadata = BookScreenState.Content(bookDetail(book, description = "真正取得的详情简介", tags = listOf("真实标签")))
+        }
+        compose.onNodeWithText("真实标签").assertIsDisplayed()
+        compose.onNodeWithText(chapter.title).assertIsDisplayed()
+        compose.onNodeWithText(context.getString(R.string.book_loading_detail)).assertDoesNotExist()
+    }
+
+    @Test
+    fun retainedDirectoryRefreshFailureOffersOnlyTargetedRecoveryStandard() =
+        assertRetainedDirectoryTargetedRecovery(eink = false)
+
+    @Ignore("E-ink execution deferred by the 2026-10-09 pause; requires explicit affected-scope authorization")
+    @Test
+    fun retainedDirectoryRefreshFailureOffersOnlyTargetedRecoveryEink() =
+        assertRetainedDirectoryTargetedRecovery(eink = true)
+
+    @OptIn(ExperimentalTestApi::class)
+    private fun assertRetainedDirectoryTargetedRecovery(eink: Boolean) {
+        val book = sourceBook()
+        val chapter = chapter("retained-chapter", "刷新失败仍可阅读的章节", "正文")
+        var metadata: BookScreenState<BookDetailContent> by mutableStateOf(BookScreenState.Content(bookDetail(book)))
+        var refreshFailure: BookScreenState.Failure? by mutableStateOf(
+            BookScreenState.Failure("目录刷新超时", offlineCacheAvailable = false, retryLabel = "重试目录"))
+        var metadataRetries = 0
+        var metadataVerification = 0
+        var directoryRetries = 0
+        var directoryVerification = 0
+        var selected = 0
+        compose.setContent {
+            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(420.dp, 900.dp))) {
+                val environment = if (eink) standardTestEnvironment.copy(
+                    preferences = standardTestEnvironment.preferences.copy(displayPreference = DisplayPreference.EINK),
+                    effectiveProfile = DisplayProfile.EINK, decisionReason = DisplayDecisionReason.MANUAL_EINK,
+                    motionPolicy = MotionPolicy.INSTANT) else standardTestEnvironment
+                DisplayEnvironmentProvider(environment) { MaterialTheme {
+                    BookDetailScreen(state = metadata, selectedSummary = book, directoryRefreshFailure = refreshFailure,
+                        directoryState = BookScreenState.Content(BookDirectory(book.identity, listOf(chapter))),
+                        localState = DetailLocalState(progressChapterId = chapter.contentId), mutation = null,
+                        coverState = CoverUiState.Fallback(FallbackSpec(book.title, null)), unreadOnly = false,
+                        descending = false, selectedChapterId = chapter.contentId, cacheState = DetailCacheState(),
+                        onCacheAction = {}, onSetRating = {}, onSearchAuthor = null, onToggleUnreadOnly = {}, onToggleOrder = {},
+                        onSelectChapter = { selected++ }, onContinueReading = {}, onAddToLibrary = {}, onRequestRemoveFromLibrary = {},
+                        onRetry = { metadataRetries++ }, onRetryDirectory = { directoryRetries++; refreshFailure = null }, onUseOfflineCache = {},
+                        onOpenVerification = { metadataVerification++ }, onOpenDirectoryVerification = { directoryVerification++ },
+                        onKeepDefaultLibrary = {})
+                } }
+            }
+        }
+        compose.onNodeWithText("目录刷新超时").assertIsDisplayed()
+        compose.onNodeWithText(chapter.title).assertIsDisplayed().performClick()
+        compose.onNodeWithText("重试目录").performClick()
+        compose.onNodeWithText("目录刷新超时").assertDoesNotExist()
+        compose.onNodeWithText(chapter.title).assertIsDisplayed()
+        compose.runOnIdle {
+            metadata = BookScreenState.Failure("详情验证尚未完成", verificationRequired = true, offlineCacheAvailable = false, retryLabel = "验证详情")
+            refreshFailure = BookScreenState.Failure("目录需要单独验证", verificationRequired = true, offlineCacheAvailable = false, retryLabel = "验证目录")
+        }
+        compose.onNodeWithText("详情验证尚未完成").assertIsDisplayed()
+        compose.onNodeWithText("目录需要单独验证").assertIsDisplayed()
+        compose.onNodeWithText(chapter.title).assertIsDisplayed().performClick()
+        compose.onNodeWithText("验证目录").performClick()
+        compose.runOnIdle {
+            assertEquals(1, directoryRetries)
+            assertEquals(1, directoryVerification)
+            assertEquals(0, metadataRetries)
+            assertEquals(0, metadataVerification)
+            assertEquals(2, selected)
+        }
     }
 
     private companion object {

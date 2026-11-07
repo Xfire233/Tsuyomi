@@ -47,6 +47,7 @@ import org.tsuyomi.shared.sourcecontract.DecodeMode
 import org.tsuyomi.shared.sourcecontract.NetworkCacheMode
 import org.tsuyomi.shared.sourcecontract.NetworkMethod
 import org.tsuyomi.shared.sourcecontract.ReaderBlock
+import org.tsuyomi.shared.sourcecontract.forumOwnerContentId
 import org.tsuyomi.shared.sourcecontract.ReaderDocument
 import org.tsuyomi.shared.sourcecontract.SourceBookDetail
 import org.tsuyomi.shared.sourcecontract.SourceBookSummary
@@ -67,6 +68,7 @@ import org.tsuyomi.shared.sourcecontract.SourceHomeSection
 import org.tsuyomi.shared.sourcecontract.SourceChapter
 import org.tsuyomi.shared.sourcecontract.SourceDiagnostic
 import org.tsuyomi.shared.sourcecontract.SourceDirectory
+import org.tsuyomi.shared.sourcecontract.SourceDirectoryUnit
 import org.tsuyomi.shared.sourcecontract.SourceErrorCode
 import org.tsuyomi.shared.sourcecontract.SourceException
 import org.tsuyomi.shared.sourcecontract.SourceNetworkRequest
@@ -220,7 +222,8 @@ class SourceExtensionClient private constructor(
     suspend fun homeContinuationV2(traversal: SourceHomeTraversal): SourceHomeContinuation = projections.homeContinuation(traversal)
     suspend fun beginForumV1(lease: SourceReadLease, remoteBookId: String, threadId: String,
         purpose: SourceForumOperationPurpose = SourceForumOperationPurpose.PAGE): SourceForumOperation = projections.beginForum(lease, remoteBookId, threadId, purpose)
-    suspend fun forumPage(operation: SourceForumOperation, target: SourceForumTargetV1, remainingMillis: Long = Long.MAX_VALUE): SourceForumPage = projections.forum(operation, target, remainingMillis)
+    suspend fun forumPage(operation: SourceForumOperation, target: SourceForumTargetV1, remainingMillis: Long = Long.MAX_VALUE): SourceForumPage =
+        projections.forum(operation, target, remainingMillis)
     suspend fun forumBoundaryV1(operation: SourceForumOperation, ownerId: String, remainingMillis: Long,
         admittedPostPage: suspend (String) -> Int?): SourceForumBoundaryV1 =
         projections.forumBoundary(operation, ownerId, remainingMillis, admittedPostPage)
@@ -352,6 +355,13 @@ class SourceExtensionClient private constructor(
         return root
     }
 
+    private suspend fun nativeResponseSlot(lease: SourceReadLease) =
+        currentCoroutineContext()[SourceNativeReadOperation]?.responseSlot(this, lease, gateway)
+
+    private suspend fun admitNativeResponse(lease: SourceReadLease?, response: SourceNetworkResponse) {
+        if (lease != null) currentCoroutineContext()[SourceNativeReadOperation]?.admitResponse(this, lease, response)
+    }
+
     private suspend fun modernNetwork(lease: SourceReadLease, request: SourceNetworkRequest, context: ProtectedSourceRequestContext?,
         cookieCustody: org.tsuyomi.core.network.ProtectedSourceCookieCustody?): SourceNetworkResponse {
         val trace = org.tsuyomi.core.network.SourceReadTrace.current()
@@ -360,9 +370,11 @@ class SourceExtensionClient private constructor(
         cookieCustody?.admit()
         requirePolicyExports()
         trace?.pass(org.tsuyomi.core.network.SourceReadTrace.Stage.AUTHORITY_ADMISSION)
+        val responseSlot = if (context != null && cookieCustody == null) nativeResponseSlot(lease) else null
         val response = try {
             transientRead(request, admission = { requirePolicyExports(); admitReadLease(lease); cookieCustody?.admit() }) {
-                gateway.request(readGrant(context), request, protectedContext = context, cookieCustody = cookieCustody, admission = {
+                gateway.request(readGrant(context), request, protectedContext = context, cookieCustody = cookieCustody,
+                    responseSlot = responseSlot, admission = {
                     requirePolicyExports(); admitReadLease(lease); cookieCustody?.admit()
                 })
             }
@@ -810,11 +822,14 @@ class SourceExtensionClient private constructor(
             val declared = searchDescriptor()
             nativeLease?.let { admitReadLease(it) }
             parsed.copy(directoryAvailable = declared?.directoryAvailable ?: parsed.directoryAvailable)
-        }.also { if (!offlineOnly) admission?.invoke() }
+        }.also { if (!offlineOnly) admission?.invoke(); admitNativeResponse(nativeLease, response) }
     }
 
     suspend fun directory(remoteBookId: String, offlineOnly: Boolean = false, admission: (suspend () -> Unit)? = null,
-        cookieCustody: org.tsuyomi.core.network.ProtectedSourceCookieCustody? = null): SourceDirectory {
+        cookieCustody: org.tsuyomi.core.network.ProtectedSourceCookieCustody? = null,
+        admittedForumPage: suspend (SourceForumPage, SourceReadLease) -> Unit = { _, _ -> }): SourceDirectory {
+        if (!offlineOnly && sourcePolicy?.forum?.pageVersion == 2 && currentCoroutineContext()[SourceNativeReadOperation] == null)
+            return withSourceNativeReadOperation { directory(remoteBookId, offlineOnly, admission, cookieCustody, admittedForumPage) }
         val attempt = Any()
         synchronized(searchStateLock) {
             if (closed) throw SourceProjectionException(SourceFailureCodeV1.CANCELLED)
@@ -840,6 +855,7 @@ class SourceExtensionClient private constructor(
             admitAttempt()
             var directoryContext: ProtectedSourceRequestContext? = null
             var directoryResponse: SourceNetworkResponse? = null
+            var forumObservation: SourceForumPage? = null
             val response = invokeClassified(
                 "buildDirectoryRequest",
                 arrayOf<Any?>(remoteBookId),
@@ -865,6 +881,8 @@ class SourceExtensionClient private constructor(
                         volumeTitle = value.optionalString("volumeTitle"),
                     )
                 }
+                var directory = SourceDirectory(identity, chapters,
+                    if (sourcePolicy?.forum != null) SourceDirectoryUnit.PAGE else SourceDirectoryUnit.CHAPTER)
                 if (nativeLease != null) {
                     require(identity == BookIdentity.Remote(manifest.sourceId.value, remoteBookId))
                     require(chapters.map { it.chapterId }.toSet().size == chapters.size)
@@ -872,8 +890,19 @@ class SourceExtensionClient private constructor(
                         SourceSearchJsonCodec.admitUrl(chapter.url, grant.origins)
                     }
                     admitAttemptLease(nativeLease)
+                    if (!offlineOnly && cookieCustody == null && sourcePolicy?.forum?.pageVersion == 2) {
+                        // Ordinary directory parsing and its captured admission complete before the
+                        // independently admitted forum parser may consume the same physical response.
+                        if (policyExecution.hasDirectoryChapters()) policyExecution.admitDirectory(remoteBookId,
+                            directory, requireNotNull(directoryContext),
+                            requireNotNull(directoryResponse), nativeLease, ::admitAttemptLease)
+                        directoryAdmission()
+                        admitNativeResponse(nativeLease, response)
+                        directory = forumDirectoryChapters(remoteBookId, directory, nativeLease,
+                            requireNotNull(directoryContext), response, ::admitAttemptLease) { forumObservation = it }
+                    }
                 }
-                SourceDirectory(identity, chapters).also { admitted ->
+                directory.also { admitted ->
                     val evidence = if (!offlineOnly && nativeLease != null && policyExecution.hasDirectoryChapters()) {
                         policyExecution.admitDirectory(remoteBookId, admitted, requireNotNull(directoryContext),
                             requireNotNull(directoryResponse), nativeLease, ::admitAttemptLease)
@@ -892,6 +921,16 @@ class SourceExtensionClient private constructor(
                         }
                     } else admitAttempt()
                 }
+            }.also {
+                admitNativeResponse(nativeLease, response)
+                forumObservation?.let { page ->
+                    val observedLease = requireNotNull(nativeLease)
+                    admitAttemptLease(observedLease)
+                    directoryAdmission()
+                    admittedForumPage(page, observedLease)
+                    admitAttemptLease(observedLease)
+                    directoryAdmission()
+                }
             }
         } finally {
             synchronized(searchStateLock) {
@@ -899,6 +938,55 @@ class SourceExtensionClient private constructor(
                     directoryAttempts.remove(remoteBookId)
             }
         }
+    }
+
+    private suspend fun forumDirectoryChapters(remoteBookId: String, physical: SourceDirectory,
+        lease: SourceReadLease, directoryContext: ProtectedSourceRequestContext, response: SourceNetworkResponse,
+        admission: suspend (SourceReadLease) -> Unit, observation: (SourceForumPage) -> Unit): SourceDirectory {
+        if (sourcePolicy?.forum?.ownerCatalogueCandidates != true) return physical
+        val probe = SourceForumRequestV1(manifest.sourceId.value, UUID.randomUUID().toString(), remoteBookId,
+            remoteBookId, SourceForumTargetV1.PhysicalPage(1))
+        val built = modernCall("buildForumPageRequestV1", null, SourceProjectionJsonCodec.forumRequest(probe))
+        SourceProjectionJsonCodec.failure(built, manifest.sourceId.value, probe.requestId)
+        val request = SourceSearchJsonCodec.admitNativeRead(built, grant.origins)
+        val context = policyExecution.builtContext(SourcePolicyNativeReadOperation.FORUM_PAGE, request,
+            mapOf(SourcePolicyBindingName.BOOK_ID to remoteBookId, SourcePolicyBindingName.THREAD_ID to remoteBookId,
+                SourcePolicyBindingName.PAGE to "1")) ?: return physical
+        // Equality is complete request equality, not URL similarity. The real forum operation below
+        // independently rebuilds/admit its request and rechecks the gateway's physical Cookie proof.
+        if (context.request != directoryContext.request || context.redirects != directoryContext.redirects ||
+            nativeResponseSlot(lease)?.hasAdmittedResponse(context.request) != true) return physical
+        admission(lease)
+        val forum = try {
+            val operation = beginForumV1(lease, remoteBookId, remoteBookId)
+            forumPage(operation, SourceForumTargetV1.PhysicalPage(1)).also { admitForumPublication(operation) }
+        } catch (failure: SourceProjectionException) {
+            when (failure.code) {
+                SourceFailureCodeV1.MALFORMED, SourceFailureCodeV1.INCOMPLETE, SourceFailureCodeV1.CAPPED,
+                SourceFailureCodeV1.UNSUPPORTED -> return physical
+                else -> throw failure
+            }
+        }
+        if (forum.pageComplete) observation(forum)
+        if (!forum.candidatesComplete || forum.candidates.isEmpty()) return physical
+        val root = call("parseDirectory", arrayOf<Any?>(response.text.orEmpty(), remoteBookId, "forumCatalogue"), "directory-parse").jsonObject
+        require(root.requiredString("sourceId") == manifest.sourceId.value && root.requiredString("remoteBookId") == remoteBookId)
+        val projected = root.requiredArray("chapters")
+        val candidates = forum.candidates.associateBy { it.entryId }
+        // A genuine older producer may ignore the optional argument and retain its physical rows.
+        if (projected.size != candidates.size || projected.any { it.jsonObject.requiredString("chapterId") !in candidates }) return physical
+        val seen = HashSet<String>()
+        val chapters = projected.map { item ->
+            val row = item.jsonObject
+            val id = row.requiredString("chapterId")
+            val candidate = candidates.getValue(id)
+            require(seen.add(id) && row.requiredString("title") == candidate.label)
+            val url = row.requiredString("url")
+            SourceSearchJsonCodec.admitUrl(url, grant.origins)
+            SourceChapter(forumOwnerContentId(id), candidate.label, url, row.optionalString("volumeTitle"))
+        }
+        admission(lease)
+        return SourceDirectory(physical.bookIdentity, chapters, SourceDirectoryUnit.CHAPTER)
     }
 
     suspend fun checkUpdates(remoteBookId: String, previousAnchor: String?, admission: (suspend () -> Unit)? = null): SourceUpdateProbeResult {
@@ -1285,6 +1373,8 @@ class SourceExtensionClient private constructor(
         }
         if (nativeLease != null) requirePolicyExports()
         if (!offlineOnly) admission?.invoke()
+        val responseSlot = if (nativeLease != null && nativeContext != null && cookieCustody == null)
+            nativeResponseSlot(nativeLease) else null
         val response = try {
             transientRead(request, enabled = nativeLease != null, admission = {
                 if (!offlineOnly) admission?.invoke()
@@ -1292,7 +1382,7 @@ class SourceExtensionClient private constructor(
                 if (directoryProof != null) policyExecution.admitDirectoryChapter(directoryProof, requireNotNull(nativeLease))
             }) {
                 gateway.request(readGrant(nativeContext), nativeContext?.request ?: request, operationContext, protectedContext = nativeContext,
-                    cookieCustody = cookieCustody, admission = {
+                    cookieCustody = cookieCustody, responseSlot = responseSlot, admission = {
                         if (!offlineOnly) admission?.invoke()
                         nativeLease?.let { requirePolicyExports(); admitReadLease(it) }
                         if (directoryProof != null) policyExecution.admitDirectoryChapter(directoryProof, requireNotNull(nativeLease))

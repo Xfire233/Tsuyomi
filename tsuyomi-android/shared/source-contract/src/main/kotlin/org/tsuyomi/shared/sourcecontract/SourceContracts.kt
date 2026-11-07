@@ -348,9 +348,13 @@ data class SourceChapter(
     }
 }
 
+/** Host-owned directory provenance; never decoded from an extension's unversioned directory rows. */
+enum class SourceDirectoryUnit { CHAPTER, PAGE }
+
 data class SourceDirectory(
     val bookIdentity: BookIdentity.Remote,
     val chapters: List<SourceChapter>,
+    val unit: SourceDirectoryUnit = SourceDirectoryUnit.CHAPTER,
 ) {
     init {
         require(chapters.isNotEmpty()) { "Directory cannot be empty" }

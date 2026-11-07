@@ -49,6 +49,7 @@ import org.tsuyomi.core.ui.components.TsuyomiButtonStyle
 import org.tsuyomi.core.ui.components.TsuyomiCheckboxRow
 import org.tsuyomi.core.ui.components.TsuyomiTriStateCheckboxRow
 import org.tsuyomi.shared.sourcecontract.ReaderNavigationTarget
+import org.tsuyomi.shared.sourcecontract.SourceDirectoryUnit
 
 @Composable
 internal fun DetailVolumeHeader(
@@ -56,6 +57,7 @@ internal fun DetailVolumeHeader(
     chapterCount: Int,
     expanded: Boolean,
     onToggle: () -> Unit,
+    unit: SourceDirectoryUnit = SourceDirectoryUnit.CHAPTER,
 ) {
     val state = stringResource(if (expanded) R.string.book_volume_expanded else R.string.book_volume_collapsed)
     Row(
@@ -69,7 +71,7 @@ internal fun DetailVolumeHeader(
     ) {
         Text(title, modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
         Text(
-            stringResource(R.string.book_chapter_count, chapterCount),
+            stringResource(if (unit == SourceDirectoryUnit.PAGE) R.string.book_page_count else R.string.book_chapter_count, chapterCount),
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -90,9 +92,14 @@ internal fun DetailDirectoryHeader(
     descending: Boolean,
     onToggleUnreadOnly: () -> Unit,
     onToggleOrder: () -> Unit,
+    unit: SourceDirectoryUnit = SourceDirectoryUnit.CHAPTER,
 ) {
     val filterStateDescription = stringResource(
-        if (unreadOnly) R.string.book_unread_filter_active else R.string.book_unread_filter_all,
+        when {
+            unreadOnly -> R.string.book_unread_filter_active
+            unit == SourceDirectoryUnit.PAGE -> R.string.book_unread_filter_all_pages
+            else -> R.string.book_unread_filter_all
+        },
     )
     FlowRow(
         modifier = Modifier
@@ -118,7 +125,7 @@ internal fun DetailDirectoryHeader(
                 style = MaterialTheme.typography.titleMedium,
             )
             Text(
-                stringResource(R.string.book_chapter_count, totalChapters),
+                stringResource(if (unit == SourceDirectoryUnit.PAGE) R.string.book_page_count else R.string.book_chapter_count, totalChapters),
                 modifier = Modifier.padding(start = TsuyomiSpacing.Sm),
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,

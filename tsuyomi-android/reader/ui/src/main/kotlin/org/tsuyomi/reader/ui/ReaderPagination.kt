@@ -43,6 +43,18 @@ internal data class ReaderPageSegment(
     val positionIsExact: Boolean = true,
 )
 
+/** Pagination and segmented post boundaries share the same final-slice decision. */
+internal fun ReaderPageSegment.completes(item: ReaderLayoutItem): Boolean = when (item.kind) {
+    ReaderLayoutItemKind.CONTENT -> when (item.block) {
+        is ReaderBlock.Paragraph, is ReaderBlock.Heading, is ReaderBlock.Quote,
+        is ReaderBlock.Unsupported -> endCharacterIndex >= (item.richText?.displayText?.length ?: 0)
+        else -> true
+    }
+    ReaderLayoutItemKind.TABLE_ROW -> endCharacterIndex == 0
+    ReaderLayoutItemKind.NOTE_HEADER, ReaderLayoutItemKind.POST_HEADER ->
+        endCharacterIndex >= (item.richText?.displayText?.length ?: 0)
+}
+
 internal data class ReaderTableSegmentCell(
     val richText: ReaderRichText,
     val start: Int,
@@ -85,9 +97,9 @@ internal class ReaderPageLayout(
         }
     }
 
-    fun itemIndexFor(blockIndex: Int, codePointOffset: Int, includeLeadingDecoration: Boolean = false): Int {
+    fun itemIndexFor(blockIndex: Int, codePointOffset: Int, includeLeadingDecoration: Boolean = false, preferBody: Boolean = false): Int {
         val first = firstCanonicalByRoot.getOrNull(blockIndex) ?: -1
-        var match = if (first >= 0) canonicalItemIndexFor(blockIndex, codePointOffset, first)
+        var match = if (first >= 0) canonicalItemIndexFor(blockIndex, codePointOffset, first, preferBody)
             else nextCanonicalByRoot[blockIndex.coerceIn(0, firstCanonicalByRoot.size)]
         if (includeLeadingDecoration && codePointOffset == 0) {
             while (match > 0) {
@@ -99,12 +111,12 @@ internal class ReaderPageLayout(
         return match
     }
 
-    private fun canonicalItemIndexFor(blockIndex: Int, codePointOffset: Int, first: Int): Int {
+    private fun canonicalItemIndexFor(blockIndex: Int, codePointOffset: Int, first: Int, preferBody: Boolean): Int {
         var candidate = -1
         var candidateStart = -1
         for (index in first until rootEndExclusive[blockIndex]) {
             val item = items[index]
-            if (!item.canonical) continue
+            if (!item.canonical || preferBody && item.richText?.annotationOnly == true) continue
             val local = codePointOffset - item.rootCodePointStart
             val start = item.rootCodePointStart + (item.richText?.codePointOffsetAt(0) ?: 0)
             if (start == codePointOffset && item.kind != ReaderLayoutItemKind.TABLE_ROW) return index
@@ -112,7 +124,7 @@ internal class ReaderPageLayout(
             if (item.kind == ReaderLayoutItemKind.TABLE_ROW) {
                 var cellOffset = 0
                 for (cell in item.tableCells.orEmpty()) {
-                    if (cellOffset + cell.codePointOffsetAt(0) == local && cell.displayText.isNotEmpty()) return index
+                    if ((!preferBody || !cell.annotationOnly) && cellOffset + cell.codePointOffsetAt(0) == local && cell.displayText.isNotEmpty()) return index
                     if (cell.containsCodePointOffset(local - cellOffset)) return index
                     cellOffset += cell.sourceCodePointLength + 1
                 }
@@ -429,18 +441,7 @@ private fun paginateReaderDocument(
 
             segments += segment
             remainingHeight -= spacing + segment.measuredHeightPx
-            val displayTextLength = item.richText?.displayText?.length ?: 0
-            val itemComplete = when (item.kind) {
-                ReaderLayoutItemKind.CONTENT -> when (item.block) {
-                    is ReaderBlock.Paragraph, is ReaderBlock.Heading, is ReaderBlock.Quote,
-                    is ReaderBlock.Unsupported -> segment.endCharacterIndex >= displayTextLength
-                    else -> true
-                }
-                ReaderLayoutItemKind.TABLE_ROW -> segment.endCharacterIndex == 0
-                ReaderLayoutItemKind.NOTE_HEADER,
-                ReaderLayoutItemKind.POST_HEADER,
-                -> segment.endCharacterIndex >= displayTextLength
-            }
+            val itemComplete = segment.completes(item)
             if (itemComplete) {
                 itemIndex += 1
                 characterIndex = 0

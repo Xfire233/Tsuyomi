@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://tsuyomi.org/schemas/source-forum-v2.schema.json",
   "title": "Tsuyomi forum physical-page source envelope v2",
-  "description": "Negotiated Host API 1.4 page-only V2. Request, resolution and boundary remain immutable V1. Semantic/native same-response admission: docs/source-projections-v1.md.",
+  "description": "Negotiated Host API 1.4 page-only V2; more than 256 complete candidates requires Host API 1.5. Request, resolution and boundary remain immutable V1. Semantic/native same-response admission: docs/source-projections-v1.md.",
   "oneOf": [
     {
       "$ref": "#/$defs/page"
@@ -109,7 +109,7 @@
         "candidates": {
           "type": "array",
           "minItems": 0,
-          "maxItems": 256,
+          "maxItems": 4096,
           "items": {
             "$ref": "#/$defs/candidate"
           }

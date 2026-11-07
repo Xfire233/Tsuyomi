@@ -104,6 +104,52 @@ class SourceProjectionJsonCodecTest {
         assertEquals(listOf("c", "a", "b"), page.candidates.map { it.startPid })
         assertEquals(listOf(null, "b", "c"), page.candidates.map { it.nextStartPid })
     }
+    @Test fun completeLargeV2CatalogueRetainsAuthoredOrderExactPointersAndSelectedSource() {
+        val limits = requireNotNull(projectionPackage(projectionForumPolicy(4096, 2), "1.5.0").sourcePolicy?.forum).limits
+        val request = SourceForumRequestV1(projectionSource, "attempt", "86420", "86420", SourceForumTargetV1.PhysicalPage(1))
+        for (count in listOf(257, 4096)) {
+            val root = largeCatalogue(count)
+            val page = SourceProjectionJsonCodec.forum(root, request, projectionOrigins, limits, 2)
+            assertEquals(count, page.candidates.size)
+            assertTrue(page.candidatesComplete)
+            assertEquals(2, page.schemaVersion)
+            assertEquals("102", page.catalogueSource!!.postId)
+            assertEquals((count - 1 downTo 0).map { "exact-pid-$it" }, page.candidates.map { it.startPid })
+            assertEquals((count - 1 downTo 0).map { if (it + 1 == count) null else "exact-pid-${it + 1}" }, page.candidates.map { it.nextStartPid })
+            assertTrue(page.candidates.all { it.provenancePostId == "102" })
+        }
+        val narrow = requireNotNull(projectionPackage(projectionForumPolicy(257, 2), "1.5.0").sourcePolicy?.forum).limits
+        assertEquals(SourceFailureCodeV1.CAPPED, assertThrows(SourceProjectionException::class.java) {
+            SourceProjectionJsonCodec.forum(largeCatalogue(258), request, projectionOrigins, narrow, 2)
+        }.code)
+        assertThrows(IllegalArgumentException::class.java) { SourceProjectionJsonCodec.forum(largeCatalogue(4097), request, projectionOrigins, limits, 2) }
+        for ((field, value) in listOf("provenancePostId" to JsonPrimitive("foreign"), "nextStartPid" to JsonPrimitive("missing"))) {
+            val root = largeCatalogue(257)
+            val candidates = root.getValue("candidates").jsonArray.toMutableList()
+            candidates[256] = JsonObject(candidates[256].jsonObject + (field to value))
+            assertThrows(RuntimeException::class.java) {
+                SourceProjectionJsonCodec.forum(JsonObject(root + ("candidates" to JsonArray(candidates))), request, projectionOrigins, limits, 2)
+            }
+        }
+        for (count in listOf(256, 257)) {
+            val root = largeCatalogue(count)
+            val v1 = JsonObject((root - "catalogueSource") + mapOf("schemaVersion" to JsonPrimitive(1),
+                "candidates" to JsonArray(root.getValue("candidates").jsonArray.map {
+                    JsonObject((it.jsonObject - "nextStartPid") + ("provenancePostId" to JsonPrimitive("101")))
+                })))
+            if (count == 256) assertEquals(count, SourceProjectionJsonCodec.forum(v1, request, projectionOrigins, limits, 1).candidates.size)
+            else assertThrows(IllegalArgumentException::class.java) { SourceProjectionJsonCodec.forum(v1, request, projectionOrigins, limits, 1) }
+        }
+    }
+
+    private fun largeCatalogue(count: Int): JsonObject = JsonObject(projectionCataloguePage() + ("candidates" to JsonArray((count - 1 downTo 0).map { index ->
+        buildJsonObject {
+            put("entryId", "authored-$index"); put("label", "Chapter $index"); put("startPid", "exact-pid-$index")
+            put("provenancePostId", "102"); put("displayOrder", count - 1 - index)
+            put("nextStartPid", if (index + 1 == count) JsonNull else JsonPrimitive("exact-pid-${index + 1}"))
+        }
+    })))
+
     private fun decodeCatalogue(root: JsonObject): SourceForumPage = SourceProjectionJsonCodec.forum(root,
         SourceForumRequestV1(projectionSource, "attempt", "86420", "86420", SourceForumTargetV1.PhysicalPage(1)),
         projectionOrigins, requireNotNull(projectionPackage().sourcePolicy?.forum).limits, 2)

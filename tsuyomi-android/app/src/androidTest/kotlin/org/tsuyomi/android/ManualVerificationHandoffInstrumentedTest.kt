@@ -1968,20 +1968,6 @@ class ManualVerificationHandoffInstrumentedTest {
         composeRule.waitUntil(timeoutMillis = 15_000) {
             composeRule.onAllNodes(hasSetTextAction()).fetchSemanticsNodes().isNotEmpty()
         }
-        if (profile == DisplayPreference.STANDARD) {
-            val bitmap = android.graphics.Bitmap.createBitmap(32, 48, android.graphics.Bitmap.Config.ARGB_8888)
-            val png = java.io.ByteArrayOutputStream().apply {
-                bitmap.eraseColor(android.graphics.Color.BLUE)
-                check(bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, this))
-            }.toByteArray()
-            bitmap.recycle()
-            Phase2SourceGateway.useCredentialCoverFixture(png)
-            composeRule.onNode(hasSetTextAction()).performTextInput("雾港")
-            performPlatformClick("提交搜索")
-            waitForText("雾港纪事")
-            composeRule.waitUntil(timeoutMillis = 15_000) { Phase2SourceGateway.rejectedCredentialCoverCount() > 0 }
-            composeRule.onNode(hasSetTextAction()).performTextReplacement("")
-        }
         composeRule.onNode(hasSetTextAction()).performTextInput("challenge")
         waitForText("challenge")
         composeRule.onNodeWithContentDescription("提交搜索").performClick()
@@ -2034,9 +2020,6 @@ class ManualVerificationHandoffInstrumentedTest {
         performPlatformClick("完成")
         waitForText("雾港纪事")
         assertEquals(searchRequestsBeforeLogin + 1, Phase2SourceGateway.searchRequestCount())
-        if (profile == DisplayPreference.STANDARD) {
-            composeRule.waitUntil(timeoutMillis = 15_000) { Phase2SourceGateway.acceptedCredentialCoverCount() > 0 }
-        }
         performPlatformClick("雾港纪事")
         waitForText("书籍详情")
         waitForDirectoryChapterIndex()

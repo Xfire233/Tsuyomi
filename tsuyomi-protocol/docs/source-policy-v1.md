@@ -1,13 +1,15 @@
 <!-- SPDX-FileCopyrightText: 2026 Tsuyomi Contributors -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# Authenticated companion source policy v1 — Host API 1.4
+# Authenticated companion source policy v1 — Host API 1.4 base / 1.5 large V2 catalogues
 
 This unreleased contract requires the closed `schemaVersion:1,revision:2` companion at exactly `assets/source-policy-v1.json`. The verifier rejects absent/other revision values before module execution, including older 1.4 development packages. Package/signing formats and published ReaderDocument-v1/search-v1 remain immutable. Unreleased ReaderDocument-v2/projections change in place; [search-v2](source-search-v2.md) is explicitly negotiated through new exports.
 
 ## Archive, effective grant and activation
 
 The authenticated raw asset bytes participate in `integrity.files` and the existing signature/exact-archive consent. Reject path/case/normalization aliases, duplicate JSON keys, malformed UTF-8, unknown fields/versions, more than 256 KiB policy bytes or 16 nested containers. Require policy source equals manifest identity, Host API minimum at least 1.4.0, every declared executable/referrer/redirect origin within manifest network capabilities, and Home capability when `home` is declared. Parse/admit the entire policy before evaluating its module; missing required exports are unsupported, not silent legacy fallback.
+
+Forum `pageVersion` is required. V1 `limits.maxCandidates` stays within 1–256; V2 permits 1–4096. A policy above 256 requires explicit `pageVersion:2` and manifest `hostApi.minInclusive >= 1.5.0`, enforced by package tooling and native admission before module evaluation. Smaller V1/V2 policies retain their existing 1.4 compatibility. No policy revision, wire shape or cache format changes; selected-source provenance and the existing V2 verifier lease remain mandatory. No continuation cursor or accepted truncated catalogue is introduced.
 
 Carry one immutable verified policy through install/trust, effective-grant identity, activation, operation selection and transport. Its canonical fingerprint covers all effective normalized request/mutation declarations, semantic modes, limits and publisher identity, not an asset filename. Ordinary nondestructive source operations need no additional first-use app grant. A passive media origin is not executable authority and does not change write permission merely because a new CDN appears. Actual destructive REMOVE/overwrite continues to require explicit intent/confirmation. Unchanged package/install/credential ownership and source-enabled settings remain independently fenced.
 

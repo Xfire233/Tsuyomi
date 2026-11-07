@@ -1257,6 +1257,48 @@
           "value": 0
         }
       ]
+    },
+    {
+      "name": "forum-v2-complete-4096-candidate-budget",
+      "expect": "valid",
+      "base": "synthetic-full-policy",
+      "changes": [
+        { "path": ["forum", "pageVersion"], "value": 2 },
+        { "path": ["forum", "limits", "maxCandidates"], "value": 4096 }
+      ],
+      "context": { "hostMinimum": "1.5.0" }
+    },
+    {
+      "name": "forum-v2-4097-candidate-budget-rejected",
+      "expect": "invalid",
+      "base": "forum-v2-complete-4096-candidate-budget",
+      "changes": [
+        { "path": ["forum", "limits", "maxCandidates"], "value": 4097 }
+      ]
+    },
+    {
+      "name": "immutable-forum-v1-257-candidate-budget-rejected",
+      "expect": "invalid",
+      "base": "synthetic-full-policy",
+      "changes": [
+        { "path": ["forum", "limits", "maxCandidates"], "value": 257 }
+      ]
+    },
+    {
+      "name": "large-forum-v2-requires-host-api-15",
+      "expect": "semantic-invalid",
+      "base": "forum-v2-complete-4096-candidate-budget",
+      "changes": [],
+      "context": { "hostMinimum": "1.4.0" },
+      "issues": ["host-api"]
+    },
+    {
+      "name": "forum-page-version-remains-required",
+      "expect": "invalid",
+      "base": "synthetic-full-policy",
+      "changes": [
+        { "path": ["forum", "pageVersion"], "remove": true }
+      ]
     }
   ]
 }

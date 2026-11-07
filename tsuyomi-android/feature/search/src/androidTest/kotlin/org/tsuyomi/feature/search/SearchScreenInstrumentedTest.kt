@@ -19,6 +19,7 @@ import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performTextInputSelection
 import androidx.compose.ui.text.TextRange
@@ -33,6 +34,8 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.isDisplayed
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.DeviceConfigurationOverride
@@ -749,6 +752,72 @@ class SearchScreenInstrumentedTest {
         composeRule.onNodeWithTag("search-sheet-scroll").performScrollToNode(hasText("手动登录或验证"))
         composeRule.onNodeWithText("手动登录或验证").performClick()
         composeRule.runOnIdle { assertEquals(listOf(SearchAction.Retry("failed"), SearchAction.UseOffline("failed"), SearchAction.Verify("verify")), actions) }
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun inlineVerificationTargetsNamedChildrenWithoutRetryingOrSubmittingTheDraft() {
+        val actions = mutableListOf<SearchAction>()
+        val sibling = aggregateBook()
+        val first = SearchSourceStatus("first", "第一来源", message = "需要登录验证", retryAvailable = true,
+            verificationAvailable = true, failureReason = "需要登录验证")
+        val second = SearchSourceStatus("second", "第二来源", message = "需要验证", verificationAvailable = true,
+            failureReason = "需要验证")
+        val limited = SearchSourceStatus("limited", "受限来源", message = "稍后重试", retryAvailable = true,
+            failureReason = "稍后重试")
+        val ui = mutableStateOf(SearchUiState(draft = SearchDraft(query = "applied"), items = listOf(sibling),
+            phase = SearchPhase.PARTIAL, statuses = listOf(first, second, limited)))
+        val environment = aggregateEnvironment()
+        composeRule.setContent {
+            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(320.dp, 640.dp))) {
+                DeviceConfigurationOverride(DeviceConfigurationOverride.FontScale(2f)) {
+                    DisplayEnvironmentProvider(environment) {
+                        TsuyomiTheme(environment) {
+                            SearchScreen(ui.value, { action ->
+                                actions += action
+                                if (action is SearchAction.EditQuery) ui.value = ui.value.copy(
+                                    draft = ui.value.draft.copy(query = action.value), draftChanged = true)
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        fun scrollToContent(text: String): SemanticsNodeInteraction {
+            // Lazy precomposition can expose an unplaced child's semantics; scroll the list owner.
+            composeRule.onNodeWithTag("search-results-scroll").performScrollToNode(hasText(text))
+            return composeRule.onNodeWithText(text)
+        }
+        scrollToContent("重试第一来源").assertIsDisplayed().assertIsEnabled()
+        scrollToContent("登录验证第一来源").assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+        scrollToContent("登录验证第二来源").assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+        scrollToContent("重试受限来源").assertIsDisplayed()
+        composeRule.onNodeWithText("登录验证受限来源").assertDoesNotExist()
+        composeRule.onNodeWithTag("search-sheet-scroll").assertDoesNotExist()
+        composeRule.runOnIdle { assertTrue(actions.isEmpty()) }
+        composeRule.onNodeWithTag("search-query").performTextReplacement("unsubmitted draft")
+        scrollToContent("登录验证第一来源").performClick()
+        composeRule.runOnIdle {
+            assertEquals(listOf(SearchAction.EditQuery("unsubmitted draft"), SearchAction.Verify("first")), actions)
+            ui.value = ui.value.copy(statuses = listOf(first.copy(actionPending = true), second, limited))
+        }
+        scrollToContent("登录验证第一来源").assertIsDisplayed().assertIsNotEnabled().performClick()
+        scrollToContent("重试第一来源").assertIsNotEnabled().performClick()
+        scrollToContent("登录验证第二来源").assertIsDisplayed().performClick()
+        composeRule.runOnIdle {
+            assertEquals(listOf(SearchAction.EditQuery("unsubmitted draft"), SearchAction.Verify("first"), SearchAction.Verify("second")), actions)
+            ui.value = ui.value.copy(statuses = listOf(
+                first.copy(verificationAvailable = false), second.copy(verificationAvailable = false, retryAvailable = true), limited))
+        }
+        scrollToContent("重试第一来源").assertIsDisplayed()
+        composeRule.onNodeWithText("登录验证第一来源").assertDoesNotExist()
+        scrollToContent("重试第二来源").assertIsDisplayed()
+        composeRule.onNodeWithText("登录验证第二来源").assertDoesNotExist()
+        scrollToContent(sibling.title).assertIsDisplayed()
+        composeRule.runOnIdle {
+            assertEquals(listOf(sibling), ui.value.items)
+            assertEquals(listOf(SearchAction.EditQuery("unsubmitted draft"), SearchAction.Verify("first"), SearchAction.Verify("second")), actions)
+        }
     }
 
     @Test

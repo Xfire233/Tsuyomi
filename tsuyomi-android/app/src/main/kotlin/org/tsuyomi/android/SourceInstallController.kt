@@ -11,6 +11,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.setValue
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import java.io.File
@@ -18,6 +20,8 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -66,11 +70,11 @@ class SourceInstallController(
         (context.applicationContext as TsuyomiApplication).repositorySubscriptions,
     private val packageTrust: org.tsuyomi.source.extensionmanager.PackageTrustRegistry =
         (context.applicationContext as TsuyomiApplication).packageTrust,
+    private val preferencesDataStore: DataStore<Preferences> = (context.applicationContext as TsuyomiApplication).preferencesDataStore,
 ) {
     private val credentialStore = VerifiedBrowserSessionStore(context)
     private val stagingDirectory = File(context.cacheDir, "hxp-staging")
     private val mutationMutex = (context.applicationContext as TsuyomiApplication).extensionMutationMutex
-    private val preferencesDataStore = (context.applicationContext as TsuyomiApplication).preferencesDataStore
     private val publisherKeys = org.tsuyomi.source.extensionmanager.CompositePublisherKeyResolver(
         listOf(OfficialRepositoryConfiguration.publisherKeys(repositoryClient), subscriptions.publisherKeys, packageTrust.publisherKeys),
     )
@@ -159,7 +163,11 @@ class SourceInstallController(
      * Selects one exact installed archive without installing, re-verifying its metadata in Room,
      * or borrowing a different source's foreground session.
      */
-    suspend fun activateInstalledSource(sourceId: String): VerifiedHxpPackage? {
+    suspend fun activateInstalledSource(
+        sourceId: String,
+        expectedPackageSha256: String? = null,
+        commit: ((VerifiedHxpPackage) -> Boolean)? = null,
+    ): VerifiedHxpPackage? {
         if (prepared != null || pendingLocalArchive != null || !mutationMutex.tryLock()) return null
         try {
             recoverActivation()
@@ -174,10 +182,29 @@ class SourceInstallController(
             } catch (_: IllegalArgumentException) {
                 null
             }?.takeIf { OfficialRepositoryConfiguration.isTrusted(it, publisherKeys, packageTrust) } ?: return null
-            activePackage = restored
-            persistActiveSource(restored.manifest.sourceId.value)
-            showInstalled(restored)
-            return restored
+            if (expectedPackageSha256 != null && restored.packageSha256 != expectedPackageSha256) return null
+            val previous = activePackage
+            val caller = currentCoroutineContext()
+            return withContext(NonCancellable) {
+                try {
+                    caller.ensureActive()
+                    persistActiveSource(restored.manifest.sourceId.value)
+                    caller.ensureActive()
+                    if (!OfficialRepositoryConfiguration.isTrusted(restored, publisherKeys, packageTrust) ||
+                        commit?.invoke(restored) == false) {
+                        persistActiveSource(previous?.manifest?.sourceId?.value)
+                        null
+                    } else {
+                        // No suspension between session commit and observable package publication.
+                        activePackage = restored
+                        showInstalled(restored)
+                        restored
+                    }
+                } catch (error: Throwable) {
+                    persistActiveSource(previous?.manifest?.sourceId?.value)
+                    throw error
+                }
+            }
         } finally {
             mutationMutex.unlock()
         }

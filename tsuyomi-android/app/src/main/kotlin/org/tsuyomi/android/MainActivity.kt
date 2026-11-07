@@ -338,14 +338,10 @@ internal fun TsuyomiApp(
         it.manifest.sourceId.value == coverSourceId && sourceOwner.installer.isSourceEnabled(it.manifest.sourceId.value)
     }
     val mediaSession = coverSourcePackage?.let(sourceOwner.flow::sourceMediaSession)
-    val coverCache = remember(sourceOwner, coverSourcePackage?.packageSha256, credentialGeneration,
+    remember(sourceOwner, coverSourcePackage?.packageSha256, credentialGeneration,
         mediaSession, sourceOwner.flow.mediaOwnerGeneration, sourceOwner.flow.mediaRetirement) {
         sourceOwner.coverCacheState(coverSourcePackage)
-    }
-    val coverRepository = coverCache.repository
-    val coverCredentialRevision = coverCache.credentialRevision
-    LaunchedEffect(coverRepository, coverCache.sourceId, coverCache.packageRevision, coverCredentialRevision) {
-        sourceOwner.flow.configureCoverRepository(coverCache)
+        Unit // The cache owner publishes the current repository; do not retain a replaceable snapshot.
     }
     val libraryMediaSession = trustedSourcePackages.firstNotNullOfOrNull(sourceOwner.flow::sourceMediaSession)
     val libraryCoverProvider = remember<(String) -> LibraryCoverLease?>(

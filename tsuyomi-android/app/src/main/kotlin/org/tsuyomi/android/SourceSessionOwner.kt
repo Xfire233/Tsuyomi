@@ -14,6 +14,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import org.tsuyomi.core.network.DirectActionTokenRegistry
 import org.tsuyomi.core.webview.CapturedVerifiedPage
 import org.tsuyomi.shared.sourcecontract.ReaderDocument
@@ -412,6 +414,12 @@ internal class SourceSessionOwner(
         }
         try {
             val preparedClient = openSession(packageInfo)
+            try {
+                currentCoroutineContext().ensureActive()
+            } catch (cancelled: CancellationException) {
+                preparedClient.close()
+                throw cancelled
+            }
             val prepared = PreparedSourceSession(
                 owner = this,
                 packageInfo = packageInfo,

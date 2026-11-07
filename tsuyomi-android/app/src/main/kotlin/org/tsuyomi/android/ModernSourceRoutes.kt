@@ -50,6 +50,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.navigation.NavGraphBuilder
 import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavHostController
+import androidx.navigation.compose.currentBackStackEntryAsState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -155,7 +156,9 @@ internal fun ModernSourceHome(
     val scope = rememberCoroutineScope()
     val flow = owner.flow
     val modern = flow.modern
-    val renewalPending = entry.savedStateHandle.get<Long>(NativeReadRenewalRetryKey)?.let { it > 0L } == true
+    val currentEntry by nav.currentBackStackEntryAsState()
+    val renewalToken by entry.savedStateHandle.getStateFlow(NativeReadRenewalRetryKey, 0L).collectAsState()
+    val renewalPending = renewalToken > 0L
     ModernReadRecoveryLifetime(owner, entry)
     val readVerification = modern.readVerification("home", entry.id)
     LaunchedEffect(packageInfo, readVerification) {
@@ -166,10 +169,11 @@ internal fun ModernSourceHome(
         owner.beginExplicitNativeRead()
         modern.loadHome(selected = modern.home?.selectedFilters, recoveryOwnerId = entry.id)
     }
-    LaunchedEffect(packageInfo.packageSha256, owner.credentialGeneration) {
-        if (nav.currentBackStackEntry !== entry || renewalPending) return@LaunchedEffect
+    LaunchedEffect(packageInfo.packageSha256, owner.credentialGeneration, currentEntry?.id) {
+        if (currentEntry !== entry || nav.currentBackStackEntry !== entry || renewalPending) return@LaunchedEffect
         if (owner.requiresExplicitNativeRead(packageInfo)) return@LaunchedEffect
-        if (flow.open(packageInfo) !in setOf(SourceSessionOpenResult.UNAVAILABLE, SourceSessionOpenResult.SUPERSEDED) && modern.home == null) modern.loadHome(recoveryOwnerId = entry.id)
+        if (flow.open(packageInfo) !in setOf(SourceSessionOpenResult.UNAVAILABLE, SourceSessionOpenResult.SUPERSEDED) &&
+            modern.home?.sourceId != packageInfo.manifest.sourceId.value) modern.loadHome(recoveryOwnerId = entry.id)
     }
     val navigation = modern.homeNavigation?.takeIf { it.sourceId == packageInfo.manifest.sourceId.value }
     val currentNavigation by rememberUpdatedState(navigation)
@@ -180,7 +184,11 @@ internal fun ModernSourceHome(
     val pager = key(navigation?.sourceId, values) {
         rememberPagerState(initialPage = values.indexOf(modern.homePrimary).coerceAtLeast(0), pageCount = { values.size })
     }
-    var transition by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var primarySelectionRevision by remember(pager) { mutableIntStateOf(0) }
+    var primaryTransitionPending by remember(pager) { mutableStateOf(false) }
+    var primaryTransitionOwner by remember(pager) { mutableIntStateOf(0) }
+    // A business update cannot turn the old stationary page into a gesture before motion claims its target.
+    var primaryMotionSelection by remember(pager) { mutableStateOf(modern.homePrimary) }
     var expandedId by remember(modern.homePrimary, eink) { mutableStateOf<String?>(null) }
     var secondaryHeight by remember { mutableIntStateOf(0) }
     var panelHeight by remember { mutableIntStateOf(0) }
@@ -203,20 +211,38 @@ internal fun ModernSourceHome(
         snapshotFlow { pager.currentPageOffsetFraction != 0f || pager.currentPage != pager.settledPage }
             .collect { if (it) { expandedId = null; chrome.reveal() } }
     }
-    LaunchedEffect(pager, values, eink) {
-        if (!eink) snapshotFlow {
-            pager.settledPage.takeIf { !pager.isScrollInProgress && pager.currentPageOffsetFraction == 0f }
-        }.filterNotNull().distinctUntilChanged().collect { index ->
-            values.getOrNull(index)?.takeIf { it != modern.homePrimary }?.let { selected ->
-                owner.beginExplicitNativeRead()
-                val expected = currentNavigation
-                scope.launch { modern.selectHomePrimary(selected, entry.id, expected) }
+    LaunchedEffect(pager, modern.homePrimary, primarySelectionRevision, values, instant, eink) {
+        if (eink) return@LaunchedEffect
+        val transitionOwner = ++primaryTransitionOwner
+        primaryTransitionPending = true
+        primaryMotionSelection = modern.homePrimary
+        try {
+            val target = values.indexOf(modern.homePrimary)
+            if (target >= 0 && (pager.settledPage != target || pager.isScrollInProgress)) {
+                if (instant) pager.scrollToPage(target) else pager.animateScrollToPage(target)
             }
+        } finally {
+            if (primaryTransitionOwner == transitionOwner) primaryTransitionPending = false
         }
     }
-    LaunchedEffect(values, instant, modern.homePrimary) {
-        val target = values.indexOf(modern.homePrimary)
-        if (target >= 0 && pager.settledPage != target) pager.scrollToPage(target)
+    LaunchedEffect(pager, values, eink) {
+        if (!eink) snapshotFlow {
+            values.getOrNull(pager.settledPage)?.takeIf { settled ->
+                !primaryTransitionPending && !pager.isScrollInProgress && pager.currentPageOffsetFraction == 0f &&
+                    settled != primaryMotionSelection
+            }
+        }.filterNotNull().collect { selected ->
+            val expected = currentNavigation
+            if (primaryMotionSelection == modern.homePrimary && selected != modern.homePrimary &&
+                nav.currentBackStackEntry === entry && expected?.sourceId == packageInfo.manifest.sourceId.value &&
+                modern.homeNavigation === expected && flow.operationPackage?.packageSha256 == packageInfo.packageSha256 &&
+                flow.operationPackage?.effectiveGrantFingerprint == packageInfo.effectiveGrantFingerprint) {
+                owner.beginExplicitNativeRead()
+                scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                    modern.selectHomePrimary(selected, entry.id, expected)
+                }
+            }
+        }
     }
     val showMenus = stringResource(org.tsuyomi.feature.browse.R.string.source_home_show_menus)
     Column(Modifier.fillMaxSize().nestedScroll(chrome.nestedScrollConnection).onPreviewKeyEvent { event ->
@@ -232,16 +258,18 @@ internal fun ModernSourceHome(
                         selectedKey = if (eink) modern.homePrimary else values.getOrNull(pager.currentPage),
                         onSelect = { selected ->
                             chrome.reveal()
-                            if (eink) {
+                            if (values.indexOf(selected) >= 0 && nav.currentBackStackEntry === entry &&
+                                modern.homeNavigation === navigation && flow.operationPackage?.packageSha256 == packageInfo.packageSha256 &&
+                                flow.operationPackage?.effectiveGrantFingerprint == packageInfo.effectiveGrantFingerprint) {
+                                if (!eink) {
+                                    // Intent owns the read now; Pager motion only follows that business selection.
+                                    primaryTransitionPending = true
+                                    primaryTransitionOwner += 1
+                                    primarySelectionRevision += 1
+                                }
                                 owner.beginExplicitNativeRead()
-                                scope.launch { modern.selectHomePrimary(selected, entry.id, navigation) }
-                            } else {
-                                val target = values.indexOf(selected)
-                                if (target >= 0 && (target != pager.settledPage || pager.isScrollInProgress)) {
-                                    transition?.cancel()
-                                    transition = scope.launch {
-                                        if (instant) pager.scrollToPage(target) else pager.animateScrollToPage(target)
-                                    }
+                                scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                                    modern.selectHomePrimary(selected, entry.id, navigation)
                                 }
                             }
                         },
@@ -567,7 +595,7 @@ private fun ModernSourceHomePage(owner: SourceRouteOwner, nav: NavHostController
                     itemKey == "status" -> Column {
                         ModernSourceStatus(modern)
                         if (modern.failure != null && !modern.working) {
-                            val loginRequired = !modern.verificationNavigationBlocked && modern.failure in setOf("login-required", "session-expired", "verification-required")
+                            val loginRequired = modern.failure in setOf("login-required", "session-expired", "verification-required")
                             TsuyomiButton(stringResource(if (loginRequired) R.string.title_verification
                                 else if (modern.homeAppendFailure) org.tsuyomi.core.ui.R.string.coreui_retry else R.string.modern_source_refresh),
                                 onClick = {
@@ -772,7 +800,8 @@ internal fun NavGraphBuilder.modernAccountRoutes(owner: SourceRouteOwner, nav: N
         }
         val scope = rememberCoroutineScope()
         val modern = owner.flow.modern
-        val renewalPending = entry.savedStateHandle.get<Long>(NativeReadRenewalRetryKey)?.let { it > 0L } == true
+        val renewalToken by entry.savedStateHandle.getStateFlow(NativeReadRenewalRetryKey, 0L).collectAsState()
+        val renewalPending = renewalToken > 0L
         ModernReadRecoveryLifetime(owner, entry)
         LaunchedEffect(owner.credentialGeneration) {
             if (nav.currentBackStackEntry !== entry || renewalPending) return@LaunchedEffect
@@ -812,7 +841,7 @@ internal fun NavGraphBuilder.modernAccountRoutes(owner: SourceRouteOwner, nav: N
                     else stringResource(if (modern.accountState == "anonymous") R.string.modern_source_signed_out else R.string.modern_source_account_unknown), title = true)
                 "status" -> ModernAccountText(requireNotNull(statusText), Modifier.padding(16.dp).testTag("modern-source-status"), error = modern.failure != null)
                 "refresh" -> TsuyomiButton(stringResource(R.string.modern_source_status_refresh), onClick = { owner.beginExplicitNativeRead(); scope.launch { modern.checkAccount(recoveryOwnerId = entry.id) } }, enabled = !modern.working)
-                "verification" -> TsuyomiButton(stringResource(if (modern.cookieMetadataRequiredPackage != null) R.string.cookie_metadata_complete else R.string.title_verification), onClick = { owner.navigateToModernReadVerification("account") }, enabled = !modern.working && (!modern.verificationNavigationBlocked || modern.cookieMetadataRequiredPackage != null))
+                "verification" -> TsuyomiButton(stringResource(if (modern.cookieMetadataRequiredPackage != null) R.string.cookie_metadata_complete else R.string.title_verification), onClick = { owner.navigateToModernReadVerification("account") }, enabled = !modern.working)
                 "favorites" -> TsuyomiButton(stringResource(R.string.title_remote_library), onClick = owner::navigateToRemoteLibrary)
                 "history" -> TsuyomiButton(stringResource(R.string.modern_source_history), onClick = { nav.navigate(Routes.SourceHistory) })
                 "write-status" -> ModernAccountText(stringResource(R.string.modern_source_write_status), title = true)
@@ -907,7 +936,8 @@ internal fun ModernReadRecoveryLifetime(owner: SourceRouteOwner, entry: NavBackS
 internal fun ModernSourceMirror(owner: SourceRouteOwner, nav: NavHostController, packageInfo: VerifiedHxpPackage, entry: NavBackStackEntry) {
     val scope = rememberCoroutineScope()
     val modern = owner.flow.modern
-    val renewalPending = entry.savedStateHandle.get<Long>(NativeReadRenewalRetryKey)?.let { it > 0L } == true
+    val renewalToken by entry.savedStateHandle.getStateFlow(NativeReadRenewalRetryKey, 0L).collectAsState()
+    val renewalPending = renewalToken > 0L
     ModernReadRecoveryLifetime(owner, entry)
     val readVerification = modern.readVerification("favorites", entry.id)
     LaunchedEffect(packageInfo, readVerification) {
@@ -934,8 +964,8 @@ internal fun ModernSourceMirror(owner: SourceRouteOwner, nav: NavHostController,
     val metadataChanged = modern.favoriteMetadataChanged
     val favoriteFailure = mirrorDisabledReason(owner, packageInfo.manifest.sourceId.value) ?: modern.failure ?: modern.favoriteSnapshotUnavailableReason
     val state = when {
-        !modern.verificationNavigationBlocked && favoriteFailure in setOf("login-required", "session-expired") -> RemoteLibraryViewState.LOGIN_REQUIRED
-        !modern.verificationNavigationBlocked && favoriteFailure == "verification-required" -> RemoteLibraryViewState.VERIFICATION_REQUIRED
+        favoriteFailure in setOf("login-required", "session-expired") -> RemoteLibraryViewState.LOGIN_REQUIRED
+        favoriteFailure == "verification-required" -> RemoteLibraryViewState.VERIFICATION_REQUIRED
         modern.working && modern.favorites.isEmpty() -> RemoteLibraryViewState.LOADING
         favoriteFailure != null && modern.favorites.isEmpty() -> RemoteLibraryViewState.ERROR
         modern.favorites.isNotEmpty() -> RemoteLibraryViewState.CONTENT
@@ -1010,7 +1040,7 @@ private suspend fun openModernBook(owner: SourceRouteOwner, nav: NavHostControll
 @Composable
 private fun ModernSourceState(modern: ModernSourceController, retry: () -> Unit, login: () -> Unit, failureCode: String? = modern.failure) {
     val metadata = modern.cookieMetadataRequiredPackage != null
-    val authentication = metadata || !modern.verificationNavigationBlocked && failureCode in setOf("login-required", "session-expired", "verification-required")
+    val authentication = metadata || failureCode in setOf("login-required", "session-expired", "verification-required")
     StateView(kind = if (modern.working) TsuyomiStateKind.LOADING else if (failureCode != null) TsuyomiStateKind.ERROR else TsuyomiStateKind.EMPTY,
         title = stringResource(if (modern.working) R.string.modern_source_loading else if (failureCode != null) R.string.modern_source_error_title else R.string.modern_source_empty),
         message = failureCode?.let { modernFailureMessage(it) },

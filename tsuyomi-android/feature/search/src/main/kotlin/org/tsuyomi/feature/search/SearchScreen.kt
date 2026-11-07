@@ -9,6 +9,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
@@ -294,14 +295,26 @@ fun SearchScreen(
             }
         }
         state.statuses.forEach { status ->
-            if (!status.retryAvailable) return@forEach
-            controls += SearchControl("retry-${status.sourceId}") {
-                TsuyomiButton(
-                    text = stringResource(R.string.search_retry_source_action, status.name),
-                    onClick = { onAction(SearchAction.Retry(status.sourceId)) },
-                    enabled = !status.actionPending,
-                    style = TsuyomiButtonStyle.SECONDARY,
-                )
+            if (!status.retryAvailable && !status.verificationAvailable) return@forEach
+            controls += SearchControl("recovery-${status.sourceId}") {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Sm),
+                    verticalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Sm),
+                ) {
+                    if (status.retryAvailable) TsuyomiButton(
+                        text = stringResource(R.string.search_retry_source_action, status.name),
+                        onClick = { onAction(SearchAction.Retry(status.sourceId)) },
+                        enabled = !status.actionPending,
+                        style = TsuyomiButtonStyle.SECONDARY,
+                    )
+                    if (status.verificationAvailable) TsuyomiButton(
+                        text = stringResource(R.string.search_verify_source_action, status.name),
+                        onClick = { onAction(SearchAction.Verify(status.sourceId)) },
+                        enabled = !status.actionPending,
+                        style = TsuyomiButtonStyle.SECONDARY,
+                    )
+                }
             }
         }
         if (state.phase == SearchPhase.WORKING || state.loadingMore || state.statuses.any { it.actionPending }) {

@@ -17,10 +17,16 @@ internal fun projectionPolicy(name: String? = null): JsonObject {
     val cases = Json.parseToJsonElement(file.readText()).jsonObject.getValue("cases").jsonArray
     return (if (name == null) cases.first() else cases.single { it.jsonObject["name"] == JsonPrimitive(name) }).jsonObject.getValue("value").jsonObject
 }
-internal fun projectionPackage(policy: JsonObject = projectionPolicy()): VerifiedHxpPackage {
-    val fixture = signedFixture(sourceId = projectionSource, networkOrigin = "https://source.example", hostApiMinInclusive = "1.4.0",
+internal fun projectionPackage(policy: JsonObject = projectionPolicy(), minimum: String = "1.4.0"): VerifiedHxpPackage {
+    val fixture = signedFixture(sourceId = projectionSource, networkOrigin = "https://source.example", hostApiMinInclusive = minimum,
         home = JsonObject(mapOf("enabled" to JsonPrimitive(true))), indexedAssets = mapOf(SourcePolicyV1.ASSET_PATH to policy.toString().encodeToByteArray()))
-    return HxpArchiveVerifier(InMemoryPublisherKeyStore(listOf(fixture.publisher)), SemanticVersion.parse("1.4.0")).verify(fixture.bytes)
+    return HxpArchiveVerifier(InMemoryPublisherKeyStore(listOf(fixture.publisher)), SemanticVersion.parse(minimum)).verify(fixture.bytes)
+}
+internal fun projectionForumPolicy(maxCandidates: Int, pageVersion: Int): JsonObject {
+    val base = projectionPolicy()
+    val forum = base.getValue("forum").jsonObject
+    return JsonObject(base + ("forum" to JsonObject(forum + mapOf("pageVersion" to JsonPrimitive(pageVersion),
+        "limits" to JsonObject(forum.getValue("limits").jsonObject + ("maxCandidates" to JsonPrimitive(maxCandidates)))))))
 }
 /** A derived .example contract policy, never a real-site declaration or payload. */
 internal fun projectionJsonFavoritePolicy(): JsonObject {

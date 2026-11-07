@@ -30,15 +30,25 @@ import org.tsuyomi.reader.engine.ForumCatalogueState
 import org.tsuyomi.reader.engine.ForumFailureKind
 import org.tsuyomi.reader.engine.ForumReaderState
 import org.tsuyomi.reader.engine.ForumReadingUnit
-import org.tsuyomi.reader.engine.forumOwnerContentId
+import org.tsuyomi.shared.sourcecontract.forumOwnerContentId
 import org.tsuyomi.reader.engine.ReaderAdjacentNavigation
+import org.tsuyomi.shared.sourcecontract.ReaderNavigationCountUnit
 import org.tsuyomi.shared.locator.LocatorPrecision
 import org.tsuyomi.shared.locator.ReaderLocator
 import org.tsuyomi.shared.sourcecontract.ReaderDocument
 import org.tsuyomi.shared.sourcecontract.ReaderNavigationTarget
 
 /** A single immutable route projection and typed action sink; no source/transport or second renderer. */
-data class ForumReaderBinding(val state: ForumReaderState, val onAction: (ForumReaderAction) -> Unit)
+data class ForumReaderBinding(val state: ForumReaderState, val onAction: (ForumReaderAction) -> Unit) {
+    val navigationCountUnit: ReaderNavigationCountUnit get() = when {
+        !ownerNavigationActive -> ReaderNavigationCountUnit.PAGE
+        state.storyBoundary != null && state.capabilities.repliesMode -> ReaderNavigationCountUnit.ENTRY
+        else -> ReaderNavigationCountUnit.CHAPTER
+    }
+}
+
+private val ForumReaderBinding.ownerNavigationActive: Boolean
+    get() = state.catalogueEnabled && state.acceptedCatalogue?.entries?.isNotEmpty() == true
 
 /** A natural-end fallback is readable, but does not verify a missing declared chapter delimiter. */
 fun ForumReaderBinding.chapterContentComplete(): Boolean = !state.rootOnly &&
@@ -68,16 +78,16 @@ sealed interface ForumReaderAction {
 /** Reader navigation rows retain entry identity even when physical aliases share content. */
 fun ForumReaderBinding.navigationTargets(physicalSectionTitle: String? = null, ownerSectionTitle: String? = null): List<ReaderNavigationTarget> {
     if (state.retired) return emptyList()
-    val physical = state.navigation?.catalogueEntries?.sortedBy { it.order }?.map {
+    if (!ownerNavigationActive) return state.navigation?.catalogueEntries?.sortedBy { it.order }?.map {
         ReaderNavigationTarget(it.entryId, it.label, sectionTitle = physicalSectionTitle)
     }.orEmpty()
-    val owner = state.acceptedCatalogue.takeIf { state.catalogueEnabled }?.entries.orEmpty().map {
+    val owner = state.acceptedCatalogue?.entries.orEmpty().map {
         ReaderNavigationTarget(forumOwnerContentId(it.candidate.entryId), it.candidate.label, sectionTitle = ownerSectionTitle)
     }
     val replies = state.storyBoundary?.takeIf { state.capabilities.repliesMode }?.let {
         listOf(ReaderNavigationTarget(forumRepliesContentId(it.lease.threadId), "后续回复", sectionTitle = ownerSectionTitle))
     }.orEmpty()
-    return physical + owner + replies
+    return owner + replies
 }
 
 fun ForumReaderBinding.currentNavigationId(): String = when (val unit = state.unit) {

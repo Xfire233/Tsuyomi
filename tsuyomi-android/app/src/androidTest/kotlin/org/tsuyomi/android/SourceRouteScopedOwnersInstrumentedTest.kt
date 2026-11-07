@@ -85,6 +85,7 @@ import org.tsuyomi.shared.sourcecontract.ReaderLinkTarget
 import org.tsuyomi.shared.sourcecontract.ReaderResourceRef
 import org.tsuyomi.shared.sourcecontract.SourceChapter
 import org.tsuyomi.shared.sourcecontract.SourceDirectory
+import org.tsuyomi.shared.sourcecontract.SourceDirectoryUnit
 
 @RunWith(AndroidJUnit4::class)
 internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedTestFixture() {
@@ -348,6 +349,326 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
     }
 
     @Test
+    fun distinct_directory_resource_loads_without_waiting_for_missing_metadata() = runBlocking {
+        val packageInfo = installFixture()
+        val book = summary(SOURCE_FLOW_TEST_SOURCE_ID, "independent-resources", "Independent resources")
+        val chapter = SourceChapter("one", "One", "https://www.wenku8.net/book/independent-resources/one.htm")
+        val metadataEntered = CompletableDeferred<Unit>()
+        val releaseMetadata = CompletableDeferred<Unit>()
+        val directoryEntered = CompletableDeferred<Unit>()
+        var metadataRequests = 0
+        var directoryRequests = 0
+        controller {
+            object : SourceFlowSession by FakeSession(
+                detail = { metadataRequests++; metadataEntered.complete(Unit); releaseMetadata.await(); SourceBookDetail(book, "Metadata ready", emptyList(), null) },
+                directoryResult = { directoryRequests++; directoryEntered.complete(Unit); SourceDirectory(book.identity, listOf(chapter)) },
+            ) {
+                override suspend fun searchDescriptor() = org.tsuyomi.shared.sourcecontract.SourceSearchDescriptor(
+                    sourceId = book.identity.sourceId, queryKinds = listOf(org.tsuyomi.shared.sourcecontract.SourceSearchKind.KEYWORD),
+                    filters = emptyList(), authorRequiresId = false, directoryAvailable = true)
+                override suspend fun detailRequestUrl(remoteBookId: String) = book.canonicalUrl
+                override suspend fun directoryRequestUrl(remoteBookId: String) = "https://www.wenku8.net/book/independent-resources/index.htm"
+            }
+        }.use { flow ->
+            flow.open(packageInfo)
+            flow.prepareBook(book)
+            val owner = SourceDetailRouteOwner(flow, SavedStateHandle()) {}
+            val loading = async { owner.loadAll() }
+            try {
+                withTimeout(10_000) {
+                    metadataEntered.await()
+                    directoryEntered.await()
+                    while (owner.directoryState !is SourceBookState.Content) yield()
+                }
+                assertTrue("Metadata is still independently pending", owner.state is SourceBookState.Loading)
+                assertEquals(listOf(chapter), (owner.directoryState as SourceBookState.Content).value.chapters)
+                releaseMetadata.complete(Unit)
+                loading.await()
+                assertEquals("Metadata ready", (owner.state as SourceBookState.Content).value.description)
+                assertEquals(1, metadataRequests)
+                assertEquals(1, directoryRequests)
+            } finally { releaseMetadata.complete(Unit); loading.cancelAndJoin() }
+        }
+    }
+
+    @Test
+    fun matching_resource_waits_for_metadata_and_absent_directory_capability_never_fetches_it() = runBlocking {
+        val packageInfo = installFixture()
+        for (directoryAvailable in listOf(true, false)) {
+            val book = summary(SOURCE_FLOW_TEST_SOURCE_ID, "matching-resource-$directoryAvailable", "Matching resource")
+            val chapter = SourceChapter("one", "One", "https://www.wenku8.net/book/matching-resource-$directoryAvailable/one.htm")
+            val metadataEntered = CompletableDeferred<Unit>()
+            val releaseMetadata = CompletableDeferred<Unit>()
+            var directoryRequests = 0
+            var inspections = 0
+            controller {
+                object : SourceFlowSession by FakeSession(
+                    detail = { metadataEntered.complete(Unit); releaseMetadata.await(); SourceBookDetail(book, "Metadata", emptyList(), null) },
+                    directoryResult = { directoryRequests++; SourceDirectory(book.identity, listOf(chapter)) },
+                ) {
+                    override suspend fun searchDescriptor() = org.tsuyomi.shared.sourcecontract.SourceSearchDescriptor(
+                        sourceId = book.identity.sourceId, queryKinds = listOf(org.tsuyomi.shared.sourcecontract.SourceSearchKind.KEYWORD),
+                        filters = emptyList(), authorRequiresId = false, directoryAvailable = directoryAvailable)
+                    override suspend fun detailRequestUrl(remoteBookId: String): String { inspections++; return book.canonicalUrl }
+                    override suspend fun directoryRequestUrl(remoteBookId: String): String { inspections++; return book.canonicalUrl }
+                }
+            }.use { flow ->
+                flow.open(packageInfo)
+                flow.prepareBook(book)
+                val owner = SourceDetailRouteOwner(flow, SavedStateHandle()) {}
+                val loading = async { owner.loadAll() }
+                try {
+                    withTimeout(10_000) { metadataEntered.await() }
+                    assertEquals("Matching resources must remain eligible for sequential admitted response reuse", 0, directoryRequests)
+                    releaseMetadata.complete(Unit)
+                    loading.await()
+                    assertEquals(if (directoryAvailable) 1 else 0, directoryRequests)
+                    assertEquals(if (directoryAvailable) 2 else 0, inspections)
+                    if (directoryAvailable) assertEquals(listOf(chapter), (owner.directoryState as SourceBookState.Content).value.chapters)
+                } finally { releaseMetadata.complete(Unit); loading.cancelAndJoin() }
+            }
+        }
+    }
+
+    @Test
+    fun metadata_only_cache_mounts_before_missing_directory_without_metadata_request() = runBlocking {
+        val packageInfo = installFixture()
+        val book = summary(SOURCE_FLOW_TEST_SOURCE_ID, "metadata-only", "Cached metadata")
+        val cached = SourceBookDetail(book, "Already admitted", emptyList(), "ongoing")
+        val chapter = SourceChapter("one", "One", "https://www.wenku8.net/book/metadata-only/one.htm")
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        var metadataRequests = 0
+        var directoryRequests = 0
+        controller { FakeSession(
+            detail = { metadataRequests++; error("Valid metadata must not be fetched on entry") },
+            directoryResult = {
+                directoryRequests++
+                entered.complete(Unit)
+                release.await()
+                SourceDirectory(book.identity, listOf(chapter))
+            },
+        ) }.use { flow ->
+            flow.open(packageInfo)
+            flow.prepareBook(book)
+            withContext(Dispatchers.IO) { NormalizedSourceStore(context).writeDetail(cached, SourceGatewayFactory.durableOwner(context, packageInfo)) }
+            val owner = SourceDetailRouteOwner(flow, SavedStateHandle()) {}
+            val loading = async { owner.loadAll() }
+            try {
+                withTimeout(10_000) { entered.await() }
+                assertEquals(cached, (owner.state as SourceBookState.Content).value)
+                assertTrue(owner.directoryState is SourceBookState.Loading)
+                assertEquals(0, metadataRequests)
+                release.complete(Unit)
+                loading.await()
+                assertEquals(listOf(chapter), (owner.directoryState as SourceBookState.Content).value.chapters)
+                owner.loadAll(offlineOnly = true)
+                assertEquals(0, metadataRequests)
+                assertEquals("Offline entry cannot start directory freshness", 1, directoryRequests)
+            } finally { release.complete(Unit); loading.cancelAndJoin() }
+        }
+    }
+
+    @Test
+    fun directory_only_cache_is_visible_while_missing_metadata_is_fetched() = runBlocking {
+        val packageInfo = installFixture()
+        val book = summary(SOURCE_FLOW_TEST_SOURCE_ID, "directory-only", "Directory only")
+        val chapter = SourceChapter("one", "One", "https://www.wenku8.net/book/directory-only/one.htm")
+        val cached = SourceDirectory(book.identity, listOf(chapter))
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        var metadataRequests = 0
+        var directoryRequests = 0
+        controller { FakeSession(
+            detail = { metadataRequests++; entered.complete(Unit); release.await(); SourceBookDetail(book, "Fresh metadata", emptyList(), null) },
+            directoryResult = { directoryRequests++; cached },
+        ) }.use { flow ->
+            flow.open(packageInfo)
+            flow.prepareBook(book)
+            withContext(Dispatchers.IO) { NormalizedSourceStore(context).writeDirectory(cached, SourceGatewayFactory.durableOwner(context, packageInfo)) }
+            val owner = SourceDetailRouteOwner(flow, SavedStateHandle()) {}
+            val loading = async { owner.loadAll() }
+            try {
+                withTimeout(10_000) { entered.await() }
+                assertTrue(owner.state is SourceBookState.Loading)
+                assertEquals(cached, (owner.directoryState as SourceBookState.Content).value)
+                release.complete(Unit)
+                loading.await()
+                assertEquals("Fresh metadata", (owner.state as SourceBookState.Content).value.description)
+                assertEquals(1, metadataRequests)
+                assertEquals(1, directoryRequests)
+            } finally { release.complete(Unit); loading.cancelAndJoin() }
+        }
+    }
+
+    @Test
+    fun directory_freshness_retains_mounted_selection_and_semantic_progress() = runBlocking {
+        val packageInfo = installFixture()
+        val book = summary(SOURCE_FLOW_TEST_SOURCE_ID, "directory-freshness", "Freshness")
+        val selected = SourceChapter("selected", "Selected", "https://www.wenku8.net/book/directory-freshness/selected.htm")
+        val added = SourceChapter("added", "Added", "https://www.wenku8.net/book/directory-freshness/added.htm")
+        val cached = SourceDirectory(book.identity, listOf(selected))
+        val refreshed = SourceDirectory(book.identity, listOf(selected, added))
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        var metadataRequests = 0
+        var directoryRequests = 0
+        controller { FakeSession(
+            detail = { metadataRequests++; error("Entry must retain admitted metadata") },
+            directoryResult = { directoryRequests++; entered.complete(Unit); release.await(); refreshed },
+        ) }.use { flow ->
+            flow.open(packageInfo)
+            flow.prepareBook(book)
+            withContext(Dispatchers.IO) { NormalizedSourceStore(context).apply {
+                val authority = SourceGatewayFactory.durableOwner(context, packageInfo)
+                writeDetail(SourceBookDetail(book, "Retained metadata", emptyList(), null), authority)
+                writeDirectory(cached, authority)
+            } }
+            flow.prepareDetail(book.identity)
+            flow.prepareChapter(selected)
+            val locator = ReaderLocator(DocumentIdentity(book.identity, selected.chapterId), blockId = "p-selected",
+                characterOffset = 7, chapterProgress = 0.4, capturedAt = SOURCE_FLOW_TEST_TIME)
+            flow.saveProgress(locator, LocatorPrecision.EXACT)
+            val persisted = library.progress(book.identity)
+            val owner = SourceDetailRouteOwner(flow, SavedStateHandle()) {}
+            val entryToken = Any()
+            val loading = async { owner.loadOnEntry(packageInfo, entryToken) }
+            try {
+                withTimeout(10_000) { entered.await() }
+                assertEquals(cached, (owner.directoryState as SourceBookState.Content).value)
+                assertEquals(selected, owner.selectedChapter)
+                assertEquals(persisted, library.progress(book.identity))
+                release.complete(Unit)
+                loading.await()
+                assertEquals(refreshed, (owner.directoryState as SourceBookState.Content).value)
+                assertEquals(selected, owner.selectedChapter)
+                assertEquals(persisted, library.progress(book.identity))
+                assertEquals("selected", owner.localState.progressChapterId)
+                assertEquals(0, metadataRequests)
+                owner.loadOnEntry(packageInfo, entryToken)
+                assertEquals("The same entry must not refresh again on effect re-keying", 1, directoryRequests)
+                owner.loadOnEntry(packageInfo, Any(), offlineOnly = true)
+                assertEquals("Offline entry must never issue a directory request", 1, directoryRequests)
+                owner.loadOnEntry(packageInfo, Any())
+                assertEquals("A new online entry gets one freshness attempt", 2, directoryRequests)
+                assertEquals(0, metadataRequests)
+            } finally { release.complete(Unit); loading.cancelAndJoin() }
+        }
+    }
+
+    @Test
+    fun cached_directory_refresh_failure_retains_typed_error_and_targeted_retry() = runBlocking {
+        val packageInfo = installFixture()
+        val book = summary(SOURCE_FLOW_TEST_SOURCE_ID, "directory-recovery", "Directory recovery")
+        val selected = SourceChapter("selected", "Selected", "https://www.wenku8.net/book/directory-recovery/selected.htm")
+        val added = SourceChapter("added", "Added", "https://www.wenku8.net/book/directory-recovery/added.htm")
+        val cached = SourceDirectory(book.identity, listOf(selected))
+        val refreshed = SourceDirectory(book.identity, listOf(selected, added))
+        var metadataRequests = 0
+        var directoryRequests = 0
+        controller { FakeSession(
+            detail = { metadataRequests++; error("Directory retry must not refetch metadata") },
+            directoryResult = {
+                if (++directoryRequests == 1) throw SourceException(SourceErrorCode.NETWORK_OFFLINE,
+                    SourceDiagnostic("directory-refresh", "directory", "offline"))
+                refreshed
+            },
+        ) }.use { flow ->
+            flow.open(packageInfo)
+            flow.prepareBook(book)
+            withContext(Dispatchers.IO) { NormalizedSourceStore(context).apply {
+                val authority = SourceGatewayFactory.durableOwner(context, packageInfo)
+                writeDetail(SourceBookDetail(book, "Retained metadata", emptyList(), null), authority)
+                writeDirectory(cached, authority)
+            } }
+            flow.prepareDetail(book.identity)
+            flow.prepareChapter(selected)
+            val locator = ReaderLocator(DocumentIdentity(book.identity, selected.chapterId), blockId = "p-selected",
+                characterOffset = 7, chapterProgress = 0.4, capturedAt = SOURCE_FLOW_TEST_TIME)
+            flow.saveProgress(locator, LocatorPrecision.EXACT)
+            val progress = library.progress(book.identity)
+            val owner = SourceDetailRouteOwner(flow, SavedStateHandle()) {}
+            owner.loadOnEntry(packageInfo, Any())
+            assertEquals(cached, (owner.directoryState as SourceBookState.Content).value)
+            assertEquals(SourceErrorCode.NETWORK_OFFLINE, owner.directoryRefreshFailure?.code)
+            assertEquals("directory-refresh", owner.directoryRefreshFailure?.diagnostic?.correlationId)
+            assertEquals(selected, owner.selectedChapter)
+            assertEquals(progress, library.progress(book.identity))
+            owner.loadDirectory()
+            assertEquals(refreshed, (owner.directoryState as SourceBookState.Content).value)
+            assertNull(owner.directoryRefreshFailure)
+            assertEquals(2, directoryRequests)
+            assertEquals(0, metadataRequests)
+            assertEquals(selected, owner.selectedChapter)
+            assertEquals(progress, library.progress(book.identity))
+        }
+    }
+
+    @Test
+    fun directory_retry_during_pending_metadata_does_not_retire_metadata_or_restore_old_failure() = runBlocking {
+        val packageInfo = installFixture()
+        val book = summary(SOURCE_FLOW_TEST_SOURCE_ID, "pending-metadata-recovery", "Pending metadata recovery")
+        val first = SourceChapter("first", "First", "https://www.wenku8.net/book/pending-metadata-recovery/first.htm")
+        val added = SourceChapter("added", "Added", "https://www.wenku8.net/book/pending-metadata-recovery/added.htm")
+        val cached = SourceDirectory(book.identity, listOf(first))
+        val refreshed = SourceDirectory(book.identity, listOf(first, added))
+        val metadataEntered = CompletableDeferred<Unit>()
+        val releaseMetadata = CompletableDeferred<Unit>()
+        var metadataRequests = 0
+        var directoryRequests = 0
+        controller {
+            object : SourceFlowSession by FakeSession(
+                detail = {
+                    metadataRequests++
+                    metadataEntered.complete(Unit)
+                    releaseMetadata.await()
+                    SourceBookDetail(book, "Resolved metadata", emptyList(), null)
+                },
+                directoryResult = {
+                    if (++directoryRequests == 1) throw SourceException(SourceErrorCode.NETWORK_OFFLINE,
+                        SourceDiagnostic("directory-refresh", "directory", "offline"))
+                    refreshed
+                },
+            ) {
+                override suspend fun searchDescriptor() = org.tsuyomi.shared.sourcecontract.SourceSearchDescriptor(
+                    sourceId = book.identity.sourceId, queryKinds = listOf(org.tsuyomi.shared.sourcecontract.SourceSearchKind.KEYWORD),
+                    filters = emptyList(), authorRequiresId = false, directoryAvailable = true)
+                override suspend fun detailRequestUrl(remoteBookId: String) = book.canonicalUrl
+                override suspend fun directoryRequestUrl(remoteBookId: String) = "https://www.wenku8.net/book/pending-metadata-recovery/index.htm"
+            }
+        }.use { flow ->
+            flow.open(packageInfo)
+            flow.prepareBook(book)
+            withContext(Dispatchers.IO) { NormalizedSourceStore(context).writeDirectory(cached, SourceGatewayFactory.durableOwner(context, packageInfo)) }
+            flow.prepareDetail(book.identity)
+            val owner = SourceDetailRouteOwner(flow, SavedStateHandle()) {}
+            val entryToken = Any()
+            val loading = async { owner.loadOnEntry(packageInfo, entryToken) }
+            try {
+                withTimeout(10_000) {
+                    metadataEntered.await()
+                    while (owner.directoryRefreshFailure == null) yield()
+                }
+                assertTrue(owner.state is SourceBookState.Loading)
+                assertEquals(cached, (owner.directoryState as SourceBookState.Content).value)
+                assertEquals(SourceErrorCode.NETWORK_OFFLINE, owner.directoryRefreshFailure?.code)
+                owner.loadDirectory()
+                assertTrue("Targeted directory recovery must not replace pending metadata", owner.state is SourceBookState.Loading)
+                assertEquals(refreshed, (owner.directoryState as SourceBookState.Content).value)
+                assertNull(owner.directoryRefreshFailure)
+                releaseMetadata.complete(Unit)
+                loading.await()
+                assertEquals("Resolved metadata", (owner.state as SourceBookState.Content).value.description)
+                assertEquals(refreshed, (owner.directoryState as SourceBookState.Content).value)
+                assertNull("The older directory failure must not be republished", owner.directoryRefreshFailure)
+                owner.loadOnEntry(packageInfo, entryToken)
+                assertEquals(1, metadataRequests)
+                assertEquals(2, directoryRequests)
+            } finally { releaseMetadata.complete(Unit); loading.cancelAndJoin() }
+        }
+    }
+
+    @Test
     fun refresh_detail_fetches_metadata_and_retains_last_good_content_after_failure() = runBlocking {
         val packageInfo = installFixture()
         val book = summary(SOURCE_FLOW_TEST_SOURCE_ID, "refresh-detail", "刷新详情")
@@ -376,7 +697,7 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
             )
         }.use { flow ->
             flow.open(packageInfo)
-            flow.prepareLocalDetail(book)
+            flow.prepareBook(book)
             val owner = SourceDetailRouteOwner(flow, SavedStateHandle()) {}
 
             owner.execute(SourceDetailRouteOwner.Command.CACHE_DETAIL.name)
@@ -1178,22 +1499,59 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
         val second = SourceChapter("30102", "第二章", "https://www.wenku8.net/novel/3/301/30102.htm")
         controller {
             FakeSession(
-                directoryResult = { SourceDirectory(book.identity, listOf(first, second)) },
+                directoryResult = { SourceDirectory(book.identity, listOf(first, second), SourceDirectoryUnit.PAGE) },
                 chapterResult = { chapter, remoteBookId -> readerDocument(remoteBookId, chapter) },
             )
         }.use { flow ->
             flow.open(packageInfo)
             flow.prepareBook(book)
             flow.prepareChapter(first)
-            val owner = SourceReaderRouteOwner(flow, SavedStateHandle())
+            val savedState = SavedStateHandle(mapOf(
+                ReaderSourceIdKey to book.identity.sourceId,
+                ReaderPackageShaKey to packageInfo.packageSha256,
+                ReaderGrantKey to packageInfo.effectiveGrantFingerprint.orEmpty(),
+                ReaderSummaryKey to SourceValueCodec.encodeSummary(book).toString(),
+                ReaderChapterKey to SourceValueCodec.encodeDirectory(SourceDirectory(book.identity, listOf(first))),
+                ReaderOfflineKey to false,
+            ))
+            val owner = SourceReaderRouteOwner(flow, savedState)
 
+            owner.restore(packageInfo)
             owner.load()
 
             assertEquals(listOf(first, second), owner.chapters)
+            assertEquals(SourceDirectoryUnit.PAGE, owner.directoryUnit)
             assertEquals(first, owner.currentChapter)
             assertEquals(first.chapterId, owner.document?.identity?.contentId)
             assertEquals(false, owner.loading)
             assertNull(owner.failure)
+
+            val restored = SourceReaderRouteOwner(flow, savedState)
+            assertEquals(listOf(first, second), restored.chapters)
+            assertEquals(SourceDirectoryUnit.PAGE, restored.directoryUnit)
+            restored.restore(packageInfo)
+            assertEquals(listOf(first, second), restored.chapters)
+            assertEquals(SourceDirectoryUnit.PAGE, restored.directoryUnit)
+
+            // Retargeting the flow clears its directory; restoring this Reader still keeps same-book provenance.
+            val otherBook = summary(SOURCE_FLOW_TEST_SOURCE_ID, "301-other", "另一作品")
+            flow.prepareBook(otherBook)
+            restored.restore(packageInfo)
+            assertEquals(listOf(first), restored.chapters)
+            assertEquals(SourceDirectoryUnit.PAGE, restored.directoryUnit)
+
+            val otherChapter = SourceChapter("301-other-1", "第一章", "https://www.wenku8.net/novel/3/301-other/1.htm")
+            savedState[ReaderSummaryKey] = SourceValueCodec.encodeSummary(otherBook).toString()
+            savedState[ReaderChapterKey] = SourceValueCodec.encodeDirectory(SourceDirectory(otherBook.identity, listOf(otherChapter)))
+            flow.prepareBook(otherBook)
+            restored.restore(packageInfo)
+            assertEquals(listOf(otherChapter), restored.chapters)
+            assertEquals(SourceDirectoryUnit.CHAPTER, restored.directoryUnit)
+            restored.sourceUnavailable()
+            assertTrue(restored.chapters.isEmpty())
+            assertEquals(SourceDirectoryUnit.CHAPTER, restored.directoryUnit)
+            owner.dispose()
+            restored.dispose()
         }
     }
 
@@ -1788,17 +2146,24 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
             val second = directory.chapters.last()
             assertEquals(listOf("10001", "10002"), directory.chapters.map { it.chapterId })
             flow.prepareChapter(first)
+            // ReaderChapterKey predates directory count provenance; restore the exact old target envelope.
+            val savedChapter = org.json.JSONObject(SourceValueCodec.encodeDirectory(
+                SourceDirectory(book.identity, listOf(first))).toString(Charsets.UTF_8))
+                .apply { remove("unit") }.toString().toByteArray(Charsets.UTF_8)
             val savedState = SavedStateHandle(mapOf(
                 ReaderSourceIdKey to book.identity.sourceId,
                 ReaderPackageShaKey to pkg.packageSha256,
                 ReaderGrantKey to pkg.effectiveGrantFingerprint.orEmpty(),
                 ReaderSummaryKey to SourceValueCodec.encodeSummary(book).toString(),
-                ReaderChapterKey to SourceValueCodec.encodeDirectory(SourceDirectory(book.identity, listOf(first))),
+                ReaderChapterKey to savedChapter,
                 ReaderOfflineKey to false,
             ))
             val owner = SourceReaderRouteOwner(flow, savedState)
             try {
                 owner.restore(pkg)
+                assertTrue("A saved target does not require directory count metadata", owner.sourceReady)
+                assertEquals(first, owner.currentChapter)
+                assertNull(owner.failure)
                 owner.load(offlineOnly = false)
                 assertEquals(first.chapterId, owner.document?.identity?.contentId)
                 withTimeout(10_000) {

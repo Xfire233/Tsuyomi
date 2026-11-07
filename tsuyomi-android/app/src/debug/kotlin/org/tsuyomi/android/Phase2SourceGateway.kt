@@ -46,7 +46,6 @@ internal object Phase2SourceGateway {
     private val shortUpdateBaselineDirectory = AtomicBoolean()
     private val credentialCoverFixture = AtomicReference<ByteArray?>()
     private val beforeCredentialCoverResponse = AtomicReference<(suspend () -> Unit)?>()
-    private val rejectedCredentialCovers = AtomicInteger()
     private val acceptedCredentialCovers = AtomicInteger()
 
     /** Only the opt-in synthetic POST fixture is recorded; never stores credential headers. */
@@ -55,7 +54,6 @@ internal object Phase2SourceGateway {
     fun syntheticPostSearchRequests(): List<SyntheticPostSearchRequest> = syntheticPostSearchRequests.toList()
 
     fun useCredentialCoverFixture(png: ByteArray, beforeResponse: (suspend () -> Unit)? = null) {
-        rejectedCredentialCovers.set(0)
         acceptedCredentialCovers.set(0)
         beforeCredentialCoverResponse.set(beforeResponse)
         credentialCoverFixture.set(png)
@@ -65,7 +63,6 @@ internal object Phase2SourceGateway {
         credentialCoverFixture.set(null)
         beforeCredentialCoverResponse.set(null)
     }
-    fun rejectedCredentialCoverCount(): Int = rejectedCredentialCovers.get()
     fun acceptedCredentialCoverCount(): Int = acceptedCredentialCovers.get()
 
     fun resetOperationCounts() {
@@ -189,7 +186,7 @@ internal object Phase2SourceGateway {
                     )
                 }
                 val accepted = request.headers["cookie"].orEmpty().contains("fixture_session=accepted")
-                if (accepted) acceptedCredentialCovers.incrementAndGet() else rejectedCredentialCovers.incrementAndGet()
+                if (accepted) acceptedCredentialCovers.incrementAndGet()
                 beforeCredentialCoverResponse.get()?.invoke()
                 return@HostHttpTransport HostHttpResponse(
                     status = if (accepted) 200 else 401,

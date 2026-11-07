@@ -23,6 +23,26 @@ fun forumDecorationImageId(postId: String, signatureBlockId: String? = null): St
     return result.concatToString()
 }
 
+/** Same opaque chapter identity in Detail, Reader navigation and retained semantic progress. */
+fun forumOwnerContentId(entryId: String): String {
+    val digest = java.security.MessageDigest.getInstance("SHA-256")
+    val bytes = entryId.encodeToByteArray()
+    digest.update(bytes.size.toString().encodeToByteArray())
+    digest.update(0.toByte())
+    digest.update(bytes)
+    val hash = digest.digest()
+    val prefix = "forum-owner:"
+    val result = CharArray(prefix.length + hash.size * 2)
+    prefix.forEachIndexed { index, char -> result[index] = char }
+    val alphabet = "0123456789abcdef"
+    hash.forEachIndexed { index, byte ->
+        val value = byte.toInt() and 0xff
+        result[prefix.length + index * 2] = alphabet[value ushr 4]
+        result[prefix.length + index * 2 + 1] = alphabet[value and 0xf]
+    }
+    return result.concatToString()
+}
+
 /** Physical evidence is not a host-verified owner catalogue. These are source-neutral adapter DTOs. */
 sealed interface ForumPageTarget {
     data class PhysicalPage(val page: Int) : ForumPageTarget {
@@ -172,7 +192,8 @@ data class ForumPageResult(
         require(nextPhysicalPage == null || nextPhysicalPage > physicalPage)
         require(!threadEnd || pageComplete && nextPhysicalPage == null)
         require(!pageComplete || threadEnd || nextPhysicalPage != null)
-        require(candidates.size <= 256 && postPresentation.size <= 2000)
+        require(candidates.size <= if (catalogueSource != null) 4096 else 256)
+        require(postPresentation.size <= 2000)
         require(candidates.map { it.entryId }.toSet().size == candidates.size)
         require(candidates.map { it.startPid }.toSet().size == candidates.size)
         require(candidates.map { it.displayOrder }.toSet().size == candidates.size)
@@ -227,7 +248,7 @@ data class ForumReaderLimits(
     val deadlineMillis: Long = 120_000,
 ) {
     init {
-        require(candidateStarts in 1..256 && cataloguePages in 1..256 && spanPages in 1..128)
+        require(candidateStarts in 1..4096 && cataloguePages in 1..256 && spanPages in 1..128)
         require(posts in 1..2000 && normalizedBytes in 1..16 * 1024 * 1024 && deadlineMillis in 1..120_000)
     }
 }

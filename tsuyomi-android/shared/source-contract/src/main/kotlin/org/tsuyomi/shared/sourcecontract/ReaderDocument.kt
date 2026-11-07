@@ -129,6 +129,9 @@ data class ReaderListItem(
     }
 }
 
+/** Host presentation unit for the complete navigation row list; not a source-directory or wire unit. */
+enum class ReaderNavigationCountUnit { CHAPTER, PAGE, ENTRY }
+
 /** Source-neutral navigation row used by the shared Reader directory and search. */
 data class ReaderNavigationTarget(
     val contentId: String,

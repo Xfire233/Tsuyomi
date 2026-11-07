@@ -28,6 +28,7 @@ internal object SourcePolicyV1Parser {
     private val slotPattern = Regex("^[A-Za-z0-9._-]{1,64}$")
     private val originPattern = Regex("^https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?$")
     private val minimumHost = SemanticVersion.parse("1.4.0")
+    private val largeForumMinimumHost = SemanticVersion.parse("1.5.0")
     private val uriKeys = setOf("origin", "path", "query", "queryEncoding")
     private val requestKeys = uriKeys + setOf("method", "body", "headers", "decode", "cache", "referrer", "redirects")
     private val requiredPolicyKeys = setOf("schemaVersion", "revision", "sourceId", "home", "account", "history", "favorites", "forum")
@@ -110,8 +111,12 @@ internal object SourcePolicyV1Parser {
             }.unique().immutable()
             val limits = it.obj("limits")
             limits.keysExactly("maxCandidates", "maxDistinctPagesPerBuild", "maxPhysicalPagesPerSpan", "maxPostsPerOperation", "maxNormalizedBytesPerOperation", "deadlineMs")
+            val maxCandidates = limits.integer("maxCandidates", 1, if (pageVersion == 2) 4096 else 256)
+            if (maxCandidates > 256 && manifest.hostApiMinInclusive < largeForumMinimumHost) {
+                throw HxpVerificationException(HxpVerificationError.HOST_API_INCOMPATIBLE)
+            }
             SourcePolicyForum(modes, it.boolean("ownerCatalogueCandidates"), SourcePolicyForumLimits(
-                limits.integer("maxCandidates", 1, 256), limits.integer("maxDistinctPagesPerBuild", 1, 256),
+                maxCandidates, limits.integer("maxDistinctPagesPerBuild", 1, 256),
                 limits.integer("maxPhysicalPagesPerSpan", 1, 128), limits.integer("maxPostsPerOperation", 1, 2000),
                 limits.integer("maxNormalizedBytesPerOperation", 1, 16777216), limits.integer("deadlineMs", 1, 120000),
             ), pageVersion)

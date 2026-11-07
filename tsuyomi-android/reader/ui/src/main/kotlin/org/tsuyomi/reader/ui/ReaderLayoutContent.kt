@@ -536,6 +536,9 @@ internal data class ReaderLayoutItem(
     val continuation: Boolean = false,
     val canonical: Boolean = true,
     val avatar: Boolean = false,
+    val postGroup: ReaderBlock.Post? = null,
+    val postGroupEnd: Boolean = false,
+    val signature: Boolean = false,
 )
 
 internal fun readerListMarkerWidthPx(item: ReaderLayoutItem, style: TextStyle, measurer: TextMeasurer, density: Density): Int {
@@ -563,8 +566,10 @@ internal fun prepareReaderRubyItems(items: List<ReaderLayoutItem>, bodyStyle: Te
                 readerRubyFragments(cell, bodyStyle.copy(fontWeight = if (row.cells[index].header) FontWeight.SemiBold else bodyStyle.fontWeight),
                     measurer, width, (heightPx - padding * 2).coerceAtLeast(1))
             }
-            repeat(cells.maxOf { it.size }) { part ->
+            val fragmentCount = cells.maxOf { it.size }
+            repeat(fragmentCount) { part ->
                 add(item.copy(key = if (part == 0) item.key else "${item.key}:ruby:$part", continuation = part > 0,
+                    postGroupEnd = item.postGroupEnd && part == fragmentCount - 1,
                     tableCells = cells.mapIndexed { index, fragments -> fragments.getOrNull(part)
                         ?: item.tableCells!![index].let { it.displayFragment(it.displayText.length, it.displayText.length) } }))
             }
@@ -576,9 +581,10 @@ internal fun prepareReaderRubyItems(items: List<ReaderLayoutItem>, bodyStyle: Te
             }
             val quotePadding = if (item.block is ReaderBlock.Quote) with(density) { 16.dp.roundToPx() } else 0
             val width = (widthPx - quotePadding - readerListMarkerWidthPx(item, style, measurer, density)).coerceAtLeast(1)
-            readerRubyFragments(item.richText, style, measurer, width, (heightPx - quotePadding).coerceAtLeast(1)).forEachIndexed { part, richText ->
+            val fragments = readerRubyFragments(item.richText, style, measurer, width, (heightPx - quotePadding).coerceAtLeast(1))
+            fragments.forEachIndexed { part, richText ->
                 add(item.copy(key = if (part == 0) item.key else "${item.key}:ruby:$part", richText = richText,
-                    continuation = part > 0))
+                    continuation = part > 0, postGroupEnd = item.postGroupEnd && part == fragments.lastIndex))
             }
         } else add(item)
     }
@@ -646,15 +652,16 @@ private class ReaderLayoutItemBuilder(
                     rootCodePointStart = rootCodePointStart,
                     kind = ReaderLayoutItemKind.NOTE_HEADER,
                     richText = ReaderRichText.create(header, emptyList()),
+                    canonical = false,
                 )
                 addNestedBlocks(block.blocks, rootBlockIndex, rootCodePointStart, listDepth)
             }
             is ReaderBlock.Post -> {
+                val groupStart = items.size
                 if (showPostHeaders) {
                     val metadata = buildList {
-                        add("#${block.postId}")
+                        add(block.authorName ?: block.authorId ?: "#${block.postId}")
                         block.floor?.let { add("$it 楼") }
-                        (block.authorName ?: block.authorId)?.let(::add)
                         block.createdAt?.let(::add)
                         block.replyToPostId?.let { add("回复 $it") }
                     }.joinToString(" · ")
@@ -682,7 +689,7 @@ private class ReaderLayoutItemBuilder(
                     val text = block.canonicalAnchorText()
                     val end = rootCodePointStart + text.codePointCount(0, text.length)
                     items += ReaderLayoutItem("${block.blockId}:signature-header", rootBlockIndex, block, end,
-                        ReaderLayoutItemKind.POST_HEADER, ReaderRichText.create(signatureLabel, emptyList()), canonical = false)
+                        ReaderLayoutItemKind.POST_HEADER, ReaderRichText.create(signatureLabel, emptyList()), canonical = false, signature = true)
                     val first = items.size
                     addNestedBlocks(requireNotNull(decoration?.signature), rootBlockIndex, end, listDepth)
                     for (index in first until items.size) {
@@ -690,7 +697,12 @@ private class ReaderLayoutItemBuilder(
                         val image = item.block as? ReaderBlock.Image
                         items[index] = item.copy(key = "${block.blockId}:signature:${item.key}",
                             block = image?.copy(blockId = forumDecorationImageId(block.postId, image.blockId)) ?: item.block,
-                            rootCodePointStart = end, canonical = false)
+                            rootCodePointStart = end, canonical = false, signature = true)
+                    }
+                }
+                if (showPostHeaders) {
+                    for (index in groupStart until items.size) {
+                        items[index] = items[index].copy(postGroup = block, postGroupEnd = index == items.lastIndex)
                     }
                 }
             }

@@ -31,6 +31,7 @@ import org.tsuyomi.shared.sourcecontract.SourceBookSummary
 import org.tsuyomi.shared.sourcecontract.SourceAuthorReference
 import org.tsuyomi.shared.sourcecontract.SourceChapter
 import org.tsuyomi.shared.sourcecontract.SourceDirectory
+import org.tsuyomi.shared.sourcecontract.SourceDirectoryUnit
 import org.tsuyomi.shared.sourcecontract.SourceHomeFeature
 import org.tsuyomi.shared.sourcecontract.SourceHomeFilter
 import org.tsuyomi.shared.sourcecontract.SourceHomeFilterOption
@@ -42,7 +43,7 @@ import org.tsuyomi.shared.sourcecontract.SourceHomeSection
  * Durable admission point for source data that has already passed extension decoding and host DTO
  * validation. Raw HTML and transport responses never enter this store.
  */
-internal class NormalizedSourceStore(context: Context) {
+internal open class NormalizedSourceStore(context: Context) {
     private val files = QuotaFileStore(
         roots = StorageRoots.from(context),
         root = StorageRoot.NO_BACKUP,
@@ -210,7 +211,7 @@ internal class NormalizedSourceStore(context: Context) {
         )
     }
 
-    fun readHome(
+    open fun readHome(
         sourceId: String,
         packageRevision: String,
         credentialRevision: String,
@@ -289,6 +290,15 @@ internal class NormalizedSourceStore(context: Context) {
         return chapterIds.filterTo(linkedSetOf()) { chapterId -> authorityCandidates(authority).any { documentPath(identity, chapterId, it) in stored } }
     }
 
+    /** Presence only narrows offline verification; corrupt or evicted pages are never a cache claim. */
+    fun forumPageCandidates(lease: org.tsuyomi.shared.sourcecontract.ForumSourceLease, physicalPages: Set<Int>): Set<Int> {
+        if (physicalPages.isEmpty()) return emptySet()
+        val stored = files.entries().asSequence()
+            .filter { it.byteCount > 0L && it.relativePath.startsWith("forum/") && it.relativePath.endsWith(".json") }
+            .mapTo(hashSetOf()) { it.relativePath }
+        return physicalPages.filterTo(linkedSetOf()) { page -> "forum/${ForumCacheCodec.key(lease, "page:$page")}.json" in stored }
+    }
+
     private fun detailPath(identity: BookIdentity.Remote, authority: String?): String = "detail/${key(identity, authority = authority)}.json"
 
     private fun directoryPath(identity: BookIdentity.Remote, authority: String?): String = "directory/${key(identity, authority = authority)}.json"
@@ -337,6 +347,7 @@ internal object SourceValueCodec {
             put("schema", JsonPrimitive(SCHEMA))
             put("kind", JsonPrimitive("directory"))
             put("identity", encodeIdentity(value.bookIdentity))
+            put("unit", JsonPrimitive(value.unit.name))
             put("chapters", buildJsonArray {
                 value.chapters.forEach { chapter ->
                     add(buildJsonObject {
@@ -354,17 +365,28 @@ internal object SourceValueCodec {
         val value = decode(bytes, "directory")
         return SourceDirectory(
             bookIdentity = decodeIdentity(value.requiredObject("identity")),
-            chapters = value.requiredArray("chapters").map { element ->
-                val chapter = element.jsonObject
-                SourceChapter(
-                    chapterId = chapter.requiredString("chapterId"),
-                    title = chapter.requiredString("title"),
-                    url = chapter.requiredString("url"),
-                    volumeTitle = chapter.nullableString("volumeTitle"),
-                )
-            },
+            // Old directories erased forum provenance. Retire only that cached projection;
+            // metadata, documents and durable reading progress remain independently available.
+            unit = SourceDirectoryUnit.valueOf(value.requiredString("unit")),
+            chapters = value.requiredArray("chapters").map { decodeChapter(it.jsonObject) },
         )
     }
+
+    /** A saved Reader target is one exact member, not a directory with count semantics. */
+    fun decodeReaderChapter(bytes: ByteArray, identity: BookIdentity.Remote): SourceChapter {
+        val value = decode(bytes, "directory")
+        require(decodeIdentity(value.requiredObject("identity")) == identity) { "Reader target book mismatch" }
+        val chapters = value.requiredArray("chapters")
+        require(chapters.size == 1) { "Reader target must contain exactly one member" }
+        return decodeChapter(chapters.single().jsonObject)
+    }
+
+    private fun decodeChapter(value: JsonObject): SourceChapter = SourceChapter(
+        chapterId = value.requiredString("chapterId"),
+        title = value.requiredString("title"),
+        url = value.requiredString("url"),
+        volumeTitle = value.nullableString("volumeTitle"),
+    )
 
     fun encodeDocument(value: ReaderDocument): ByteArray = encode(ReaderDocumentJsonCodec.encodeHost(value))
 

@@ -88,6 +88,30 @@ internal class SourceFlowController(
         return descriptor
     }
 
+    /** Scheduling only; equal URLs never authorize response reuse. Each actual read is admitted again. */
+    internal suspend fun independentDetailDirectoryRequests(book: SourceBookSummary): Boolean {
+        val generation = selectionGeneration
+        val lease = captureSourceNetworkLease(book.identity.sourceId) ?: return false
+        suspend fun admit() {
+            admitSourceRead(lease)
+            if (!matchesSelection(book, generation)) throw CancellationException("Detail hydration retired")
+        }
+        return try {
+            admit()
+            val detailUrl = withContext(Dispatchers.IO) { lease.client.detailRequestUrl(book.identity.remoteBookId) }
+            admit()
+            val directoryUrl = withContext(Dispatchers.IO) { lease.client.directoryRequestUrl(book.identity.remoteBookId) }
+            admit()
+            detailUrl != directoryUrl
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: SourceException) {
+            false
+        } catch (_: IllegalStateException) {
+            false
+        }
+    }
+
     private var homeCachePartition: HomeCachePartition? = null
     private val sessionOwner: SourceSessionOwner = SourceSessionOwner(directActionTokens,
         openSession ?: SourceSessionOwner.extensionClientFactory(context, directActionTokens,
@@ -296,7 +320,7 @@ internal class SourceFlowController(
             .also { source = it }
     }
 
-    internal fun forumStore(source: InstalledForumReaderSource, media: SourceCoverCacheState, referrerUrl: String): NormalizedForumReaderStore =
+    internal fun forumStore(source: InstalledForumReaderSource, media: SourceCoverCacheState?, referrerUrl: String): NormalizedForumReaderStore =
         NormalizedForumReaderStore(normalizedStore, source, media, referrerUrl)
 
     internal suspend fun saveForumObservation(locator: ReaderLocator, firstVisit: Boolean, admission: () -> Unit): Boolean {
@@ -358,6 +382,8 @@ internal class SourceFlowController(
         private set
     var directoryState: SourceBookState<SourceDirectory> by mutableStateOf(SourceBookState.Loading)
         private set
+    private var detailContentOwner: (() -> Boolean)? = null
+    private var directoryContentOwner: (() -> Boolean)? = null
     val homeState: SourceHomeViewState
         get() = home.state
 
@@ -450,6 +476,7 @@ internal class SourceFlowController(
     private var verifiedChapterRequest = 0L
 
     private var selectionGeneration = 0L
+    private var directoryReadGeneration = 0L
     internal fun favoriteSelectionOwner(book: SourceBookSummary): () -> Boolean {
         val generation = selectionGeneration
         return { matchesSelection(book, generation) }
@@ -600,6 +627,7 @@ internal class SourceFlowController(
         packageInfo: VerifiedHxpPackage,
         requestGeneration: Long,
     ): SourceSessionOpenResult {
+        if (!isCurrentSourceOpenRequest(requestGeneration)) return SourceSessionOpenResult.SUPERSEDED
         val result = sessionOwner.open(packageInfo, onPackageChanged = {
             modern.retire()
             resetReadingState()
@@ -692,6 +720,10 @@ internal class SourceFlowController(
     }
 
     fun commitSourceSwitch(packageInfo: VerifiedHxpPackage) {
+        synchronized(sourceOpenRequestLock) {
+            sourceOpenRequestPackageSha256 = packageInfo.packageSha256
+            sourceOpenRequestGeneration++
+        }
         modern.retire()
         resetReadingState()
         remoteLibrary.reset()
@@ -701,8 +733,13 @@ internal class SourceFlowController(
     suspend fun prepareSourceSession(packageInfo: VerifiedHxpPackage): PreparedSourceSession? =
         sessionOwner.prepare(packageInfo)
 
-    fun commitPreparedSourceSession(prepared: PreparedSourceSession): Boolean =
-        sessionOwner.commitPrepared(prepared)
+    fun commitPreparedSourceSession(prepared: PreparedSourceSession): Boolean {
+        val packageInfo = prepared.packageInfo
+        if (packageInfo.sourcePolicy != null && prepared.client.projections != null &&
+            (prepared.client.credentialAuthority != SourceGatewayFactory.searchCredentialAuthority(applicationContext, packageInfo) ||
+                prepared.client.credentialStorageRevision != SourceGatewayFactory.credentialStorageRevision(applicationContext, packageInfo))) return false
+        return sessionOwner.commitPrepared(prepared)
+    }
 
     fun discardPreparedSourceSession(prepared: PreparedSourceSession) {
         sessionOwner.discardPrepared(prepared)
@@ -1031,6 +1068,17 @@ internal class SourceFlowController(
                         page = page,
                         commit = commit,
                     )
+                    if (page.selectedFilters != selectedFilters) {
+                        normalizedStore.writeHome(
+                            sourceId = activePartition.sourceId,
+                            packageRevision = activePartition.packageRevision,
+                            credentialRevision = activePartition.credentialRevision,
+                            selectedFilters = page.selectedFilters,
+                            cursor = cursor,
+                            page = page,
+                            commit = commit,
+                        )
+                    }
                 }
                 admission()
             }
@@ -1139,6 +1187,10 @@ internal class SourceFlowController(
 
     suspend fun prepareBook(book: SourceBookSummary, admission: (() -> Unit)? = null) {
         admission?.invoke()
+        val context = currentCoroutineContext()
+        val active = sessionOwner.active()
+        val lease = captureSourceSessionLease(book.identity.sourceId)
+        val retirement = modern.readRetirement
         if (selectedBook?.identity != book.identity) {
             selectionGeneration += 1
             modern.clearRetiredFavoriteTarget()
@@ -1149,32 +1201,29 @@ internal class SourceFlowController(
             selectedReadingProgress = null
         }
         selectedBook = book
+        val generation = selectionGeneration
+        fun admit() {
+            context.ensureActive()
+            admission?.invoke()
+            if (sessionOwner.active() != active || modern.readRetirement != retirement ||
+                lease?.let { !hasCurrentSourceSession(it) } == true || !matchesSelection(book, generation))
+                throw CancellationException("Book selection retired")
+        }
         remoteLibrary.beginSelection(book.identity)
         snapshotStore.saveBook(book)
-        admission?.invoke()
+        admit()
         remoteLibrary.refreshSelection(book)
-        admission?.invoke()
+        admit()
         val persistedProgress = library.progress(book.identity)
-        admission?.invoke()
+        admit()
         val persistedCompleted = library.completedChapterIds(book.identity)
-        admission?.invoke()
+        admit()
         if (selectedBook?.identity == book.identity) {
             selectedReadingProgress = persistedProgress
             completedChapterIds = persistedCompleted
         }
     }
 
-    suspend fun prepareLocalDetail(book: SourceBookSummary) {
-        prepareBook(book)
-        detailState = SourceBookState.Content(
-            SourceBookDetail(
-                summary = book,
-                description = null,
-                tags = emptyList(),
-                status = null,
-            ),
-        )
-    }
 
     suspend fun selectBook(book: SourceBookSummary, offlineOnly: Boolean = false) {
         prepareBook(book)
@@ -1187,14 +1236,16 @@ internal class SourceFlowController(
     suspend fun requestDetail(
         book: SourceBookSummary = requireNotNull(selectedBook) { "Book is not selected" },
         offlineOnly: Boolean = false,
+        refreshMetadata: Boolean = false,
         onFailure: (SourceException) -> Unit = {},
     ): SourceBookState<SourceBookDetail> = SourceReadTrace.operation(SourceReadTrace.Operation.DETAIL) {
-        SourceReadTrace.read(SourceReadTrace.Operation.DETAIL) { requestDetailBody(book, offlineOnly, onFailure) }
+        SourceReadTrace.read(SourceReadTrace.Operation.DETAIL) { requestDetailBody(book, offlineOnly, refreshMetadata, onFailure) }
     }
 
     private suspend fun requestDetailBody(
         book: SourceBookSummary,
         offlineOnly: Boolean,
+        refreshMetadata: Boolean,
         onFailure: (SourceException) -> Unit,
     ): SourceBookState<SourceBookDetail> {
         val generation = selectionGeneration
@@ -1205,7 +1256,7 @@ internal class SourceFlowController(
             }
         }
         return try {
-            val detail = loadDetail(book, offlineOnly, lease)
+            val detail = loadDetail(book, offlineOnly, lease, refreshMetadata)
             if (detail.summary.identity != book.identity) throw wrongDetailIdentity()
             lease?.let { admitSourceRead(it) }
             adoptDetail(detail, lease) {
@@ -1232,6 +1283,8 @@ internal class SourceFlowController(
         offlineOnly: Boolean,
         onFailure: (SourceException) -> Unit,
     ): SourceBookState<SourceDirectory> {
+        val generation = selectionGeneration
+        val directoryGeneration = ++directoryReadGeneration
         val lease = if (offlineOnly) null else {
             captureSourceNetworkLease(book.identity.sourceId) ?: run {
                 val error = sourceNotOpenException()
@@ -1239,17 +1292,22 @@ internal class SourceFlowController(
             }
         }
         val result = try {
-            SourceBookState.Content(loadDirectory(book, offlineOnly, lease))
+            SourceBookState.Content(loadDirectory(book, offlineOnly, lease, directoryGeneration))
         } catch (error: SourceException) {
+            if (directoryGeneration != directoryReadGeneration) throw CancellationException("Directory request retired")
             onFailure(error)
             SourceBookState.Failure(error.code, error.diagnostic)
         }
-        if (selectedBook?.identity == book.identity) {
-            if (lease == null) directoryState = result
-            else if (!performWithCurrentSourceSession(lease) { directoryState = result }) {
+        if (directoryGeneration != directoryReadGeneration) throw CancellationException("Directory request retired")
+        if (matchesSelection(book, generation)) {
+            val retained = directoryState as? SourceBookState.Content
+            val publication = if (result is SourceBookState.Failure && retained?.value?.bookIdentity == book.identity) retained else result
+            if (lease == null) directoryState = publication
+            else if (!performWithCurrentSourceSession(lease) { directoryState = publication }) {
                 val error = sessionSupersededException()
                 return SourceBookState.Failure(error.code, error.diagnostic)
             }
+            if (result is SourceBookState.Content) directoryContentOwner = operationPackage?.let(::controlledBrowserOwner)
         }
         return result
     }
@@ -1257,12 +1315,17 @@ internal class SourceFlowController(
     suspend fun loadDirectory(offlineOnly: Boolean = false) {
         val book = selectedBook ?: return
         val generation = selectionGeneration
-        directoryState = SourceBookState.Loading
+        prepareDetail(book.identity)
+        if (!matchesSelection(book, generation)) return
+        val previous = (directoryState as? SourceBookState.Content)?.takeIf { it.value.bookIdentity == book.identity }
+        if (previous == null) directoryState = SourceBookState.Loading
         val result = requestDirectory(book, offlineOnly)
-        if (matchesSelection(book, generation)) directoryState = result
+        if (matchesSelection(book, generation)) directoryState = if (result is SourceBookState.Failure && previous != null) previous else result
     }
 
     suspend fun prepareDetail(identity: BookIdentity.Remote): Boolean {
+        if (detailContentOwner?.invoke() == false) detailState = SourceBookState.Loading
+        if (directoryContentOwner?.invoke() == false) directoryState = SourceBookState.Loading
         val active = sessionOwner.active()
         val lease = captureSourceSessionLease(identity.sourceId)
         val authority = normalizedAuthority(identity.sourceId)
@@ -1280,17 +1343,18 @@ internal class SourceFlowController(
         admit()
         val cached = withContext(Dispatchers.IO) {
             admit()
-            val detail = normalizedStore.readDetail(identity, authority) ?: return@withContext null
-            val directory = normalizedStore.readDirectory(identity, authority) ?: return@withContext null
+            val detail = normalizedStore.readDetail(identity, authority)?.takeIf { it.summary.identity == identity }
+            val directory = normalizedStore.readDirectory(identity, authority)?.takeIf { it.bookIdentity == identity }
             admit()
-            if (detail.summary.identity != identity || directory.bookIdentity != identity) null else detail to directory
+            if (detail == null && directory == null) null else detail to directory
         } ?: return false
         admit()
         val (detail, directory) = cached
+        val summary = detail?.summary ?: selectedBook?.takeIf { it.identity == identity } ?: return false
         val progress = library.progress(identity)
         admit()
         var selecting = true
-        prepareBook(detail.summary) {
+        prepareBook(summary) {
             admit()
             if (selecting) {
                 if (expectedIdentity != identity) expectedGeneration++
@@ -1299,13 +1363,18 @@ internal class SourceFlowController(
             }
         }
         admit()
-        adoptDetail(detail, lease, ::admit)
+        if (detail != null) adoptDetail(detail, lease, ::admit)
         admit()
-        detailState = SourceBookState.Content(detail)
-        directoryState = SourceBookState.Content(directory)
-        selectedChapter = progress?.locator?.document?.contentId
-            ?.let { contentId -> directory.chapters.firstOrNull { it.chapterId == contentId } }
-        selectedChapter?.let { snapshotStore.saveChapter(it); admit() }
+        if (detail != null) detailState = SourceBookState.Content(detail)
+        if (directory != null) {
+            directoryState = SourceBookState.Content(directory)
+            directoryContentOwner = operationPackage?.let(::controlledBrowserOwner)
+            if (selectedChapter == null) {
+                selectedChapter = progress?.locator?.document?.contentId
+                    ?.let { contentId -> directory.chapters.firstOrNull { it.chapterId == contentId } }
+                selectedChapter?.let { snapshotStore.saveChapter(it); admit() }
+            }
+        }
         return true
     }
 
@@ -1405,7 +1474,18 @@ internal class SourceFlowController(
         if (lease.active.packageInfo.sourcePolicy?.forum != null) {
             return withForumCacheController(book, lease.active.packageInfo, media, ::admit, offlineOnly = true,
                 readAdmission = {}) { engine ->
+                val navigation = engine.state.navigation ?: return@withForumCacheController emptySet()
+                val cachedPages = withContext(Dispatchers.IO) {
+                    admit()
+                    normalizedStore.forumPageCandidates(engine.state.lease,
+                        navigation.catalogueEntries.mapTo(linkedSetOf()) { it.physicalPage })
+                }
+                admit()
+                val cachedContentIds = navigation.catalogueEntries.asSequence()
+                    .filter { it.physicalPage in cachedPages }.mapTo(hashSetOf()) { it.contentId }
                 chapterIds.filterTo(linkedSetOf()) { chapterId ->
+                    if (chapterId !in cachedContentIds) return@filterTo false
+                    admit()
                     val selection = try { forumEntrySelection(engine.state, chapterId) } catch (_: SourceException) { return@filterTo false }
                     engine.isPhysicalCached(selection.entryId)
                 }
@@ -1730,7 +1810,10 @@ internal class SourceFlowController(
     }
 
     suspend fun reloadDetail(offlineOnly: Boolean) {
-        selectedBook?.let { selectBook(it, offlineOnly) }
+        val book = selectedBook ?: return
+        val generation = selectionGeneration
+        val result = requestDetail(book, offlineOnly, refreshMetadata = true)
+        if (matchesSelection(book, generation) && (result is SourceBookState.Content || detailState !is SourceBookState.Content)) detailState = result
     }
 
     suspend fun setSelectedRating(rating: Int?) {
@@ -1827,7 +1910,10 @@ internal class SourceFlowController(
             lease?.let { if (it.sourceEnabledRevision == null) requireCurrentSourceSession(it) else admitSourceRead(it) }
         }
         admit()
+        detailContentOwner = operationPackage?.let(::controlledBrowserOwner)
         selectedBook = summary
+        home.adoptCover(summary)
+        modern.adoptCover(summary)
         snapshotStore.saveBook(summary)
         admit()
         val existing = library.book(summary.identity)
@@ -1899,55 +1985,88 @@ internal class SourceFlowController(
         book: SourceBookSummary,
         offlineOnly: Boolean,
         lease: SourceSessionLease?,
+        refreshMetadata: Boolean = false,
     ): SourceBookDetail {
-        if (offlineOnly) {
-            return normalizedStore.readDetail(book.identity, normalizedAuthority(book.identity.sourceId))?.also {
-                if (it.summary.identity != book.identity) throw wrongDetailIdentity()
-            } ?: throw normalizedCacheMiss("detail")
+        if (!refreshMetadata || offlineOnly) {
+            val active = sessionOwner.active()
+            val authority = normalizedAuthority(book.identity.sourceId)
+            val cached = withContext(Dispatchers.IO) { normalizedStore.readDetail(book.identity, authority) }
+            currentCoroutineContext().ensureActive()
+            if (sessionOwner.active() != active || normalizedAuthority(book.identity.sourceId) != authority) throw sessionSupersededException()
+            lease?.let { admitSourceRead(it) }
+            if (cached != null) {
+                if (cached.summary.identity != book.identity) throw wrongDetailIdentity()
+                return cached
+            }
         }
+        if (offlineOnly) throw normalizedCacheMiss("detail")
         val active = lease ?: throw sourceNotOpenException()
-        return try {
-            admitSourceRead(active)
-            val detail = active.client.detail(book.identity.remoteBookId, offlineOnly = false, admission = { admitSourceRead(active) })
-            if (detail.summary.identity != book.identity) throw wrongDetailIdentity()
-            admitSourceRead(active)
-            writeNormalized(active) { commit -> normalizedStore.writeDetail(detail, normalizedAuthority(book.identity.sourceId), commit) }
-            admitSourceRead(active)
-            detail
-        } catch (error: SourceException) {
-            if (error.code != SourceErrorCode.NETWORK_OFFLINE) throw error
-            admitSourceRead(active)
-            normalizedStore.readDetail(book.identity, normalizedAuthority(book.identity.sourceId))?.also {
-                if (it.summary.identity != book.identity) throw wrongDetailIdentity()
-            } ?: throw error
-        }
+        admitSourceRead(active)
+        val detail = active.client.detail(book.identity.remoteBookId, offlineOnly = false, admission = { admitSourceRead(active) })
+        if (detail.summary.identity != book.identity) throw wrongDetailIdentity()
+        admitSourceRead(active)
+        writeNormalized(active) { commit -> normalizedStore.writeDetail(detail, normalizedAuthority(book.identity.sourceId), commit) }
+        admitSourceRead(active)
+        return detail
     }
 
     private suspend fun loadDirectory(
         book: SourceBookSummary,
         offlineOnly: Boolean,
         lease: SourceSessionLease?,
+        directoryGeneration: Long,
     ): SourceDirectory {
+        fun admitDirectoryRead() {
+            if (directoryGeneration != directoryReadGeneration) throw CancellationException("Directory request retired")
+        }
+        admitDirectoryRead()
         if (offlineOnly) {
-            val cached = normalizedStore.readDirectory(book.identity, normalizedAuthority(book.identity.sourceId)) ?: throw normalizedCacheMiss("directory")
+            val active = sessionOwner.active()
+            val authority = normalizedAuthority(book.identity.sourceId)
+            val cached = withContext(Dispatchers.IO) { normalizedStore.readDirectory(book.identity, authority) } ?: throw normalizedCacheMiss("directory")
+            currentCoroutineContext().ensureActive()
+            admitDirectoryRead()
+            if (sessionOwner.active() != active || normalizedAuthority(book.identity.sourceId) != authority) throw sessionSupersededException()
             requireDirectoryIdentity(book, cached)
             return cached
         }
         val active = lease ?: throw sourceNotOpenException()
-        return try {
-            admitSourceRead(active)
-            val directory = active.client.directory(book.identity.remoteBookId, offlineOnly = false, admission = { admitSourceRead(active) })
-            requireDirectoryIdentity(book, directory)
-            admitSourceRead(active)
-            if (active.active.packageInfo.sourcePolicy != null) modern.recordNativeDirectory(directory)
-            writeNormalized(active) { commit -> normalizedStore.writeDirectory(directory, normalizedAuthority(book.identity.sourceId), commit) }
-            admitSourceRead(active)
-            directory
-        } catch (error: SourceException) {
-            if (error.code != SourceErrorCode.NETWORK_OFFLINE) throw error
-            admitSourceRead(active)
-            normalizedStore.readDirectory(book.identity, normalizedAuthority(book.identity.sourceId))?.also { requireDirectoryIdentity(book, it) } ?: throw error
+        val generation = selectionGeneration
+        admitSourceRead(active)
+        admitDirectoryRead()
+        val projections = active.client.projections
+        val directory = if (active.active.packageInfo.sourcePolicy?.forum?.pageVersion == 2 && projections != null) {
+            nativeProjection {
+                projections.directory(book.identity.remoteBookId, offlineOnly = false, admission = { admitSourceRead(active); admitDirectoryRead() },
+                    admittedForumPage = { page, observationLease ->
+                        withContext(Dispatchers.Main.immediate) {
+                            admitSourceRead(active)
+                            admitDirectoryRead()
+                            if (!matchesSelection(book, generation)) throw CancellationException("Directory observation retired")
+                            val source = captureForumSource(active.active.packageInfo, book.identity,
+                                readAdmission = { admitSourceRead(active); admitDirectoryRead() },
+                                ownerCurrent = { directoryGeneration == directoryReadGeneration && matchesSelection(book, generation) && hasCurrentSourceSession(active) })
+                            try {
+                                source.cacheDirectoryObservation(page, observationLease, forumStore(source, readerMedia, book.canonicalUrl))
+                                admitSourceRead(active)
+                                admitDirectoryRead()
+                            } finally { source.close() }
+                        }
+                    })
+            }
+        } else active.client.directory(book.identity.remoteBookId, offlineOnly = false, admission = { admitSourceRead(active); admitDirectoryRead() })
+        requireDirectoryIdentity(book, directory)
+        admitSourceRead(active)
+        admitDirectoryRead()
+        if (active.active.packageInfo.sourcePolicy != null) modern.recordNativeDirectory(directory)
+        writeNormalized(active) { commit ->
+            normalizedStore.writeDirectory(directory, normalizedAuthority(book.identity.sourceId)) { replace ->
+                commit { admitDirectoryRead(); replace() }
+            }
         }
+        admitSourceRead(active)
+        admitDirectoryRead()
+        return directory
     }
 
     private fun requireDirectoryIdentity(book: SourceBookSummary, directory: SourceDirectory) {

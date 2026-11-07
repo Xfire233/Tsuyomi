@@ -4,6 +4,8 @@
  */
 package org.tsuyomi.source.extensionmanager
 
+import kotlinx.coroutines.sync.withLock
+
 import org.tsuyomi.shared.sourcecontract.ReaderBlock
 import org.tsuyomi.shared.sourcecontract.ReaderDocument
 import org.tsuyomi.shared.sourcecontract.ForumCatalogueSource
@@ -28,7 +30,7 @@ class SourceReadLease(
     /** Rechecks this captured host lease; never recaptures credentials or replaces its authority. */
     suspend fun admit() = admission()
     /** Host-only equality; credential authority remains private and never enters JS or diagnostics. */
-    internal fun sameAuthority(other: SourceReadLease): Boolean = sourceId == other.sourceId &&
+    fun sameAuthority(other: SourceReadLease): Boolean = sourceId == other.sourceId &&
         packageSha256 == other.packageSha256 && effectiveGrantFingerprint == other.effectiveGrantFingerprint &&
         credentialRevision == other.credentialRevision && ownerGeneration == other.ownerGeneration &&
         credentialAuthorityHmac == other.credentialAuthorityHmac
@@ -339,6 +341,38 @@ class SourceProjectionException(val code: SourceFailureCodeV1, val retryAfterMs:
     val readVerification: SourceReadVerification? = null) : Exception(code.wireValue) {
     init { require(readVerification == null || code == SourceFailureCodeV1.VERIFICATION_REQUIRED) }
     override fun toString(): String = "SourceProjectionException(${code.wireValue})"
+}
+
+/** One explicitly combined host read. Diagnostics and persistent caches never provide its identity. */
+suspend fun <T> withSourceNativeReadOperation(block: suspend () -> T): T {
+    val scope = SourceNativeReadOperation()
+    return try { kotlinx.coroutines.withContext(scope) { block() } } finally { scope.close() }
+}
+
+internal class SourceNativeReadOperation : kotlin.coroutines.AbstractCoroutineContextElement(Key) {
+    companion object Key : kotlin.coroutines.CoroutineContext.Key<SourceNativeReadOperation> {}
+    private val lock = kotlinx.coroutines.sync.Mutex()
+    private var client: Any? = null
+    private var lease: SourceReadLease? = null
+    private var response: org.tsuyomi.core.network.HostNativeReadResponseSlot? = null
+
+    suspend fun responseSlot(owner: Any, captured: SourceReadLease,
+        gateway: org.tsuyomi.core.network.HostNetworkGateway): org.tsuyomi.core.network.HostNativeReadResponseSlot = lock.withLock {
+        val previous = lease
+        if (client === owner) previous?.admit()
+        if (client !== owner || previous == null || !previous.sameAuthority(captured)) {
+            response?.close()
+            client = owner
+            lease = captured
+            response = gateway.nativeReadResponseSlot()
+        }
+        requireNotNull(response)
+    }
+    suspend fun admitResponse(owner: Any, captured: SourceReadLease,
+        accepted: org.tsuyomi.shared.sourcecontract.SourceNetworkResponse) = lock.withLock {
+        if (client === owner && lease?.sameAuthority(captured) == true) response?.admitResponse(accepted)
+    }
+    fun close() { response?.close(); response = null; lease = null; client = null }
 }
 
 /** One allowance and one active-time deadline shared by native attempts and verification continuations. */

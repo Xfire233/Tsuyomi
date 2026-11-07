@@ -364,7 +364,7 @@ internal object SourceProjectionJsonCodec {
         }
         val catalogueSource = if (pageVersion == 2) catalogueSource(root, physical, owner, posts) else null
         val candidates = root.array("candidates").also {
-            require(it.size <= 256)
+            require(it.size <= if (pageVersion == 2) 4096 else 256)
             if (it.size > limits.maxCandidates) throw SourceProjectionException(SourceFailureCodeV1.CAPPED)
         }.map { element ->
             val candidate = element.jsonObject

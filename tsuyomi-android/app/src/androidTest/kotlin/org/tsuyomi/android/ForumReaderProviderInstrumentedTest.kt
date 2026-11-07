@@ -84,6 +84,7 @@ import org.tsuyomi.core.ui.components.TsuyomiNavigation
 import org.tsuyomi.core.ui.layout.TsuyomiWindowSize
 import org.tsuyomi.core.ui.theme.TsuyomiTheme
 import org.tsuyomi.core.webview.ControlledWebLoginSession
+import org.tsuyomi.feature.book.SourceBookState
 import org.tsuyomi.feature.reader.ForumReaderAction
 import org.tsuyomi.feature.reader.ForumReaderBinding
 import org.tsuyomi.feature.reader.ReaderScreen
@@ -108,6 +109,357 @@ import kotlin.coroutines.resume
 internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestFixture() {
     @get:Rule
     val composeRule = createComposeRule()
+
+    @Test
+    fun admittedDetailDirectoryObservationFeedsInitialAuthorChapterWithoutSecondPageOneGet() = runBlocking {
+        val input = externalProvider()
+        withContext(Dispatchers.Main.immediate) {
+            val installed = install(input)
+            assertEquals(2, installed.sourcePolicy?.forum?.pageVersion)
+            val requests = CopyOnWriteArrayList<HostHttpRequest>()
+            lateinit var flow: SourceFlowController
+            flow = controller { pkg ->
+                val gateway = SourceGatewayFactory.create(context, pkg, transport(input, requests) {}, directActionTokens)
+                val sdk = SourceExtensionClient.open(pkg, gateway, nativeReadLease = { operation, identity, chapter ->
+                    flow.modern.nativeReadLease(pkg, operation, identity, chapter)
+                })
+                ExtensionSourceFlowSession(sdk, { throw AssertionError("Native directory cannot open browser verification") },
+                    SourceGatewayFactory.searchCredentialAuthority(context, pkg), SourceGatewayFactory.credentialStorageRevision(context, pkg))
+            }
+            val models = ViewModelStore()
+            val lifecycle = object : LifecycleOwner {
+                override val lifecycle = LifecycleRegistry(this).apply { currentState = Lifecycle.State.RESUMED }
+            }
+            val nav = NavHostController(context).apply {
+                setLifecycleOwner(lifecycle); setViewModelStore(models)
+                navigatorProvider.addNavigator(ComposeNavigator())
+                graph = createGraph(startDestination = Routes.Detail) { composable(Routes.Detail) {}; composable(Routes.Reader) {} }
+            }
+            val book = BookIdentity.Remote("org.tsuyomi.yamibo", "86420")
+            val summary = SourceBookSummary(book, "Admitted author directory", null, null,
+                "https://bbs.yamibo.com/forum.php?mod=viewthread&tid=86420")
+            fun physicalPageOneGets() = requests.count { request ->
+                val query = query(request.url)
+                query["module"] == "viewthread" && query["authorid"] == null && query["page"] == "1"
+            }
+            try {
+                flow.open(installed); flow.prepareBook(summary)
+                val directory = withSourceNativeReadOperation {
+                    assertTrue(flow.requestDetail(summary) is SourceBookState.Content)
+                    flow.requestDirectory(summary)
+                }
+                assertTrue(directory is SourceBookState.Content)
+                val admittedDirectory = (directory as SourceBookState.Content<SourceDirectory>).value
+                assertEquals(SourceDirectoryUnit.CHAPTER, admittedDirectory.unit)
+                val rows = admittedDirectory.chapters
+                assertTrue(rows.isNotEmpty())
+                assertEquals(1, physicalPageOneGets())
+                openForumReader(nav, flow, installed, summary)
+                val reader = forumReaderRouteOwner(requireNotNull(nav.currentBackStackEntry), flow)
+                reader.bindMedia(SourceCoverCacheState(null, book.sourceId, installed.packageSha256, reader.credentialPartition))
+                reader.start(installed)
+                assertNull(reader.failure)
+                val state = requireNotNull(reader.state)
+                assertNull(state.failure)
+                val catalogue = requireNotNull(state.acceptedCatalogue)
+                assertEquals(catalogue.entries.map { forumOwnerContentId(it.candidate.entryId) }, rows.map { it.chapterId })
+                val unit = state.unit as ForumReadingUnit.OwnerChapter
+                assertEquals(unit.span.startPid, (state.document!!.blocks.first() as ReaderBlock.Post).postId)
+                assertEquals(1, physicalPageOneGets())
+                assertNull(library.progress(book)) // Preparation is not a mounted reading visit.
+                assertTrue(library.readerHistoryEntries().isEmpty())
+            } finally { models.clear(); flow.close() }
+        }
+    }
+
+    @Test
+    fun cachedOwnerContinueRediscoversAdmittedDirectoryOrderButOfflineRejectsStaleProof() = runBlocking {
+        val input = externalProvider()
+        withContext(Dispatchers.Main.immediate) {
+            val installed = install(input)
+            assertEquals(2, installed.sourcePolicy?.forum?.pageVersion)
+            val requests = CopyOnWriteArrayList<HostHttpRequest>()
+            lateinit var flow: SourceFlowController
+            flow = controller { pkg ->
+                val sdk = SourceExtensionClient.open(pkg,
+                    SourceGatewayFactory.create(context, pkg, transport(input, requests) {}, directActionTokens),
+                    nativeReadLease = { operation, identity, chapter -> flow.modern.nativeReadLease(pkg, operation, identity, chapter) })
+                ExtensionSourceFlowSession(sdk, { throw AssertionError("Cached Continue cannot open browser verification") },
+                    SourceGatewayFactory.searchCredentialAuthority(context, pkg), SourceGatewayFactory.credentialStorageRevision(context, pkg))
+            }
+            val models = ViewModelStore()
+            val lifecycle = object : LifecycleOwner {
+                override val lifecycle = LifecycleRegistry(this).apply { currentState = Lifecycle.State.RESUMED }
+            }
+            val nav = NavHostController(context).apply {
+                setLifecycleOwner(lifecycle); setViewModelStore(models)
+                navigatorProvider.addNavigator(ComposeNavigator())
+                graph = createGraph(startDestination = Routes.Detail) { composable(Routes.Detail) {}; composable(Routes.Reader) {} }
+            }
+            val book = BookIdentity.Remote(installed.manifest.sourceId.value, "86420")
+            val summary = SourceBookSummary(book, "Cached owner Continue", null, null,
+                "https://bbs.yamibo.com/forum.php?mod=viewthread&tid=86420")
+            var seedOwner: InstalledForumReaderSource? = null
+            var restoring: ForumReaderRouteOwner? = null
+            fun pageOneGets() = requests.count {
+                val parameters = query(it.url)
+                parameters["module"] == "viewthread" && parameters["authorid"] == null && parameters["page"] == "1"
+            }
+            try {
+                flow.open(installed); flow.prepareBook(summary)
+                val source = flow.captureForumSource(installed, book).also { seedOwner = it }
+                val observed = source.load(ForumPageTarget.PhysicalPage(1), false, source.limits.deadlineMillis, source.captureOperation())
+                assertEquals(2, observed.candidates.size)
+                // One frozen signed producer cannot replay two parser versions. Retain the older
+                // normalized display order, leaving the actual body, provenance and PID chain intact.
+                val older = observed.copy(candidates = observed.candidates.sortedByDescending { it.displayOrder }
+                    .mapIndexed { index, candidate -> candidate.copy(displayOrder = index) })
+                val lease = source.lease(older)
+                val media = SourceCoverCacheState(null, book.sourceId, installed.packageSha256, source.credentialPartition)
+                val store = flow.forumStore(source, media, summary.canonicalUrl)
+                suspend fun retainPage(page: ForumPageResult) {
+                    val operation = source.captureOperation()
+                    store.writePage(lease, page, ForumCacheWriteFence(lease, 1, 0,
+                        networkAdmission = { operation.admitNetwork() }, commit = { operation.commit(it) }) { source.isCurrent(lease) })
+                }
+                retainPage(older)
+                openForumReader(nav, flow, installed, summary)
+                val savedState = requireNotNull(nav.currentBackStackEntry).savedStateHandle
+                val original = forumReaderRouteOwner(requireNotNull(nav.currentBackStackEntry), flow)
+                original.bindMedia(media); original.start(installed)
+                assertNull(original.mountedFailure)
+                val initial = requireNotNull(original.state)
+                val oldCatalogue = requireNotNull(initial.acceptedCatalogue)
+                assertEquals(older.candidates, oldCatalogue.entries.map { it.candidate })
+                val owner = initial.unit as ForumReadingUnit.OwnerChapter
+                val document = requireNotNull(initial.document)
+                val session = ReaderDocumentSession(document, initial.locator, ReaderPresentation.SCROLL)
+                session.navigateToBlock(document.blocks.indexOfFirst { (it as? ReaderBlock.Post)?.postId == "9003" }, 4)
+                val saved = session.capture(Instant.parse("2026-11-07T00:00:01Z"))
+                assertEquals("9003", saved.blockId)
+                assertEquals(4, saved.characterOffset)
+                coroutineScope { original.dispatch(this, ForumReaderAction.ObservedLocator(initial.documentGeneration, document, saved, LocatorPrecision.EXACT)) }
+                assertTrue(original.saveProgress(saved, LocatorPrecision.EXACT, initial.documentGeneration))
+                val progress = requireNotNull(library.progress(book))
+                assertEquals(saved, progress.locator)
+                val history = library.readerHistoryEntries()
+                original.release()
+
+                val beforeDetail = pageOneGets()
+                val directory = withSourceNativeReadOperation { flow.requestDirectory(summary) }
+                assertTrue(directory is SourceBookState.Content)
+                val rows = (directory as SourceBookState.Content<SourceDirectory>).value.chapters
+                assertEquals(beforeDetail + 1, pageOneGets())
+                val admitted = requireNotNull(store.readPage(lease, 1))
+                assertEquals(observed.candidates, admitted.candidates)
+                assertEquals(older.document, admitted.document)
+                assertEquals(older.catalogueSource, admitted.catalogueSource)
+                assertEquals(older.candidates.associate { it.entryId to it.nextStartPid }, admitted.candidates.associate { it.entryId to it.nextStartPid })
+                assertNotEquals(oldCatalogue.dependencies.single(), forumPageDependency(admitted))
+                assertEquals(oldCatalogue, store.readCatalogue(lease))
+
+                val beforeOffline = requests.size
+                val offline = ForumReaderRouteOwner(flow, savedState).also { restoring = it }
+                offline.bindMedia(media); offline.start(installed, offline = true)
+                assertEquals(ForumFailureKind.STALE, offline.state?.failure?.kind)
+                assertEquals("catalogue-dependency", offline.state?.failure?.reason)
+                assertNull(offline.state?.document)
+                assertNull(offline.state?.locator)
+                assertEquals(beforeOffline, requests.size)
+                assertEquals(progress, library.progress(book))
+                assertEquals(history, library.readerHistoryEntries())
+                offline.release()
+
+                val beforeOnline = pageOneGets()
+                val online = ForumReaderRouteOwner(flow, savedState).also { restoring = it }
+                online.bindMedia(media); online.start(installed, offline = false)
+                assertNull(online.mountedFailure)
+                val resumed = requireNotNull(online.state)
+                assertNull(resumed.failure)
+                assertEquals(owner.entryId, (resumed.unit as ForumReadingUnit.OwnerChapter).entryId)
+                assertEquals(owner.span.orderedOwnerPids, (resumed.unit as ForumReadingUnit.OwnerChapter).span.orderedOwnerPids)
+                val resumedDocument = requireNotNull(resumed.document)
+                assertEquals(document.blocks, resumedDocument.blocks)
+                assertEquals(document.anchors, resumedDocument.anchors)
+                assertEquals(document.title, resumedDocument.title)
+                assertEquals(document.kind, resumedDocument.kind)
+                assertNotEquals(document.identity.revision, resumedDocument.identity.revision)
+                val position = requireNotNull(resumed.locator)
+                assertEquals(saved.document.contentId, position.document.contentId)
+                assertEquals(saved.blockId, position.blockId)
+                assertEquals(saved.textAnchorDigest, position.textAnchorDigest)
+                assertEquals(saved.characterOffset, position.characterOffset)
+                assertEquals(saved.capturedAt, position.capturedAt)
+                assertEquals(LocatorPrecision.EXACT, position.precision)
+                val currentCatalogue = requireNotNull(resumed.acceptedCatalogue)
+                assertNotEquals(oldCatalogue.fingerprint, currentCatalogue.fingerprint)
+                assertEquals(rows.map { it.chapterId }, currentCatalogue.entries.map { forumOwnerContentId(it.candidate.entryId) })
+                assertEquals(listOf(forumPageDependency(admitted)), currentCatalogue.dependencies)
+                assertEquals(beforeOnline, pageOneGets()) // No second initial/catalogue GET after Detail.
+                assertEquals(progress, library.progress(book))
+                assertEquals(history, library.readerHistoryEntries())
+                online.release()
+
+                // A usable physical body is not a substitute for the saved semantic owner chapter.
+                val remaining = admitted.candidates.filterNot { it.entryId == owner.entryId }
+                assertEquals(1, remaining.size)
+                assertNull(remaining.single().nextStartPid)
+                for (withoutOwner in listOf(
+                    admitted.copy(candidates = emptyList(), catalogueSource = null),
+                    admitted.copy(candidates = remaining),
+                )) {
+                    retainPage(withoutOwner)
+                    // Reopen without reseeding: a replacement catalogue must not erase owner intent.
+                    repeat(2) {
+                        val beforeRejected = pageOneGets()
+                        val rejected = ForumReaderRouteOwner(flow, savedState).also { restoring = it }
+                        rejected.bindMedia(media); rejected.start(installed, offline = false)
+                        assertEquals("owner-resume-content-unavailable", rejected.mountedFailure?.diagnostic?.safeCode)
+                        assertNull(rejected.state?.document)
+                        assertNull(rejected.state?.locator)
+                        if (withoutOwner.candidates.isNotEmpty()) {
+                            assertEquals(withoutOwner.candidates, requireNotNull(store.readCatalogue(lease)).entries.map { it.candidate })
+                        }
+                        assertEquals(beforeRejected, pageOneGets())
+                        assertEquals(progress, library.progress(book))
+                        assertEquals(history, library.readerHistoryEntries())
+                        rejected.release()
+                    }
+                }
+            } finally { restoring?.release(); seedOwner?.close(); models.clear(); flow.close() }
+        }
+    }
+
+    @Test
+    fun admittedDetailDirectoryWithoutAuthorCatalogueKeepsPhysicalPageUnits() = runBlocking {
+        val external = externalProvider()
+        val physicalPage = JSONObject(external.page1.toString(Charsets.UTF_8)).apply {
+            val posts = getJSONObject("Variables").getJSONArray("postlist")
+            for (index in 0 until posts.length()) {
+                // Retain the actual thread/page/owner evidence, but no post offers a catalogue link.
+                posts.getJSONObject(index).put("message", "<p>Physical-only story body $index</p>")
+            }
+        }.toString().toByteArray(Charsets.UTF_8)
+        val input = external.copy(page1 = physicalPage)
+        withContext(Dispatchers.Main.immediate) {
+            val installed = install(input)
+            val requests = CopyOnWriteArrayList<HostHttpRequest>()
+            lateinit var flow: SourceFlowController
+            flow = controller { pkg ->
+                val sdk = SourceExtensionClient.open(pkg,
+                    SourceGatewayFactory.create(context, pkg, transport(input, requests) {}, directActionTokens),
+                    nativeReadLease = { operation, identity, chapter -> flow.modern.nativeReadLease(pkg, operation, identity, chapter) })
+                ExtensionSourceFlowSession(sdk, { throw AssertionError("Physical directory cannot open browser verification") },
+                    SourceGatewayFactory.searchCredentialAuthority(context, pkg), SourceGatewayFactory.credentialStorageRevision(context, pkg))
+            }
+            val book = BookIdentity.Remote("org.tsuyomi.yamibo", "86420")
+            val summary = SourceBookSummary(book, "Physical directory", null, null,
+                "https://bbs.yamibo.com/forum.php?mod=viewthread&tid=86420")
+            try {
+                flow.open(installed); flow.prepareBook(summary)
+                val result = withSourceNativeReadOperation { flow.requestDirectory(summary) }
+                assertTrue(result is SourceBookState.Content)
+                val directory = (result as SourceBookState.Content<SourceDirectory>).value
+                assertEquals(SourceDirectoryUnit.PAGE, directory.unit)
+                assertTrue(directory.chapters.size > 1)
+                assertEquals(1, requests.size)
+                assertTrue(flow.prepareDetail(book))
+                val restored = (flow.directoryState as SourceBookState.Content<SourceDirectory>).value
+                assertEquals(SourceDirectoryUnit.PAGE, restored.unit)
+                assertEquals(directory.chapters, restored.chapters)
+                assertEquals(1, requests.size)
+                val target = directory.chapters.last()
+                flow.prepareChapter(target)
+                assertEquals(target, flow.selectedChapter)
+                assertNull(library.progress(book))
+            } finally { flow.close() }
+        }
+    }
+
+    @Test
+    fun deliberateRetryRefreshesRejectedCachedTopologyAndStillPrefersInitialAuthorCatalogue() = runBlocking {
+        val input = externalProvider()
+        withContext(Dispatchers.Main.immediate) {
+            val installed = install(input)
+            val requests = CopyOnWriteArrayList<HostHttpRequest>()
+            var liveTopology = false
+            val freshBody = "Body received only after deliberate initial recovery"
+            val currentPage = JSONObject(input.page1.toString(Charsets.UTF_8)).apply {
+                val first = getJSONObject("Variables").getJSONArray("postlist").getJSONObject(0)
+                first.put("message", first.getString("message") + "<p>$freshBody</p>")
+            }.toString().toByteArray(Charsets.UTF_8)
+            val current = transport(input.copy(page1 = currentPage), requests) {}
+            val previous = transport(input, requests) {}
+            lateinit var flow: SourceFlowController
+            flow = controller { pkg ->
+                val gateway = SourceGatewayFactory.create(context, pkg, FixtureTransport { request ->
+                    if (liveTopology) current.execute(request) else previous.execute(request)
+                }, directActionTokens)
+                val sdk = SourceExtensionClient.open(pkg, gateway, nativeReadLease = { operation, identity, chapter ->
+                    flow.modern.nativeReadLease(pkg, operation, identity, chapter)
+                })
+                ExtensionSourceFlowSession(sdk, { throw AssertionError("Initial recovery cannot open browser verification") },
+                    SourceGatewayFactory.searchCredentialAuthority(context, pkg), SourceGatewayFactory.credentialStorageRevision(context, pkg))
+            }
+            val models = ViewModelStore()
+            val lifecycle = object : LifecycleOwner {
+                override val lifecycle = LifecycleRegistry(this).apply { currentState = Lifecycle.State.RESUMED }
+            }
+            val nav = NavHostController(context).apply {
+                setLifecycleOwner(lifecycle); setViewModelStore(models)
+                navigatorProvider.addNavigator(ComposeNavigator())
+                graph = createGraph(startDestination = Routes.Detail) { composable(Routes.Detail) {}; composable(Routes.Reader) {} }
+            }
+            val book = BookIdentity.Remote("org.tsuyomi.yamibo", "86420")
+            val summary = SourceBookSummary(book, "Changed physical topology", null, null,
+                "https://bbs.yamibo.com/forum.php?mod=viewthread&tid=86420")
+            var seedOwner: InstalledForumReaderSource? = null
+            fun pageOneGets() = requests.count {
+                val parameters = query(it.url)
+                parameters["module"] == "viewthread" && parameters["authorid"] == null && parameters["page"] == "1"
+            }
+            try {
+                flow.open(installed); flow.prepareBook(summary)
+                val source = flow.captureForumSource(installed, book).also { seedOwner = it }
+                val operation = source.captureOperation()
+                val observed = source.load(ForumPageTarget.PhysicalPage(1), false, source.limits.deadlineMillis, operation)
+                // Retained host-normalized snapshot from when only physical page 1 existed.
+                // The live producer below reports the actual later two-page topology and story boundary.
+                val older = observed.copy(navigation = observed.navigation.copy(revision = "older-one-page-topology",
+                    catalogueEntries = observed.navigation.catalogueEntries.filter { it.physicalPage == 1 }),
+                    nextPhysicalPage = null, threadEnd = true)
+                val lease = source.lease(older)
+                val media = SourceCoverCacheState(null, book.sourceId, installed.packageSha256, source.credentialPartition)
+                val store = flow.forumStore(source, media, summary.canonicalUrl)
+                store.writePage(lease, older, ForumCacheWriteFence(lease, 1, 0,
+                    networkAdmission = { operation.admitNetwork() }, commit = { operation.commit(it) }) { source.isCurrent(lease) })
+                assertEquals(1, pageOneGets())
+                liveTopology = true
+                openForumReader(nav, flow, installed, summary)
+                val entry = requireNotNull(nav.currentBackStackEntry)
+                val reader = forumReaderRouteOwner(entry, flow)
+                reader.bindMedia(media)
+                reader.start(installed)
+                val rejected = requireNotNull(reader.state)
+                assertEquals(ForumFailureKind.STALE, rejected.failure?.kind)
+                assertEquals("story-boundary-identity", rejected.failure?.reason)
+                assertNull(rejected.document)
+                assertEquals(1, pageOneGets()) // Ordinary entry retains the normalized-cache fast path.
+                assertNotNull(entry.savedStateHandle.get<String>("source.reader.forum.lease"))
+                assertNull(entry.savedStateHandle.get<Boolean>("source.reader.forum.catalogue"))
+                coroutineScope { reader.retry(this, installed, offline = false) }
+                assertNull(reader.failure)
+                val recovered = requireNotNull(reader.state)
+                assertNull(recovered.failure)
+                assertTrue(recovered.unit is ForumReadingUnit.OwnerChapter)
+                assertNotNull(recovered.navigation?.canonical(2))
+                assertEquals(2, pageOneGets())
+                assertTrue(recovered.document!!.blocks.any { it.canonicalAnchorText().contains(freshBody) })
+                assertNull(library.progress(book))
+                assertTrue(library.readerHistoryEntries().isEmpty())
+            } finally { seedOwner?.close(); models.clear(); flow.close() }
+        }
+    }
 
     @Test
     fun visibleGalleryAdoptsForumPreloadFailureAcrossSameDocumentLocatorMovement() = runBlocking {
@@ -263,7 +615,7 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
                 assertNotNull(installed.sourcePolicy)
                 assertEquals(remotePolicyBefore, library.sourceRemotePolicy(book.sourceId))
                 flow.prepareBook(summary)
-                openForumReader(nav, flow, installed, summary)
+                openForumReader(nav, flow, installed, summary, "thread-86420-page-1")
                 assertEquals(Routes.Reader, nav.currentBackStackEntry?.destination?.route)
                 val reader = forumReaderRouteOwner(requireNotNull(nav.currentBackStackEntry), flow)
                 val credential = reader.credentialPartition
@@ -306,7 +658,7 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
                 assertEquals(initial.document!!.identity.contentId, initial.navigation!!.canonical(1)!!.contentId)
                 assertEquals("9006", initial.storyBoundary?.endPid)
                 assertEquals(2, initial.storyBoundary?.physicalPage)
-                assertEquals(1, ForumReaderBinding(initial) {}.navigationTargets().count {
+                assertTrue(ForumReaderBinding(initial) {}.navigationTargets().none {
                     it.contentId == forumRepliesContentId(book.remoteBookId)
                 })
                 val canonicalFirst = initial.navigation!!.canonical(1)!!
@@ -540,12 +892,15 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
         assertNull(explicitOwnerState.adoptionOffer)
         assertEquals(progressBeforeCatalogue, library.progress(book))
         assertEquals(historyBeforeCatalogue, library.readerHistoryEntries())
+        action(ForumReaderAction.CatalogueEnabled(false))
+        val physicalMode = requireNotNull(reader.state)
+        assertFalse(physicalMode.catalogueEnabled)
         val physicalEntry = requireNotNull(physicalDirectoryState.navigation!!.canonical(1)).entryId
-        val physicalRow = ForumReaderBinding(explicitOwnerState) {}.navigationTargets()
+        val physicalRow = ForumReaderBinding(physicalMode) {}.navigationTargets()
             .single { it.contentId == physicalEntry }
         directoryActions.clear()
         coroutineScope {
-            ForumReaderBinding(explicitOwnerState) { selected ->
+            ForumReaderBinding(physicalMode) { selected ->
                 directoryActions += selected
                 reader.dispatch(this, selected)
             }.select(physicalRow)
@@ -557,6 +912,7 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
         assertEquals(progressBeforeCatalogue, library.progress(book))
         assertEquals(historyBeforeCatalogue, library.readerHistoryEntries())
         observe("9001", Instant.parse("2026-10-12T00:00:00.750Z"))
+        action(ForumReaderAction.CatalogueEnabled(true))
 
         action(ForumReaderAction.OfferAdoption)
         val offer = requireNotNull(reader.state?.adoptionOffer) { reader.state?.failure.toString() }
@@ -912,6 +1268,7 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
             assertEquals(listOf("b", "a"), catalogue.entries.map { it.candidate.entryId })
             assertEquals(listOf(null, "start-b"), catalogue.entries.map { it.candidate.nextStartPid })
             val actualPage = ForumCacheCodec.decodePage(read(lease, "page:1"), lease)
+            assertEquals(setOf(1), records.forumPageCandidates(lease, (1..908).toSet()))
             assertEquals(listOf(forumPageDependency(actualPage)), catalogue.dependencies)
             assertEquals(forumCatalogueFingerprint(lease, catalogue.entries, catalogue.dependencies), catalogue.fingerprint)
             val span = ForumCacheCodec.decodeSpan(read(lease, "span:${catalogue.fingerprint}:a"), lease)
@@ -1671,6 +2028,157 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
                 preferencesRepository.setFlowOverride(book, originalFlow.flow.takeIf { originalFlow.overridden })
                 preferencesRepository.update(originalPreferences)
             }
+        }
+    }
+
+    @Test
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    fun modernHomeTabIntentStartsBeforeMotionAndRetargetsWithoutGestureOrLateResponseReplay() {
+        val input = externalProvider(needHome = true)
+        val requests = CopyOnWriteArrayList<HostHttpRequest>()
+        val entered60 = CompletableDeferred<Unit>()
+        val release60 = CompletableDeferred<Unit>()
+        val settled60 = CompletableDeferred<Unit>()
+        val entered49 = CompletableDeferred<Unit>()
+        val release49 = CompletableDeferred<Unit>()
+        val preferences = context.getSharedPreferences("source-home-v2", android.content.Context.MODE_PRIVATE)
+        val sourceId = "org.tsuyomi.yamibo"
+        val original = preferences.getString(sourceId, null)
+        val mounted = androidx.compose.runtime.mutableStateOf(true)
+        val environment = DisplayEnvironment(
+            preferences = DisplayPreferences(displayPreference = DisplayPreference.STANDARD),
+            effectiveProfile = DisplayProfile.STANDARD, decisionReason = DisplayDecisionReason.MANUAL_STANDARD,
+            detectedDeviceLabel = null, dynamicColorEligible = false, dynamicColorEffective = false,
+            effectiveDarkTheme = false, motionPolicy = MotionPolicy.STANDARD, redrawEpoch = 0L,
+        )
+        lateinit var installed: VerifiedHxpPackage
+        lateinit var installer: SourceInstallController
+        lateinit var flow: SourceFlowController
+        lateinit var homeEntry: androidx.navigation.NavBackStackEntry
+        val coverCache = SourceCoverCache(context)
+        var flowCreated = false
+        fun main(block: suspend () -> Unit) = runBlocking { withContext(Dispatchers.Main.immediate) { block() } }
+        fun tab(board: String) = composeRule.onNode(hasTestTag("tsuyomi-tab-$board") and
+            hasAnyAncestor(hasTestTag("source-home-primary-tabs")))
+        fun awaitBeforeMotion(label: String, condition: () -> Boolean) {
+            composeRule.waitUntil(conditionDescription = label, timeoutMillis = 10_000) {
+                composeRule.mainClock.scheduler.runCurrent()
+                condition()
+            }
+        }
+        fun assertQuery(board: String) {
+            val page = requireNotNull(flow.modern.home)
+            assertEquals(mapOf("board" to board, "type" to "all"), page.selectedFilters)
+            assertEquals(board, flow.modern.homePrimary)
+            assertTrue(page.sections.flatMap { it.items }.all {
+                it.summary.identity.sourceId == sourceId && it.thread?.boardId == board
+            })
+            assertNull(flow.modern.failure)
+        }
+        try {
+            main {
+                preferences.edit().remove(sourceId).commit()
+                install(input)
+                installer = SourceInstallController(context, library)
+                installer.restoreInstalled()
+                installed = requireNotNull(installer.activateInstalledSource(sourceId))
+                flow = homeFlow(input, requests) {
+                    when (query(requests.last().url)["fid"]) {
+                        "60" -> if (entered60.complete(Unit)) {
+                            // Let an already-entered response arrive even after its selection is cancelled.
+                            requireNotNull(kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job])
+                                .invokeOnCompletion { settled60.complete(Unit) }
+                            withContext(kotlinx.coroutines.NonCancellable) {
+                                withTimeout(10_000) { release60.await() }
+                            }
+                        }
+                        "49" -> if (entered49.complete(Unit)) withTimeout(10_000) { release49.await() }
+                    }
+                }
+                flowCreated = true
+                flow.open(installed)
+                flow.modern.loadHome(selected = mapOf("board" to "55", "type" to "all"))
+                assertQuery("55")
+            }
+            composeRule.setContent {
+                if (mounted.value) DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(360.dp, 640.dp))) {
+                    DisplayEnvironmentProvider(environment) { TsuyomiTheme(environment) {
+                        val nav = rememberNavController()
+                        val routes = remember(nav) { SourceRouteOwner(installer, flow, coverCache, nav, {}, library, {}) }
+                        NavHost(nav, startDestination = Routes.SourceHome,
+                            enterTransition = { androidx.compose.animation.EnterTransition.None },
+                            exitTransition = { androidx.compose.animation.ExitTransition.None }) {
+                            composable(Routes.SourceHome) { entry ->
+                                androidx.compose.runtime.SideEffect { homeEntry = entry }
+                                ModernSourceHome(routes, nav, installed, entry, list = false)
+                            }
+                        }
+                    } }
+                }
+            }
+            tab("55").assertIsDisplayed().assertIsSelected()
+            composeRule.mainClock.autoAdvance = false
+            tab("60").assertIsDisplayed().performClick()
+            awaitBeforeMotion("Explicit board 60 GET must enter before Pager settlement") { entered60.isCompleted }
+            assertEquals("60", flow.modern.homePrimary)
+            tab("55").assertIsSelected() // The old rendered tab has not moved, despite the new business selection.
+            assertEquals(listOf("55", "60"), requests.map { query(it.url)["fid"] })
+
+            // Return to A before B can settle or answer, then retarget another cold board with motion still paused.
+            tab("55").performClick()
+            awaitBeforeMotion("Interrupted A-B-A must restore A's admitted query") {
+                !flow.modern.working && flow.modern.home?.selectedFilters?.get("board") == "55"
+            }
+            assertEquals(2, requests.size)
+            tab("49").assertIsDisplayed().performClick()
+            awaitBeforeMotion("Retargeted board 49 GET must also enter before settlement") { entered49.isCompleted }
+            tab("55").assertIsSelected()
+            assertEquals("49", flow.modern.homePrimary)
+            assertEquals(listOf("55", "60", "49"), requests.map { query(it.url)["fid"] })
+
+            composeRule.mainClock.autoAdvance = true
+            composeRule.waitForIdle()
+            tab("49").assertIsSelected()
+            assertFalse(release49.isCompleted)
+            release49.complete(Unit)
+            composeRule.waitUntil(timeoutMillis = 10_000) { !flow.modern.working && flow.modern.home?.selectedFilters?.get("board") == "49" }
+            main { assertQuery("49") }
+            release60.complete(Unit)
+            composeRule.waitUntil(timeoutMillis = 10_000) { settled60.isCompleted }
+            composeRule.waitForIdle()
+            main { assertQuery("49") }
+            assertEquals("Settling or a late cancelled response must not issue another read", 3, requests.size)
+
+            // A real drag back to the admitted adjacent board must select once, using its existing cache.
+            composeRule.onNodeWithTag("source-home-pager").performTouchInput { swipeLeft() }
+            composeRule.waitUntil(timeoutMillis = 10_000) { !flow.modern.working && flow.modern.home?.selectedFilters?.get("board") == "55" }
+            composeRule.waitForIdle()
+            tab("55").assertIsSelected()
+            main { assertQuery("55") }
+            assertEquals(3, requests.size)
+
+            // Business-driven synchronization must not be mistaken for a user gesture back to the old page.
+            main {
+                flow.modern.selectHomePrimary("49", homeEntry.id)
+                assertQuery("49")
+            }
+            composeRule.waitForIdle()
+            main { assertQuery("49") }
+            tab("49").assertIsSelected()
+            main {
+                assertQuery("49")
+                assertTrue(library.readerHistoryEntries().isEmpty())
+            }
+            assertEquals(3, requests.size)
+            assertTrue(requests.all { it.method == NetworkMethod.GET })
+        } finally {
+            release60.complete(Unit)
+            release49.complete(Unit)
+            composeRule.mainClock.autoAdvance = true
+            composeRule.runOnIdle { mounted.value = false }
+            composeRule.waitForIdle()
+            main { if (flowCreated) flow.close(); coverCache.clear() }
+            preferences.edit().apply { if (original == null) remove(sourceId) else putString(sourceId, original) }.commit()
         }
     }
 
@@ -2664,6 +3172,390 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
             main {
                 try { if (flowCreated) flow.close() } finally { coverCache.clear() }
             }
+            preferences.edit().apply { if (original == null) remove(sourceId) else putString(sourceId, original) }.commit()
+        }
+    }
+
+    @Test
+    fun browseSourceEntryRetiresOldModernHomeOnlyWhenThePreparedTargetCommits() = runBlocking {
+        exerciseBrowseModernHomeEntry(navigateAway = false)
+    }
+
+    @Test
+    fun leavingBrowseDuringPreparationCannotRetireOrNavigateTheNewForeground() = runBlocking {
+        exerciseBrowseModernHomeEntry(navigateAway = true)
+    }
+
+    @Test
+    fun newerHomeSessionDuringBrowsePreparationIsNotClearedByItsCompletion() = runBlocking {
+        exerciseBrowseModernHomeEntry(navigateAway = false, replaceSession = true)
+    }
+
+    private suspend fun exerciseBrowseModernHomeEntry(navigateAway: Boolean, replaceSession: Boolean = false) {
+        val input = externalProvider(needHome = true)
+        withContext(Dispatchers.Main.immediate) {
+            val first = install(input)
+            val installer = SourceInstallController(context, library)
+            installer.restoreInstalled()
+            val target = installSignedSwitchOverlay(installer, "source-switch-home")
+            assertNotNull(installer.activateInstalledSource(first.manifest.sourceId.value))
+            val preferences = context.getSharedPreferences("source-home-v2", android.content.Context.MODE_PRIVATE)
+            val original = preferences.getString(first.manifest.sourceId.value, null)
+            val requests = CopyOnWriteArrayList<HostHttpRequest>()
+            val entered = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            var rejectNext = false
+            val wire = FixtureTransport { request ->
+                requests += request
+                if (rejectNext) throw java.io.IOException("Controlled retained Home failure")
+                HostHttpResponse(200, request.url, HostResponseHeaders.of("Content-Type" to "application/json; charset=utf-8"),
+                    homeWire(input, request).toString().toByteArray(Charsets.UTF_8))
+            }
+            lateinit var flow: SourceFlowController
+            flow = controller { pkg ->
+                if (pkg.manifest.sourceId == target.manifest.sourceId) {
+                    entered.complete(Unit)
+                    release.await()
+                    FakeSession()
+                } else {
+                    val sdk = SourceExtensionClient.open(pkg, SourceGatewayFactory.create(context, pkg, wire, directActionTokens),
+                        nativeReadLease = { operation, book, chapter -> flow.modern.nativeReadLease(pkg, operation, book, chapter) })
+                    ExtensionSourceFlowSession(sdk, { throw AssertionError("Unexpected browser verification") },
+                        SourceGatewayFactory.searchCredentialAuthority(context, pkg), SourceGatewayFactory.credentialStorageRevision(context, pkg))
+                }
+            }
+            val nav = NavHostController(context).apply {
+                navigatorProvider.addNavigator(ComposeNavigator())
+                graph = createGraph(startDestination = Routes.Browse) {
+                    composable(Routes.Browse) {}; composable(Routes.SourceHome) {}; composable(Routes.Library) {}
+                }
+            }
+            val coverCache = SourceCoverCache(context)
+            val routes = SourceRouteOwner(installer, flow, coverCache, nav, {}, library, {})
+            try {
+                flow.open(first)
+                flow.modern.loadHome(selected = mapOf("board" to "49", "type" to "119"))
+                assertNull(flow.modern.failure)
+                val retained = requireNotNull(flow.modern.home)
+                rejectNext = true
+                flow.modern.loadHome(append = true, recoveryOwnerId = requireNotNull(nav.currentBackStackEntry).id)
+                val retainedFailure = requireNotNull(flow.modern.failure)
+                val requestsBeforeNavigation = requests.size
+                routes.navigateToSourceHome()
+                assertSame("Same-source entry must not erase admitted modern content", retained, flow.modern.home)
+                assertEquals(retainedFailure, flow.modern.failure)
+                assertTrue(nav.popBackStack())
+                assertNotNull(installer.activateInstalledSource(target.manifest.sourceId.value))
+                coroutineScope {
+                    val opening = async { routes.navigateToSourceHome() }
+                    try {
+                        withTimeout(10_000) { entered.await() }
+                        assertEquals(first.packageSha256, flow.operationPackage?.packageSha256)
+                        assertSame(retained, flow.modern.home)
+                        if (navigateAway) nav.navigate(Routes.Library)
+                        var replacement: SourceHomePageV2? = null
+                        if (replaceSession) {
+                            rejectNext = false
+                            assertTrue(flow.reopenWithStoredCredentials())
+                            flow.modern.loadHome(selected = mapOf("board" to "60", "type" to "121"))
+                            replacement = requireNotNull(flow.modern.home)
+                        }
+                        release.complete(Unit)
+                        opening.await()
+                        if (replaceSession) {
+                            assertEquals(Routes.Browse, nav.currentDestination?.route)
+                            assertEquals(first.packageSha256, flow.operationPackage?.packageSha256)
+                            assertSame(replacement, flow.modern.home)
+                            assertNull(flow.modern.failure)
+                        } else if (navigateAway) {
+                            assertEquals(Routes.Library, nav.currentDestination?.route)
+                            assertEquals(first.packageSha256, flow.operationPackage?.packageSha256)
+                            assertSame(retained, flow.modern.home)
+                            assertEquals(retainedFailure, flow.modern.failure)
+                        } else {
+                            assertEquals(Routes.SourceHome, nav.currentDestination?.route)
+                            assertEquals(target.packageSha256, flow.operationPackage?.packageSha256)
+                            assertNull(flow.modern.home)
+                            assertNull(flow.modern.homeNavigation)
+                            assertNull(flow.modern.homePrimary)
+                            assertNull(flow.modern.failure)
+                            assertTrue(flow.modern.cachedHomeSelections().isEmpty())
+                        }
+                    } finally {
+                        release.complete(Unit)
+                        opening.cancel()
+                    }
+                }
+                assertEquals("Navigation must not read the previous source; only the independently requested replacement may read",
+                    if (replaceSession) 1 else 0, requests.size - requestsBeforeNavigation)
+                assertTrue(library.readerHistoryEntries().isEmpty())
+            } finally {
+                release.complete(Unit)
+                flow.close()
+                coverCache.clear()
+                preferences.edit().apply {
+                    if (original == null) remove(first.manifest.sourceId.value) else putString(first.manifest.sourceId.value, original)
+                }.commit()
+            }
+        }
+    }
+
+    @Test
+    fun retiredNativeVerificationAbortAndDisposalCannotClearAReplacementHomeChallenge() = runBlocking {
+        val input = externalProvider(needHome = true)
+        withContext(Dispatchers.Main.immediate) {
+            val installed = install(input)
+            val installer = SourceInstallController(context, library)
+            installer.restoreInstalled()
+            assertNotNull(installer.activateInstalledSource(installed.manifest.sourceId.value))
+            val requests = CopyOnWriteArrayList<HostHttpRequest>()
+            val challenges = mutableSetOf(1, 2)
+            val flow = homeFlow(input, requests, verificationRequests = challenges) {}
+            val models = ViewModelStore()
+            val lifecycle = object : LifecycleOwner {
+                override val lifecycle = LifecycleRegistry(this).apply { currentState = Lifecycle.State.RESUMED }
+            }
+            val nav = NavHostController(context).apply {
+                setLifecycleOwner(lifecycle)
+                setViewModelStore(models)
+                navigatorProvider.addNavigator(ComposeNavigator())
+                graph = createGraph(startDestination = Routes.SourceHome) {
+                    composable(Routes.SourceHome) {}; composable(Routes.Verification) {}
+                }
+            }
+            val coverCache = SourceCoverCache(context)
+            val routes = SourceRouteOwner(installer, flow, coverCache, nav, {}, library, {})
+            try {
+                flow.open(installed)
+                val origin = requireNotNull(nav.currentBackStackEntry)
+                flow.modern.loadHome(selected = mapOf("board" to "49", "type" to "119"), recoveryOwnerId = origin.id)
+                val original = requireNotNull(flow.modern.readVerification("home", origin.id))
+                routes.navigateToNativeReadVerification(installed, original,
+                    { flow.modern.readVerification("home", origin.id) === original }, flow.modern::clearReadVerification,
+                    automaticRenewal = true)
+                val verification = requireNotNull(nav.currentBackStackEntry)
+                assertTrue(requireNotNull(routes.nativeReadVerification(verification.id)).automaticRenewal)
+                assertTrue(flow.reopenWithStoredCredentials())
+                flow.modern.loadHome(selected = mapOf("board" to "55", "type" to "120"), recoveryOwnerId = origin.id)
+                val replacement = requireNotNull(flow.modern.readVerification("home", origin.id))
+                assertNotSame(original, replacement)
+                origin.savedStateHandle[NativeReadSessionOnlyKey] = "replacement-origin-state"
+                val retirement = flow.mediaRetirement
+                routes.abortAutomaticNativeReadRenewal(verification.id)
+                routes.clearNativeReadVerification(verification.id)
+                assertNull(routes.nativeReadVerification(verification.id))
+                assertSame(replacement, flow.modern.readVerification("home", origin.id))
+                assertFalse(flow.modern.verificationNavigationBlocked)
+                assertEquals("replacement-origin-state", origin.savedStateHandle.get<String>(NativeReadSessionOnlyKey))
+                assertEquals(retirement, flow.mediaRetirement)
+                assertEquals(verification.id, nav.currentBackStackEntry?.id)
+                assertEquals(2, requests.size)
+                assertTrue(requests.all { it.method == NetworkMethod.GET })
+            } finally { models.clear(); flow.close(); coverCache.clear() }
+        }
+    }
+
+    @Test
+    fun blockedColdHomeLoginReturnsToPendingPrimaryWithoutReplayingTheRetiredRequest() {
+        exerciseBlockedHomeLogin(pendingPrimary = true)
+    }
+
+    @Test
+    fun blockedPopulatedHomeLoginReturnsToTheSameQueryWithoutReplayingItsCursor() {
+        exerciseBlockedHomeLogin(pendingPrimary = false)
+    }
+
+    private fun exerciseBlockedHomeLogin(pendingPrimary: Boolean) {
+        val input = externalProvider(needHome = true)
+        val requests = CopyOnWriteArrayList<HostHttpRequest>()
+        val challenges = mutableSetOf<Int>()
+        val preferences = context.getSharedPreferences("source-home-v2", android.content.Context.MODE_PRIVATE)
+        val sourceId = "org.tsuyomi.yamibo"
+        val original = preferences.getString(sourceId, null)
+        val mounted = androidx.compose.runtime.mutableStateOf(true)
+        val coverCache = SourceCoverCache(context)
+        val environment = DisplayEnvironment(
+            preferences = DisplayPreferences(displayPreference = DisplayPreference.STANDARD),
+            effectiveProfile = DisplayProfile.STANDARD, decisionReason = DisplayDecisionReason.MANUAL_STANDARD,
+            detectedDeviceLabel = null, dynamicColorEligible = false, dynamicColorEffective = false,
+            effectiveDarkTheme = false, motionPolicy = MotionPolicy.STANDARD, redrawEpoch = 0L,
+        )
+        lateinit var installed: VerifiedHxpPackage
+        lateinit var installer: SourceInstallController
+        lateinit var flow: SourceFlowController
+        lateinit var nav: NavHostController
+        lateinit var routes: SourceRouteOwner
+        lateinit var homeEntry: androidx.navigation.NavBackStackEntry
+        val sessions = org.tsuyomi.core.security.VerifiedBrowserSessionStore(context)
+        val partition = org.tsuyomi.core.security.SourceCredentialPartition(sourceId, HttpsOrigin("https://bbs.yamibo.com"))
+        suspend fun saveOfflineBrowser(value: String, complete: suspend (suspend () -> Unit) -> Boolean): Boolean {
+            val session = ControlledWebLoginSession(context, sourceId,
+                installed.manifest.capabilities.webLogin.origins, SourceCredentialStore(context))
+            try {
+                val view = session.open(partition.origin.canonical)
+                // Never attach: no page load can precede this deterministic network fence.
+                view.settings.blockNetworkLoads = true
+                view.settings.userAgentString = "fixture-home-return/1"
+                assertTrue(suspendCancellableCoroutine { continuation ->
+                    android.webkit.CookieManager.getInstance().setCookie(partition.origin.canonical,
+                        "fixture_session=$value; Path=/; Secure") { continuation.resume(it) }
+                })
+                return complete { session.finish() }
+            } finally { session.cancel() }
+        }
+        fun main(block: suspend () -> Unit) = runBlocking { withContext(Dispatchers.Main.immediate) { block() } }
+        main {
+            preferences.edit().remove(sourceId).commit()
+            install(input)
+            installer = SourceInstallController(context, library)
+            installer.restoreInstalled()
+            installed = requireNotNull(installer.activateInstalledSource(sourceId))
+            assertTrue("The route fixture must expose the exact approved package in its trusted installed catalog",
+                installer.trustedInstalledPackages.any { it.manifest.sourceId == installed.manifest.sourceId &&
+                    it.packageSha256 == installed.packageSha256 && it.effectiveGrantFingerprint == installed.effectiveGrantFingerprint })
+            flow = homeFlow(input, requests, verificationRequests = if (pendingPrimary) emptySet() else challenges,
+                loginRequiredRequests = if (pendingPrimary) challenges else emptySet()) {}
+            flow.open(installed)
+            flow.modern.loadHome(selected = mapOf("board" to "49", "type" to "all"))
+            assertNull(flow.modern.failure)
+        }
+        try {
+            composeRule.setContent {
+                if (mounted.value) DisplayEnvironmentProvider(environment) { TsuyomiTheme(environment) {
+                    nav = rememberNavController()
+                    routes = remember(nav) { SourceRouteOwner(installer, flow, coverCache, nav, {}, library, {},
+                        automaticRenewalStarted = mutableMapOf(sourceId to android.os.SystemClock.elapsedRealtime())) }
+                    NavHost(nav, startDestination = Routes.SourceHome,
+                        enterTransition = { androidx.compose.animation.EnterTransition.None },
+                        exitTransition = { androidx.compose.animation.ExitTransition.None }) {
+                        composable(Routes.SourceHome) { entry ->
+                            androidx.compose.runtime.SideEffect { homeEntry = entry }
+                            ModernSourceHome(routes, nav, installed, entry, list = false)
+                        }
+                        composable(Routes.Verification) {}
+                    }
+                } }
+            }
+            composeRule.waitForIdle()
+            main { challenges += requests.size + 1 }
+            if (pendingPrimary) {
+                val label = requireNotNull(flow.modern.homeNavigation).filters.first().options.single { it.value == "55" }.label
+                composeRule.onNode(hasText(label) and hasAnyAncestor(hasTestTag("source-home-primary-tabs")))
+                    .performScrollTo().performClick()
+            } else main { flow.modern.loadHome(append = true, recoveryOwnerId = homeEntry.id) }
+            val expectedFailure = if (pendingPrimary) SourceFailureCodeV1.LOGIN_REQUIRED.wireValue else "verification-required"
+            composeRule.waitUntil(timeoutMillis = 10_000) { !flow.modern.working && flow.modern.failure == expectedFailure }
+            if (pendingPrimary) {
+                assertEquals(SourceFailureCodeV1.LOGIN_REQUIRED.wireValue, flow.modern.failure)
+                assertNull("A guest login failure must not capture an exact-read capability", flow.modern.readVerification("home", homeEntry.id))
+                assertFalse("Guest login must reach generic verification without retiring a native challenge", flow.modern.verificationNavigationBlocked)
+                assertNull(flow.modern.cookieMetadataRequiredPackage)
+            } else {
+                main { flow.modern.clearReadVerification() }
+                composeRule.waitForIdle()
+                assertTrue(flow.modern.verificationNavigationBlocked)
+            }
+            assertEquals(if (pendingPrimary) "55" else "49", flow.modern.homePrimary)
+            assertEquals(!pendingPrimary, flow.modern.home != null)
+            // Both StateView (cold tab) and the retained catalogue's inline failure must expose login.
+            if (!pendingPrimary) composeRule.onNodeWithTag("source-home-v2")
+                .performScrollToNode(hasText(context.getString(R.string.title_verification)))
+            composeRule.onNodeWithText(context.getString(R.string.title_verification)).assertIsDisplayed().performClick()
+            composeRule.waitUntil(timeoutMillis = 10_000) { nav.currentDestination?.route == Routes.Verification }
+            val beforeCompletion = requests.size
+            lateinit var completedEntry: androidx.navigation.NavBackStackEntry
+            main {
+                completedEntry = requireNotNull(nav.currentBackStackEntry)
+                assertSame(homeEntry, nav.previousBackStackEntry)
+                assertEquals(if (pendingPrimary) null else installed.packageSha256,
+                    homeEntry.savedStateHandle.get<String>(NativeReadSessionOnlyKey))
+                assertNull("Login must not bind an exact native request", routes.nativeReadVerification(completedEntry.id))
+                assertNull(completedEntry.savedStateHandle.get<Boolean>(NativeReadVerificationKey))
+                assertNull("Ordinary login must not require cookie-metadata completion",
+                    completedEntry.savedStateHandle.get<Boolean>(CookieMetadataVerificationKey))
+                assertEquals(sourceId, completedEntry.savedStateHandle.get<String>(VerificationSourceIdKey))
+                assertEquals(installed.packageSha256, completedEntry.savedStateHandle.get<String>(VerificationPackageShaKey))
+                val routeCurrent = routes.controlledBrowserRouteOwner(completedEntry.id, installed)
+                val sourceCurrent = flow.controlledBrowserOwner(installed)
+                assertTrue("The displayed verification route must retain its browser binding", routeCurrent())
+                assertTrue("Admission must own the original credential-sensitive source", sourceCurrent())
+                val previousRevision = sessions.getSnapshot(partition)?.storageRevision
+                assertTrue(saveOfflineBrowser("home-return") { save ->
+                    routes.completeVerification(completedEntry.id, current = { routeCurrent() && sourceCurrent() }, saveSession = save)
+                })
+                assertTrue(requireNotNull(sessions.getSnapshot(partition)).session.requestCookies.contains("fixture_session=home-return"))
+                assertNotEquals(previousRevision, requireNotNull(sessions.getSnapshot(partition)).storageRevision)
+                assertFalse("The real credential commit intentionally invalidates old admission", sourceCurrent())
+                assertEquals("Admitted completion returns to its captured Home origin", Routes.SourceHome, nav.currentDestination?.route)
+                assertNull("Admitted completion releases only its captured explicit-read flag",
+                    homeEntry.savedStateHandle.get<String>(NativeReadSessionOnlyKey))
+            }
+            composeRule.waitUntil(conditionDescription = "Returned Home must load its retained query, not stay idle after off-route credential renewal",
+                timeoutMillis = 10_000) { !flow.modern.working && flow.modern.home != null }
+            main {
+                assertNull(homeEntry.savedStateHandle.get<String>(NativeReadSessionOnlyKey))
+                assertNull(flow.modern.failure)
+                assertEquals(mapOf("board" to if (pendingPrimary) "55" else "49", "type" to "all"), flow.modern.home?.selectedFilters)
+                assertEquals("Exactly one first-page GET may follow explicit completed login", beforeCompletion + 1, requests.size)
+                assertEquals("1", query(requests.last().url)["page"])
+                assertEquals(if (pendingPrimary) "55" else "49", query(requests.last().url)["fid"])
+                val committed = flow.modern.home
+                val retirement = flow.mediaRetirement
+                homeEntry.savedStateHandle[NativeReadSessionOnlyKey] = installed.packageSha256
+                assertFalse(routes.completeVerification(completedEntry.id, current = { true },
+                    saveSession = { fail("A completed route must reject before saving") }))
+                assertSame(committed, flow.modern.home)
+                assertEquals(retirement, flow.mediaRetirement)
+                assertEquals(installed.packageSha256, homeEntry.savedStateHandle.get<String>(NativeReadSessionOnlyKey))
+                assertEquals(Routes.SourceHome, nav.currentDestination?.route)
+                // A recreated native route without its memory-only binding grants no completion.
+                routes.navigateToVerification()
+                val orphan = requireNotNull(nav.currentBackStackEntry)
+                orphan.savedStateHandle[NativeReadVerificationKey] = true
+                assertFalse(routes.completeVerification(orphan.id, current = { true },
+                    saveSession = { fail("An orphan binding must reject before saving") }))
+                assertSame(committed, flow.modern.home)
+                assertEquals(retirement, flow.mediaRetirement)
+                assertEquals(orphan.id, nav.currentBackStackEntry?.id)
+                assertEquals(installed.packageSha256, homeEntry.savedStateHandle.get<String>(NativeReadSessionOnlyKey))
+                orphan.savedStateHandle.remove<Boolean>(NativeReadVerificationKey)
+                val oldRoute = routes.controlledBrowserRouteOwner(orphan.id, installed)
+                val oldSource = flow.controlledBrowserOwner(installed)
+                assertTrue(flow.reopenWithStoredCredentials())
+                flow.modern.loadHome(selected = mapOf("board" to "60", "type" to "121"))
+                val replacement = requireNotNull(flow.modern.home)
+                val replacementRetirement = flow.mediaRetirement
+                assertFalse(oldSource())
+                assertFalse(routes.completeVerification(orphan.id, current = { oldRoute() && oldSource() },
+                    saveSession = { fail("A replaced source must reject before saving") }))
+                assertSame(replacement, flow.modern.home)
+                assertEquals(replacementRetirement, flow.mediaRetirement)
+                assertEquals(orphan.id, nav.currentBackStackEntry?.id)
+                assertEquals(installed.packageSha256, homeEntry.savedStateHandle.get<String>(NativeReadSessionOnlyKey))
+                assertTrue(library.readerHistoryEntries().isEmpty())
+                val admittedSource = flow.controlledBrowserOwner(installed)
+                var replacementGeneration = -1L
+                var saveRetirement = -1L
+                assertFalse(saveOfflineBrowser("saved-before-replacement") { save ->
+                    routes.completeVerification(orphan.id, current = { oldRoute() && admittedSource() }, saveSession = {
+                        save()
+                        assertFalse("Saving credentials must not be confused with replacing the source", admittedSource())
+                        assertTrue(flow.reopenWithStoredCredentials())
+                        replacementGeneration = flow.mediaOwnerGeneration
+                        saveRetirement = flow.mediaRetirement
+                    })
+                })
+                assertTrue(requireNotNull(sessions.getSnapshot(partition)).session.requestCookies
+                    .contains("fixture_session=saved-before-replacement"))
+                assertEquals("Post-save rejection must not replace the newer source", replacementGeneration, flow.mediaOwnerGeneration)
+                assertEquals("Post-save rejection must not retire newer work", saveRetirement, flow.mediaRetirement)
+                assertEquals(orphan.id, nav.currentBackStackEntry?.id)
+            }
+            assertEquals(beforeCompletion + 2, requests.size)
+        } finally {
+            composeRule.runOnIdle { mounted.value = false }
+            composeRule.waitForIdle()
+            main { flow.close(); coverCache.clear() }
             preferences.edit().apply { if (original == null) remove(sourceId) else putString(sourceId, original) }.commit()
         }
     }
@@ -4524,14 +5416,18 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
 
     private fun homeFlow(input: Provider, requests: MutableList<HostHttpRequest>,
         extraTypes: Map<String, String> = emptyMap(), emptyBoards: Set<String> = emptySet(),
-        verificationRequests: Set<Int> = emptySet(), repeatHomeItems: Boolean = false,
+        verificationRequests: Set<Int> = emptySet(), loginRequiredRequests: Set<Int> = emptySet(), repeatHomeItems: Boolean = false,
         beforeResponse: suspend () -> Unit): SourceFlowController {
         lateinit var flow: SourceFlowController
         val transport = FixtureTransport { request ->
             requests += request
             beforeResponse()
             val fixture = homeWire(input, request, extraTypes, emptyBoards, repeatHomeItems)
-            if (requests.size in verificationRequests) fixture.put("Message", JSONObject()
+            if (requests.size in loginRequiredRequests) {
+                // Known Discuz guest denial for the selected light-novel board; the signed producer owns classification.
+                fixture.put("Message", JSONObject().put("messageval", "custom//1").put("messagestr", "Example:查无此区"))
+                    .put("Variables", JSONObject())
+            } else if (requests.size in verificationRequests) fixture.put("Message", JSONObject()
                 .put("messageval", "verification-required").put("messagestr", "Controlled native verification"))
             HostHttpResponse(200, request.url, HostResponseHeaders.of("Content-Type" to "application/json; charset=utf-8"),
                 fixture.toString().toByteArray(Charsets.UTF_8))

@@ -42,6 +42,7 @@ import androidx.navigation.NavGraphBuilder
 import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavHostController
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.collect
@@ -67,6 +68,8 @@ import org.tsuyomi.shared.sourcecontract.ReaderNavigationTarget
 import org.tsuyomi.shared.sourcecontract.SourceAuthorReference
 import org.tsuyomi.shared.sourcecontract.SourceBookDetail
 import org.tsuyomi.shared.sourcecontract.SourceDirectory
+import org.tsuyomi.shared.sourcecontract.SourceDirectoryUnit
+import org.tsuyomi.shared.sourcecontract.ReaderNavigationCountUnit
 import org.tsuyomi.shared.sourcecontract.SourceErrorCode
 import org.tsuyomi.feature.browse.BrowsePublisherIdentity
 import org.tsuyomi.feature.browse.BrowseInstalledSource
@@ -123,16 +126,24 @@ internal fun NavGraphBuilder.sourceRoutes(
     verificationRoutes(navController, owner)
 }
 
-/** Reattach after each foreground return: removing a SavedStateHandle key detaches its old flow. */
+/** Keep the shared token flow attached; surface ownership wraps, but never replaces, the admitted continuation. */
 @Composable
-internal fun NativeReadRenewalRetry(owner: SourceRouteOwner, entry: NavBackStackEntry, packageInfo: VerifiedHxpPackage?, retry: suspend () -> Unit) {
+internal fun NativeReadRenewalRetry(
+    owner: SourceRouteOwner,
+    entry: NavBackStackEntry,
+    packageInfo: VerifiedHxpPackage?,
+    runRetry: suspend (suspend () -> Unit) -> Unit = { it() },
+    retry: suspend () -> Unit,
+) {
     val retryCurrent by rememberUpdatedState(retry)
+    val runRetryCurrent by rememberUpdatedState(runRetry)
     LaunchedEffect(owner, entry, packageInfo?.packageSha256, packageInfo?.effectiveGrantFingerprint) {
         entry.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             entry.savedStateHandle.getStateFlow(NativeReadRenewalRetryKey, 0L).collect { token ->
-                if (token > 0L && packageInfo != null &&
-                    entry.savedStateHandle.remove<Long>(NativeReadRenewalRetryKey) == token)
-                    owner.consumeNativeReadRenewalRetry(entry.id, token, packageInfo, retryCurrent)?.invoke()
+                if (token > 0L && packageInfo != null && entry.savedStateHandle.get<Long>(NativeReadRenewalRetryKey) == token) {
+                    entry.savedStateHandle[NativeReadRenewalRetryKey] = 0L
+                    owner.consumeNativeReadRenewalRetry(entry.id, token, packageInfo, retryCurrent)?.let { admitted -> runRetryCurrent(admitted) }
+                }
             }
         }
     }
@@ -557,6 +568,7 @@ internal fun NavGraphBuilder.detailRoute(
         }
         val scope = rememberCoroutineScope()
         val detail = rememberSourceDetailRouteOwner(entry, owner.flow, owner)
+        val detailEntryToken = remember(detail, entry) { Any() }
         val unreadOnly by detail.unreadOnly.collectAsStateWithLifecycle()
         val descending by detail.descending.collectAsStateWithLifecycle()
         val tagEditorOpen by detail.tagEditorOpen.collectAsStateWithLifecycle()
@@ -611,9 +623,16 @@ internal fun NavGraphBuilder.detailRoute(
                 { (if (detailFailed) detail.detailReadVerification else detail.directoryReadVerification) === readVerification },
                 detail::clearReadVerification, entry.id, if (detailFailed) Routes.VerifiedDetailPage else Routes.VerifiedDirectoryPage)
         }
-        NativeReadRenewalRetry(owner, entry, packageInfo) {
+        NativeReadRenewalRetry(owner, entry, packageInfo, runRetry = { admitted ->
             owner.beginExplicitNativeRead()
-            if (detail.favoriteReadRecoveryMatches(packageInfo, entry.id)) refreshDetailFavorites()
+            val expectedPackage = packageInfo
+            if (expectedPackage != null && detail.favoriteReadRecoveryMatches(expectedPackage, entry.id)) {
+                detail.clearReadVerification()
+                detail.refreshFavoriteMembership(expectedPackage, entry.id, renewedRead = admitted, renewedEntryToken = detailEntryToken)
+            } else admitted()
+        }) {
+            owner.beginExplicitNativeRead()
+            if (detail.favoriteReadRecoveryMatches(packageInfo, entry.id)) modern.pullFavorites(recoveryOwnerId = entry.id)
             else packageInfo?.let { detail.restore(it) } ?: detail.sourceUnavailable()
         }
         LaunchedEffect(detail, owner.flow.mediaOwnerGeneration, owner.flow.mediaRetirement,
@@ -626,7 +645,7 @@ internal fun NavGraphBuilder.detailRoute(
             .getStateFlow(VerifiedDirectoryResultSequenceKey, 0L)
             .collectAsStateWithLifecycle()
         LaunchedEffect(detail, requestedPackage.first, packageInfo?.packageSha256, verifiedDetailSequence, verifiedDirectorySequence,
-            favoriteReadPending, renewalPending, owner.credentialGeneration, modern.readRetirement) {
+            favoriteReadPending, renewalPending, owner.credentialGeneration) {
             if (!requestedPackage.first) return@LaunchedEffect
             if (!favoriteReadPending) detail.clearFavoriteReadRecovery()
             if (renewalPending) return@LaunchedEffect
@@ -647,23 +666,8 @@ internal fun NavGraphBuilder.detailRoute(
                 entry.savedStateHandle[VerifiedDirectoryResultSequenceKey] = 0L
             }
             if (verifiedDetailSequence == 0L && verifiedDirectorySequence == 0L) {
-                val loadedIdentity = (detail.state as? SourceBookState.Content)?.value?.summary?.identity
-                val staleBook = loadedIdentity != null && loadedIdentity != detail.selectedBook?.identity
-                val needsLoad = staleBook || (
-                    detail.state !is SourceBookState.Content &&
-                        detail.state !is SourceBookState.Failure
-                    )
-                if (needsLoad) {
-                    detail.restore(requireNotNull(packageInfo))
-                } else {
-                    detail.resumeDirectoryIfNeeded()
-                }
+                detail.loadOnEntry(packageInfo, detailEntryToken)
             }
-            // Favorites settlement owns its terminal failure; it is not an implicit account-refresh intent.
-            // A retained Detail/Directory pause must not be retired by an incidental account read.
-            if (detail.detailReadVerification == null && detail.directoryReadVerification == null &&
-                packageInfo.sourcePolicy?.favorites != null && !modern.working && !modern.ownsReadFailure("favorites", entry.id) &&
-                !modern.canPublishSourceResult(packageInfo.manifest.sourceId.value)) modern.checkAccount()
         }
         LaunchedEffect(detail, commandSequence) {
             if (commandSequence == 0L) return@LaunchedEffect
@@ -1020,8 +1024,26 @@ internal fun NavGraphBuilder.detailRoute(
                     } },
                 )
             }
+        val directoryRefreshState: SourceBookState<SourceDirectory>? = detail.directoryRefreshFailure
+        fun openDetailVerification(detailFailed: Boolean) {
+            val target = if (detailFailed) Routes.VerifiedDetailPage else Routes.VerifiedDirectoryPage
+            val capability = if (detailFailed) detail.detailReadVerification else detail.directoryReadVerification
+            val failure = if (detailFailed) detail.state as? SourceBookState.Failure
+                else detail.directoryRefreshFailure ?: detail.directoryState as? SourceBookState.Failure
+            if (packageInfo?.sourcePolicy != null) {
+                if (capability != null) owner.navigateToNativeReadVerification(packageInfo, capability,
+                    { (if (detailFailed) detail.detailReadVerification else detail.directoryReadVerification) === capability },
+                    detail::clearReadVerification, target)
+                else if (failure?.code == SourceErrorCode.SESSION_REQUIRED) owner.navigateToVerification()
+            } else navController.navigate(target)
+        }
         BookDetailScreen(
             modifier = Modifier.weight(1f),
+            selectedSummary = detail.selectedBook,
+            directoryRefreshFailure = directoryRefreshState?.toBookScreenState(
+                readVerificationAvailable = packageInfo?.sourcePolicy == null || detail.directoryReadVerification != null) { source ->
+                BookDirectory(source.bookIdentity, source.chapters.map { ReaderNavigationTarget(it.chapterId, it.title, sectionTitle = it.volumeTitle) }, unit = source.unit)
+            } as? BookScreenState.Failure,
             state = detail.state.toBookScreenState(readVerificationAvailable = packageInfo?.sourcePolicy == null || detail.detailReadVerification != null) { source ->
                 BookDetailContent(source.summary.identity, source.summary.title, source.summary.author,
                     source.description, source.tags, source.status, source.lastUpdatedDate,
@@ -1030,7 +1052,7 @@ internal fun NavGraphBuilder.detailRoute(
             directoryState = detail.directoryState.toBookScreenState(readVerificationAvailable = packageInfo?.sourcePolicy == null || detail.directoryReadVerification != null) { source ->
                 BookDirectory(source.bookIdentity, source.chapters.map {
                     ReaderNavigationTarget(it.chapterId, it.title, sectionTitle = it.volumeTitle)
-                })
+                }, unit = source.unit)
             },
             localState = detail.localState.copy(updatedChapterIds = updatedChapterIds),
             mutation = detail.mutation,
@@ -1158,19 +1180,10 @@ internal fun NavGraphBuilder.detailRoute(
             },
             onRequestRemoveFromLibrary = onRequestRemoveFromLibrary,
             onRetry = { scope.launch { packageInfo?.let { detail.restore(it) } ?: detail.sourceUnavailable() } },
+            onRetryDirectory = { scope.launch { detail.loadDirectory() } },
+            onOpenDirectoryVerification = { openDetailVerification(detailFailed = false) },
             onUseOfflineCache = { scope.launch { detail.loadAll(offlineOnly = true) } },
-            onOpenVerification = {
-                val detailFailed = detail.state is SourceBookState.Failure
-                val target = if (detailFailed) Routes.VerifiedDetailPage else Routes.VerifiedDirectoryPage
-                val capability = if (detailFailed) detail.detailReadVerification else detail.directoryReadVerification
-                if (packageInfo?.sourcePolicy != null) {
-                    if (capability != null) owner.navigateToNativeReadVerification(packageInfo, capability,
-                        { (if (detailFailed) detail.detailReadVerification else detail.directoryReadVerification) === capability },
-                        detail::clearReadVerification, target)
-                    else if ((if (detailFailed) detail.state else detail.directoryState)
-                            .let { it as? SourceBookState.Failure }?.code == SourceErrorCode.SESSION_REQUIRED) owner.navigateToVerification()
-                } else navController.navigate(target)
-            },
+            onOpenVerification = { openDetailVerification(detailFailed = detail.state is SourceBookState.Failure) },
 
             resyncMessage = if (modernFavorites && resyncResult != null) modern.receipt ?: modern.failure?.let { modernFailureMessage(it) }
                 ?: stringResource(R.string.modern_source_favorite_unresolved) else when (resyncResult) {
@@ -1333,10 +1346,8 @@ private fun NavGraphBuilder.readerRoute(
         LaunchedEffect(reader, owner.flow.mediaOwnerGeneration, owner.flow.mediaRetirement, reader.failure) {
             reader.revalidateReadVerification()
         }
-        val coverCache = owner.coverCacheState(packageInfo)
-        LaunchedEffect(coverCache.repository, coverCache.sourceId, coverCache.packageRevision, coverCache.credentialRevision) {
-            owner.flow.configureCoverRepository(coverCache)
-        }
+        val coverCache = if (requestedPackage.first) owner.coverCacheState(packageInfo)
+            else SourceCoverCacheState.Empty
         val adjacentPreloadEnabled =
             org.tsuyomi.core.display.LocalDisplayEnvironment.current.effectiveProfile !=
                 org.tsuyomi.core.display.DisplayProfile.EINK
@@ -1401,6 +1412,10 @@ private fun NavGraphBuilder.readerRoute(
             navigationTargets = if (reader.sourceReady && packageInfo != null) reader.chapters.map {
                 ReaderNavigationTarget(it.chapterId, it.title, sectionTitle = it.volumeTitle)
             } else emptyList(),
+            navigationCountUnit = when (reader.directoryUnit) {
+                SourceDirectoryUnit.CHAPTER -> ReaderNavigationCountUnit.CHAPTER
+                SourceDirectoryUnit.PAGE -> ReaderNavigationCountUnit.PAGE
+            },
             currentContentId = reader.currentChapter?.chapterId.orEmpty(),
             bookmarks = bookmarks.orEmpty(),
             onToggleBookmark = { locator -> scope.launch { preferenceContext.withImportMutationFeedback { owner.flow.toggleBookmark(locator) } } },
@@ -1532,7 +1547,6 @@ private fun NavGraphBuilder.verificationRoute(
     operation: VerifiedPageOperation,
 ) {
     appDestination(route) { entry ->
-        val scope = rememberCoroutineScope()
         val nativeRequest = entry.savedStateHandle.get<Boolean>(NativeReadVerificationKey) == true
         val requireCookieMetadata = entry.savedStateHandle.get<Boolean>(CookieMetadataVerificationKey) == true
         val metadataCurrent = !requireCookieMetadata || owner.cookieMetadataVerificationIsCurrent(entry.id)
@@ -1642,9 +1656,20 @@ private fun NavGraphBuilder.verificationRoute(
                         packageInfo, url, { browserRouteOwner() && browserCurrent() }, saveSession,
                     )
                 },
-                onCompleted = { scope.launch(Dispatchers.Main.immediate) { owner.completeVerification() } },
+                onCompleted = { saveSession ->
+                    // Session retirement may remove this browser child; the admitted return belongs
+                    // to the entry and is still cancelled if that entry is actually destroyed.
+                    entry.lifecycleScope.async(Dispatchers.Main.immediate) {
+                        owner.completeVerification(entry.id,
+                            current = { browserRouteOwner() && (operation == VerifiedPageOperation.SEARCH || browserSourceOwner()) },
+                            saveSession = saveSession)
+                    }.await()
+                },
                 onVerifiedPageCompleted = { owner.completeVerifiedPage() },
-                onCancel = { owner.clearNativeReadVerification(entry.id); navController.navigateUp() },
+                onCancel = {
+                    owner.clearNativeReadVerification(entry.id)
+                    if (navController.currentBackStackEntry?.id == entry.id) navController.navigateUp()
+                },
                 verifiedPageRequestUrl = pageRequest.url,
                 verifiedPageRequestResolved = pageRequest.resolved,
                 requireExactRequest = nativeRequest,
@@ -1679,9 +1704,9 @@ private fun NavGraphBuilder.verificationRoute(
 @Composable
 internal fun <T, R> SourceBookState<T>.toBookScreenState(readVerificationAvailable: Boolean = true, transform: (T) -> R): BookScreenState<R> = when (this) {
     SourceBookState.Loading -> BookScreenState.Loading
-    is SourceBookState.Content -> BookScreenState.Content(transform(value))
-    is SourceBookState.Failure -> BookScreenState.Failure(
-        message = if (diagnostic.safeCode == "source-disabled" || diagnostic.safeCode == "favorites-pull-disabled") {
+    is SourceBookState.Content -> remember(this, transform) { BookScreenState.Content(transform(value)) }
+    is SourceBookState.Failure -> {
+        val message = if (diagnostic.safeCode == "source-disabled" || diagnostic.safeCode == "favorites-pull-disabled") {
             modernFailureMessage(diagnostic.safeCode)
         } else stringResource(when (org.tsuyomi.source.extensionmanager.SourceFailureCodeV1.entries.firstOrNull { it.wireValue == diagnostic.safeCode }) {
             org.tsuyomi.source.extensionmanager.SourceFailureCodeV1.ACCESS_DENIED -> R.string.source_book_access_denied
@@ -1704,7 +1729,12 @@ internal fun <T, R> SourceBookState<T>.toBookScreenState(readVerificationAvailab
             SourceErrorCode.SEARCH_UPGRADE_REQUIRED, SourceErrorCode.SEARCH_RECOVERY_EXPIRED -> R.string.source_book_unavailable
             else -> R.string.source_book_failed
             }
-        }),
-        verificationRequired = code == SourceErrorCode.SESSION_REQUIRED || code == SourceErrorCode.VERIFICATION_REQUIRED && readVerificationAvailable,
-    )
+        })
+        remember(this, message, readVerificationAvailable) {
+            BookScreenState.Failure(
+                message = message,
+                verificationRequired = code == SourceErrorCode.SESSION_REQUIRED || code == SourceErrorCode.VERIFICATION_REQUIRED && readVerificationAvailable,
+            )
+        }
+    }
 }

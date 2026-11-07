@@ -13,9 +13,14 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.LifecycleRegistry
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModelStore
 import androidx.navigation.NavHostController
+import androidx.navigation.createGraph
+import androidx.navigation.compose.ComposeNavigator
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
@@ -51,6 +56,7 @@ import org.tsuyomi.core.network.HostHttpTransport
 import org.tsuyomi.core.network.HostNativeSingleHandoffTransport
 import org.tsuyomi.core.network.HostResponseHeaders
 import org.tsuyomi.core.security.SourceCredentialPartition
+import org.tsuyomi.core.security.SourceCredentialStore
 import org.tsuyomi.core.display.DisplayEnvironment
 import org.tsuyomi.core.display.DisplayEnvironmentProvider
 import org.tsuyomi.core.display.DisplayProfile
@@ -60,6 +66,7 @@ import org.tsuyomi.core.preferences.DisplayPreference
 import org.tsuyomi.core.preferences.DisplayPreferences
 import org.tsuyomi.core.ui.layout.TsuyomiWindowSize
 import org.tsuyomi.core.ui.theme.TsuyomiTheme
+import org.tsuyomi.core.webview.ControlledWebLoginSession
 import org.tsuyomi.feature.book.SourceBookState
 import org.tsuyomi.shared.backup.PortableReaderPreferences
 import org.tsuyomi.core.security.VerifiedBrowserSession
@@ -1435,7 +1442,6 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
         val retireOnDetail = AtomicBoolean(false)
         val challengeFavorites = AtomicBoolean(false)
         val anonymousAccount = AtomicBoolean(false)
-        val anonymousAccountRequests = java.util.concurrent.atomic.AtomicInteger()
         val holdPublication = AtomicBoolean(false)
         val publicationEntered = CompletableDeferred<Unit>()
         val publicationRelease = CompletableDeferred<Unit>()
@@ -1446,17 +1452,18 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
         val heldFavoriteEntered = CompletableDeferred<Unit>()
         val heldFavoriteRelease = CompletableDeferred<Unit>()
         val requests = CopyOnWriteArrayList<HostHttpRequest>()
+        val account = """<nav class="navbar"><a class="dropdown-toggle" href="/my/view">ControlledDetail<span>3104 EXP</span></a></nav>"""
+        val anonymousContent = """<nav class="navbar"><a href="/login">登入</a></nav><form action="/login" method="post"><input name="email" type="email"><input name="password" type="password"></form>"""
+        val favoritesContent = """$account<div class="table-responsive"><table><tbody><tr><td><div class="product-info"><div class="product-title"><a href="/detail/24680.html">Controlled favorite</a></div></div></td></tr></tbody></table></div><ul class="pagination"><li class="active"><a href="/my/favorite/udate/1">1</a></li><li class="disabled"><span>下一頁</span></li></ul>"""
+        fun pageHtml(path: String, content: String): String =
+            """<!doctype html><html><head><link rel="canonical" href="https://www.esjzone.one$path"></head><body>$content</body></html>"""
         suspend fun respond(request: HostHttpRequest): HostHttpResponse {
             requests += request
             require(request.method == NetworkMethod.GET && request.url.host == "www.esjzone.one" && request.url.rawQuery == null)
             assertEquals(expectedCookie.get(), request.headers["cookie"])
             val path = request.url.path
-            val account = """<nav class="navbar"><a class="dropdown-toggle" href="/my/view">ControlledDetail<span>3104 EXP</span></a></nav>"""
             val content = when (path) {
-                "/my/view" -> if (anonymousAccount.get()) {
-                    assertEquals("Settled favorites login failure cannot trigger another account request", 1, anonymousAccountRequests.incrementAndGet())
-                    """<nav class="navbar"><a href="/login">登入</a></nav><form action="/login" method="post"><input name="email" type="email"><input name="password" type="password"></form>"""
-                } else account
+                "/my/view" -> if (anonymousAccount.get()) anonymousContent else account
                 "/my/favorite/udate/1" -> {
                     if (holdReplacementFavorites.compareAndSet(true, false)) {
                         replacementFavoriteEntered.complete(Unit)
@@ -1467,8 +1474,8 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
                         heldFavoriteRelease.await()
                     }
                     // Page 1 alone is not exhaustion proof; match the producer's explicit disabled-next terminal case.
-                    if (challengeFavorites.compareAndSet(true, false)) "<div>安全驗證</div>" else
-                        """$account<div class="table-responsive"><table><tbody><tr><td><div class="product-info"><div class="product-title"><a href="/detail/24680.html">Controlled favorite</a></div></div></td></tr></tbody></table></div><ul class="pagination"><li class="active"><a href="/my/favorite/udate/1">1</a></li><li class="disabled"><span>下一頁</span></li></ul>"""
+                    if (anonymousAccount.get()) anonymousContent
+                    else if (challengeFavorites.compareAndSet(true, false)) "<div>安全驗證</div>" else favoritesContent
                 }
                 "/detail/24680.html" -> """<div class="container"><h2>Controlled favorite</h2><ul class="book-detail"><li><label>狀態：</label>連載</li></ul><div class="description"><p>Controlled description</p></div><div id="chapterList"><a href="/forum/24680/91.html">Chapter 91</a></div></div>"""
                 else -> error("Unexpected controlled Detail recovery request")
@@ -1478,7 +1485,7 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
                 expectedCookie.set(cookie)
                 HostResponseHeaders.of("Content-Type" to "text/html; charset=utf-8", "Set-Cookie" to "$cookie; Path=/; Secure; HttpOnly")
             } else HostResponseHeaders.of("Content-Type" to "text/html; charset=utf-8")
-            val html = """<!doctype html><html><head><link rel="canonical" href="https://www.esjzone.one$path"></head><body>$content</body></html>"""
+            val html = pageHtml(path, content)
             return HostHttpResponse(200, request.url, headers, html.toByteArray(Charsets.UTF_8))
         }
         val wire = object : HostHttpTransport, HostNativeSingleHandoffTransport {
@@ -1662,16 +1669,40 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
                 val nav = navReference.get()
                 val routes = routeReference.get()
                 val verification = nav.currentBackStackEntry!!
+                val origin = requireNotNull(nav.previousBackStackEntry)
                 assertEquals("https://www.esjzone.one/my/favorite/udate/1", routes.nativeReadVerificationUrl(verification.id))
                 assertTrue(routes.nativeReadVerification(verification.id)!!.automaticRenewal)
                 assertEquals(true, nav.previousBackStackEntry!!.savedStateHandle.get<Boolean>(DetailFavoriteReadPendingKey))
-                // Exercise the real completion/handoff consumer; browser save/classification is not simulated evidence.
+                // Classify the exact shared controlled response through the real owner/SDK before completing.
+                // This supplies the native renewal prerequisite, not live WebView capture/session-save evidence.
+                val renewalUrl = requireNotNull(routes.nativeReadVerificationUrl(verification.id))
+                assertTrue("The signed producer must classify the exact controlled favorites page before renewal",
+                    routes.classifyNativeReadRenewal(verification.id, org.tsuyomi.core.webview.CapturedVerifiedPage(
+                        renewalUrl, renewalUrl, pageHtml("/my/favorite/udate/1", favoritesContent))))
                 expectedCookie.set(initialCookie)
-                routes.completeVerification()
+                var predicateAdmission: Boolean? = null
+                assertTrue(routes.completeVerification(verification.id, current = {
+                    routes.nativeReadVerificationIsCurrent(verification.id).also { predicateAdmission = it }
+                }, saveSession = {}))
+                assertEquals("Verification predicate admission must be evaluated and true; null means not invoked", true, predicateAdmission)
+                assertEquals("Verification completion must return to its captured origin", origin.id, nav.currentBackStackEntry?.id)
+                assertEquals("The captured renewal origin must return as Detail", Routes.Detail, nav.currentDestination?.route)
+                val handoff = routes.hasNativeReadRenewalRetry(origin.id, installed)
+                val recoveryCurrent = detailReference.get().favoriteReadRecoveryIsCurrent(installed, origin.id,
+                    routes.hasCurrentNativeReadRecoveryFrom(origin.id, installed))
+                val pending = origin.savedStateHandle.get<Boolean>(DetailFavoriteReadPendingKey)
+                val membership = origin.savedStateHandle.get<Boolean>(RemoteBookMembershipKey)
+                val settled = !flow.modern.working && membership == true && flow.modern.favoritePresence(installed, book.identity) == true
+                assertTrue("Returned favorites renewal needs an admitted handoff, current recovery or fresh settlement; " +
+                    "handoff=$handoff, recoveryCurrent=$recoveryCurrent, pending=$pending, membership=$membership, settled=$settled",
+                    handoff || recoveryCurrent || settled)
+                assertTrue("Returned favorites renewal must retain pending ownership until fresh settlement; " +
+                    "pending=$pending, membership=$membership, settled=$settled", pending == true || settled)
             }
             composeRule.waitUntil(10_000) {
                 navReference.get().currentDestination?.route == Routes.Detail && !flow.modern.working &&
-                    navReference.get().currentBackStackEntry?.savedStateHandle?.get<Boolean>(RemoteBookMembershipKey) == true
+                    navReference.get().currentBackStackEntry?.savedStateHandle?.get<Boolean>(RemoteBookMembershipKey) == true &&
+                    navReference.get().currentBackStackEntry?.savedStateHandle?.get<Boolean>(DetailFavoriteReadPendingKey) != true
             }
             composeRule.onNodeWithText(context.getString(R.string.modern_source_detail_favorites_unknown)).assertDoesNotExist()
             main {
@@ -1686,6 +1717,23 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
             composeRule.onNodeWithText(context.getString(R.string.modern_source_detail_favorites_refresh)).performClick()
             // The source's automatic-renewal cooldown leaves the second recovery explicitly user-controlled.
             composeRule.waitUntil(10_000) { !flow.modern.working && flow.modern.readVerification("favorites", navReference.get().currentBackStackEntry!!.id) != null }
+            main {
+                val ownerId = navReference.get().currentBackStackEntry!!.id
+                val recovery = requireNotNull(flow.modern.readVerification("favorites", ownerId))
+                val failure = flow.modern.failure
+                val receipt = flow.modern.receipt
+                val blocked = flow.modern.verificationNavigationBlocked
+                val requestsBeforeSnapshot = requests.size
+                flow.modern.libraryMirrorSnapshot(sourceId)
+                assertTrue("A passive Library read must preserve the exact paused foreground recovery",
+                    flow.modern.readVerification("favorites", ownerId) === recovery)
+                assertTrue(flow.modern.ownsReadFailure("favorites", ownerId))
+                assertEquals(failure, flow.modern.failure)
+                assertEquals(receipt, flow.modern.receipt)
+                assertEquals(blocked, flow.modern.verificationNavigationBlocked)
+                assertFalse(flow.modern.cookieMetadataPromptVisible)
+                assertEquals(requestsBeforeSnapshot, requests.size)
+            }
             composeRule.onNodeWithText(context.getString(R.string.title_verification)).performClick()
             composeRule.waitUntil(10_000) { navReference.get().currentDestination?.route == Routes.Verification &&
                 navReference.get().currentBackStackEntry?.lifecycle?.currentState == androidx.lifecycle.Lifecycle.State.RESUMED }
@@ -1713,10 +1761,16 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
                 val origin = navReference.get().currentBackStackEntry!!
                 assertEquals(true, origin.savedStateHandle.get<Boolean>(DetailFavoriteReadPendingKey))
                 assertNull(origin.savedStateHandle.get<String>(NativeReadSessionOnlyKey))
+                val requestsBeforeSnapshot = requests.size
+                flow.modern.libraryMirrorSnapshot(sourceId)
+                assertTrue("Passive Library must not cancel or replace the held foreground favorites read", flow.modern.working)
+                assertEquals(true, origin.savedStateHandle.get<Boolean>(DetailFavoriteReadPendingKey))
+                assertNull(flow.modern.failure)
+                assertFalse(flow.modern.cookieMetadataPromptVisible)
+                assertEquals(requestsBeforeSnapshot, requests.size)
                 origin.savedStateHandle[NativeReadRenewalRetryKey] = 7L // Saved token without recreated admission.
             }
             val favoritesBeforeRecreation = requests.count { it.url.path == "/my/favorite/udate/1" }
-            val metadataBeforeRecreation = requests.count { it.url.path == "/detail/24680.html" }
             val abandonedNavigationModels = navigationModels
             val abandonedNavController = navReference.get()
             val abandonedDetailOwner = detailReference.get()
@@ -1724,7 +1778,9 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
                 abandonedFlow = flow
                 flow = newFlow()
                 assertNull(flow.selectedBook)
+                assertTrue("Process recreation must replace the ephemeral flow", flow !== abandonedFlow)
                 navigationModels = ViewModelStore()
+                assertTrue("Process recreation must replace entry ViewModel storage", navigationModels !== abandonedNavigationModels)
                 expectedCookie.set(initialCookie)
             }
             // Save/restore the real NavHost while replacing ephemeral flow and entry ViewModels, as process loss does.
@@ -1748,7 +1804,8 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
                 assertTrue("Read-only retained mirror remains available without minting live membership", flow.remoteMirrorSnapshot(installed) != null)
                 assertEquals("Recreation must never replay abandoned private favorites", favoritesBeforeRecreation,
                     requests.count { it.url.path == "/my/favorite/udate/1" })
-                assertTrue("Ordinary Detail restoration must load metadata", requests.count { it.url.path == "/detail/24680.html" } > metadataBeforeRecreation)
+                assertEquals("Incidental Detail entry must not eagerly prepare a protected account", 0,
+                    requests.count { it.url.path == "/my/view" })
                 assertTrue(library.libraryEntries().isEmpty() && library.readLaterEntries().isEmpty())
                 assertNull(library.progress(book.identity))
                 assertTrue(requests.all { it.method == NetworkMethod.GET })
@@ -1767,12 +1824,11 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
                 assertEquals("login-required", flow.modern.failure)
                 assertTrue("Terminal login failure must remain owned by current Detail favorites",
                     flow.modern.ownsReadFailure("favorites", navReference.get().currentBackStackEntry!!.id))
-                assertFalse(flow.modern.authenticated)
+                assertNull("A terminal favorites login failure cannot mint live membership", flow.modern.favoritePresence(installed, book.identity))
                 assertNull(navReference.get().currentBackStackEntry!!.savedStateHandle.get<Boolean>(RemoteBookMembershipKey))
-                assertEquals(1, anonymousAccountRequests.get())
-                assertEquals("Only the explicit favorites preflight may request account state", accountReadsBeforeAnonymous + 1,
+                assertEquals("Explicit favorites recovery must not make an independent account request", accountReadsBeforeAnonymous,
                     requests.count { it.url.path == "/my/view" })
-                assertEquals("Anonymous preflight must not proceed to favorites", favoritesBeforeAnonymous,
+                assertEquals("Only the explicit favorites recovery may request the protected list", favoritesBeforeAnonymous + 1,
                     requests.count { it.url.path == "/my/favorite/udate/1" })
             }
         } finally {
@@ -1849,6 +1905,138 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
                 assertEquals("Public metadata cannot implicitly refresh private favorites", 1, favoriteReads)
                 detail.dispose()
             } finally { flow.close() }
+        }
+    }
+
+    @Test
+    fun ordinaryLoginRetainsLegacySessionWhenCookieMetadataProviderIsUnsupported() = runBlocking {
+        withContext(Dispatchers.Main.immediate) {
+            assumeTrue("Requires a WebView without cookie scope metadata support",
+                !ControlledWebLoginSession.isCookieMetadataSupported())
+        }
+        val installed = installCredentialBoundEsjFixture()
+        withContext(Dispatchers.Main.immediate) {
+            val sourceId = installed.manifest.sourceId.value
+            val book = summary(sourceId, "24680", "Controlled favorite").copy(canonicalUrl = "https://www.esjzone.one/detail/24680.html")
+            val origin = HttpsOrigin("https://www.esjzone.one")
+            val partition = SourceCredentialPartition(sourceId, origin)
+            val sessions = VerifiedBrowserSessionStore(context)
+            val saved = VerifiedBrowserSession("fixture_session=legacy-login", "fixture-legacy-agent/1")
+            sessions.put(partition, saved)
+            lateinit var flow: SourceFlowController
+            flow = controller { pkg ->
+                val wire = object : HostHttpTransport, HostNativeSingleHandoffTransport {
+                    override suspend fun execute(request: HostHttpRequest): HostHttpResponse =
+                        throw AssertionError("Metadata admission and ordinary browser opening must not issue an ordinary request")
+                    override suspend fun executeSingleHandoff(request: HostHttpRequest): HostHttpResponse =
+                        throw AssertionError("Metadata admission and ordinary browser opening must not issue a native request")
+                }
+                val client = SourceExtensionClient.open(pkg, SourceGatewayFactory.create(context, pkg, wire, directActionTokens),
+                    nativeReadLease = { operation, identity, chapter -> flow.modern.nativeReadLease(pkg, operation, identity, chapter) })
+                ExtensionSourceFlowSession(client, { throw AssertionError("No legacy browser read") },
+                    SourceGatewayFactory.searchCredentialAuthority(context, pkg), SourceGatewayFactory.credentialStorageRevision(context, pkg))
+            }
+            val models = ViewModelStore()
+            val lifecycle = object : LifecycleOwner {
+                override val lifecycle = LifecycleRegistry(this).apply { currentState = Lifecycle.State.RESUMED }
+            }
+            val nav = NavHostController(context).apply {
+                setLifecycleOwner(lifecycle)
+                setViewModelStore(models)
+                navigatorProvider.addNavigator(ComposeNavigator())
+                graph = createGraph(startDestination = Routes.SourceHome) {
+                    composable(Routes.SourceHome) {}; composable(Routes.Verification) {}
+                }
+            }
+            val covers = SourceCoverCache(context)
+            val routes = SourceRouteOwner(fixtureInstaller, flow, covers, nav, {}, library, {})
+            try {
+                flow.open(installed)
+                flow.prepareBook(book)
+                assertEquals(RemoteAddUiResult.LocalOnly, flow.addSelectedBook(null))
+                val retainedLocalContent = library.libraryEntries()
+                assertEquals(listOf(book.identity), retainedLocalContent.map { it.book.identity })
+                val home = requireNotNull(nav.currentBackStackEntry)
+                val authorityGeneration = flow.modern.authorityGeneration
+                assertNull(flow.modern.libraryMirrorSnapshot(sourceId))
+                assertNull("Passive Library entry must not create a global metadata failure", flow.modern.failure)
+                assertNull(flow.modern.receipt)
+                assertNull(flow.modern.cookieMetadataRequiredPackage)
+                assertFalse(flow.modern.cookieMetadataPromptVisible)
+                assertFalse(flow.modern.cookieMetadataProviderUnsupported)
+                assertFalse(flow.modern.verificationNavigationBlocked)
+                assertFalse(flow.modern.working)
+                assertEquals("Unavailable custody must be checked before shared authority preparation",
+                    authorityGeneration, flow.modern.authorityGeneration)
+                assertEquals(saved, requireNotNull(sessions.getSnapshot(partition)).session)
+                assertEquals("Metadata-incomplete mirror custody must not hide independent local content",
+                    retainedLocalContent, library.libraryEntries())
+
+                // Explicit protected reads retain their actionable prerequisite and never reach transport.
+                for (read in listOf<suspend () -> Unit>(
+                    { flow.modern.checkAccount(home.id) },
+                    { flow.modern.pullFavorites(home.id) },
+                    { flow.modern.pullHistory(home.id) },
+                )) {
+                    read()
+                    assertEquals("cookie-metadata-required", flow.modern.failure)
+                    assertEquals(installed, flow.modern.cookieMetadataRequiredPackage)
+                    assertTrue(flow.modern.cookieMetadataPromptVisible)
+                    routes.navigateToCookieMetadataCompletion()
+                    assertEquals(home.id, nav.currentBackStackEntry?.id)
+                    assertTrue(flow.modern.cookieMetadataProviderUnsupported)
+                    assertTrue(flow.modern.cookieMetadataPromptVisible)
+                    flow.modern.dismissCookieMetadataPrompt()
+                    val receipt = flow.modern.receipt
+                    val blocked = flow.modern.verificationNavigationBlocked
+                    assertNull(flow.modern.libraryMirrorSnapshot(sourceId))
+                    assertEquals("A passive read must retain the explicit operation's failure",
+                        "cookie-metadata-provider-unsupported", flow.modern.failure)
+                    assertEquals(installed, flow.modern.cookieMetadataRequiredPackage)
+                    assertTrue(flow.modern.cookieMetadataProviderUnsupported)
+                    assertFalse("Passive Library entry must not reopen a dismissed modal", flow.modern.cookieMetadataPromptVisible)
+                    assertEquals(receipt, flow.modern.receipt)
+                    assertEquals(blocked, flow.modern.verificationNavigationBlocked)
+                    assertEquals(saved, requireNotNull(sessions.getSnapshot(partition)).session)
+                    assertEquals(retainedLocalContent, library.libraryEntries())
+                }
+                val options = requireNotNull(library.sourceRemotePolicy(sourceId))
+                assertNull("Explicit write custody must remain blocked", flow.modern.captureFavoriteAction(installed, book, true, options))
+                assertEquals(installed, flow.modern.cookieMetadataRequiredPackage)
+                assertTrue(flow.modern.cookieMetadataPromptVisible)
+                flow.modern.dismissCookieMetadataPrompt()
+
+                // This is the same owner callback used by the ordinary More > Login action.
+                routes.navigateToVerification()
+                val verification = requireNotNull(nav.currentBackStackEntry)
+                assertEquals(Routes.Verification, nav.currentDestination?.route)
+                assertEquals(home.id, nav.previousBackStackEntry?.id)
+                assertNull(verification.savedStateHandle.get<Boolean>(CookieMetadataVerificationKey))
+                assertNull(verification.savedStateHandle.get<Boolean>(NativeReadVerificationKey))
+                assertEquals(sourceId, verification.savedStateHandle.get<String>(VerificationSourceIdKey))
+                assertEquals(installed.packageSha256, verification.savedStateHandle.get<String>(VerificationPackageShaKey))
+                val browser = ControlledWebLoginSession(context, sourceId, installed.manifest.capabilities.webLogin.origins,
+                    SourceCredentialStore(context),
+                    requireCookieMetadata = verification.savedStateHandle.get<Boolean>(CookieMetadataVerificationKey) == true)
+                try {
+                    val view = browser.open(origin.canonical)
+                    // Match the existing offline browser seam: never attach or send a page request.
+                    view.settings.blockNetworkLoads = true
+                    assertNull(view.parent)
+                    assertEquals(saved.userAgent, view.settings.userAgentString)
+                    assertTrue(android.webkit.CookieManager.getInstance().getCookie(origin.canonical).orEmpty()
+                        .contains(saved.requestCookies))
+                } finally { browser.cancel() }
+                assertEquals(saved, requireNotNull(sessions.getSnapshot(partition)).session)
+                assertTrue(nav.navigateUp())
+                routes.navigateToCookieMetadataCompletion()
+                assertEquals("Explicit completion remains blocked on the original native entry", home.id, nav.currentBackStackEntry?.id)
+                assertEquals(installed, flow.modern.cookieMetadataRequiredPackage)
+                assertTrue(flow.modern.cookieMetadataProviderUnsupported)
+                assertTrue(flow.modern.cookieMetadataPromptVisible)
+                assertEquals(saved, requireNotNull(sessions.getSnapshot(partition)).session)
+                assertEquals(retainedLocalContent, library.libraryEntries())
+            } finally { models.clear(); flow.close(); covers.clear() }
         }
     }
 

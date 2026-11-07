@@ -137,6 +137,23 @@ internal class ModernSourceController(
     private var favoriteSnapshotBooks: List<SourceBookSummary> by mutableStateOf(emptyList())
     val favorites: List<SourceBookSummary>
         get() = if (hasCurrentFavoriteSnapshot()) favoriteSnapshotBooks else emptyList()
+    /** Display enrichment only: never replaces favorite membership or its custody proof. */
+    fun adoptCover(summary: SourceBookSummary) {
+        if (summary.coverUrl == null || sessions.active()?.packageInfo?.manifest?.sourceId?.value != summary.identity.sourceId) return
+        fun upgrade(item: SourceBookSummary): SourceBookSummary = if (item.identity == summary.identity)
+            item.copy(coverUrl = summary.coverUrl, coverPurpose = summary.coverPurpose) else item
+        fun upgradePage(page: SourceHomePageV2?): SourceHomePageV2? = page?.copy(sections = page.sections.map { section ->
+            section.copy(items = section.items.map { item -> item.copy(summary = upgrade(item.summary)) })
+        })
+        val evidence = homeEvidence
+        if (evidence != null && evidence.active == sessions.active() && evidence.retirement == retirement &&
+            sessions.clientFor(evidence.active)?.projections === evidence.client) {
+            homeTabs.values.forEach { it.page = upgradePage(it.page) }
+            home = upgradePage(home)
+            homeNavigation = upgradePage(homeNavigation)
+        }
+        if (hasCurrentFavoriteSnapshot()) favoriteSnapshotBooks = favoriteSnapshotBooks.map(::upgrade)
+    }
     private var favoriteSnapshotRevisions: Map<BookIdentity.Remote, FavoriteRevision> by mutableStateOf(emptyMap())
     /** Host-compared listed-revision changes; never appended-chapter evidence. */
     val favoriteMetadataChanged: Set<BookIdentity.Remote>
@@ -778,7 +795,9 @@ internal class ModernSourceController(
         unresolvedFavoriteOperations = records.associate { it.remoteBookId to it.operation }
     }
 
-    fun retire() {
+    fun retire(retainHomeSelection: Boolean = false) {
+        val selected = if (retainHomeSelection) pendingHomeReadRetry?.selected ?: homePendingSelections ?: home?.selectedFilters else null
+        val primary = if (retainHomeSelection) homePrimary else null
         operationJob?.cancel()
         operationJob = null
         operationSerial++
@@ -808,8 +827,8 @@ internal class ModernSourceController(
         homeTabs.clear()
         homeCacheGeneration++
         homeNavigation = null
-        homePrimary = null
-        homePendingSelections = null
+        homePrimary = primary
+        homePendingSelections = selected
         homeEvidence = null
         pendingHomeReadRetry = null
         home = null
@@ -970,7 +989,7 @@ internal class ModernSourceController(
             sourceEnabledRevision = sourceRevision, favoritesPullRevision = pullRevision).also { captured = it }
     }
 
-    /** Local normalized mirror read: no network request and no unowned legacy row fallback. */
+    /** Passive local mirror read: unavailable custody never changes foreground failure or recovery state. */
     suspend fun libraryMirrorSnapshot(sourceId: String): org.tsuyomi.shared.librarydomain.RemoteMirrorSnapshot? {
         val active = sessions.active()
         if (active == null || active.packageInfo.manifest.sourceId.value != sourceId || active.packageInfo.sourcePolicy == null)
@@ -985,7 +1004,7 @@ internal class ModernSourceController(
             admitSavedData(captured, custody)
             snapshot
         } catch (_: HostCookieMetadataRequiredException) {
-            withContext(Dispatchers.Main.immediate) { requireCookieMetadataCompletion() }
+            // Protected rows stay unavailable; only an explicit protected action may request remediation.
             null
         } catch (_: CancellationException) {
             currentCoroutineContext().ensureActive()
@@ -1382,7 +1401,17 @@ internal class ModernSourceController(
                     admitCurrent()
                 }
             }
-            val next = if (append) mergeHome(previousPage, page) else page
+            val knownCovers = if (sameProof) homeTabs.values.asSequence().mapNotNull { it.page }
+                .flatMap { it.sections.asSequence() }.flatMap { it.items.asSequence() }
+                .map { it.summary }.filter { it.coverUrl != null }.associateBy { it.identity } else emptyMap()
+            val enrichedPage = if (knownCovers.isEmpty()) page else page.copy(sections = page.sections.map { section ->
+                section.copy(items = section.items.map { item ->
+                    val known = knownCovers[item.summary.identity]
+                    if (item.summary.coverUrl == null && known != null) item.copy(summary = item.summary.copy(
+                        coverUrl = known.coverUrl, coverPurpose = known.coverPurpose)) else item
+                })
+            })
+            val next = if (append) mergeHome(previousPage, enrichedPage) else enrichedPage
             val session = sessions.clientFor(captured.active) ?: throw CancellationException("Home source retired")
             if (session.projections !== captured.client || !sessions.performWithCurrentClient(captured.active, session) {
                 job?.ensureActive()

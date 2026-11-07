@@ -16,6 +16,8 @@
     <string name="reader_previous_page">上一页</string>
     <string name="reader_next_page">下一页</string>
     <string name="reader_expand_full_contents">展开全部 %1$d 章</string>
+    <string name="reader_expand_full_pages">展开全部 %1$d 页</string>
+    <string name="reader_expand_full_entries">展开全部 %1$d 条</string>
     <string name="reader_ungrouped_volume">正文</string>
     <string name="reader_settings">设置</string>
     <string name="reader_next_chapter">下一章</string>

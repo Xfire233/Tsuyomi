@@ -93,6 +93,7 @@ import org.tsuyomi.core.ui.icons.TsuyomiIcons
 import org.tsuyomi.core.ui.theme.TsuyomiSpacing
 import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.sourcecontract.ReaderNavigationTarget
+import org.tsuyomi.shared.sourcecontract.SourceBookSummary
 
 @Immutable
 data class DetailLocalState(
@@ -258,27 +259,27 @@ internal fun StandardBookDetailScreen(
     einkPagination: Boolean = false,
     onSearchTag: ((String) -> Unit)? = null,
     onReadSource: (() -> Unit)? = null,
+    selectedSummary: SourceBookSummary? = null,
+    directoryRefreshFailure: BookScreenState.Failure? = null,
+    onRetryDirectory: () -> Unit = onRetry,
+    onOpenDirectoryVerification: () -> Unit = onOpenVerification,
 ) {
     val detailStateHolder = rememberSaveableStateHolder()
-    val detailIdentity = (state as? BookScreenState.Content)?.value?.identity?.storageKey ?: "status"
+    val loadedDetail = (state as? BookScreenState.Content)?.value
+    val readyDirectory = (directoryState as? BookScreenState.Content)?.value
+    val directoryWithoutMetadata = selectedSummary != null && readyDirectory?.identity == selectedSummary.identity
+    val detailIdentity = (loadedDetail?.identity ?: selectedSummary?.identity)?.storageKey ?: "status"
     val detailContent = @Composable { contentModifier: Modifier ->
         // Each profile has a different composition tree; neither may replace the other's saved page/volume state.
         detailStateHolder.SaveableStateProvider("detail:$detailIdentity:${if (einkPagination) "EINK" else "STANDARD"}") {
-        when (state) {
-            BookScreenState.Loading -> StateView(
-                kind = TsuyomiStateKind.LOADING,
-                title = stringResource(R.string.book_loading_detail),
-                modifier = contentModifier,
-            )
-            is BookScreenState.Failure -> DetailFailure(
-                state = state,
-                onRetry = onRetry,
-                onUseOfflineCache = onUseOfflineCache,
-                onOpenVerification = onOpenVerification,
-                modifier = contentModifier,
-            )
-            is BookScreenState.Content -> DetailContent(
-                detail = state.value,
+        when {
+            loadedDetail != null || directoryWithoutMetadata -> DetailContent(
+                detail = loadedDetail,
+                selectedSummary = selectedSummary,
+                metadataState = state,
+                directoryRefreshFailure = directoryRefreshFailure,
+                onRetryMetadata = onRetry,
+                onOpenMetadataVerification = onOpenVerification,
                 directoryState = directoryState,
                 localState = localState,
                 coverState = coverState,
@@ -311,12 +312,24 @@ internal fun StandardBookDetailScreen(
                 destinationMenuItemCount = destinationMenuItemCount,
                 destinationMenuItemKey = destinationMenuItemKey,
                 destinationMenuItemContent = destinationMenuItemContent,
-                onRetryDirectory = onRetry,
+                onRetryDirectory = onRetryDirectory,
                 onUseOfflineCache = onUseOfflineCache,
-                onOpenVerification = onOpenVerification,
+                onOpenVerification = onOpenDirectoryVerification,
                 focusChapterId = focusChapterId,
                 onFocusHandled = onFocusHandled,
                 einkPagination = einkPagination,
+                modifier = contentModifier,
+            )
+            state is BookScreenState.Failure -> DetailFailure(
+                state = state,
+                onRetry = onRetry,
+                onUseOfflineCache = onUseOfflineCache,
+                onOpenVerification = onOpenVerification,
+                modifier = contentModifier,
+            )
+            else -> StateView(
+                kind = TsuyomiStateKind.LOADING,
+                title = stringResource(R.string.book_loading_detail),
                 modifier = contentModifier,
             )
         }
@@ -352,6 +365,34 @@ internal fun StandardBookDetailScreen(
         detailContent(Modifier.weight(1f))
     }
 }
+@Composable
+private fun DetailSummaryIdentity(summary: SourceBookSummary, coverState: CoverUiState) {
+    Row(Modifier.fillMaxWidth().padding(TsuyomiSpacing.Md), horizontalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Md)) {
+        CoverImage(coverState, Modifier.width(135.dp).height(189.dp).testTag("detail-cover"))
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Sm)) {
+            Text(summary.title, style = MaterialTheme.typography.titleLarge)
+            summary.author?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+        }
+    }
+}
+
+@Composable
+private fun DetailMetadataStatus(
+    state: BookScreenState<BookDetailContent>,
+    onRetry: () -> Unit,
+    onUseOfflineCache: () -> Unit,
+    onOpenVerification: () -> Unit,
+    modifier: Modifier,
+) {
+    when (state) {
+        is BookScreenState.Failure -> DetailFailure(state, onRetry, onUseOfflineCache, onOpenVerification, modifier)
+        BookScreenState.Loading -> Text(stringResource(R.string.book_loading_detail),
+            modifier = modifier.padding(TsuyomiSpacing.Md), style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+        is BookScreenState.Content -> Unit
+    }
+}
+
 @Composable
 private fun DestinationFeedbackBanner(
     message: String,
@@ -392,7 +433,12 @@ private fun DestinationFeedbackBanner(
 
 @Composable
 private fun DetailContent(
-    detail: BookDetailContent,
+    detail: BookDetailContent?,
+    selectedSummary: SourceBookSummary?,
+    metadataState: BookScreenState<BookDetailContent>,
+    directoryRefreshFailure: BookScreenState.Failure?,
+    onRetryMetadata: () -> Unit,
+    onOpenMetadataVerification: () -> Unit,
     directoryState: BookScreenState<BookDirectory>,
     localState: DetailLocalState,
     coverState: CoverUiState,
@@ -433,14 +479,21 @@ private fun DetailContent(
     einkPagination: Boolean,
     modifier: Modifier,
 ) {
-    val measuredPagerState = key(detail.identity.storageKey) {
+    val identity = detail?.identity ?: requireNotNull(selectedSummary).identity
+    val directoryAvailable = detail?.directoryAvailable ?: (directoryState is BookScreenState.Content)
+    val measuredPagerState = key(identity.storageKey) {
         rememberTsuyomiMeasuredPagerState(
-            initialAnchorKey = detailPagerItemKey(detail.identity, "identity"),
+            initialAnchorKey = detailPagerItemKey(identity, "identity"),
         )
     }
     if (einkPagination) {
         EinkBookDetailContent(
             detail = detail,
+            selectedSummary = selectedSummary,
+            metadataState = metadataState,
+            directoryRefreshFailure = directoryRefreshFailure,
+            onRetryMetadata = onRetryMetadata,
+            onOpenMetadataVerification = onOpenMetadataVerification,
             directoryState = directoryState,
             localState = localState,
             coverState = coverState,
@@ -485,21 +538,23 @@ private fun DetailContent(
     }
     val listState = rememberLazyListState()
     val cacheSelectionFocusRequester = remember { FocusRequester() }
-    val atDirectory by remember(listState) {
-        derivedStateOf { listState.firstVisibleItemIndex >= 3 }
+    val metadataItemCount = if (detail == null) 2 else 3
+    val atDirectory by remember(listState, metadataItemCount) {
+        derivedStateOf { listState.firstVisibleItemIndex >= metadataItemCount }
     }
-    val resolvedDirectoryState: BookScreenState<BookDirectory> = remember(directoryState, detail.identity) {
+    val resolvedDirectoryState: BookScreenState<BookDirectory> = remember(directoryState, identity) {
         val loaded = (directoryState as? BookScreenState.Content)?.value
-        if (loaded != null && loaded.identity != detail.identity) {
+        if (loaded != null && loaded.identity != identity) {
             BookScreenState.Failure(offlineCacheAvailable = false)
         } else {
             directoryState
         }
     }
-    val allChapters = if (detail.directoryAvailable) {
+    val directoryRecoveryVisible = directoryAvailable && resolvedDirectoryState is BookScreenState.Content && directoryRefreshFailure != null
+    val allChapters = if (directoryAvailable) {
         (resolvedDirectoryState as? BookScreenState.Content)?.value?.navigationTargets.orEmpty()
     } else emptyList()
-    val authoredNavigation = detail.directoryAvailable && (resolvedDirectoryState as? BookScreenState.Content)?.value?.authoredNavigation == true
+    val authoredNavigation = directoryAvailable && (resolvedDirectoryState as? BookScreenState.Content)?.value?.authoredNavigation == true
     val currentChapterId = selectedChapterId ?: localState.progressChapterId
     val chapterItems = remember(
         allChapters,
@@ -537,44 +592,49 @@ private fun DetailContent(
     val volumeGroups = remember(visibleChapters, unnamedVolume) {
         detailVolumeGroups(visibleChapters, unnamedVolume)
     }
-    val initialVolumeKey = volumeGroups.firstOrNull { volume -> volume.items.any { it.current } }?.key
-        ?: volumeGroups.firstOrNull()?.key
-    var expandedVolumeKeys by rememberSaveable(detail.identity.storageKey) {
+    var expandedVolumeKeys by rememberSaveable(identity.storageKey) {
+        val initialVolumeKey = volumeGroups.firstOrNull { volume -> volume.items.any { it.current } }?.key
+            ?: volumeGroups.firstOrNull()?.key
         mutableStateOf(listOfNotNull(initialVolumeKey))
     }
-    LaunchedEffect(volumeGroups.map { it.key }) {
+    val volumeKeys = remember(volumeGroups) { volumeGroups.map { it.key } }
+    LaunchedEffect(volumeKeys) {
         if (volumeGroups.isNotEmpty() && expandedVolumeKeys.none { key -> volumeGroups.any { it.key == key } }) {
             expandedVolumeKeys = listOf(volumeGroups.first().key)
         }
     }
-    LaunchedEffect(cacheState.selecting, resolvedDirectoryState, detail.directoryAvailable) {
-        if (detail.directoryAvailable && cacheState.selecting && resolvedDirectoryState is BookScreenState.Content) {
-            listState.scrollToItem(3)
+    LaunchedEffect(cacheState.selecting, resolvedDirectoryState, directoryAvailable, metadataItemCount) {
+        if (directoryAvailable && cacheState.selecting && resolvedDirectoryState is BookScreenState.Content) {
+            listState.scrollToItem(metadataItemCount)
             cacheSelectionFocusRequester.requestFocus()
         }
     }
     val pageVolumeGroups = volumeGroups
-    val focusVolumeKey = focusChapterId?.let { chapterId ->
-        volumeGroups.firstOrNull { volume -> volume.items.any { it.chapter.contentId == chapterId } }?.key
+    val focusVolumeKey = remember(focusChapterId, volumeGroups) {
+        focusChapterId?.let { chapterId ->
+            volumeGroups.firstOrNull { volume -> volume.items.any { it.chapter.contentId == chapterId } }?.key
+        }
     }
     LaunchedEffect(focusChapterId, focusVolumeKey) {
         if (focusVolumeKey != null && focusVolumeKey !in expandedVolumeKeys) {
             expandedVolumeKeys = expandedVolumeKeys + focusVolumeKey
         }
     }
-    val focusItemIndex = focusChapterId?.let { chapterId ->
-        val volumeIndex = pageVolumeGroups.indexOfFirst { volume ->
-            volume.items.any { item -> item.chapter.contentId == chapterId }
-        }
-        if (volumeIndex < 0 || pageVolumeGroups[volumeIndex].key !in expandedVolumeKeys) {
-            null
-        } else {
-            val chapterIndex = pageVolumeGroups[volumeIndex].items.indexOfFirst { item ->
-                item.chapter.contentId == chapterId
+    val focusItemIndex = remember(focusChapterId, pageVolumeGroups, expandedVolumeKeys, cacheState.selecting, metadataItemCount, directoryRecoveryVisible) {
+        focusChapterId?.let { chapterId ->
+            val volumeIndex = pageVolumeGroups.indexOfFirst { volume ->
+                volume.items.any { item -> item.chapter.contentId == chapterId }
             }
-            4 + (if (cacheState.selecting) 1 else 0) + pageVolumeGroups.take(volumeIndex).sumOf { volume ->
-                1 + if (volume.key in expandedVolumeKeys) volume.items.size else 0
-            } + 1 + chapterIndex
+            if (volumeIndex < 0 || pageVolumeGroups[volumeIndex].key !in expandedVolumeKeys) {
+                null
+            } else {
+                val chapterIndex = pageVolumeGroups[volumeIndex].items.indexOfFirst { item ->
+                    item.chapter.contentId == chapterId
+                }
+                metadataItemCount + 1 + (if (directoryRecoveryVisible) 1 else 0) + (if (cacheState.selecting) 1 else 0) + pageVolumeGroups.take(volumeIndex).sumOf { volume ->
+                    1 + if (volume.key in expandedVolumeKeys) volume.items.size else 0
+                } + 1 + chapterIndex
+            }
         }
     }
     LaunchedEffect(focusChapterId, focusItemIndex) {
@@ -583,8 +643,10 @@ private fun DetailContent(
             onFocusHandled()
         }
     }
-    val savedProgressChapter = localState.progressChapterId?.let { progressChapterId ->
-        allChapters.firstOrNull { it.contentId == progressChapterId }
+    val savedProgressChapter = remember(localState.progressChapterId, allChapters) {
+        localState.progressChapterId?.let { progressChapterId ->
+            allChapters.firstOrNull { it.contentId == progressChapterId }
+        }
     }
     val readingChapter = savedProgressChapter ?: allChapters.firstOrNull()
     Column(modifier) {
@@ -594,7 +656,7 @@ private fun DetailContent(
             modifier = Modifier.fillMaxSize().testTag("book-detail-scroll"),
         ) {
             item(key = "identity") {
-                DetailIdentityModule(
+                if (detail != null) DetailIdentityModule(
                     detail = detail,
                     coverState = coverState,
                     localState = localState,
@@ -610,7 +672,9 @@ private fun DetailContent(
                     destinationMenuItemKey = destinationMenuItemKey,
                     destinationMenuItemContent = destinationMenuItemContent,
                 )
+                else DetailSummaryIdentity(requireNotNull(selectedSummary), coverState)
             }
+            if (detail != null) {
             item(key = "tags") {
                 DetailTagActionsModule(
                     tags = (localState.localTags + detail.tags).distinct(),
@@ -629,7 +693,10 @@ private fun DetailContent(
             item(key = "introduction") {
                 DetailIntroductionModule(description = detail.description.orEmpty())
             }
-            if (detail.directoryAvailable) when (resolvedDirectoryState) {
+            } else item(key = "metadata-status") {
+                DetailMetadataStatus(metadataState, onRetryMetadata, onUseOfflineCache, onOpenMetadataVerification, Modifier.fillMaxWidth())
+            }
+            if (directoryAvailable) when (resolvedDirectoryState) {
                 BookScreenState.Loading -> item(key = "directory-loading") {
                     StateView(
                         kind = TsuyomiStateKind.LOADING,
@@ -655,7 +722,12 @@ private fun DetailContent(
                             descending = descending,
                             onToggleUnreadOnly = onToggleUnreadOnly,
                             onToggleOrder = onToggleOrder,
+                            unit = resolvedDirectoryState.value.unit,
                         )
+                    }
+                    if (directoryRecoveryVisible) item(key = "directory-refresh-failure") {
+                        DetailFailure(requireNotNull(directoryRefreshFailure), onRetryDirectory, onUseOfflineCache,
+                            onOpenVerification, Modifier.fillMaxWidth())
                     }
                     if (cacheState.selecting) {
                         item(key = "cache-selection") {
@@ -681,6 +753,7 @@ private fun DetailContent(
                                         expandedVolumeKeys + volume.key
                                     }
                                 },
+                                unit = resolvedDirectoryState.value.unit,
                             )
                         }
                         if (expanded) {
@@ -705,14 +778,14 @@ private fun DetailContent(
             horizontalAlignment = Alignment.End,
             verticalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Sm),
         ) {
-            if (!detail.directoryAvailable && onReadSource != null) {
+            if (!directoryAvailable && onReadSource != null) {
                 val readingLabel = stringResource(if (localState.progressChapterId == null)
                     R.string.book_start_reading else R.string.book_continue_reading)
                 TsuyomiExtendedFab(text = readingLabel, imageVector = TsuyomiIcons.ContinueReading,
                     contentDescription = readingLabel, onClick = onReadSource,
                     modifier = Modifier.testTag("detail-reading-fab"))
             }
-            if (detail.directoryAvailable && !cacheState.selecting && readingChapter != null) {
+            if (directoryAvailable && !cacheState.selecting && readingChapter != null) {
                 if (atDirectory && !einkPagination) {
                     TsuyomiAdaptiveListFab(
                         state = listState,
@@ -823,7 +896,9 @@ private fun detailVolumeGroups(items: List<DetailChapterItem>, unnamedVolume: St
 
 @Composable
 private fun EinkBookDetailContent(
-    detail: BookDetailContent, directoryState: BookScreenState<BookDirectory>, localState: DetailLocalState,
+    detail: BookDetailContent?, directoryState: BookScreenState<BookDirectory>, localState: DetailLocalState,
+    selectedSummary: SourceBookSummary?, metadataState: BookScreenState<BookDetailContent>,
+    directoryRefreshFailure: BookScreenState.Failure?, onRetryMetadata: () -> Unit, onOpenMetadataVerification: () -> Unit,
     coverState: CoverUiState, unreadOnly: Boolean, descending: Boolean, selectedChapterId: String?,
     cacheState: DetailCacheState, onCacheAction: (DetailCacheAction) -> Unit, onSetRating: (Int?) -> Unit,
     onSearchAuthor: ((String) -> Unit)?, tagEditorOpen: Boolean, tagDraft: String,
@@ -839,7 +914,9 @@ private fun EinkBookDetailContent(
     pagerState: TsuyomiMeasuredPagerState, modifier: Modifier,
     onReadSource: (() -> Unit)?,
 ) {
-    val directory = (directoryState as? BookScreenState.Content)?.value?.takeIf { detail.directoryAvailable && it.identity == detail.identity }
+    val identity = detail?.identity ?: requireNotNull(selectedSummary).identity
+    val directoryAvailable = detail?.directoryAvailable ?: (directoryState is BookScreenState.Content)
+    val directory = (directoryState as? BookScreenState.Content)?.value?.takeIf { directoryAvailable && it.identity == identity }
     val chapters = directory?.navigationTargets.orEmpty()
     val visible = remember(chapters, directory?.authoredNavigation, unreadOnly, descending, localState.completedChapterIds,
         localState.updatedChapterIds, localState.progressChapterId, localState.progressFragment, selectedChapterId, cacheState.chapters) {
@@ -857,27 +934,32 @@ private fun EinkBookDetailContent(
     }
     val unnamedVolume = stringResource(R.string.book_ungrouped_volume)
     val volumes = remember(visible, unnamedVolume) { detailVolumeGroups(visible, unnamedVolume) }
-    var expandedVolumes by rememberSaveable(detail.identity.storageKey) {
+    var expandedVolumes by rememberSaveable(identity.storageKey) {
         mutableStateOf(listOfNotNull(volumes.firstOrNull { it.items.any { row -> row.current } }?.key ?: volumes.firstOrNull()?.key))
     }
-    var directoryInitialized by rememberSaveable(detail.identity.storageKey) { mutableStateOf(chapters.isNotEmpty()) }
+    var directoryInitialized by rememberSaveable(identity.storageKey) { mutableStateOf(chapters.isNotEmpty()) }
     LaunchedEffect(volumes) {
         if (!directoryInitialized && volumes.isNotEmpty()) {
             expandedVolumes = listOf((volumes.firstOrNull { it.items.any { row -> row.current } } ?: volumes.first()).key)
             directoryInitialized = true
         }
     }
-    val metadataKeys = remember(directory != null, cacheState.selecting, detail.directoryAvailable) {
+    val metadataKeys = remember(directory != null, cacheState.selecting, directoryAvailable, detail != null, directoryRefreshFailure != null) {
         buildList {
             add("identity")
-            add("tags")
-            add("introduction")
-            if (directory != null) add("directory")
-            if (detail.directoryAvailable && cacheState.selecting) add("cache-selection")
+            if (detail != null) {
+                add("tags")
+                add("introduction")
+            } else add("metadata-status")
+            if (directory != null) {
+                add("directory")
+                if (directoryRefreshFailure != null) add("directory-refresh-failure")
+            }
+            if (directoryAvailable && cacheState.selecting) add("cache-selection")
         }
     }
     val metadataCount = metadataKeys.size
-    val directoryCount = if (!detail.directoryAvailable) 0 else if (directory == null) 1 else volumes.sumOf { 1 + if (it.key in expandedVolumes) it.items.size else 0 }
+    val directoryCount = if (!directoryAvailable) 0 else if (directory == null) 1 else volumes.sumOf { 1 + if (it.key in expandedVolumes) it.items.size else 0 }
     fun directoryEntry(index: Int): Pair<DetailVolumeGroup, DetailChapterItem?> {
         var remaining = index
         for (volume in volumes) {
@@ -891,10 +973,10 @@ private fun EinkBookDetailContent(
         error("Directory index outside visible projection")
     }
     fun itemKey(index: Int): String = when {
-        index < metadataCount -> detailPagerItemKey(detail.identity, metadataKeys[index])
-        directory == null -> detailPagerItemKey(detail.identity, "directory-status:${index - metadataCount}")
+        index < metadataCount -> detailPagerItemKey(identity, metadataKeys[index])
+        directory == null -> detailPagerItemKey(identity, "directory-status:${index - metadataCount}")
         else -> directoryEntry(index - metadataCount).let { (volume, chapter) ->
-            chapter?.let { detailChapterPagerItemKey(detail.identity, detailChapterOccurrenceKey(it)) } ?: detailPagerItemKey(detail.identity, "volume:${volume.key}")
+            chapter?.let { detailChapterPagerItemKey(identity, detailChapterOccurrenceKey(it)) } ?: detailPagerItemKey(identity, "volume:${volume.key}")
         }
     }
     LaunchedEffect(focusChapterId, visible) {
@@ -902,13 +984,13 @@ private fun EinkBookDetailContent(
             visible.firstOrNull { it.chapter.contentId == focusChapterId }?.let { item ->
                 val volume = volumes.first { group -> group.items.any { it.navigationOrdinal == item.navigationOrdinal } }
                 if (volume.key !in expandedVolumes) expandedVolumes += volume.key
-                pagerState.moveToAnchor(detailChapterPagerItemKey(detail.identity, detailChapterOccurrenceKey(item)))
+                pagerState.moveToAnchor(detailChapterPagerItemKey(identity, detailChapterOccurrenceKey(item)))
                 onFocusHandled()
             }
         }
     }
-    LaunchedEffect(cacheState.selecting, detail.directoryAvailable) {
-        if (detail.directoryAvailable && cacheState.selecting) pagerState.moveToAnchor(detailPagerItemKey(detail.identity, "cache-selection"))
+    LaunchedEffect(cacheState.selecting, directoryAvailable) {
+        if (directoryAvailable && cacheState.selecting) pagerState.moveToAnchor(detailPagerItemKey(identity, "cache-selection"))
     }
     val boundedModifier = LocalTsuyomiPagerMaxContentHeight.current?.let { modifier.heightIn(max = it) } ?: modifier
     Column(boundedModifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -917,18 +999,23 @@ private fun EinkBookDetailContent(
             modifier = Modifier.weight(1f).fillMaxWidth().testTag("book-detail-pages"),
             itemContent = { index ->
                 when {
-                metadataKeys.getOrNull(index) == "identity" -> DetailIdentityModule(detail, coverState, localState, onSetRating, onSearchAuthor,
+                metadataKeys.getOrNull(index) == "identity" -> if (detail == null) DetailSummaryIdentity(requireNotNull(selectedSummary), coverState)
+                    else DetailIdentityModule(detail, coverState, localState, onSetRating, onSearchAuthor,
                     onAddToLibrary, onRequestRemoveFromLibrary, primaryActionEnabled, onOpenDestinations,
                     destinationMenuExpanded, onDestinationMenuExpandedChange, destinationMenuItemCount,
                     destinationMenuItemKey, destinationMenuItemContent)
-                metadataKeys.getOrNull(index) == "tags" -> DetailTagActionsModule(tags = (localState.localTags + detail.tags).distinct(),
+                detail != null && metadataKeys.getOrNull(index) == "tags" -> DetailTagActionsModule(tags = (localState.localTags + detail.tags).distinct(),
                     enabled = localState.localTagsEditable, mutation = tagMutation, tagEditorOpen = tagEditorOpen,
                     tagDraft = tagDraft, onOpenTagEditor = onOpenTagEditor, onTagDraftChange = onTagDraftChange,
                     onDismissTagEditor = onDismissTagEditor, onConfirmTag = onConfirmTag,
                     sourceSearchTags = detail.tags.toSet(), onSearchTag = onSearchTag)
-                metadataKeys.getOrNull(index) == "introduction" -> DetailIntroductionModule(detail.description.orEmpty())
+                detail != null && metadataKeys.getOrNull(index) == "introduction" -> DetailIntroductionModule(detail.description.orEmpty())
+                metadataKeys.getOrNull(index) == "metadata-status" -> DetailMetadataStatus(metadataState, onRetryMetadata, onUseOfflineCache,
+                    onOpenMetadataVerification, Modifier.fillMaxWidth())
+                metadataKeys.getOrNull(index) == "directory-refresh-failure" -> DetailFailure(requireNotNull(directoryRefreshFailure), onRetryDirectory,
+                    onUseOfflineCache, onOpenVerification, Modifier.fillMaxWidth())
                 metadataKeys.getOrNull(index) == "directory" -> DetailDirectoryHeader(chapters.size, unreadOnly, chapters.isNotEmpty(), descending,
-                    onToggleUnreadOnly, onToggleOrder)
+                    onToggleUnreadOnly, onToggleOrder, unit = requireNotNull(directory).unit)
                 metadataKeys.getOrNull(index) == "cache-selection" -> {
                     val selectable = visible.filter { cacheState.chapters[it.chapter.contentId] != DetailChapterCachePhase.CACHED }.mapTo(linkedSetOf()) { it.chapter.contentId }
                     DetailCacheSelectionToolbar(cacheState, selectable, onCacheAction, remember { FocusRequester() })
@@ -944,7 +1031,7 @@ private fun EinkBookDetailContent(
                     if (chapterItem == null) DetailVolumeHeader(volume.title,
                         volume.items.size, volume.key in expandedVolumes, {
                             expandedVolumes = if (volume.key in expandedVolumes) expandedVolumes - volume.key else expandedVolumes + volume.key
-                        })
+                        }, unit = requireNotNull(directory).unit)
                     else {
                         val chapter = chapterItem.chapter
                         val chapterModifier = Modifier.testTag("detail-chapter-${chapter.contentId}").semantics {
@@ -963,12 +1050,12 @@ private fun EinkBookDetailContent(
                 }
             } },
         )
-        if (!detail.directoryAvailable && onReadSource != null) {
+        if (!directoryAvailable && onReadSource != null) {
             TsuyomiButton(stringResource(if (localState.progressChapterId == null)
                 R.string.book_start_reading else R.string.book_continue_reading), onReadSource,
                 modifier = Modifier.padding(vertical = TsuyomiSpacing.Sm).testTag("detail-reading-fab"))
         }
-        if (detail.directoryAvailable && !cacheState.selecting) {
+        if (directoryAvailable && !cacheState.selecting) {
             val readingChapter = chapters.firstOrNull { it.contentId == localState.progressChapterId } ?: chapters.firstOrNull()
             if (readingChapter != null) TsuyomiButton(stringResource(if (localState.progressChapterId == null) R.string.book_start_reading else R.string.book_continue_reading),
                 { onContinueReading(readingChapter) }, modifier = Modifier.padding(vertical = TsuyomiSpacing.Sm).testTag("detail-reading-fab"))

@@ -48,7 +48,11 @@ internal data class SourceCoverCacheState(
     val sourceId: String?,
     val packageRevision: String?,
     val credentialRevision: String?,
-)
+) {
+    companion object {
+        val Empty = SourceCoverCacheState(null, null, null, null)
+    }
+}
 
 /**
  * Keeps the current source's cover repository alive for the activity's source runtime. The
@@ -75,11 +79,22 @@ internal class SourceCoverCache(
     private val directActionTokens = DirectActionTokenRegistry()
     @Volatile
     private var activePartition: Partition? = null
-    private var activeState = SourceCoverCacheState(null, null, null, null)
+    private var stateListener: ((SourceCoverCacheState) -> Unit)? = null
+    private var activeState = SourceCoverCacheState.Empty
+        set(value) {
+            field = value
+            stateListener?.invoke(value)
+        }
     private var activeSession: SourceFlowSession? = null
     private var activeOwnerGeneration = -1L
     private var activeRetirement = -1L
     private var generation = 0L
+
+    /** The activity flow follows repository replacement/retirement, not a route's remembered snapshot. */
+    fun setStateListener(listener: (SourceCoverCacheState) -> Unit) {
+        stateListener = listener
+        listener(activeState)
+    }
 
     /** Resolves only an admitted active archive; absence is a real authority boundary. */
     fun resolve(packageInfo: VerifiedHxpPackage?, capturedCredentialPartition: String? = null,
@@ -244,6 +259,7 @@ internal class SourceCoverCache(
         val network = packageInfo.manifest.capabilities.network
         activePartition = null
         activeState.repository?.close()
+        activeState = SourceCoverCacheState.Empty
         CoverRepositoryFactory.migrateOwnedBytes(context, partition.sourceId, partition.packageRevision,
             SourceGatewayFactory.legacyMediaCredentialRevision(context, packageInfo), durableOwner)
         val repository = CoverRepositoryFactory.create(
@@ -274,7 +290,7 @@ internal class SourceCoverCache(
         activeSession = null
         activePartition = null
         activeState.repository?.close()
-        activeState = SourceCoverCacheState(null, null, null, null)
+        activeState = SourceCoverCacheState.Empty
     }
 }
 

@@ -70,6 +70,33 @@ internal class InstalledForumReaderSource(
             page.navigation.revision, page.ownerId, verifierVersion)
     }
 
+    /** Persist the SDK's admitted physical observation, not a raw response or a guessed chapter body. */
+    suspend fun cacheDirectoryObservation(page: SourceForumPage, observationLease: SourceReadLease,
+        store: org.tsuyomi.reader.engine.ForumReaderStore) {
+        observationLease.admit()
+        readLease.admit()
+        if (!isCurrent() || !readLease.sameAuthority(observationLease)) throw CancellationException("Forum directory observation retired")
+        require(page.schemaVersion == verifierVersion && page.physicalPage == 1 && page.pageComplete)
+        val normalized = page.toReaderPage(book)
+        val capturedLease = lease(normalized)
+        val authority = captureReadAuthority()
+        if (!authority.lease.sameAuthority(observationLease)) throw CancellationException("Forum directory publication authority changed")
+        val operation = CapturedOperation(authority).also { it.networkUsed = true }
+        val fence = org.tsuyomi.reader.engine.ForumCacheWriteFence(capturedLease, observationLease.ownerGeneration, 0,
+            networkAdmission = { throw CancellationException("Directory observation cannot fetch resources") },
+            commit = { action ->
+                observationLease.admit()
+                operation.commit {
+                    observationLease.admit()
+                    if (!isCurrent(capturedLease)) throw CancellationException("Forum directory publication retired")
+                    action()
+                }
+            }, isCurrent = { isCurrent(capturedLease) })
+        store.writePage(capturedLease, normalized, fence)
+        observationLease.admit()
+        operation.admit()
+    }
+
     /** Called under the session owner's lock, on the same dispatcher as controller retirement. */
     fun commit(fence: org.tsuyomi.reader.engine.ForumCacheWriteFence, action: () -> Unit) {
         if (!atomicCommit {
@@ -231,6 +258,7 @@ internal class InstalledForumReaderSource(
 internal fun SourceForumPage.toReaderPage(expectedBook: BookIdentity.Remote): ForumPageResult {
     require(sourceId == expectedBook.sourceId && remoteBookId == expectedBook.remoteBookId && threadId == remoteBookId)
     require(navigation.sourceId == sourceId && navigation.remoteBookId == remoteBookId && navigation.threadId == threadId)
+    require(candidates.size <= 256 || schemaVersion == 2)
     return ForumPageResult(expectedBook, threadId, physicalPage, ownerId, pageComplete, nextPhysicalPage, threadEnd,
         document, ForumThreadNavigation(expectedBook, threadId, navigation.revision, navigation.catalogueEntries.map {
             ForumNavigationEntry(it.entryId, it.label, it.contentId, it.physicalPage, it.order,

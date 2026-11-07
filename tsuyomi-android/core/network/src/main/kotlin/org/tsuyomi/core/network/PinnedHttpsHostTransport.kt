@@ -240,8 +240,8 @@ class PinnedHttpsHostTransport internal constructor(
                     }
                 }
                 val outgoing = chain.request().newBuilder()
-                // BridgeInterceptor must not invent a user agent absent from captured credentials.
-                if (request.headers.keys.none { it.equals("User-Agent", true) }) outgoing.removeHeader("User-Agent")
+                // Native credentials stay exact; ordinary/public requests keep the client's default user agent.
+                if (native && request.headers.keys.none { it.equals("User-Agent", true) }) outgoing.removeHeader("User-Agent")
                 val response = chain.proceed(outgoing.build())
                 originalHeaders = response.headers
                 // A 503 Retry-After: 0 follow-up ignores retryOnConnectionFailure. Hide only its

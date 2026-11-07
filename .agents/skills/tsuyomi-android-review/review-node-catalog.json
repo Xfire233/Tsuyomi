@@ -308,6 +308,8 @@
       "operations": [
         "详情/目录typed错误以可读中文区分网络、会话、验证、权限、解析；无诊断本地失败不显示空括号。确认单书收藏后立即显示当前目标状态且不拉无关页；changed=false不称网站新写入；旧完整镜像不盖回新目标，后续同authority完整刷新取代它；反向动作顺序与选择/账户/custody/owner退役保持fence，其他书/完整镜像保全，UNRESOLVED与CURRENT_STATE_OBSERVED不冒充旧写成功",
         "在同一 canonical Detail 使 metadata 成功后取消未完成目录任务，再进入/重建并验证只恢复目录、不重复 metadata、不清有效缓存；最终完整章节按真实身份可见并可打开，迟到结果不覆盖新请求。目录 BookIdentity 必须等于请求书籍，错误身份不得入缓存/规范状态；typed network/login/verification Failure 保留显式恢复，不自动重试。Standard/EINK 共用同一契约，不对书名或来源 ID 加特例",
+        "2026-11-06 G-25及2026-11-07纠正：重进同书先显示各自有效的metadata/目录缓存，已有metadata零重取、缺失部分独立补齐，目录后台刷新不阻塞首屏；显式完整刷新才重取metadata。正常响应自身Set-Cookie落盘后仍可在同一操作独立准入下复用page1；Detail→Directory只发一次该物理请求，外部Cookie写入/重导入/账户或owner退役仍拒绝复用。旧PAGE回退目录经真实刷新被同书已接纳CHAPTER楼主目录覆盖，不把物理页冒充章。后台失败保留内容和具名恢复，不自动循环；离线不联网，快速换书/来源/包/凭据/owner退役拒绝迟到发布，刷新不重置当前章节、进度或明确目录选择。沿既有canonical Detail/normalized replay seam观察请求与内容，实施及运行证据PENDING",
+        "2026-11-07 登录后审计修正：同进程先显示真实封面→论坛或普通Reader→返回Detail/浏览→另一封面书，异步包解析的未完成帧不得关闭activity共享媒体仓库；真实缺失/撤信/替换仍退役旧仓库，presenter跟随新仓库而不保留已关闭引用。沿SourceCoverCache回归及实际导航观察，不靠重启进程掩盖问题；标题清洗各入口一致，已提取标签不重复进书名，未知作品名及书名内部标点保留，证据PENDING",
         "每次受控登录保存并成功重开同一来源后，直接搜索并打开第一本 canonical 书籍，跨多个书籍身份重复；首个Detail/Directory请求只用当前已就绪会话，不被旧generation/route取消或迟到结果污染。制造首个目录失败后，原页具名显式重试可完成该书目录，不要求重新登录、换书或退出来源；保留已验证metadata/缓存，零自动重放、零网站写入，Standard/EINK均覆盖",
         "确认固定 AppBar 标题始终为 `书籍详情`，与返回按钮在同一内容行垂直居中；完整书名只在身份模块显示，Cache 仍是可见 AppBar 动作而非移入 overflow",
         "验证 135×189dp 5:7 封面、最多两行的默认 Title-role 书名、仅真实第三行溢出时的圆形 Material Info 图标和完整书名原位展开/收起；封面右栏按标题一/二行、独立作者行、状态+来源更新行、评分、SplitButton 的顺序铺满同高区域；不得出现 Badge/chip 或把作者合并进状态日期行；旧扩展缺失字段时不伪造日期",
@@ -419,6 +421,8 @@
       "operations": [
         "本地SCROLL窗口内/跨窗口/前缀淘汰/恢复及seek预览取消后，目录或段身份与实际semantic locator一致；PAGED/DUAL仍按需，不增加总量预取或预览持久写入",
         "2026-10-13 Yamibo UI_CONSTITUTION §14.1b：真实回复卡片连续seek预览/释放/取消检查稳定mounted body和有界预加载；近/远楼层跳转不触发全帖抓取/解析；SCROLL/PAGED/DUAL往返及离开Reader→外部阅读方向设置改变→同帖续读保持PID和canonical body位置。观察交互与工作量，静态截图/百分比相同不是通过；证据PENDING，不新增测量阈值或恢复EINK全量",
+        "2026-11-06 §14及2026-11-07 G-22纠正：无进度且无明确模式/入口选择的新Yamibo书，从已接纳首屏首楼/二楼证据自动识别并优先展示作者章节目录，无需手动构建；单起点有效，不预取全部目标或讨论尾部。启用且非空的已接纳楼主目录仅展示作者章节和可选单个后续回复入口；纯作者章节计CHAPTER，含后续回复入口的完整列表计ENTRY，回复不冒充作者章，不拼接物理页；关闭或无楼主条目时仅物理目录，单位PAGE。已有进度/明确选择/已挂载内容不自动迁移，显式adoption仍精确映射与可取消。沿既有ForumReaderController及production Detail→Reader seam覆盖首/二楼、单起点、缺失/坏证据、模式切换、恢复和迟到取消；实施及运行证据PENDING",
+        "2026-11-07 多列表格目录修正：用明确且唯一的话数证明列优先阅读顺序，仅重排对应表格的candidate槽位；普通行优先、未知/混合/嵌套/合并格保留作者顺序，目录外链接位置不变。详情与Reader显示同一来源顺序，nextStartPid保持独立十进制PID链，不全局按PID排序或预取章节。覆盖原562928及非单调PID的合成表格，证据PENDING",
         "完整工作包按需加载整改：首次完整准入后重新打开/恢复/跨章跳转仅规范化请求章节，保留目录、精确fragment、兼容说明和阅读身份；旧安装/归档恢复或失效解析目录先完成一次真实重新准入，不能漏检坏资源或截短正文。沿既有parser/store行为seam证明未请求章节不被重新规范化，再用真实app重开/恢复观察正文与位置；缓存清理不破坏原书及其准入记录，两类原书删除均清理对应记录",
         "有限Reader包获2026-10-09实施授权，证据PENDING/NOT_EXECUTED，不恢复全局EINK：EINK仅即时测量分页或合资格dual，无连续scroll，不覆盖Standard requested flow、回切恢复；同一semantic locator和实测分页绘制。阅读设置左栏按实际文字/留白/48dp触区测宽，右栏占剩余安全视口，不使用34%/66%比例；禁止双栏全表及逐项轮播，真实溢出按键可达，项目/分页/profile切换保留值和草稿。Reader辅助页左栏仅目录/书签/搜索三模式，右栏完整显示所选内容，Detail全文目录不改。调节条仍点按/拖动可用；seek始终章内，不切全书scope",
         "2026-10-08设置token间距继续有效。2026-10-09最新人工纠正：be95d85d新全视口SPECIAL预览因重影被REJECTED；删除EINK-specific ReaderEInkSeekPreview/独立canvas及origin-image pin，复用原有持续mounted ReaderDocumentBody的live scrub path。Standard原displayPageIndex预览/绘制不改；无overlay/第二render，不重引有界窗/60% gate，不改system bars/insets/沉浸。修正证据PENDING，静态像素相同不能通过重影体验",
@@ -578,7 +582,7 @@
       ],
       "visualChecks": [
         "只有一个提交动作和一个来源聚合进度",
-        "来源范围、公共条件与可展开来源专属条件属于同一搜索表单；失败来源和安全原因在紧凑可换行提示中，具名child Retry直接可达，其他详情/恢复保留现有展开区；无本地搜索lane、第二提交行、常驻多来源状态面板或教学文字",
+        "来源范围、公共条件与可展开来源专属条件属于同一搜索表单；失败来源和安全原因在紧凑可换行提示中，具名child Retry直接可达；2026-11-07同时在verificationAvailable时提供来源明确的内联登录/验证入口，复用同child Verify且pending禁用，普通保存返回零重放，成功兄弟结果保留；其他详情及原工作表恢复保留现有展开区；无本地搜索lane、第二提交行、常驻多来源状态面板或教学文字",
         "来源重复结果按 exact identity 合并清楚"
       ],
       "humanOnlyChecks": [

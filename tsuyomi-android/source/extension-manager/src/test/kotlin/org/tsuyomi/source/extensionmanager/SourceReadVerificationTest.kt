@@ -30,6 +30,27 @@ class SourceReadVerificationTest {
         source, packageSha256, fingerprint, "https://source.example/book", raw, 1024, execution()) { _, operation, book, chapter ->
         assertEquals("detail", operation); assertEquals("book", book); assertNull(chapter)
     }
+
+    @Test fun equivalentNativeLeaseCannotRenewRetiredOriginalAdmission() = runBlocking {
+        val gateway = HostNetworkGateway(HostHttpTransport { throw AssertionError("Scope inspection fetched") })
+        val client = Any()
+        var originalLive = true
+        val original = SourceReadLease(source, packageSha256, fingerprint, 1, 1, "authority") {
+            if (!originalLive) throw SourceProjectionException(SourceFailureCodeV1.CANCELLED)
+        }
+        val equivalent = SourceReadLease(source, packageSha256, fingerprint, 1, 1, "authority") {}
+        withSourceNativeReadOperation {
+            val scope = requireNotNull(kotlinx.coroutines.currentCoroutineContext()[SourceNativeReadOperation])
+            scope.responseSlot(client, original, gateway)
+            scope.responseSlot(client, equivalent, gateway)
+            originalLive = false
+            try {
+                scope.responseSlot(client, equivalent, gateway)
+                fail("Equivalent replacement renewed retired logical operation")
+            } catch (failure: SourceProjectionException) { assertEquals(SourceFailureCodeV1.CANCELLED, failure.code) }
+        }
+    }
+
     @Test fun browserEvidenceReachesTrustedClassifierVerbatimIncludingBodyCredentials() = runBlocking {
         val capability = mint()
         val raw = """{"auth":"body-private","Variables":{"formhash":"private","unknown":{"x":1}}}"""

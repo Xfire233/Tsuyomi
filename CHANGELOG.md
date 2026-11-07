@@ -5,6 +5,8 @@
 
 ## Unreleased
 
+- Reconcile passive Cookie-metadata remediation and direct per-source Search login recovery with the existing source/UI owners; retain protected custody, foreground recovery ownership and session-only return without automatic replay.
+- Record the accepted Detail freshness and Yamibo catalogue defaults: reuse admitted metadata, refresh directories without blocking cached content, and automatically prefer bounded author catalogue discovery for new reading intent. Preserve existing progress, explicit choices and exact in-reading adoption; update source/Reader authority and Review Graph obligations. Implementation and runtime acceptance remain pending.
 - Clarify the consent contract: destructive deletion/overwrite requires explicit manual authorization, while ordinary non-destructive use must not gain app-specific permission barriers absent on the source website. Reconcile Reader/library detail rules and Review Graph obligations; runtime/protocol migration remains pending, with executable-package trust and silent credential protection distinct.
 
 - Include test-bearing Reader unit and source-manager instrumentation modules in full and affected-module Android CI selection. Patch the Ajv tooling-only `fast-uri` lock from 3.1.5 to 3.1.9 in protocol and extensions; no Android transport or source behavior changes from this dependency maintenance.

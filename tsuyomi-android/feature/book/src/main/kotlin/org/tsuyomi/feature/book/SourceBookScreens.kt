@@ -15,7 +15,9 @@ import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.sourcecontract.ReaderNavigationTarget
 import org.tsuyomi.shared.sourcecontract.SourceAuthorReference
 import org.tsuyomi.shared.sourcecontract.SourceBookDetail
+import org.tsuyomi.shared.sourcecontract.SourceBookSummary
 import org.tsuyomi.shared.sourcecontract.SourceDirectory
+import org.tsuyomi.shared.sourcecontract.SourceDirectoryUnit
 import org.tsuyomi.shared.sourcecontract.SourceDiagnostic
 import org.tsuyomi.shared.sourcecontract.SourceErrorCode
 
@@ -37,6 +39,7 @@ data class BookDirectory(
     val identity: BookIdentity,
     val navigationTargets: List<ReaderNavigationTarget>,
     val authoredNavigation: Boolean = false,
+    val unit: SourceDirectoryUnit = SourceDirectoryUnit.CHAPTER,
 ) {
     init {
         require(navigationTargets.isNotEmpty()) { "Directory cannot be empty" }
@@ -112,10 +115,18 @@ fun BookDetailScreen(
     onSearchSourceAuthor: ((SourceAuthorReference) -> Unit)? = null,
     onSearchSourceTag: ((BookIdentity.Remote, String) -> Unit)? = null,
     onReadSource: (() -> Unit)? = null,
+    selectedSummary: SourceBookSummary? = null,
+    directoryRefreshFailure: BookScreenState.Failure? = null,
+    onRetryDirectory: () -> Unit = onRetry,
+    onOpenDirectoryVerification: () -> Unit = onOpenVerification,
 ) {
     StandardBookDetailScreen(
         state = state,
         directoryState = directoryState,
+        selectedSummary = selectedSummary,
+        directoryRefreshFailure = directoryRefreshFailure,
+        onRetryDirectory = onRetryDirectory,
+        onOpenDirectoryVerification = onOpenDirectoryVerification,
         localState = localState,
         mutation = mutation,
         coverState = coverState,

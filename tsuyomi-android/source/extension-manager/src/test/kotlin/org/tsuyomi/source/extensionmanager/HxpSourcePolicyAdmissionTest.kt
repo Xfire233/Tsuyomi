@@ -41,7 +41,8 @@ class HxpSourcePolicyAdmissionTest {
     private fun fixture(policy: JsonObject = projectionPolicy(), version: String = "1.0.0", minimum: String = "1.4.0") = signedFixture(
         sourceId = projectionSource, networkOrigin = "https://source.example", version = version, hostApiMinInclusive = minimum,
         home = buildJsonObject { put("enabled", true) }, indexedAssets = mapOf(SourcePolicyV1.ASSET_PATH to policy.toString().encodeToByteArray()))
-    private fun verifier(fixture: SignedFixture) = HxpArchiveVerifier(InMemoryPublisherKeyStore(listOf(fixture.publisher)), host)
+    private fun verifier(fixture: SignedFixture, hostVersion: SemanticVersion = host) =
+        HxpArchiveVerifier(InMemoryPublisherKeyStore(listOf(fixture.publisher)), hostVersion)
 
     @Test fun protocolVectorsEnterActualSignedArchiveAdmission() {
         for (entry in cases) {
@@ -54,9 +55,30 @@ class HxpSourcePolicyAdmissionTest {
                 home = buildJsonObject { put("enabled", context?.get("homeEnabled") != JsonPrimitive(false)) },
                 remoteLibrary = buildJsonObject { put("read", context?.get("legacyRead") == JsonPrimitive(true)); put("writeOperations", JsonArray(emptyList())) },
                 indexedAssets = mapOf(SourcePolicyV1.ASSET_PATH to policy.toString().encodeToByteArray()))
-            if (vector["expect"] == JsonPrimitive("valid")) assertNotNull(vector["name"].toString(), verifier(archive).verify(archive.bytes).sourcePolicy)
-            else assertThrows(vector["name"].toString(), HxpVerificationException::class.java) { verifier(archive).verify(archive.bytes) }
+            if (vector["expect"] == JsonPrimitive("valid")) assertNotNull(vector["name"].toString(), verifier(archive, HxpArchiveVerifier.SUPPORTED_HOST_API_VERSION).verify(archive.bytes).sourcePolicy)
+            else assertThrows(vector["name"].toString(), HxpVerificationException::class.java) { verifier(archive, HxpArchiveVerifier.SUPPORTED_HOST_API_VERSION).verify(archive.bytes) }
         }
+    }
+    @Test fun largeV2CatalogueRequiresNewHostMinimumAndKeepsV1Ceiling() {
+        for (count in listOf(257, 4096)) {
+            val archive = fixture(projectionForumPolicy(count, 2), minimum = "1.5.0")
+            assertEquals(count, verifier(archive, HxpArchiveVerifier.SUPPORTED_HOST_API_VERSION).verify(archive.bytes).sourcePolicy!!.forum!!.limits.maxCandidates)
+            assertEquals(HxpVerificationError.HOST_API_INCOMPATIBLE,
+                assertThrows(HxpVerificationException::class.java) { verifier(archive).verify(archive.bytes) }.error)
+            val understated = fixture(projectionForumPolicy(count, 2))
+            assertEquals(HxpVerificationError.HOST_API_INCOMPATIBLE,
+                assertThrows(HxpVerificationException::class.java) { verifier(understated, HxpArchiveVerifier.SUPPORTED_HOST_API_VERSION).verify(understated.bytes) }.error)
+            val v1 = fixture(projectionForumPolicy(count, 1), minimum = "1.5.0")
+            assertEquals(HxpVerificationError.CAPABILITY_POLICY_VIOLATION,
+                assertThrows(HxpVerificationException::class.java) { verifier(v1, HxpArchiveVerifier.SUPPORTED_HOST_API_VERSION).verify(v1.bytes) }.error)
+        }
+        for (pageVersion in 1..2) {
+            val small = fixture(projectionForumPolicy(256, pageVersion))
+            assertEquals(256, verifier(small).verify(small.bytes).sourcePolicy!!.forum!!.limits.maxCandidates)
+        }
+        val overflow = fixture(projectionForumPolicy(4097, 2), minimum = "1.5.0")
+        assertEquals(HxpVerificationError.CAPABILITY_POLICY_VIOLATION,
+            assertThrows(HxpVerificationException::class.java) { verifier(overflow, HxpArchiveVerifier.SUPPORTED_HOST_API_VERSION).verify(overflow.bytes) }.error)
     }
     @Test fun oldDevelopmentPolicyIsRejectedBeforeActivation() {
         for (policy in listOf(JsonObject(projectionPolicy() - "revision"), JsonObject(projectionPolicy() + ("revision" to JsonPrimitive(1))))) {

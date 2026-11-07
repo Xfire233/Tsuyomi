@@ -33,6 +33,7 @@ import org.tsuyomi.shared.sourcecontract.ReaderResourceRef
 import org.tsuyomi.shared.sourcecontract.SourceErrorCode
 import org.tsuyomi.shared.sourcecontract.SourceException
 import org.tsuyomi.shared.sourcecontract.forumDecorationImageId
+import org.tsuyomi.shared.sourcecontract.forumOwnerContentId
 import org.tsuyomi.shared.sourcecontract.canonicalAnchorText
 import org.tsuyomi.shared.sourcecontract.nestedBlocks
 import org.tsuyomi.shared.sourcecontract.targetForAnchor
@@ -597,35 +598,74 @@ class ForumReaderController(
         }
     }
 
-    /** User initiation only: admit discovery once; resolve selected chapter endpoints on demand. */
+    /** Explicit rebuild refreshes discovery only; chapter bodies remain demanded reads. */
     suspend fun buildCatalogue(offlineOnly: Boolean = false) {
         val operation = begin(limits.cataloguePages, offlineOnly)
         publish(state.copy(catalogueEnabled = true, catalogue = ForumCatalogueState.Building(0, 0)))
         execute(operation, catalogueBuild = true) {
             if (!state.capabilities.ownerCatalogue) reject(ForumFailureKind.STRUCTURAL, "catalogue-not-granted")
             val first = fetch(operation, ForumPageTarget.PhysicalPage(1), offlineOnly, refresh = true, requireBoundary = false)
-            if (!first.candidatesComplete) reject(ForumFailureKind.INCOMPLETE, "candidate-discovery")
-            verifyCatalogueProvenance(first)
-            val candidates = first.candidates.sortedBy { it.displayOrder }
-            if (candidates.isEmpty()) {
-                operation.commit {
-                    publish(state.copy(loading = false, catalogue = ForumCatalogueState.NoDirectory, acceptedCatalogue = null, cachedOwnerEntries = emptySet()))
-                }
-                return@execute
+            admitCatalogue(operation, first)
+        }
+    }
+
+    /** Entry discovery consumes the already admitted response, never another page or target GET. */
+    suspend fun discoverInitialCatalogue(offlineOnly: Boolean = false) {
+        val operation = begin(1, offlineOnly)
+        publish(state.copy(catalogueEnabled = true, catalogue = ForumCatalogueState.Building(0, 0)))
+        execute(operation, catalogueBuild = true) {
+            val first = pages[1] ?: reject(ForumFailureKind.OFFLINE_MISSING, "discovery-cache-miss")
+            operation.charge(first)
+            admitCatalogue(operation, first)
+        }
+    }
+
+    /** Only a new, intent-free entry may choose an actual chapter without mounted adoption. */
+    suspend fun preferInitialCatalogue(offlineOnly: Boolean = false) {
+        if (!state.capabilities.ownerCatalogue || state.document == null || displayed != null ||
+            state.unit !is ForumReadingUnit.Physical) return
+        var expectedGeneration = generation + 1
+        discoverInitialCatalogue(offlineOnly)
+        if (closed || generation != expectedGeneration || !currentLease()) return
+        if (state.failure == null && !state.rootOnly && displayed == null) {
+            state.acceptedCatalogue?.let { catalogue ->
+                expectedGeneration = generation + 1
+                selectOwner(chronology(catalogue).first().candidate.entryId, offlineOnly)
             }
-            if (!first.catalogueBoundariesAvailable) reject(ForumFailureKind.UPGRADE_REQUIRED, "catalogue-upgrade-required")
-            if (candidates.size > limits.candidateStarts) reject(ForumFailureKind.CAPPED, "candidate-budget")
-            val entries = candidates.map { VerifiedForumEntry(it) }
-            val dependencies = listOf(dependency(first))
-            val catalogue = VerifiedForumCatalogue(lease, catalogueFingerprint(entries, dependencies), Instant.now(), entries, dependencies)
-            verifyCatalogueShape(catalogue)
-            operation.check()
-            store.writeCatalogue(lease, catalogue, operation.cacheFence())
-            operation.check()
+        }
+        if (closed || generation != expectedGeneration || !currentLease()) return
+        // Discovery/one selected target cannot veto the independently admitted physical page.
+        // Keep the typed catalogue outcome visible; cancellation/retirement is never a fallback.
+        val failure = state.failure ?: return
+        if (!closed && currentLease() && failure.kind != ForumFailureKind.STALE && state.unit is ForumReadingUnit.Physical &&
+            failure.sourceFailure?.code != SourceErrorCode.SESSION_REQUIRED &&
+            failure.sourceFailure?.code != SourceErrorCode.VERIFICATION_REQUIRED) {
+            publish(state.copy(failure = null, catalogue = ForumCatalogueState.Failed(failure, state.acceptedCatalogue)))
+        }
+    }
+
+    private suspend fun admitCatalogue(operation: Operation, first: ForumPageResult) {
+        if (!state.capabilities.ownerCatalogue) reject(ForumFailureKind.STRUCTURAL, "catalogue-not-granted")
+        if (!first.candidatesComplete) reject(ForumFailureKind.INCOMPLETE, "candidate-discovery")
+        verifyCatalogueProvenance(first)
+        val candidates = first.candidates.sortedBy { it.displayOrder }
+        if (candidates.isEmpty()) {
             operation.commit {
-                publish(state.copy(loading = false, catalogue = ForumCatalogueState.Complete(catalogue), acceptedCatalogue = catalogue,
-                    cachedOwnerEntries = state.cachedOwnerEntries.takeIf { state.acceptedCatalogue?.fingerprint == catalogue.fingerprint }.orEmpty()))
+                publish(state.copy(loading = false, catalogue = ForumCatalogueState.NoDirectory, acceptedCatalogue = null, cachedOwnerEntries = emptySet()))
             }
+            return
+        }
+        if (!first.catalogueBoundariesAvailable) reject(ForumFailureKind.UPGRADE_REQUIRED, "catalogue-upgrade-required")
+        if (candidates.size > limits.candidateStarts) reject(ForumFailureKind.CAPPED, "candidate-budget")
+        val entries = candidates.map { VerifiedForumEntry(it) }
+        val dependencies = listOf(dependency(first))
+        val catalogue = VerifiedForumCatalogue(lease, catalogueFingerprint(entries, dependencies), Instant.now(), entries, dependencies)
+        verifyCatalogueShape(catalogue)
+        operation.check()
+        if (!operation.offlineOnly) { store.writeCatalogue(lease, catalogue, operation.cacheFence()); operation.check() }
+        operation.commit {
+            publish(state.copy(loading = false, catalogue = ForumCatalogueState.Complete(catalogue), acceptedCatalogue = catalogue,
+                cachedOwnerEntries = state.cachedOwnerEntries.takeIf { state.acceptedCatalogue?.fingerprint == catalogue.fingerprint }.orEmpty()))
         }
     }
 
@@ -1211,6 +1251,10 @@ class ForumReaderController(
             page.document.kind != ReaderDocumentKind.THREAD_PAGE || page.document.identity.revision.isNullOrBlank()) {
             reject(ForumFailureKind.STRUCTURAL, "page-identity")
         }
+        if (page.candidates.size > 256 && lease.verifierVersion != 2) {
+            reject(ForumFailureKind.STRUCTURAL, "catalogue-version")
+        }
+        if (page.candidates.size > limits.candidateStarts) reject(ForumFailureKind.CAPPED, "candidate-budget")
         if (!page.pageComplete) reject(ForumFailureKind.INCOMPLETE, "physical-page-incomplete")
         if (page.document.blocks.size > limits.posts || page.document.blocks.any { it !is ReaderBlock.Post || it.authorId.isNullOrBlank() }) {
             reject(ForumFailureKind.STRUCTURAL, "canonical-posts")
@@ -1709,7 +1753,6 @@ private fun chronology(catalogue: VerifiedForumCatalogue): List<VerifiedForumEnt
 }
 private fun compareLocation(page: Int, index: Int, otherPage: Int, otherIndex: Int): Int =
     page.compareTo(otherPage).takeIf { it != 0 } ?: index.compareTo(otherIndex)
-fun forumOwnerContentId(entryId: String): String = "forum-owner:${hash(listOf(entryId))}"
 private fun ownerContentId(entryId: String): String = forumOwnerContentId(entryId)
 private fun hash(fields: List<String>): String {
     val digest = MessageDigest.getInstance("SHA-256")

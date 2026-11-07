@@ -393,6 +393,9 @@ function policyIssues(policy, supplied = {}) {
   const minimum = /^(\d+)\.(\d+)\.(\d+)(?:-([^+]+))?/.exec(context.hostMinimum);
   if (!minimum || Number(minimum[1]) < 1 || Number(minimum[1]) === 1 &&
       (Number(minimum[2]) < 4 || Number(minimum[2]) === 4 && Number(minimum[3]) === 0 && minimum[4])) found.push('host-api');
+  if (policy.forum?.limits.maxCandidates > 256 && (policy.forum.pageVersion !== 2 || !minimum ||
+      Number(minimum[1]) < 1 || Number(minimum[1]) === 1 && (Number(minimum[2]) < 5 ||
+      Number(minimum[2]) === 5 && Number(minimum[3]) === 0 && minimum[4]))) found.push('host-api');
   if (policy.home && !context.homeEnabled) found.push('home-capability');
   if (policy.favorites && (context.legacyRead || context.legacyWrites.length)) found.push('legacy-root');
   if ((policy.history || policy.favorites) && !policy.account) found.push('account-prerequisite');
@@ -421,6 +424,58 @@ for (const item of policies.cases) test(`source policy ${item.expect}: ${item.na
   if (item.expect === 'valid') assert.deepEqual(policyIssues(item.value, item.context), []);
   if (item.expect === 'semantic-invalid') for (const issue of item.issues)
     assert.ok(policyIssues(item.value, item.context).includes(issue), issue);
+});
+
+test('forum policy keeps V1 at 256 and negotiates V2 complete candidates up to 4096 on Host API 1.5', () => {
+  const validate = validators['source-policy-v1'];
+  for (const [pageVersion, maxCandidates, valid] of [
+    [1, 256, true], [1, 257, false], [2, 257, true], [2, 4096, true], [2, 4097, false],
+  ]) {
+    const policy = fullPolicy(); Object.assign(policy.forum, { pageVersion }); policy.forum.limits.maxCandidates = maxCandidates;
+    assert.equal(validate(policy), valid, ajv.errorsText(validate.errors));
+    if (valid) assert.deepEqual(policyIssues(policy, { hostMinimum: maxCandidates > 256 ? '1.5.0' : '1.4.0' }), []);
+  }
+  const policy = fullPolicy(); policy.forum.pageVersion = 2; policy.forum.limits.maxCandidates = 4096;
+  for (const hostMinimum of ['1.4.0', '1.4.99', '1.5.0-alpha'])
+    assert.ok(policyIssues(policy, { hostMinimum }).includes('host-api'));
+  policy.forum.limits.maxCandidates = 256;
+  assert.deepEqual(policyIssues(policy, { hostMinimum: '1.4.0' }), []);
+  delete policy.forum.pageVersion;
+  assert.equal(validate(policy), false);
+});
+
+test('complete V2 candidate envelope preserves authored order, exact provenance and one chronology chain above 256', () => {
+  const makePage = (count) => {
+    const page = fixture('forum-v2-first');
+    const chronological = Array.from({ length: count }, (_, index) => String(9007199254740992n + BigInt(index)));
+    const authored = [...chronological].reverse();
+    page.candidates = authored.map((startPid, displayOrder) => ({ entryId: `synthetic-${startPid}`,
+      label: `Synthetic chapter ${displayOrder + 1}`, startPid, provenancePostId: page.catalogueSource.postId,
+      displayOrder, nextStartPid: chronological[count - displayOrder] ?? null }));
+    return page;
+  };
+  for (const count of [257, 4096]) {
+    const page = makePage(count);
+    assert.equal(validators['source-forum-v2'](page), true, ajv.errorsText(validators['source-forum-v2'].errors));
+    assert.deepEqual(wireIssues(page, 'source-forum-v2'), []);
+    assert.equal(page.candidates[0].nextStartPid, null);
+    assert.equal(page.candidates.at(-1).nextStartPid, page.candidates.at(-2).startPid);
+    const duplicate = structuredClone(page); duplicate.candidates[1].startPid = duplicate.candidates[0].startPid;
+    assert.ok(wireIssues(duplicate, 'source-forum-v2').includes('duplicate'));
+    const foreign = structuredClone(page); foreign.candidates.at(-1).provenancePostId = 'foreign-owner-post';
+    assert.ok(wireIssues(foreign, 'source-forum-v2').includes('catalogue-source'));
+  }
+  assert.equal(validators['source-forum-v2'](makePage(4097)), false);
+  for (const [count, valid] of [[256, true], [257, false]]) {
+    const page = fixture('forum-page');
+    page.candidates = makePage(count).candidates.map(({ nextStartPid, ...candidate }) => candidate);
+    assert.equal(validators['source-forum-v1'](page), valid, ajv.errorsText(validators['source-forum-v1'].errors));
+  }
+  const limits = { ...fullPolicy().forum.limits, maxCandidates: 4096 };
+  const usage = { candidates: 4096, distinctPages: 1, spanPages: 1, posts: 3, normalizedBytes: 1048576, elapsedMs: 1 };
+  assert.equal(operationBudget(limits, usage), 'complete');
+  assert.equal(operationBudget(limits, { ...usage, candidates: 4097 }), 'capped');
+  assert.equal(operationBudget({ ...limits, maxCandidates: 300 }, usage), 'capped');
 });
 
 test('revision2 fingerprint covers effective reads, mutation origin/method, limits and publisher', () => {

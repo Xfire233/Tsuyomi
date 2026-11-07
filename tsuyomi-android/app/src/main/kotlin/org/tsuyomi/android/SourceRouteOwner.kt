@@ -111,6 +111,10 @@ internal class SourceRouteOwner(
     val searchStore: SourceSearchStore = flow.searchStore,
     private val automaticRenewalStarted: MutableMap<String, Long> = mutableMapOf(),
 ) {
+    init {
+        coverCache.setStateListener(flow::configureCoverRepository)
+    }
+
     private val sourceHomeSwitchMutex = Mutex()
     private var searchVerification by mutableStateOf<SearchVerificationBinding?>(null)
     val verificationSearchBinding: SearchVerificationBinding? get() = searchVerification
@@ -236,9 +240,12 @@ internal class SourceRouteOwner(
             flow.discardChapterVerifiedPage()
         }
         val binding = nativeReadVerification(entryId) ?: return
-        if (!completed) downgradeAutomaticNativeReadRenewal(binding)
+        val ownsSource = flow.mediaOwnerGeneration == binding.ownerGeneration && flow.mediaRetirement == binding.retirement &&
+            flow.operationPackage?.packageSha256 == binding.packageInfo.packageSha256 &&
+            flow.operationPackage?.effectiveGrantFingerprint == binding.packageInfo.effectiveGrantFingerprint
+        if (!completed && ownsSource) downgradeAutomaticNativeReadRenewal(binding)
         nativeVerification = null
-        binding.clear()
+        if (ownsSource && binding.current()) binding.clear()
     }
 
     fun navigateToModernReadVerification(surface: String) {
@@ -248,10 +255,17 @@ internal class SourceRouteOwner(
             return
         }
         val modern = flow.modern
-        if (modern.verificationNavigationBlocked) return
+        if (modern.verificationNavigationBlocked) {
+            flow.operationPackage?.let { navController.currentBackStackEntry?.savedStateHandle?.set(NativeReadSessionOnlyKey, it.packageSha256) }
+            navigateToVerification()
+            return
+        }
         val capability = modern.readVerification(surface, originId)
         if (capability == null) {
-            if (!modern.ownsReadFailure(surface, originId) || modern.failure != "verification-required") navigateToVerification()
+            if (modern.failure == "verification-required") flow.operationPackage?.let {
+                navController.currentBackStackEntry?.savedStateHandle?.set(NativeReadSessionOnlyKey, it.packageSha256)
+            }
+            navigateToVerification()
             return
         }
         val packageInfo = flow.operationPackage ?: return
@@ -278,7 +292,7 @@ internal class SourceRouteOwner(
     }
 
     fun abortAutomaticNativeReadRenewal(entryId: String) {
-        nativeReadVerification(entryId)?.let(::downgradeAutomaticNativeReadRenewal)
+        nativeReadVerification(entryId)?.takeIf(::nativeReadVerificationCurrent)?.let(::downgradeAutomaticNativeReadRenewal)
     }
 
     private fun downgradeAutomaticNativeReadRenewal(binding: NativeReadVerificationBinding) {
@@ -418,31 +432,41 @@ internal class SourceRouteOwner(
     fun requestImport() {
         requestImportAction()
     }
-    suspend fun navigateToSourceHome() {
-        installer.activePackage?.let { packageInfo ->
-            if (!installer.isSourceEnabled(packageInfo.manifest.sourceId.value)) return
-            flow.commitHomeSource(packageInfo)
-            navController.navigate(Routes.SourceHome)
-        }
+    suspend fun navigateToSourceHome() = sourceHomeSwitchMutex.withLock {
+        val packageInfo = installer.activePackage ?: return@withLock
+        if (!installer.isSourceEnabled(packageInfo.manifest.sourceId.value)) return@withLock
+        val origin = navController.currentBackStackEntry ?: return@withLock
+        fun current() = navController.currentBackStackEntry === origin &&
+            installer.activePackage?.packageSha256 == packageInfo.packageSha256 &&
+            installer.activePackage?.effectiveGrantFingerprint == packageInfo.effectiveGrantFingerprint
+        val active = flow.operationPackage
+        if (active?.packageSha256 != packageInfo.packageSha256 ||
+            active?.effectiveGrantFingerprint != packageInfo.effectiveGrantFingerprint) {
+            val prepared = prepareSourceSession(packageInfo) ?: return@withLock
+            try {
+                if (!current() || !flow.commitPreparedSourceSession(prepared)) return@withLock
+                flow.commitSourceSwitch(packageInfo)
+            } finally {
+                flow.discardPreparedSourceSession(prepared)
+            }
+        } else flow.commitHomeSource(packageInfo)
+        if (current()) navController.navigate(Routes.SourceHome)
     }
     fun navigateToRemoteLibrary() {
         val sourceId = (flow.operationPackage ?: installer.activePackage)?.manifest?.sourceId?.value ?: return
         navController.navigate(Routes.libraryMirror(sourceId))
     }
     fun navigateToVerification() {
-        if (flow.modern.cookieMetadataRequiredPackage != null) {
-            navigateToCookieMetadataCompletion()
-            return
-        }
         if (navController.currentDestination?.route == Routes.SourceHome && flow.operationPackage?.sourcePolicy?.home != null &&
             navController.currentBackStackEntry?.id?.let { flow.modern.ownsReadFailure("home", it) } == true) {
             val modern = flow.modern
-            if (modern.verificationNavigationBlocked) return
-            if (navController.currentBackStackEntry?.id?.let { modern.readVerification("home", it) } != null) {
+            if (!modern.verificationNavigationBlocked && navController.currentBackStackEntry?.id?.let { modern.readVerification("home", it) } != null) {
                 navigateToModernReadVerification("home")
                 return
             }
-            if (modern.failure == "verification-required") return
+            // A retired paused handle blocks replay, not an explicit session-only login visit.
+            if (modern.failure == "verification-required" || modern.verificationNavigationBlocked)
+                flow.operationPackage?.let { navController.currentBackStackEntry?.savedStateHandle?.set(NativeReadSessionOnlyKey, it.packageSha256) }
         }
         val packageInfo = flow.operationPackage ?: installer.activePackage ?: return
         navController.navigate(Routes.Verification)
@@ -507,38 +531,24 @@ internal class SourceRouteOwner(
     suspend fun switchSourceHome(sourceId: String): SourceHomeSwitchResult = sourceHomeSwitchMutex.withLock {
         if (!installer.isSourceEnabled(sourceId)) return@withLock SourceHomeSwitchResult.UNAVAILABLE
         val current = installer.activePackage ?: return@withLock SourceHomeSwitchResult.UNAVAILABLE
+        val originId = navController.currentBackStackEntry?.id ?: return@withLock SourceHomeSwitchResult.UNAVAILABLE
         if (current.manifest.sourceId.value == sourceId) return@withLock SourceHomeSwitchResult.CURRENT_SOURCE
         val stagedPackage = installer.resolveInstalledSource(sourceId)
             ?.takeIf { it.manifest.sourceId.value == sourceId }
             ?: return@withLock SourceHomeSwitchResult.UNAVAILABLE
-        var prepared = prepareSourceSession(stagedPackage)
+        val prepared = prepareSourceSession(stagedPackage)
             ?: return@withLock SourceHomeSwitchResult.UNAVAILABLE
         try {
-            if (!isStillOnSourceHome(current)) return@withLock SourceHomeSwitchResult.UNAVAILABLE
+            if (!isStillOnSourceHome(current, originId)) return@withLock SourceHomeSwitchResult.UNAVAILABLE
 
-            val selected = installer.activateInstalledSource(sourceId)
-                ?.takeIf {
-                    it.manifest.sourceId.value == sourceId &&
-                        installer.activePackage?.packageSha256 == it.packageSha256
+            val selected = installer.activateInstalledSource(sourceId, stagedPackage.packageSha256) { candidate ->
+                if (!isStillOnSourceHome(current, originId)) false
+                else if (!flow.commitPreparedSourceSession(prepared)) false
+                else {
+                    flow.commitSourceSwitch(candidate)
+                    true
                 }
-                ?: run {
-                    restorePreviousSource(current)
-                    return@withLock SourceHomeSwitchResult.UNAVAILABLE
-                }
-            if (selected.packageSha256 != prepared.packageInfo.packageSha256) {
-                restorePreviousSource(current)
-                return@withLock SourceHomeSwitchResult.UNAVAILABLE
-            }
-            if (!isStillOnSourceHome(selected)) {
-                restorePreviousSource(current)
-                return@withLock SourceHomeSwitchResult.UNAVAILABLE
-            }
-            if (!flow.commitPreparedSourceSession(prepared)) {
-                restorePreviousSource(current)
-                return@withLock SourceHomeSwitchResult.UNAVAILABLE
-            }
-
-            flow.commitSourceSwitch(selected)
+            } ?: return@withLock SourceHomeSwitchResult.UNAVAILABLE
             if (selected.hasSourceHome) {
                 SourceHomeSwitchResult.OPENED_HOME
             } else {
@@ -548,6 +558,8 @@ internal class SourceRouteOwner(
                 }
                 SourceHomeSwitchResult.OPENED_SEARCH
             }
+        } catch (_: java.io.IOException) {
+            SourceHomeSwitchResult.UNAVAILABLE
         } finally {
             flow.discardPreparedSourceSession(prepared)
         }
@@ -563,13 +575,11 @@ internal class SourceRouteOwner(
         null
     }
 
-    private fun isStillOnSourceHome(packageInfo: VerifiedHxpPackage): Boolean =
+    private fun isStillOnSourceHome(packageInfo: VerifiedHxpPackage, entryId: String): Boolean =
         navController.currentDestination?.route == Routes.SourceHome &&
+            navController.currentBackStackEntry?.id == entryId &&
             installer.activePackage?.packageSha256 == packageInfo.packageSha256
 
-    private suspend fun restorePreviousSource(current: VerifiedHxpPackage) {
-        installer.activateInstalledSource(current.manifest.sourceId.value)
-    }
     suspend fun refreshSourceHome() {
         if (installer.activePackage == null) return
         if (installer.activePackage?.sourcePolicy?.home != null) {
@@ -590,7 +600,7 @@ internal class SourceRouteOwner(
         val preparedFromCache = flow.prepareDetail(identity)
         if (!preparedFromCache) {
             val canonicalUrl = entry.book.canonicalUrl ?: return false
-            flow.prepareLocalDetail(
+            flow.prepareBook(
                 SourceBookSummary(
                     identity = identity,
                     title = entry.book.title,
@@ -682,13 +692,15 @@ internal class SourceRouteOwner(
         if (packageInfo.manifest.sourceId.value != book.identity.sourceId) return null
         val current = flow.controlledBrowserOwner(packageInfo)
         if (!current()) return null
-        val cacheReady = flow.prepareDetail(book.identity)
-        val cachedChapters = (flow.directoryState as? SourceBookState.Content)?.value?.chapters.orEmpty()
+        flow.prepareBook(book)
         if (!current()) return null
-        if (cacheReady && (exactChapterId == null || cachedChapters.any { it.chapterId == exactChapterId })) {
+        flow.prepareDetail(book.identity)
+        val cachedDirectory = (flow.directoryState as? SourceBookState.Content)?.value?.takeIf { it.bookIdentity == book.identity }
+        val cachedChapters = cachedDirectory?.chapters.orEmpty()
+        if (!current()) return null
+        if (cachedDirectory != null && (exactChapterId == null || cachedChapters.any { it.chapterId == exactChapterId })) {
             return cachedChapters
         }
-        flow.prepareLocalDetail(book)
         if (!current()) return null
         val refreshed = flow.requestDirectory()
         if (!current() || flow.selectedBook?.identity != book.identity) return null
@@ -812,76 +824,98 @@ internal class SourceRouteOwner(
         }
     }
 
-    suspend fun completeVerification() {
-        val metadataEntry = navController.currentBackStackEntry
-        if (metadataEntry?.savedStateHandle?.get<Boolean>(CookieMetadataVerificationKey) == true) {
-            val binding = cookieMetadataVerification?.takeIf { it.entryId == metadataEntry.id } ?: return
-            val origin = navController.previousBackStackEntry?.takeIf { it.id == binding.originId } ?: return
-            if (flow.mediaOwnerGeneration != binding.ownerGeneration || flow.mediaRetirement != binding.retirement ||
-                flow.operationPackage?.packageSha256 != binding.packageInfo.packageSha256 ||
-                flow.operationPackage?.effectiveGrantFingerprint != binding.packageInfo.effectiveGrantFingerprint) return
-            clearCookieMetadataVerification(metadataEntry.id)
-            // Saving only retires old custody. No pending read/write or permission preparation is resumed.
-            flow.modern.retire()
-            if (flow.reopenWithStoredCredentials()) credentialGeneration++
-            onLibraryChanged()
-            if (navController.currentBackStackEntry === metadataEntry && navController.previousBackStackEntry === origin)
-                navController.navigateUp()
-            return
+    suspend fun completeVerification(
+        entryId: String,
+        current: () -> Boolean,
+        saveSession: suspend () -> Unit,
+    ): Boolean {
+        val entry = navController.currentBackStackEntry?.takeIf { it.id == entryId } ?: return false
+        if (!current()) return false
+        if (entry.destination.route == Routes.VerifiedPage) {
+            return completeSearchVerification(acceptedPage = false, saveSession = saveSession)
         }
-        val native = navController.currentBackStackEntry?.let { nativeReadVerification(it.id) }
-        if (navController.currentBackStackEntry?.savedStateHandle?.get<Boolean>(NativeReadVerificationKey) == true) {
-            if (native == null || !nativeReadVerificationCurrent(native)) return
-            val verificationEntry = navController.currentBackStackEntry ?: return
-            val origin = navController.previousBackStackEntry?.takeIf { it.id == native.originId } ?: return
-            var retryIssued = false
-            clearNativeReadVerification(native.entryId, completed = true)
-            try {
-                flow.modern.retire()
-                val reopened = flow.reopenWithStoredCredentials()
-                if (reopened) credentialGeneration++
-                onLibraryChanged()
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main.immediate) {
-                    if (navController.currentBackStackEntry !== verificationEntry || navController.previousBackStackEntry !== origin ||
-                        flow.operationPackage?.packageSha256 != native.packageInfo.packageSha256 ||
-                        flow.operationPackage?.effectiveGrantFingerprint != native.packageInfo.effectiveGrantFingerprint ||
-                        native.automaticRenewal && !verificationEntry.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) return@withContext
-                    if (native.automaticRenewal && reopened) {
-                        val token = SystemClock.elapsedRealtimeNanos()
-                        renewalRetryAdmission = NativeReadRenewalRetryAdmission(origin.id, token, native.packageInfo,
-                            flow.mediaOwnerGeneration, flow.mediaRetirement, native.retry, native.capability)
-                        origin.savedStateHandle[NativeReadRenewalRetryKey] = token
-                        retryIssued = true
-                    }
-                    navController.navigateUp()
-                }
-            } finally {
-                if (!retryIssued) downgradeAutomaticNativeReadRenewal(native)
+        val origin = navController.previousBackStackEntry ?: return false
+        val metadata = entry.savedStateHandle.get<Boolean>(CookieMetadataVerificationKey) == true
+        val metadataBinding = cookieMetadataVerification
+        val nativeRequest = entry.savedStateHandle.get<Boolean>(NativeReadVerificationKey) == true
+        val native = nativeReadVerification(entry.id)
+        val packageInfo = when {
+            metadata -> metadataBinding?.takeIf {
+                it.originId == origin.id && cookieMetadataVerificationIsCurrent(entry.id)
+            }?.packageInfo ?: return false
+            nativeRequest -> native?.takeIf {
+                it.originId == origin.id && nativeReadVerificationCurrent(it)
+            }?.packageInfo ?: return false
+            else -> flow.operationPackage ?: return false
+        }
+        fun routeBindingCurrent() = entry.destination.route != Routes.Verification ||
+            entry.savedStateHandle.get<String>(VerificationSourceIdKey) == packageInfo.manifest.sourceId.value &&
+                entry.savedStateHandle.get<String>(VerificationPackageShaKey) == packageInfo.packageSha256
+        if (!routeBindingCurrent() || !flow.controlledBrowserOwner(packageInfo)()) return false
+        val sourceCurrent = flow.sourceMediaCurrent(packageInfo, flow.sourceMediaSession(packageInfo))
+        val browserCurrent = controlledBrowserRouteOwner(entry.id, packageInfo)
+        fun ownsBrowser() = browserCurrent() && navController.previousBackStackEntry === origin && routeBindingCurrent()
+        val expected = ActiveSourceSession(packageInfo, flow.mediaOwnerGeneration)
+        if (!ownsBrowser()) return false
+        // Admission uses the old credential revision; this intentional save replaces it.
+        // The captured memory owner still rejects replacement, retirement, package and grant changes.
+        saveSession()
+        if (!ownsBrowser() || !sourceCurrent() ||
+            metadata && cookieMetadataVerification !== metadataBinding ||
+            nativeRequest && (nativeVerification !== native || native?.current?.invoke() != true)) return false
+        if (metadata) clearCookieMetadataVerification(entry.id)
+        if (nativeRequest) clearNativeReadVerification(entry.id, completed = true)
+        // Keep only normalized filter intent; old pages, paused handles and writes stay retired.
+        flow.modern.retire(retainHomeSelection = origin.destination.route == Routes.SourceHome)
+        val retirement = flow.mediaRetirement
+        var retryIssued = false
+        try {
+            val reopened = flow.reopenAfterVerifiedPage(false, expected) {
+                ownsBrowser() && flow.mediaRetirement == retirement
             }
-            return
+            if (!reopened) return false
+            credentialGeneration++
+            onLibraryChanged()
+            return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main.immediate) {
+                if (!ownsBrowser() || flow.mediaRetirement != retirement ||
+                    flow.mediaOwnerGeneration != expected.ownerGeneration + 1 ||
+                    flow.operationPackage?.packageSha256 != packageInfo.packageSha256 ||
+                    flow.operationPackage?.effectiveGrantFingerprint != packageInfo.effectiveGrantFingerprint ||
+                    native?.automaticRenewal == true && !entry.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) return@withContext false
+                if (native?.automaticRenewal == true) {
+                    val token = SystemClock.elapsedRealtimeNanos()
+                    renewalRetryAdmission = NativeReadRenewalRetryAdmission(origin.id, token, packageInfo,
+                        flow.mediaOwnerGeneration, flow.mediaRetirement, native.retry, native.capability)
+                    origin.savedStateHandle[NativeReadRenewalRetryKey] = token
+                    retryIssued = true
+                } else if (!metadata && origin.savedStateHandle.get<String>(NativeReadSessionOnlyKey) == packageInfo.packageSha256) {
+                    origin.savedStateHandle.remove<String>(NativeReadSessionOnlyKey)
+                }
+                navController.navigateUp()
+            }
+        } finally {
+            if (!retryIssued && native != null && flow.mediaRetirement == retirement &&
+                flow.mediaOwnerGeneration in expected.ownerGeneration..(expected.ownerGeneration + 1) &&
+                flow.operationPackage?.packageSha256 == packageInfo.packageSha256 &&
+                flow.operationPackage?.effectiveGrantFingerprint == packageInfo.effectiveGrantFingerprint)
+                downgradeAutomaticNativeReadRenewal(native)
         }
-        if (navController.currentDestination?.route == Routes.VerifiedPage) {
-            completeSearchVerification(acceptedPage = false)
-            return
-        }
-        flow.modern.retire()
-        if (flow.reopenWithStoredCredentials()) credentialGeneration++
-        onLibraryChanged()
-        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main.immediate) { navController.navigateUp() }
     }
 
-    private suspend fun completeSearchVerification(acceptedPage: Boolean) {
-        val entry = navController.currentBackStackEntry?.takeIf { it.destination.route == Routes.VerifiedPage } ?: return
-        val origin = navController.previousBackStackEntry?.takeIf { it.destination.route == Routes.Search } ?: return
-        val binding = searchVerification ?: return
+    private suspend fun completeSearchVerification(acceptedPage: Boolean, saveSession: suspend () -> Unit): Boolean {
+        val entry = navController.currentBackStackEntry?.takeIf { it.destination.route == Routes.VerifiedPage } ?: return false
+        val origin = navController.previousBackStackEntry?.takeIf { it.destination.route == Routes.Search } ?: return false
+        val binding = searchVerification ?: return false
         val expected = flow.operationPackage?.takeIf {
             it.manifest.sourceId == binding.packageInfo.manifest.sourceId &&
                 it.packageSha256 == binding.packageInfo.packageSha256 &&
                 it.effectiveGrantFingerprint == binding.packageInfo.effectiveGrantFingerprint
         }?.let { ActiveSourceSession(it, flow.mediaOwnerGeneration) }
         val retirement = flow.mediaRetirement
+        val browserCurrent = controlledBrowserRouteOwner(entry.id, binding.packageInfo)
+        val sourceCurrent = expected?.let { flow.sourceMediaCurrent(it.packageInfo, flow.sourceMediaSession(it.packageInfo)) }
         fun ownsBrowser() = searchVerification === binding && navController.currentBackStackEntry === entry &&
-            navController.previousBackStackEntry === origin
+            navController.previousBackStackEntry === origin && browserCurrent()
         fun ownsForeground(active: ActiveSourceSession): Boolean {
             val packageInfo = flow.operationPackage ?: return false
             return flow.mediaOwnerGeneration == active.ownerGeneration &&
@@ -889,9 +923,12 @@ internal class SourceRouteOwner(
                 packageInfo.packageSha256 == active.packageInfo.packageSha256 &&
                 packageInfo.effectiveGrantFingerprint == active.packageInfo.effectiveGrantFingerprint
         }
+        if (!ownsBrowser()) return false
+        saveSession()
+        if (!ownsBrowser() || sourceCurrent?.invoke() == false) return false
         // The parsed-page path has consumed its paused handle; ordinary return keeps explicit child Retry.
         if (acceptedPage) binding.owner.revalidateLeases() else binding.owner.credentialsReturned(binding)
-        if (!ownsBrowser()) return
+        if (!ownsBrowser()) return false
         if (expected != null && ownsForeground(expected) && flow.mediaRetirement == retirement) {
             flow.modern.retire()
             val postRetirement = flow.mediaRetirement
@@ -902,13 +939,13 @@ internal class SourceRouteOwner(
             if (reopened && ownsBrowser() && ownsForeground(replacement) && flow.mediaRetirement == postRetirement)
                 credentialGeneration++
         }
-        if (!ownsBrowser()) return
+        if (!ownsBrowser()) return false
         onLibraryChanged()
-        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main.immediate) {
+        return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main.immediate) {
             if (ownsBrowser()) {
                 searchVerification = null
                 navController.navigateUp()
-            }
+            } else false
         }
     }
 
@@ -945,7 +982,7 @@ internal class SourceRouteOwner(
             return
         }
         if (navController.currentDestination?.route == Routes.VerifiedPage) {
-            completeSearchVerification(acceptedPage = true)
+            completeSearchVerification(acceptedPage = true, saveSession = {})
             return
         }
         if (flow.reopenAfterVerifiedPage(

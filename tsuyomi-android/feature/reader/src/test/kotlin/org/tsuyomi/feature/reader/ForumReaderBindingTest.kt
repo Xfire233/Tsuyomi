@@ -16,9 +16,10 @@ import org.tsuyomi.reader.engine.ForumReadingUnit
 import org.tsuyomi.reader.engine.VerifiedForumCatalogue
 import org.tsuyomi.reader.engine.VerifiedForumEntry
 import org.tsuyomi.reader.engine.VerifiedForumSpan
-import org.tsuyomi.reader.engine.forumOwnerContentId
+import org.tsuyomi.shared.sourcecontract.forumOwnerContentId
 import org.tsuyomi.shared.locator.DocumentIdentity
 import org.tsuyomi.shared.model.BookIdentity
+import org.tsuyomi.shared.sourcecontract.ReaderNavigationCountUnit
 import org.tsuyomi.shared.sourcecontract.ForumCatalogueCandidate
 import org.tsuyomi.shared.sourcecontract.ForumNavigationEntry
 import org.tsuyomi.shared.sourcecontract.ForumReaderCapabilities
@@ -34,13 +35,14 @@ import org.tsuyomi.shared.sourcecontract.ReaderDocumentKind
 import org.tsuyomi.shared.sourcecontract.ReaderNavigationTarget
 
 class ForumReaderBindingTest {
-    @Test fun physicalDirectoryExposesVerifiedChaptersWithoutImplicitAdoptionAndCanReturnToPhysical() {
+    @Test fun enabledAcceptedCatalogueExposesOnlyChaptersWithoutImplicitAdoptionAndCanReturnToPhysical() {
         val fixture = Fixture()
         val actions = mutableListOf<ForumReaderAction>()
         val physical = ForumReaderBinding(fixture.physical, actions::add)
         val rows = physical.navigationTargets("Physical pages", "Verified owner chapters")
-        assertEquals(listOf("page-1", "page-2", forumOwnerContentId("b"), forumOwnerContentId("a")), rows.map { it.contentId })
-        assertEquals(listOf("Physical pages", "Physical pages", "Verified owner chapters", "Verified owner chapters"), rows.map { it.sectionTitle })
+        assertEquals(listOf(forumOwnerContentId("b"), forumOwnerContentId("a")), rows.map { it.contentId })
+        assertTrue(rows.all { it.sectionTitle == "Verified owner chapters" })
+        assertEquals(ReaderNavigationCountUnit.CHAPTER, physical.navigationCountUnit)
         assertTrue(actions.isEmpty()) // Building/projecting the catalogue does not adopt or mount anything.
         physical.select(rows.single { it.contentId == forumOwnerContentId("b") })
         assertEquals(listOf(ForumReaderAction.SelectOwner("b")), actions)
@@ -54,21 +56,28 @@ class ForumReaderBindingTest {
             null, listOf(entry.candidate.startPid), listOf(fixture.catalogue.dependencies.last()), chapter, emptyList())
         val owner = ForumReaderBinding(fixture.physical.copy(document = chapter, unit = ForumReadingUnit.OwnerChapter("b", span)), actions::add)
         assertEquals(forumOwnerContentId("b"), owner.currentNavigationId())
-        owner.select(owner.navigationTargets().single { it.contentId == "page-2" })
+        val disabled = owner.copy(state = owner.state.copy(catalogueEnabled = false))
+        assertEquals(ReaderNavigationCountUnit.PAGE, disabled.navigationCountUnit)
+        assertEquals(listOf("page-1", "page-2"), disabled.navigationTargets().map { it.contentId })
+        assertEquals(owner.currentNavigationId(), disabled.currentNavigationId())
+        disabled.select(disabled.navigationTargets().single { it.contentId == "page-2" })
         assertEquals(ForumReaderAction.SelectPhysical("page-2"), actions.last())
         assertTrue(actions.none { it == ForumReaderAction.OfferAdoption || it is ForumReaderAction.ConfirmAdoption })
     }
 
-    @Test fun unverifiedDisabledAndRetiredCataloguesNeverExposeOrDispatchOwnerRows() {
+    @Test fun unverifiedEmptyDisabledAndRetiredCataloguesNeverExposeOrDispatchOwnerRows() {
         val fixture = Fixture()
         val actions = mutableListOf<ForumReaderAction>()
         val states = listOf(
             fixture.physical.copy(acceptedCatalogue = null, catalogue = ForumCatalogueState.Building(1, 2)),
             fixture.physical.copy(catalogueEnabled = false, catalogue = ForumCatalogueState.Disabled),
+            fixture.physical.copy(acceptedCatalogue = fixture.catalogue.copy(entries = emptyList())),
         )
         for (state in states) {
-            val binding = ForumReaderBinding(state, actions::add)
+            val boundary = ForumStoryBoundary(fixture.lease, "9001", 1, ForumStoryBoundaryKind.EXPLICIT_END)
+            val binding = ForumReaderBinding(state.copy(storyBoundary = boundary), actions::add)
             assertEquals(listOf("page-1", "page-2"), binding.navigationTargets().map { it.contentId })
+            assertEquals(ReaderNavigationCountUnit.PAGE, binding.navigationCountUnit)
             binding.select(ReaderNavigationTarget(forumOwnerContentId("b"), "Unverified or disabled target"))
         }
         val retired = ForumReaderBinding(fixture.physical.copy(retired = true), actions::add)
@@ -84,14 +93,23 @@ class ForumReaderBindingTest {
         val actions = mutableListOf<ForumReaderAction>()
         val binding = ForumReaderBinding(f.physical.copy(storyBoundary = boundary, storyEnded = true), actions::add)
         val rows = binding.navigationTargets("Physical pages", "Story")
+        assertEquals(listOf(forumOwnerContentId("b"), forumOwnerContentId("a"), forumRepliesContentId(f.lease.threadId)),
+            rows.map { it.contentId })
+        assertEquals(ReaderNavigationCountUnit.ENTRY, binding.navigationCountUnit)
         val tail = rows.single { it.contentId == forumRepliesContentId(f.lease.threadId) }
         binding.select(tail)
         assertEquals(ForumReaderAction.RequestTrailingReplies, actions.single())
         assertTrue(binding.adjacentNavigation().nextAvailable)
         val replies = ForumReaderBinding(binding.state.copy(unit = ForumReadingUnit.TrailingReplies(2, boundary)), actions::add)
         assertEquals(tail.contentId, replies.currentNavigationId())
-        assertEquals(1, replies.navigationTargets().count { it.contentId == tail.contentId })
-        assertEquals(listOf("Physical pages", "Physical pages"), rows.take(2).map { it.sectionTitle })
+        assertEquals(rows.map { it.contentId }, replies.navigationTargets().map { it.contentId })
+        assertEquals(ReaderNavigationCountUnit.ENTRY, replies.navigationCountUnit)
+        assertEquals(listOf(forumOwnerContentId("b"), forumOwnerContentId("a")),
+            binding.copy(state = binding.state.copy(capabilities = binding.state.capabilities.copy(repliesMode = false)))
+                .navigationTargets().map { it.contentId })
+        assertEquals(ReaderNavigationCountUnit.CHAPTER,
+            binding.copy(state = binding.state.copy(capabilities = binding.state.capabilities.copy(repliesMode = false)))
+                .navigationCountUnit)
     }
 
     @Test fun scrollContinuationRequiresMountedTailAndSettledForumState() {
@@ -148,7 +166,7 @@ class ForumReaderBindingTest {
             assertEquals(previous, binding.adjacentNavigation().previousAvailable)
             assertEquals(next, binding.adjacentNavigation().nextAvailable)
             assertEquals(listOf(forumOwnerContentId("b"), forumOwnerContentId("a")),
-                binding.navigationTargets().drop(2).map { it.contentId })
+                binding.navigationTargets().map { it.contentId })
         }
     }
 

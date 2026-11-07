@@ -4,6 +4,30 @@
  */
 package org.tsuyomi.android
 
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.navigation.compose.NavHost
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import org.junit.Rule
+import org.tsuyomi.core.display.DisplayEnvironment
+import org.tsuyomi.core.display.DisplayEnvironmentProvider
+import org.tsuyomi.core.display.DisplayProfile
+import org.tsuyomi.core.display.DisplayDecisionReason
+import org.tsuyomi.core.display.MotionPolicy
+import org.tsuyomi.core.preferences.DisplayPreference
+import org.tsuyomi.core.preferences.DisplayPreferences
+import org.tsuyomi.core.ui.theme.TsuyomiTheme
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.CopyOnWriteArrayList
 import androidx.navigation.NavHostController
 import androidx.navigation.createGraph
 import androidx.navigation.compose.ComposeNavigator
@@ -22,6 +46,201 @@ import org.tsuyomi.feature.browse.SourceHomeViewState
 
 @RunWith(AndroidJUnit4::class)
 internal class SourceHomeSwitchInstrumentedTest : SourceFlowInstrumentedTestFixture() {
+    @get:Rule val composeRule = createComposeRule()
+
+    @Test
+    fun mounted_home_cannot_observe_target_before_persistence_and_session_commit() {
+        exerciseMountedPersistenceSwitch(cancelDuringPersistence = false)
+    }
+
+    @Test
+    fun cancellation_during_persistence_keeps_mounted_home_and_durable_previous_source() {
+        exerciseMountedPersistenceSwitch(cancelDuringPersistence = true)
+    }
+
+    @Test
+    fun persistence_failure_after_write_rolls_back_mounted_and_durable_source_selection() {
+        exerciseMountedPersistenceSwitch(cancelDuringPersistence = false, failAfterWrite = true)
+    }
+
+    private fun exerciseMountedPersistenceSwitch(cancelDuringPersistence: Boolean, failAfterWrite: Boolean = false) {
+        fun main(block: suspend () -> Unit) = runBlocking { withContext(Dispatchers.Main.immediate) { block() } }
+        val application = context.applicationContext as TsuyomiApplication
+        val persistence = SelectionPersistenceGate(application.preferencesDataStore)
+        val installer = SourceInstallController(context, library, preferencesDataStore = persistence)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        val opened = CopyOnWriteArrayList<String>()
+        val mounted = mutableStateOf(true)
+        lateinit var first: org.tsuyomi.source.extensionmanager.VerifiedHxpPackage
+        lateinit var target: org.tsuyomi.source.extensionmanager.VerifiedHxpPackage
+        lateinit var flow: SourceFlowController
+        lateinit var nav: NavHostController
+        lateinit var owner: SourceRouteOwner
+        var switching: Deferred<SourceHomeSwitchResult>? = null
+        var testFailure: Throwable? = null
+        main {
+            first = installFixture()
+            installer.restoreInstalled()
+            target = installSignedSwitchOverlay(installer, "source-switch-home")
+            check(installer.activateInstalledSource(first.manifest.sourceId.value) != null)
+            flow = controller { candidate -> opened += candidate.manifest.sourceId.value; FakeSession() }
+            flow.open(first)
+            nav = NavHostController(context).apply {
+                navigatorProvider.addNavigator(ComposeNavigator())
+                navigatorProvider.addNavigator(androidx.navigation.compose.DialogNavigator())
+            }
+            owner = routeOwner(installer, flow, nav)
+        }
+        try {
+            composeRule.setContent {
+                if (mounted.value) DisplayEnvironmentProvider(standardEnvironment()) {
+                    TsuyomiTheme {
+                        NavHost(nav, startDestination = Routes.Browse) {
+                            composable(Routes.Browse) {}
+                            composable(Routes.Search) {}
+                            composable(Routes.SourceHome) { entry ->
+                                installer.activePackage?.let { ModernSourceHome(owner, nav, it, entry, list = false) }
+                            }
+                        }
+                    }
+                }
+            }
+            main { nav.navigate(Routes.SourceHome) }
+            composeRule.waitForIdle()
+            persistence.targetSourceId = target.manifest.sourceId.value
+            persistence.failAfterWrite = failAfterWrite
+            persistence.armed.set(true)
+            main { switching = scope.async { owner.switchSourceHome(target.manifest.sourceId.value) } }
+            runBlocking { withTimeout(10_000) { persistence.entered.await() } }
+            composeRule.waitForIdle()
+            main {
+                assertEquals(first.packageSha256, installer.activePackage?.packageSha256)
+                assertEquals(first.packageSha256, flow.operationPackage?.packageSha256)
+                assertEquals(Routes.SourceHome, nav.currentDestination?.route)
+                if (cancelDuringPersistence) requireNotNull(switching).cancel()
+            }
+            persistence.release.complete(Unit)
+            if (cancelDuringPersistence) {
+                runBlocking { requireNotNull(switching).cancelAndJoin() }
+            } else {
+                assertEquals(if (failAfterWrite) SourceHomeSwitchResult.UNAVAILABLE else SourceHomeSwitchResult.OPENED_HOME,
+                    runBlocking { withTimeout(10_000) { requireNotNull(switching).await() } })
+            }
+            composeRule.waitForIdle()
+            main {
+                val expected = if (cancelDuringPersistence || failAfterWrite) first else target
+                assertEquals(expected.packageSha256, installer.activePackage?.packageSha256)
+                assertEquals(expected.packageSha256, flow.operationPackage?.packageSha256)
+                assertEquals("The mounted Home must reuse the prepared session, not supersede it", 1,
+                    opened.count { it == target.manifest.sourceId.value })
+                val recreated = SourceInstallController(context, library)
+                recreated.restoreInstalled()
+                assertEquals(expected.packageSha256, recreated.activePackage?.packageSha256)
+                assertEquals(Routes.SourceHome, nav.currentDestination?.route)
+            }
+        } catch (failure: Throwable) {
+            testFailure = failure
+            throw failure
+        } finally {
+            persistence.release.complete(Unit)
+            runBlocking { switching?.cancelAndJoin() }
+            try {
+                main { mounted.value = false }
+                composeRule.waitForIdle()
+            } catch (cleanupFailure: Throwable) {
+                val original = testFailure
+                if (original == null) throw cleanupFailure
+                original.addSuppressed(cleanupFailure)
+            } finally {
+                scope.cancel()
+                main { flow.close() }
+            }
+        }
+    }
+
+    @Test
+    fun mounted_retry_consumption_clears_the_same_observed_token_flow_without_replay() {
+        fun main(block: suspend () -> Unit) = runBlocking { withContext(Dispatchers.Main.immediate) { block() } }
+        val mounted = mutableStateOf(true)
+        lateinit var installed: org.tsuyomi.source.extensionmanager.VerifiedHxpPackage
+        lateinit var flow: SourceFlowController
+        lateinit var nav: NavHostController
+        lateinit var owner: SourceRouteOwner
+        var replays = 0
+        var testFailure: Throwable? = null
+        main {
+            installed = installFixture()
+            fixtureInstaller.restoreInstalled()
+            flow = controller { FakeSession() }
+            flow.open(installed)
+            nav = NavHostController(context).apply {
+                navigatorProvider.addNavigator(ComposeNavigator())
+                navigatorProvider.addNavigator(androidx.navigation.compose.DialogNavigator())
+            }
+            owner = routeOwner(fixtureInstaller, flow, nav)
+        }
+        try {
+            composeRule.setContent {
+                if (mounted.value) NavHost(nav, startDestination = Routes.Browse) {
+                    composable(Routes.Browse) {}
+                    composable(Routes.SourceHome) { entry -> NativeReadRenewalRetry(owner, entry, installed) { replays++ } }
+                }
+            }
+            main { nav.navigate(Routes.SourceHome) }
+            composeRule.waitForIdle()
+            val entry = requireNotNull(nav.currentBackStackEntry)
+            val observed = entry.savedStateHandle.getStateFlow(NativeReadRenewalRetryKey, 0L)
+            for (token in listOf(41L, 42L)) {
+                main { entry.savedStateHandle[NativeReadRenewalRetryKey] = token }
+                composeRule.waitUntil(10_000) { observed.value == 0L && entry.savedStateHandle.get<Long>(NativeReadRenewalRetryKey) == 0L }
+            }
+            assertEquals("An orphan token grants no read replay", 0, replays)
+        } catch (failure: Throwable) {
+            testFailure = failure
+            throw failure
+        } finally {
+            try {
+                main { mounted.value = false }
+                composeRule.waitForIdle()
+            } catch (cleanupFailure: Throwable) {
+                val original = testFailure
+                if (original == null) throw cleanupFailure
+                original.addSuppressed(cleanupFailure)
+            } finally {
+                main { flow.close() }
+            }
+        }
+    }
+
+    private fun standardEnvironment() = DisplayEnvironment(
+        preferences = DisplayPreferences(displayPreference = DisplayPreference.STANDARD),
+        effectiveProfile = DisplayProfile.STANDARD, decisionReason = DisplayDecisionReason.MANUAL_STANDARD,
+        detectedDeviceLabel = null, dynamicColorEligible = false, dynamicColorEffective = false,
+        effectiveDarkTheme = false, motionPolicy = MotionPolicy.STANDARD, redrawEpoch = 0L,
+    )
+
+    private class SelectionPersistenceGate(private val delegate: DataStore<Preferences>) : DataStore<Preferences> {
+        override val data get() = delegate.data
+        val armed = AtomicBoolean(false)
+        var targetSourceId: String? = null
+        var failAfterWrite = false
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        override suspend fun updateData(transform: suspend (Preferences) -> Preferences): Preferences {
+            var targetWrite = false
+            val saved = delegate.updateData { current ->
+                val next = transform(current)
+                if (next[stringPreferencesKey("source.active-id")] == targetSourceId && armed.compareAndSet(true, false)) {
+                    targetWrite = true
+                    entered.complete(Unit)
+                    release.await()
+                }
+                next
+            }
+            if (targetWrite && failAfterWrite) throw java.io.IOException("Controlled persisted-selection failure")
+            return saved
+        }
+    }
 
     @Test
     fun nondefault_source_selection_survives_runtime_recreation() {
@@ -119,6 +338,53 @@ internal class SourceHomeSwitchInstrumentedTest : SourceFlowInstrumentedTestFixt
             assertEquals(7, reentered.activePageState?.firstVisibleItemIndex)
             assertEquals(14, reentered.activePageState?.firstVisibleItemScrollOffset)
             assertEquals(listOf(packageInfo.manifest.sourceId.value), openedSourceIds)
+        }
+    }
+
+    @Test
+    fun pre_switch_home_cache_restore_cannot_replace_committed_target() = runBlocking(Dispatchers.Main) {
+        val first = installFixture()
+        val installer = SourceInstallController(context, library)
+        installer.restoreInstalled()
+        val target = installSignedSwitchOverlay(installer, "source-switch-home")
+        check(installer.activateInstalledSource(first.manifest.sourceId.value) != null)
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val store = object : NormalizedSourceStore(context) {
+            override fun readHome(sourceId: String, packageRevision: String, credentialRevision: String,
+                selectedFilters: Map<String, String>, cursor: String?): org.tsuyomi.shared.sourcecontract.SourceHomePage? {
+                if (sourceId == first.manifest.sourceId.value) {
+                    entered.complete(Unit)
+                    runBlocking { withTimeout(10_000) { release.await() } }
+                }
+                return super.readHome(sourceId, packageRevision, credentialRevision, selectedFilters, cursor)
+            }
+        }
+        val opened = mutableListOf<String>()
+        val snapshots = SourceFlowSnapshotStore((context.applicationContext as TsuyomiApplication).preferencesDataStore)
+        SourceFlowController(context, library, snapshots, fixtureInstaller::remoteCapabilitySetFingerprint,
+            normalizedStore = store, directActionTokens = directActionTokens,
+            openSession = { candidate -> opened += candidate.manifest.sourceId.value; FakeSession() }).use { flow ->
+            flow.open(first)
+            val nav = navigationController()
+            nav.navigate(Routes.SourceHome)
+            val owner = routeOwner(installer, flow, nav)
+            val staleOpen = async { flow.openHome(first) }
+            try {
+                withTimeout(10_000) { entered.await() }
+                assertEquals(SourceHomeSwitchResult.OPENED_HOME, owner.switchSourceHome(target.manifest.sourceId.value))
+                release.complete(Unit)
+                assertEquals(SourceSessionOpenResult.SUPERSEDED, staleOpen.await())
+                assertEquals(target.packageSha256, flow.operationPackage?.packageSha256)
+                assertEquals(target.packageSha256, installer.activePackage?.packageSha256)
+                assertEquals(listOf(first.manifest.sourceId.value, target.manifest.sourceId.value), opened)
+                val recreated = SourceInstallController(context, library)
+                recreated.restoreInstalled()
+                assertEquals(target.packageSha256, recreated.activePackage?.packageSha256)
+            } finally {
+                release.complete(Unit)
+                staleOpen.cancelAndJoin()
+            }
         }
     }
 

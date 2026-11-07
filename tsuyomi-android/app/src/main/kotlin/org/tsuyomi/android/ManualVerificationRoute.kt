@@ -93,8 +93,9 @@ private enum class VerificationRouteFailure {
 @Composable
 fun ManualVerificationRoute(
     packageInfo: VerifiedHxpPackage,
-    onCompleted: () -> Unit,
+    onCompleted: suspend (suspend () -> Unit) -> Boolean,
     onCancel: () -> Unit,
+    onVerifiedPageCompleted: suspend () -> Unit,
     modifier: Modifier = Modifier,
     verifiedPageRequestUrl: String? = null,
     verifiedPageRequestResolved: Boolean = true,
@@ -105,7 +106,6 @@ fun ManualVerificationRoute(
     onAutomaticRenewalAborted: () -> Unit = {},
     classifyRenewalPage: (suspend (CapturedVerifiedPage) -> Boolean)? = null,
     admitRequestedPage: (suspend () -> String?)? = null,
-    onVerifiedPageCompleted: suspend () -> Unit = { onCompleted() },
     onUseVerifiedPage: (suspend (CapturedVerifiedPage) -> VerifiedPageUseResult)? = null,
     verifiedPageOpenLabel: String? = null,
     verifiedPageUnboundMessage: String? = null,
@@ -242,9 +242,6 @@ fun ManualVerificationRoute(
                                     !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) break
                                 leaving = true
                                 finishing = true
-                                session.automaticFinish()
-                                automaticCompleted = true
-                                onCompleted()
                                 return@withTimeoutOrNull
                             }
                         }
@@ -252,14 +249,27 @@ fun ManualVerificationRoute(
                     delay(500L)
                 }
             }
+            if (finishing) {
+                val completed = onCompleted {
+                    try {
+                        session.automaticFinish()
+                        // Set before navigation/disposal, preserving renewal retry ownership.
+                        automaticCompleted = true
+                    } finally { browserFinished = true }
+                }
+                if (!completed) automaticCompleted = false
+            }
         } catch (cancelled: CancellationException) {
-            throw cancelled
+            automaticCompleted = false
+            currentCoroutineContext().ensureActive()
         } catch (_: Exception) {
+            automaticCompleted = false
             // A failed or unavailable signed classifier leaves the existing manual browser unchanged.
         } finally {
             if (!automaticCompleted) {
                 abortAutomaticRenewal()
                 if (finishing) {
+                    webView = null
                     failure = VerificationRouteFailure.START_FAILED
                     leaving = false
                 }
@@ -471,8 +481,14 @@ fun ManualVerificationRoute(
                                 failure = VerificationRouteFailure.NOT_AUTHORIZED
                                 leaving = false
                             } else {
-                                session.finish()
-                                onCompleted()
+                                val completed = onCompleted {
+                                    try { session.finish() }
+                                    finally { browserFinished = true; webView = null }
+                                }
+                                if (!completed) {
+                                    failure = VerificationRouteFailure.NOT_AUTHORIZED
+                                    leaving = false
+                                }
                             }
                         } catch (error: org.tsuyomi.core.webview.CookieMetadataCompletionException) {
                             browserFinished = true
@@ -483,7 +499,9 @@ fun ManualVerificationRoute(
                                 org.tsuyomi.core.webview.CookieMetadataCompletionFailure.INCOMPLETE_CAPTURE -> VerificationRouteFailure.COOKIE_METADATA_INCOMPLETE
                             }
                         } catch (cancelled: CancellationException) {
-                            throw cancelled
+                            currentCoroutineContext().ensureActive()
+                            failure = VerificationRouteFailure.START_FAILED
+                            leaving = false
                         } catch (_: Exception) {
                             failure = VerificationRouteFailure.START_FAILED
                             leaving = false
