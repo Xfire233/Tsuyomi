@@ -95,6 +95,7 @@ import kotlin.math.roundToInt
 import kotlinx.coroutines.launch
 import org.tsuyomi.core.ui.components.TsuyomiTopBar
 import org.tsuyomi.core.ui.components.TsuyomiTopBarAction
+import org.tsuyomi.core.ui.components.TsuyomiOverflowAction
 import org.tsuyomi.core.ui.components.TsuyomiButton
 import org.tsuyomi.core.ui.components.TsuyomiButtonStyle
 import org.tsuyomi.core.ui.components.TsuyomiModalSheet
@@ -125,11 +126,15 @@ internal fun ReaderTopChrome(
     onUp: () -> Unit,
     onToggleBookmark: () -> Unit,
     onOpenSearch: () -> Unit,
+    onRefresh: (() -> Unit)? = null,
 ) {
     TsuyomiTopBar(
         modifier = Modifier.testTag("reader-top-chrome"),
         title = chapterTitle,
         onNavigateUp = onUp,
+        overflow = if (onRefresh != null) listOf(TsuyomiOverflowAction(
+            label = stringResource(R.string.reader_refresh_chapter), onClick = onRefresh, testTag = "reader-refresh-action",
+        )) else emptyList(),
         actions = listOf(
             TsuyomiTopBarAction(
                 icon = if (bookmarked) TsuyomiIcons.Bookmark else TsuyomiIcons.BookmarkOutline,

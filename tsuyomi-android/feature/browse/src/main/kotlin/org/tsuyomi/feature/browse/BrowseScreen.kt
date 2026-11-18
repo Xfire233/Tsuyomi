@@ -1165,8 +1165,7 @@ private fun BrowseCatalogItemRow(
         TsuyomiMeasuredPager(itemCount = 4, itemKey = { "${catalogItemKey(item)}:$it" }, fillViewport = false,
             itemContent = { index -> when (index) {
                 0 -> TsuyomiMenuItem(item.name, onOpenDetails)
-                1 -> BrowsePagedText(stringResource(R.string.browse_catalog_row_metadata, item.version, item.language, item.repositoryName,
-                    stringResource(if (item.official) R.string.browse_catalog_repository_official else R.string.browse_catalog_repository_third_party)))
+                1 -> BrowsePagedText(catalogRowMetadataText(item))
                 2 -> BrowsePagedText(item.summary)
                 else -> TsuyomiButton(stringResource(action.label), onInstall, enabled = action.enabled, style = action.style,
                     modifier = Modifier.testTag("browse-catalog-install-${item.repositoryId}-${item.sourceId}"))
@@ -1188,16 +1187,7 @@ private fun BrowseCatalogItemRow(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    stringResource(
-                        R.string.browse_catalog_row_metadata,
-                        item.version,
-                        item.language,
-                        item.repositoryName,
-                        stringResource(
-                            if (item.official) R.string.browse_catalog_repository_official
-                            else R.string.browse_catalog_repository_third_party,
-                        ),
-                    ),
+                    catalogRowMetadataText(item),
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -1223,6 +1213,24 @@ private fun BrowseCatalogItemRow(
             )
         }
         HorizontalDivider(Modifier.padding(top = TsuyomiSpacing.Sm))
+    }
+}
+
+@Composable
+private fun catalogRowMetadataText(item: BrowseCatalogItem): String {
+    val language = when (item.language.lowercase()) {
+        "zh-cn" -> "简体中文"
+        "zh-tw", "zh-hk" -> "繁体中文"
+        else -> item.language
+    }
+    val provenance = stringResource(
+        if (item.official) R.string.browse_catalog_repository_official
+        else R.string.browse_catalog_repository_third_party,
+    )
+    return if (item.official && item.repositoryName == "官方仓库") {
+        "${item.version} · $language · ${item.repositoryName}"
+    } else {
+        stringResource(R.string.browse_catalog_row_metadata, item.version, language, item.repositoryName, provenance)
     }
 }
 

@@ -16,6 +16,7 @@ import org.tsuyomi.core.database.room.SourceRemotePolicyEntity
 import org.tsuyomi.core.database.room.RemoteMirrorBindingEntity
 import org.tsuyomi.core.database.room.RemoteMirrorItemEntity
 import org.tsuyomi.core.database.room.RemoteMirrorTargetEntity
+import org.json.JSONObject
 import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.librarydomain.LibraryBook
 import org.tsuyomi.shared.librarydomain.SourceAvailability
@@ -72,6 +73,8 @@ data class RemoteMirrorReplaceRequest(
     val books: List<RemoteMirrorBookSnapshot>,
     val targets: List<RemoteMirrorTargetSnapshot>,
     val updatedAt: Instant,
+    val durableOwner: String? = null,
+    val membershipComplete: Boolean = true,
 )
 
 typealias RemoteAddRequest = RemoteMutationRequest
@@ -149,6 +152,9 @@ internal class RoomRemoteLibraryStore(
         require(request.books.map { it.book.identity }.distinct().size == request.books.size)
         require(request.books.all { it.book.identity.requireRemoteIdentity().sourceId == request.sourceId })
         require(request.targets.all { it.sourceId == request.sourceId })
+        require(request.durableOwner == null || request.durableOwner.isNotBlank())
+        val retainUnobservedBooks = !request.membershipComplete && request.durableOwner != null &&
+            storedMirrorDurableOwner(request.sourceId) == request.durableOwner
         val updatedAt = request.updatedAt.epochSecond
         dao.upsertRemoteMirrorBinding(
             RemoteMirrorBindingEntity(request.sourceId, request.sourceName, frozen = false, updatedAt),
@@ -170,7 +176,7 @@ internal class RoomRemoteLibraryStore(
             )
         }
         request.books.forEach { saveRemoteBook(it.book) }
-        dao.deleteRemoteMirrorItems(request.sourceId)
+        if (!retainUnobservedBooks) dao.deleteRemoteMirrorItems(request.sourceId)
         if (request.books.isNotEmpty()) {
             dao.upsertRemoteMirrorItems(
                 request.books.map {
@@ -183,6 +189,23 @@ internal class RoomRemoteLibraryStore(
                 },
             )
         }
+        if (request.durableOwner == null) {
+            dao.deleteProtectedObservationPrefix(request.sourceId, "legacy-mirror-owner")
+        } else {
+            dao.upsertProtectedObservation(ProtectedSourceObservationEntity(
+                sourceId = request.sourceId, kind = "legacy-mirror-owner", packageSha256 = "",
+                effectiveGrant = "", credentialHmac = "", credentialRevision = "", ownerGeneration = 0,
+                accountId = null, normalizedJson = request.durableOwner, observedAtEpochMilli = request.updatedAt.toEpochMilli(),
+            ))
+        }
+    }
+
+    private suspend fun storedMirrorDurableOwner(sourceId: String): String? {
+        if (dao.protectedObservation(sourceId, "favorites") == null) {
+            return dao.protectedObservation(sourceId, "legacy-mirror-owner")?.normalizedJson
+        }
+        val actor = dao.protectedObservation(sourceId, "favorites-actor")?.normalizedJson ?: return null
+        return if (actor.startsWith("{")) runCatching { JSONObject(actor).getString("durableOwner") }.getOrNull() else actor
     }
 
     suspend fun ensureRemoteMirrorBinding(sourceId: String, sourceName: String, now: Instant = Instant.now()) {
@@ -201,11 +224,16 @@ internal class RoomRemoteLibraryStore(
         RemoteMirrorBinding(it.sourceId, it.displayName, it.frozen, it.updatedAtEpochSecond)
     }
 
-    suspend fun remoteMirrorSnapshot(sourceId: String, authority: ProtectedSourceAuthority? = null): RemoteMirrorSnapshot? = database.withTransaction {
+    suspend fun remoteMirrorSnapshot(sourceId: String, authority: ProtectedSourceAuthority? = null,
+        expectedDurableOwner: String? = null): RemoteMirrorSnapshot? = database.withTransaction {
         val owner = dao.protectedObservation(sourceId, "favorites")
         if (authority != null) {
             if (authority.sourceId != sourceId || owner == null || !owner.ownedBy(authority)) return@withTransaction null
         } else if (owner != null) return@withTransaction null
+        if (expectedDurableOwner != null) {
+            val storedOwner = storedMirrorDurableOwner(sourceId)
+            if (storedOwner == null || storedOwner != expectedDurableOwner) return@withTransaction null
+        }
         val binding = dao.remoteMirrorBinding(sourceId) ?: return@withTransaction null
         RemoteMirrorSnapshot(
             binding = RemoteMirrorBinding(binding.sourceId, binding.displayName, binding.frozen, binding.updatedAtEpochSecond),

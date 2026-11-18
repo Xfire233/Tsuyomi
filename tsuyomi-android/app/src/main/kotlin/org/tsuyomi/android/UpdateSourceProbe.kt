@@ -90,7 +90,9 @@ internal class UpdateSourceRuntime(
             if (packageInfo.sourcePolicy != null) {
                 throw UpdateSourcePrerequisiteException(binding.sourceId, UpdateSourceStatus.Unavailable("protected-mirror-proof-unavailable"))
             }
-            val snapshot = libraryRepository.remoteMirrorSnapshot(binding.sourceId)
+            val owner = SourceGatewayFactory.durableOwner(applicationContext, packageInfo)
+            val snapshot = libraryRepository.remoteMirrorSnapshot(binding.sourceId, expectedDurableOwner = owner)
+                .takeIf { SourceGatewayFactory.durableOwner(applicationContext, packageInfo) == owner }
                 ?: throw UpdateSourcePrerequisiteException(binding.sourceId, UpdateSourceStatus.Unavailable("mirror-snapshot-unavailable"))
             snapshot.books.forEach { mirrorBook ->
                 (mirrorBook.book.identity as? BookIdentity.Remote)?.let { scoped.putIfAbsent(it, mirrorBook.book.title) }

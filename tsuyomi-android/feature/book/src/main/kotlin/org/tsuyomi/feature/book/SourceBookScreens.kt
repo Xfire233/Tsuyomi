@@ -40,6 +40,7 @@ data class BookDirectory(
     val navigationTargets: List<ReaderNavigationTarget>,
     val authoredNavigation: Boolean = false,
     val unit: SourceDirectoryUnit = SourceDirectoryUnit.CHAPTER,
+    val complete: Boolean = true,
 ) {
     init {
         require(navigationTargets.isNotEmpty()) { "Directory cannot be empty" }

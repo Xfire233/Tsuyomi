@@ -281,7 +281,7 @@ internal fun TsuyomiApp(
         { sourceId ->
             val installed = sourceOwner.installer.trustedInstalledPackages.firstOrNull { it.manifest.sourceId.value == sourceId }
             if (installed?.sourcePolicy != null) sourceOwner.flow.modern.libraryMirrorSnapshot(sourceId)
-            else application.libraryRepository.remoteMirrorSnapshot(sourceId)
+            else installed?.let { sourceOwner.flow.remoteMirrorSnapshot(it) }
         }
     }
     SideEffect { libraryFlow.configureSourceMirrorSnapshots(ownedMirrorProvider) }

@@ -40,7 +40,10 @@ class ForumCacheCodecTest {
         val current = lease.copy(verifierVersion = 2)
         assertEquals(lease, ForumCacheCodec.decodeLease(ForumCacheCodec.lease(lease)))
         assertEquals(current, ForumCacheCodec.decodeLease(ForumCacheCodec.lease(current)))
-        for (unsupported in listOf(0, 3)) assertTrue(runCatching {
+        val ordered = lease.copy(verifierVersion = 3)
+        assertEquals(ordered, ForumCacheCodec.decodeLease(ForumCacheCodec.lease(ordered)))
+        assertNotEquals(ForumCacheCodec.key(current, "page:1"), ForumCacheCodec.key(ordered, "page:1"))
+        for (unsupported in listOf(0, 4)) assertTrue(runCatching {
             ForumCacheCodec.decodeLease(JsonObject(ForumCacheCodec.lease(lease) + ("verifier" to JsonPrimitive(unsupported))))
         }.isFailure)
         for (suffix in listOf("page:1", "post-index", "catalogue", "span:fingerprint:chapter-a", "story-boundary")) {
@@ -78,6 +81,39 @@ class ForumCacheCodecTest {
         assertFalse(old.catalogueBoundariesAvailable)
         assertEquals(MediaPurpose.SOURCE_AUTHENTICATED, old.postPresentation.single().avatarPurpose)
         assertEquals(MediaPurpose.SOURCE_AUTHENTICATED, (old.coverEvidence as ForumCoverEvidence.Present).purpose)
+    }
+    @Test fun postOrderRoundTripBindsDependenciesWithoutChangingListedPhysicalDocuments() {
+        val current = lease.copy(verifierVersion = 3)
+        val page = cachePage().copy(catalogueBoundariesAvailable = true, postOrder = listOf("post-b", "post-a"))
+        val encoded = ForumCacheCodec.page(current, page)
+        val restored = ForumCacheCodec.decodePage(encoded, current)
+        assertEquals(page, restored)
+        assertEquals(document, restored.document)
+        assertEquals(listOf("post-b", "post-a"), restored.chronologicalPosts.map { (it as ReaderBlock.Post).postId })
+        assertNotEquals(org.tsuyomi.reader.engine.forumPageDependency(page),
+            org.tsuyomi.reader.engine.forumPageDependency(page.copy(postOrder = listOf("post-a", "post-b"))))
+        for (ids in listOf(listOf("post-a"), listOf("post-a", "post-a"), listOf("post-a", "foreign"))) {
+            assertThrows(IllegalArgumentException::class.java) {
+                ForumCacheCodec.decodePage(JsonObject(encoded + ("postOrder" to JsonArray(ids.map(::JsonPrimitive)))), current)
+            }
+        }
+        val historical = ForumCacheCodec.decodePage(JsonObject(encoded - "postOrder"), current)
+        assertNull(historical.postOrder)
+        assertEquals(document.blocks, historical.chronologicalPosts)
+        assertEquals(document, historical.document)
+        val old = current.copy(verifierVersion = 2)
+        val dependency = org.tsuyomi.reader.engine.forumPageDependency(historical)
+        val entries = candidates.map { VerifiedForumEntry(it) }
+        val oldCatalogue = VerifiedForumCatalogue(old,
+            org.tsuyomi.reader.engine.forumCatalogueFingerprint(old, entries, listOf(dependency)),
+            Instant.EPOCH, entries, listOf(dependency))
+        val rebound = ForumCacheCodec.decodeCatalogue(ForumCacheCodec.catalogue(oldCatalogue), current)
+        assertEquals(current, rebound.lease)
+        assertNotEquals(oldCatalogue.fingerprint, rebound.fingerprint)
+        assertEquals(entries, rebound.entries)
+        assertEquals(oldCatalogue.dependencies, rebound.dependencies)
+        assertNotEquals(ForumCacheCodec.key(old, "span:${oldCatalogue.fingerprint}:chapter-a"),
+            ForumCacheCodec.key(current, "span:${rebound.fingerprint}:chapter-a"))
     }
     @Test fun completeLargeV2CacheRetainsAllAuthoredRowsBoundariesSourceAndVerifierWithoutUpgradeByFlag() {
         val current = lease.copy(verifierVersion = 2)

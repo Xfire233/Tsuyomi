@@ -373,8 +373,11 @@ internal abstract class SourceFlowInstrumentedTestFixture {
         File(context.noBackupFilesDir, "normalized-source-content").deleteRecursively()
         File(context.cacheDir, "normalized-aggregate-search").deleteRecursively()
         File(context.noBackupFilesDir, "aggregate-search-history").deleteRecursively()
-        File(context.noBackupFilesDir, "source-credentials").deleteRecursively()
         val application = context.applicationContext as TsuyomiApplication
+        application.sourceCredentials.withExclusiveAccess {
+            File(context.noBackupFilesDir, "source-credentials").resetDirectory()
+            application.sourceCredentials.invalidateMemoryCache()
+        }
         File(context.noBackupFilesDir, "package-trust").resetDirectory()
         File(context.noBackupFilesDir, "repository-subscriptions").resetDirectory()
         application.packageTrust.reload()

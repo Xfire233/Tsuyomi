@@ -243,6 +243,9 @@ internal class SourceProjectionExecution(
     }
     private suspend fun observeFavoriteTargets(traversal: SourceListTraversal, response: ListResponse, page: SourceFavoritesPageV1) {
         if (traversal.favoriteTargets.isEmpty()) return
+        if (!page.membershipComplete) {
+            traversal.uncertainFavoriteAbsences.addAll(traversal.favoriteTargets - traversal.observedFavoriteTargets)
+        }
         val listedWithoutRecord = mutableSetOf<String>()
         for (item in page.items) {
             val bookId = item.summary.identity.remoteBookId

@@ -86,6 +86,7 @@ internal fun NavGraphBuilder.updateSettingsRoute(
                 snapshot = currentSnapshot,
                 knownSourceIds = knownSourceIds,
                 bookLabels = bookLabels,
+                sourceLabels = libraryFlow.tagSourceLabels(),
                 onSetPolicy = application.updateScheduler::setPolicy,
                 onExcludeBook = application.updateCoordinator::excludeBook,
                 onExcludeSource = application.updateCoordinator::excludeSource,

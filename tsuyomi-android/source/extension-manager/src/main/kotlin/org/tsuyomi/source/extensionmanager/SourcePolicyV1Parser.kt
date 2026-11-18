@@ -29,6 +29,7 @@ internal object SourcePolicyV1Parser {
     private val originPattern = Regex("^https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?$")
     private val minimumHost = SemanticVersion.parse("1.4.0")
     private val largeForumMinimumHost = SemanticVersion.parse("1.5.0")
+    private val orderedForumMinimumHost = SemanticVersion.parse("1.6.0")
     private val uriKeys = setOf("origin", "path", "query", "queryEncoding")
     private val requestKeys = uriKeys + setOf("method", "body", "headers", "decode", "cache", "referrer", "redirects")
     private val requiredPolicyKeys = setOf("schemaVersion", "revision", "sourceId", "home", "account", "history", "favorites", "forum")
@@ -105,13 +106,16 @@ internal object SourcePolicyV1Parser {
         val forum = root.nullableObject("forum")?.let {
             it.keysExactly("version", "modes", "navigationVersion", "pageVersion", "ownerCatalogueCandidates", "limits")
             it.integer("version", 1, 1); it.integer("navigationVersion", 1, 1)
-            val pageVersion = it.integer("pageVersion", 1, 2)
+            val pageVersion = it.integer("pageVersion", 1, 3)
+            if (pageVersion == 3 && manifest.hostApiMinInclusive < orderedForumMinimumHost) {
+                throw HxpVerificationException(HxpVerificationError.HOST_API_INCOMPATIBLE)
+            }
             val modes = it.array("modes", 1, 2).map { mode ->
                 SourcePolicyForumMode.entries.single { value -> value.wireValue == mode.stringValue() }
             }.unique().immutable()
             val limits = it.obj("limits")
             limits.keysExactly("maxCandidates", "maxDistinctPagesPerBuild", "maxPhysicalPagesPerSpan", "maxPostsPerOperation", "maxNormalizedBytesPerOperation", "deadlineMs")
-            val maxCandidates = limits.integer("maxCandidates", 1, if (pageVersion == 2) 4096 else 256)
+            val maxCandidates = limits.integer("maxCandidates", 1, if (pageVersion >= 2) 4096 else 256)
             if (maxCandidates > 256 && manifest.hostApiMinInclusive < largeForumMinimumHost) {
                 throw HxpVerificationException(HxpVerificationError.HOST_API_INCOMPATIBLE)
             }

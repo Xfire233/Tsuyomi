@@ -1,0 +1,362 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tsuyomi.org/schemas/source-forum-v3.schema.json",
+  "title": "Tsuyomi forum physical-page source envelope v3",
+  "description": "Negotiated Host API 1.6 page-only V3. V2-equivalent closed envelope plus required producer-owned all-author chapter chronology postOrder, independent of physical listed document order. Request, resolution and boundary remain immutable V1. Semantic exact-permutation admission: docs/source-projections-v1.md.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/page"
+    },
+    {
+      "$ref": "https://tsuyomi.org/schemas/source-common-v1.schema.json#/$defs/failure"
+    }
+  ],
+  "$defs": {
+    "page": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "sourceId",
+        "requestId",
+        "remoteBookId",
+        "threadId",
+        "physicalPage",
+        "ownerId",
+        "pageComplete",
+        "nextPhysicalPage",
+        "threadEnd",
+        "document",
+        "navigation",
+        "postPresentation",
+        "candidates",
+        "candidatesComplete",
+        "catalogueSource",
+        "coverEvidence",
+        "postOrder"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 3
+        },
+        "sourceId": {
+          "$ref": "https://tsuyomi.org/schemas/source-common-v1.schema.json#/$defs/sourceId"
+        },
+        "requestId": {
+          "$ref": "https://tsuyomi.org/schemas/source-common-v1.schema.json#/$defs/requestId"
+        },
+        "remoteBookId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "threadId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "physicalPage": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000000
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "pageComplete": {
+          "type": "boolean"
+        },
+        "nextPhysicalPage": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000000000
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "threadEnd": {
+          "type": "boolean"
+        },
+        "document": {
+          "$ref": "https://protocol.tsuyomi.dev/schema/reader-document-v2.schema.json"
+        },
+        "navigation": {
+          "allOf": [
+            {
+              "$ref": "https://protocol.tsuyomi.dev/schema/forum-navigation-v1.schema.json"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "ownerCatalogue": false
+              }
+            }
+          ]
+        },
+        "postPresentation": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 2000,
+          "items": {
+            "$ref": "https://tsuyomi.org/schemas/source-forum-v1.schema.json#/$defs/postPresentation"
+          }
+        },
+        "candidates": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 4096,
+          "items": {
+            "$ref": "#/$defs/candidate"
+          }
+        },
+        "candidatesComplete": {
+          "type": "boolean"
+        },
+        "coverEvidence": {
+          "$ref": "https://tsuyomi.org/schemas/source-forum-v1.schema.json#/$defs/coverEvidence"
+        },
+        "catalogueSource": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/catalogueSource"
+            }
+          ]
+        },
+        "postOrder": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 2000,
+          "uniqueItems": true,
+          "description": "Exact permutation of every admitted canonical document Post ID, all authors including empty/nonowner delimiters, in producer-owned chapter chronology. Host treats IDs as opaque; document.blocks retains physical listed order. Cross-field exact membership is semantic admission.",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "threadEnd": {
+                "const": true
+              }
+            },
+            "required": [
+              "threadEnd"
+            ]
+          },
+          "then": {
+            "properties": {
+              "pageComplete": {
+                "const": true
+              },
+              "nextPhysicalPage": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "candidates": {
+                "type": "array",
+                "maxItems": 0
+              }
+            },
+            "required": [
+              "candidates"
+            ]
+          },
+          "then": {
+            "properties": {
+              "catalogueSource": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "physicalPage": {
+                "const": 1
+              },
+              "catalogueSource": {
+                "$ref": "#/$defs/catalogueSource"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "catalogueSource": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "postId",
+        "authorId",
+        "listedIndex",
+        "floor"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "first",
+            "listedSecond",
+            "declaredFloorTwo"
+          ]
+        },
+        "postId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "authorId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "listedIndex": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1999
+        },
+        "floor": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000000000
+            }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "first"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "listedIndex": {
+                "const": 0
+              },
+              "floor": {
+                "enum": [
+                  null,
+                  1
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "listedSecond"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "listedIndex": {
+                "const": 1
+              },
+              "floor": {
+                "not": {
+                  "const": 2
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "declaredFloorTwo"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "floor": {
+                "const": 2
+              }
+            }
+          }
+        }
+      ]
+    },
+    "candidate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "entryId",
+        "label",
+        "startPid",
+        "provenancePostId",
+        "displayOrder",
+        "nextStartPid"
+      ],
+      "properties": {
+        "entryId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "startPid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "provenancePostId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "displayOrder": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000000
+        },
+        "nextStartPid": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    }
+  }
+}

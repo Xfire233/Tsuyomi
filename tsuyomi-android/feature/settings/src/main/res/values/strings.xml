@@ -82,10 +82,10 @@
     <string name="settings_reader_first_line_indent">首行缩进</string>
     <string name="settings_reader_vertical_margin">纵向边距</string>
     <string name="settings_reader_text_alignment">对齐</string>
-    <string name="settings_reader_text_alignment_start">起始</string>
+    <string name="settings_reader_text_alignment_start">左对齐</string>
     <string name="settings_reader_text_alignment_justify">两端对齐</string>
     <string name="settings_reader_text_alignment_center">居中</string>
-    <string name="settings_reader_text_alignment_end">末端</string>
+    <string name="settings_reader_text_alignment_end">右对齐</string>
     <string name="settings_reader_foreground_color">文字颜色</string>
     <string name="settings_reader_background_color">背景颜色</string>
     <string name="settings_reader_theme_black">纯黑</string>
@@ -110,7 +110,7 @@
     <string name="settings_help_question_cache">缓存包含什么？</string>
     <string name="settings_help_answer_cache">缓存保存已验证的来源目录、详情、章节与图片，用于显式离线读取；缓存不是书架或进度的权威数据。</string>
     <string name="settings_help_question_remote">网站收藏会自动修改网站吗？</string>
-    <string name="settings_help_answer_remote">不会。读取、复制到本地和网站写入是不同操作；网站新增、移动或移除始终需要明确动作与授权。</string>
+    <string name="settings_help_answer_remote">不会。查看网站收藏与复制到本地书架不会修改网站；仅在你点击加入、移动或移除网站收藏时才会同步到网站，其中移除前需手动确认。</string>
     <string name="settings_help_question_reset">重置界面会删除数据吗？</string>
     <string name="settings_help_answer_reset">不会。界面重置不触碰书籍、收藏夹、进度、来源、凭据、镜像或缓存。</string>
     <string name="settings_help_intro_mirror_title">网站镜像</string>
@@ -128,7 +128,7 @@
     <string name="settings_help_intro_writeback_title">网站收藏写入</string>
     <string name="settings_help_intro_writeback_summary">明确区分本地加入与网站新增、移动、移除。</string>
     <string name="settings_help_intro_writeback_point_1">普通“加入书架”只写本地。</string>
-    <string name="settings_help_intro_writeback_point_2">网站操作需要当前能力、会话和逐操作授权；结果不确定时必须显式处理。</string>
+    <string name="settings_help_intro_writeback_point_2">加入或移动网站收藏直接同步；从网站收藏移除前需确认，结果待确认时可刷新核对。</string>
     <string name="settings_help_intro_data_title">数据导入与导出</string>
     <string name="settings_help_intro_data_summary">先审阅，再确认本地数据变更。</string>
     <string name="settings_help_intro_data_point_1">凭据、网页状态、镜像运行态和缓存不会进入迁移文件。</string>

@@ -35,6 +35,7 @@ internal class InstalledForumReaderSource(
     private val verifierVersion = when (policy.pageVersion) {
         1 -> 1
         2 -> 2
+        3 -> 3
         else -> error("Unsupported authenticated forum page version")
     }
     override val capabilities = ForumReaderCapabilities(
@@ -59,9 +60,11 @@ internal class InstalledForumReaderSource(
 
     /** Cached-content compatibility only. This does not admit an old request or SDK handle. */
     fun rebindCachedLease(lease: ForumSourceLease): ForumSourceLease? = lease.takeIf {
-        it.verifierVersion == verifierVersion && it.book == book && it.threadId == book.remoteBookId &&
+        (it.verifierVersion == verifierVersion || verifierVersion == 3 && it.verifierVersion == 2) &&
+            it.book == book && it.threadId == book.remoteBookId &&
             it.credentialRevision == credentialPartition && it.sourceFingerprint == fingerprint
-    }?.copy(packageRevision = packageInfo.packageSha256, grantRevision = readLease.effectiveGrantFingerprint)
+    }?.copy(packageRevision = packageInfo.packageSha256, grantRevision = readLease.effectiveGrantFingerprint,
+        verifierVersion = verifierVersion)
 
     fun lease(page: ForumPageResult): ForumSourceLease {
         require(page.book == book && page.threadId == book.remoteBookId && page.physicalPage == 1)
@@ -258,7 +261,8 @@ internal class InstalledForumReaderSource(
 internal fun SourceForumPage.toReaderPage(expectedBook: BookIdentity.Remote): ForumPageResult {
     require(sourceId == expectedBook.sourceId && remoteBookId == expectedBook.remoteBookId && threadId == remoteBookId)
     require(navigation.sourceId == sourceId && navigation.remoteBookId == remoteBookId && navigation.threadId == threadId)
-    require(candidates.size <= 256 || schemaVersion == 2)
+    require(candidates.size <= 256 || schemaVersion >= 2)
+    require(schemaVersion != 3 || postOrder != null)
     return ForumPageResult(expectedBook, threadId, physicalPage, ownerId, pageComplete, nextPhysicalPage, threadEnd,
         document, ForumThreadNavigation(expectedBook, threadId, navigation.revision, navigation.catalogueEntries.map {
             ForumNavigationEntry(it.entryId, it.label, it.contentId, it.physicalPage, it.order,
@@ -273,5 +277,5 @@ internal fun SourceForumPage.toReaderPage(expectedBook: BookIdentity.Remote): Fo
             is SourceForumCoverV1.Present -> ForumCoverEvidence.Present(cover.url, cover.postId, cover.purpose)
             SourceForumCoverV1.Absent -> ForumCoverEvidence.Absent
             SourceForumCoverV1.Unresolved -> ForumCoverEvidence.Unresolved
-        }, normalizedBytes, catalogueBoundariesAvailable = schemaVersion == 2)
+        }, normalizedBytes, catalogueBoundariesAvailable = schemaVersion >= 2, postOrder = postOrder)
 }

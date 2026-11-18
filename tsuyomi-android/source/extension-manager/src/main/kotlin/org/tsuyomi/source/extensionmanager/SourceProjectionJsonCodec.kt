@@ -260,7 +260,7 @@ internal object SourceProjectionJsonCodec {
     fun favorites(root: JsonObject, source: String, attempt: String, accountId: String?, cursor: String?, origins: Set<HttpsOrigin>,
         trace: SourceReadTrace.Handle? = null): SourceFavoritesPageV1 {
         failure(root, source, attempt, trace)
-        root.exact("schemaVersion", "sourceId", "requestId", "accountId", "topology", "items", "nextCursor", "complete")
+        root.shape(setOf("schemaVersion", "sourceId", "requestId", "accountId", "topology", "items", "nextCursor", "complete"), setOf("membershipComplete"))
         require(root.string("topology") == "flat")
         val (next, complete) = listHeader(root, source, attempt, accountId, cursor)
         val items = root.array("items").also { require(it.size <= 100) }.map { element ->
@@ -269,7 +269,13 @@ internal object SourceProjectionJsonCodec {
         }
         unique(items.map { it.summary.identity.remoteBookId })
         unique(items.mapNotNull { it.recordId })
-        return SourceFavoritesPageV1(source, attempt, root.n("accountId"), items, next, complete)
+        // Row integrity is independent of whether this is the terminal pagination page.
+        val membershipComplete = if ("membershipComplete" in root) {
+            val value = root["membershipComplete"] as? JsonPrimitive
+            value?.takeUnless { it.isString }?.booleanOrNull
+                ?: throw SourceProjectionException(SourceFailureCodeV1.MALFORMED)
+        } else true
+        return SourceFavoritesPageV1(source, attempt, root.n("accountId"), items, next, complete, membershipComplete)
     }
     fun boundaryRequest(request: SourceForumBoundaryRequestV1): JsonObject {
         require(request.remoteBookId == request.threadId)
@@ -307,10 +313,14 @@ internal object SourceProjectionJsonCodec {
     }
     fun forum(root: JsonObject, request: SourceForumRequestV1, origins: Set<HttpsOrigin>, limits: SourcePolicyForumLimits,
         pageVersion: Int = 1): SourceForumPage {
-        require(pageVersion in 1..2)
+        require(pageVersion in 1..3)
         failure(root, request.sourceId, request.requestId)
         val fields = arrayOf("schemaVersion", "sourceId", "requestId", "remoteBookId", "threadId", "physicalPage", "ownerId", "pageComplete", "nextPhysicalPage", "threadEnd", "document", "navigation", "postPresentation", "candidates", "candidatesComplete", "coverEvidence")
-        root.exact(*(if (pageVersion == 2) fields + "catalogueSource" else fields))
+        root.exact(*(when (pageVersion) {
+            3 -> fields + arrayOf("catalogueSource", "postOrder")
+            2 -> fields + "catalogueSource"
+            else -> fields
+        }))
         identity(root, request.sourceId, request.requestId, pageVersion)
         require(root.t("remoteBookId") == request.remoteBookId && root.t("threadId") == request.threadId)
         val physical = page(root.integer("physicalPage"))
@@ -327,6 +337,14 @@ internal object SourceProjectionJsonCodec {
         unique(posts.map { it.postId })
         if (request.target is SourceForumTargetV1.Post) require(posts.any { it.postId == request.target.pid })
         val owner = root.t("ownerId")
+        val postOrder = if (pageVersion == 3) root.array("postOrder").let { order ->
+            require(order.size == posts.size && order.size <= 2000)
+            val postIds = posts.mapTo(HashSet(posts.size)) { it.postId }
+            order.map { element ->
+                require(element is JsonPrimitive && element.isString)
+                id(element.content).also { require(postIds.remove(it)) }
+            }.also { require(postIds.isEmpty()) }
+        } else null
         val complete = root.boolean("pageComplete"); val end = root.boolean("threadEnd"); val next = root.ni("nextPhysicalPage")?.let(::page)
         require(!end || complete && next == null)
         require(!complete || end || next != null && next > physical)
@@ -362,20 +380,20 @@ internal object SourceProjectionJsonCodec {
             if (media.purpose == org.tsuyomi.shared.sourcecontract.MediaPurpose.SOURCE_AUTHENTICATED)
                 SourceSearchJsonCodec.admitUrl(media.url, origins)
         }
-        val catalogueSource = if (pageVersion == 2) catalogueSource(root, physical, owner, posts) else null
+        val catalogueSource = if (pageVersion >= 2) catalogueSource(root, physical, owner, posts) else null
         val candidates = root.array("candidates").also {
-            require(it.size <= if (pageVersion == 2) 4096 else 256)
+            require(it.size <= if (pageVersion >= 2) 4096 else 256)
             if (it.size > limits.maxCandidates) throw SourceProjectionException(SourceFailureCodeV1.CAPPED)
         }.map { element ->
             val candidate = element.jsonObject
             val candidateFields = arrayOf("entryId", "label", "startPid", "provenancePostId", "displayOrder")
-            candidate.exact(*(if (pageVersion == 2) candidateFields + "nextStartPid" else candidateFields))
+            candidate.exact(*(if (pageVersion >= 2) candidateFields + "nextStartPid" else candidateFields))
             val provenance = candidate.t("provenancePostId")
             if (pageVersion == 1) require(
                 posts.getOrNull(0)?.let { it.postId == provenance && it.authorId == owner } == true ||
                     posts.getOrNull(1)?.let { it.postId == provenance && it.authorId == owner } == true)
             else require(provenance == requireNotNull(catalogueSource).postId)
-            val nextStart = if (pageVersion == 2) candidate.getValue("nextStartPid").takeUnless { it == JsonNull }?.let {
+            val nextStart = if (pageVersion >= 2) candidate.getValue("nextStartPid").takeUnless { it == JsonNull }?.let {
                 require(it is JsonPrimitive && it.isString)
                 id(it.content)
             } else null
@@ -385,7 +403,7 @@ internal object SourceProjectionJsonCodec {
         }
         unique(candidates.map { it.entryId }); unique(candidates.map { it.startPid }); unique(candidates.map { it.displayOrder })
         val candidatesComplete = root.boolean("candidatesComplete")
-        if (pageVersion == 2 && candidatesComplete && candidates.isNotEmpty()) {
+        if (pageVersion >= 2 && candidatesComplete && candidates.isNotEmpty()) {
             val byStart = candidates.associateBy { it.startPid }
             val incoming = HashSet<String>()
             candidates.forEach { candidate -> candidate.nextStartPid?.let { next -> require(next in byStart && incoming.add(next)) } }
@@ -412,7 +430,7 @@ internal object SourceProjectionJsonCodec {
             }
         }
         val bytes = root.toString().encodeToByteArray().size; require(bytes <= limits.maxNormalizedBytesPerOperation)
-        return SourceForumPage(request.sourceId, request.requestId, request.remoteBookId, request.threadId, physical, owner, complete, next, end, document, navigation, presentations, candidates, candidatesComplete, catalogueSource, cover, bytes, pageVersion)
+        return SourceForumPage(request.sourceId, request.requestId, request.remoteBookId, request.threadId, physical, owner, complete, next, end, document, navigation, presentations, candidates, candidatesComplete, catalogueSource, cover, bytes, pageVersion, postOrder)
     }
 
     private fun catalogueSource(root: JsonObject, physical: Int, owner: String, posts: List<ReaderBlock.Post>): ForumCatalogueSource? {

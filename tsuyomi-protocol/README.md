@@ -13,6 +13,7 @@ Platform-neutral contracts shared by Tsuyomi hosts and source tooling:
 - explicit [search-v2](docs/source-search-v2.md) semantic GET/read-only POST negotiation and purpose-preserving passive media, with revision-2 generic policy and trusted raw-body source parsing; published v1 stays immutable;
 - authenticated [source-policy-v1](docs/source-policy-v1.md) companion admission and native desired-state favorite operations; separately versioned [Home-v2, account/history/favorites/forum-v1 and negotiated forum page V2](docs/source-projections-v1.md) projections (Host API 1.4), including credential-owned read-only nullable account IDs, bounded two-GET post resolution and same-response typed selected catalogue provenance, retaining every earlier closed contract;
 - complete selected-source forum V2 catalogues up to 4096 candidates (Host API minimum 1.5.0 for policies above 256), with immutable V1 limited to 256 and smaller 1.4 policies still compatible; authored display order and the full next-start chain do not require eager chapter-target fetching;
+- separately negotiated [forum page V3](schemas/source-forum-v3.schema.json) (Host API minimum 1.6.0), preserving physical listed document order while carrying an independent producer-owned all-author chapter chronology; immutable V1/V2 packages remain legal within their declared Host API ranges;
 - deterministic fixtures and conformance suites.
 
 The protocol contains no Android, iOS, Compose, SwiftUI, or database-specific API. `hikari_novel_backup` is a legacy Flutter import format, not a Tsuyomi output format.

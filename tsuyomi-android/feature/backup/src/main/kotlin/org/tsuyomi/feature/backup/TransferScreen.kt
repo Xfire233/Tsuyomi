@@ -241,7 +241,7 @@ private fun StandardTransferContent(
                     HorizontalDivider()
                     Text(stringResource(R.string.transfer_warning_title, value.warningCodes.size))
                     val visible = if (expandedWarnings) value.warningCodes else value.warningCodes.take(TransferReviewPreviewLimit)
-                    visible.forEach { Text("• $it") }
+                    visible.forEach { Text("• ${warningLabel(it)}") }
                     if (value.warningCodes.size > TransferReviewPreviewLimit) {
                         TransferExpansionRow(
                             expanded = expandedWarnings,
@@ -413,7 +413,7 @@ private fun transferPagerItems(
                 appendTransferParagraph(items, "review:warnings-title", stringResource(R.string.transfer_warning_title, value.warningCodes.size), contentWidth, style, color)
                 items += TransferPagerItem("review:warnings") {
                     TsuyomiMeasuredPager(itemCount = value.warningCodes.size, itemKey = { "warning:$it:${value.warningCodes[it]}" }, fillViewport = false,
-                        itemContent = { index -> TsuyomiMeasuredTextPager("• ${value.warningCodes[index]}", fillViewport = false, alwaysShowPageControls = false) })
+                        itemContent = { index -> TsuyomiMeasuredTextPager("• ${warningLabel(value.warningCodes[index])}", fillViewport = false, alwaysShowPageControls = false) })
                 }
             }
             appendTransferParagraph(items, "review:sensitive-notice", stringResource(R.string.transfer_sensitive_notice), contentWidth, style, color)
@@ -611,6 +611,28 @@ private fun conflictLabel(label: String): String {
             else -> R.string.transfer_conflict_unknown
         },
     )
+    val detail = parts.drop(1).joinToString(" · ")
+    return if (detail.isEmpty()) message else "$message（$detail）"
+}
+
+@Composable
+private fun warningLabel(label: String): String {
+    val parts = label.split(" · ")
+    val resId = when (parts.firstOrNull()) {
+        "invalid-book-record" -> R.string.transfer_warning_invalid_book
+        "duplicate-book-identity" -> R.string.transfer_warning_duplicate_book
+        "invalid-manual-shelf" -> R.string.transfer_warning_invalid_shelf
+        "dangling-shelf-parent" -> R.string.transfer_warning_dangling_parent
+        "invalid-tag-list" -> R.string.transfer_warning_invalid_tag
+        "invalid-book-uri" -> R.string.transfer_warning_invalid_uri
+        "secret-omitted", "credential-omitted" -> R.string.transfer_warning_secret_omitted
+        "invalid-reading-progress", "unmatched-reading-progress" -> R.string.transfer_warning_invalid_progress
+        "invalid-reader-preference", "unsupported-reader-preference" -> R.string.transfer_warning_invalid_preference
+        "disabled-smart-collection-draft", "invalid-smart-collection" -> R.string.transfer_warning_disabled_draft
+        "invalid-subscription" -> R.string.transfer_warning_invalid_subscription
+        else -> null
+    } ?: return label
+    val message = stringResource(resId)
     val detail = parts.drop(1).joinToString(" · ")
     return if (detail.isEmpty()) message else "$message（$detail）"
 }

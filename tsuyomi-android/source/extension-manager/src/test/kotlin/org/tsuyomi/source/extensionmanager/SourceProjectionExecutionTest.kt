@@ -217,6 +217,42 @@ class SourceProjectionExecutionTest {
         h.execution.forumPublication(operation)
     }
 
+    @Test fun negotiatedV3SelectsOnlyV3ParserAndPreservesIndependentOrderInOneGet() = runBlocking {
+        val policy = projectionForumPolicy(4096, 3)
+        val h = Harness(policy, projectionPackage(policy, "1.6.0"))
+        h.responseText = "Trusted producer syntax; no host website parser"
+        h.parse = { function, request ->
+            assertEquals("parseForumPageV3", function)
+            assertEquals(JsonPrimitive(1), request["schemaVersion"])
+            assertEquals(JsonNull, request["resolvedPhysicalPage"])
+            val root = projectionCataloguePage(requestId = request.getValue("requestId").jsonPrimitive.content)
+            JsonObject(root + mapOf("schemaVersion" to JsonPrimitive(3),
+                "postOrder" to JsonArray(listOf(JsonPrimitive("103"), JsonPrimitive("101")))))
+        }
+        val operation = h.execution.beginForum(h.lease, "86420", "86420", SourceForumOperationPurpose.PAGE)
+        val page = h.execution.forum(operation, SourceForumTargetV1.PhysicalPage(1))
+        assertEquals(listOf("101", "103"), page.document.blocks.filterIsInstance<ReaderBlock.Post>().map { it.postId })
+        assertEquals(listOf("103", "101"), page.postOrder)
+        assertEquals(1, h.requests.size)
+        assertEquals(listOf("buildForumPageRequestV1", "parseForumPageV3"), h.parserRequests.map { it.first })
+        assertEquals(h.responseText, h.parserResponses.last().second?.text)
+        h.execution.forumPublication(operation)
+    }
+
+    @Test fun negotiatedV3CannotFallBackToV2ResponseOrPublishIt() = runBlocking {
+        val policy = projectionForumPolicy(4096, 3)
+        val h = Harness(policy, projectionPackage(policy, "1.6.0"))
+        h.parse = { function, request ->
+            assertEquals("parseForumPageV3", function)
+            projectionCataloguePage(requestId = request.getValue("requestId").jsonPrimitive.content)
+        }
+        val operation = h.execution.beginForum(h.lease, "86420", "86420", SourceForumOperationPurpose.PAGE)
+        failure(SourceFailureCodeV1.MALFORMED) { h.execution.forum(operation, SourceForumTargetV1.PhysicalPage(1)) }
+        failure(SourceFailureCodeV1.CANCELLED) { h.execution.forumPublication(operation) }
+        assertEquals(listOf("buildForumPageRequestV1", "parseForumPageV3"), h.parserRequests.map { it.first })
+        assertEquals(1, h.requests.size)
+    }
+
     @Test fun normalizedV2OwnerMismatchRetiresOnlyItsOriginalOperation() = runBlocking {
         val policy = projectionPolicy()
         val h = Harness(JsonObject(policy + ("forum" to JsonObject(policy.getValue("forum").jsonObject + ("pageVersion" to JsonPrimitive(2))))))

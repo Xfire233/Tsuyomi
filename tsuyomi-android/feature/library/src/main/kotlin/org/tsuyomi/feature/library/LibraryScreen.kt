@@ -362,7 +362,7 @@ private fun LibrarySelectionDialogs(
                 else stringResource(R.string.collection_delete_preview, deletionFolderCount, deletionMembershipCount) + "\n" +
                     stringResource(if (deletionSubtree) R.string.collection_delete_subtree_consequence
                         else R.string.collection_delete_reparent_consequence)
-            } else "将处理 ${state.selectedBookIds.size} 本书。网站书架不会被修改。"
+            } else "将从本地书架与本地收藏夹移出已选的 ${state.selectedBookIds.size} 本书。阅读进度与网站收藏不受影响。"
             TsuyomiDialog(
                 onDismissRequest = onDismiss,
                 title = if (selectingCollections) stringResource(

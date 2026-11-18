@@ -191,7 +191,7 @@ internal class SourceRemoteLibraryCoordinator(
                 val targetRead = readRemoteTargets(session, favoritesPull = true)
                 val targets = when (targetRead) {
                     is RemoteTargetReadResult.Success -> targetRead.targets
-                    RemoteTargetReadResult.Unsupported -> library.remoteMirrorSnapshot(session.sourceId)
+                    RemoteTargetReadResult.Unsupported -> library.remoteMirrorSnapshot(session.sourceId, expectedDurableOwner = session.durableOwner)
                         ?.targets
                         ?.map { RemoteTarget(it.targetId, it.displayName, it.parentId, it.kind) }
                         .orEmpty()
@@ -340,6 +340,7 @@ internal class SourceRemoteLibraryCoordinator(
                     )
                 },
                 updatedAt = updatedAt,
+                durableOwner = session.durableOwner,
             ),
             expectedVersion = session.lease.packageVersion,
             expectedGeneration = session.lease.sourceGeneration,
@@ -499,7 +500,11 @@ internal class SourceRemoteLibraryCoordinator(
         is RemoteClientCapture.Ready -> readRemoteTargets(captured.session)
     }
 
-    suspend fun remoteMirrorSnapshot(sourceId: String): RemoteMirrorSnapshot? = library.remoteMirrorSnapshot(sourceId)
+    suspend fun remoteMirrorSnapshot(packageInfo: VerifiedHxpPackage): RemoteMirrorSnapshot? {
+        val owner = SourceGatewayFactory.durableOwner(context, packageInfo)
+        val snapshot = library.remoteMirrorSnapshot(packageInfo.manifest.sourceId.value, expectedDurableOwner = owner)
+        return snapshot.takeIf { SourceGatewayFactory.durableOwner(context, packageInfo) == owner }
+    }
 
     suspend fun addBookToWebsiteTarget(
         summary: SourceBookSummary,

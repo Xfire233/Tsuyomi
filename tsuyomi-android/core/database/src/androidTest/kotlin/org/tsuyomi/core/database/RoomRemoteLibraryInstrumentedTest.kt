@@ -32,6 +32,118 @@ class RoomRemoteLibraryInstrumentedTest {
     fun closeDatabase() = fixture.close()
 
     @Test
+    fun partialFavoritesPreserveConfirmedAddsAndDoNotInventAbsence() = runBlocking {
+        val sourceId = "fixture.partial-favorites"
+        val authority = ProtectedSourceAuthority(sourceId, "a".repeat(64), "grant", "b".repeat(64), "revision", 4)
+        val owner = "private:owner-a"
+        fun book(id: String) = LibraryBook(BookIdentity.Remote(sourceId, id), id, Instant.EPOCH, Instant.EPOCH)
+        val retained = book("retained")
+        val observed = book("observed")
+        val removed = book("removed")
+        val mutation = repository.beginRemoteMutation(RemoteMutationRequest(retained, packageDigest = "package",
+            packageVersion = "1", capabilitySetFingerprint = "grant", registryGeneration = 4,
+            startedAt = Instant.EPOCH, pinLocalBook = false, durableOwner = owner))
+        assertTrue(repository.confirmNativeFavoriteMutation(mutation, retained.identity as BookIdentity.Remote,
+            "ADD", accepted = false, now = Instant.EPOCH, displayAuthority = authority) {})
+        val remove = repository.beginRemoteMutation(RemoteMutationRequest(removed, operation = "REMOVE", packageDigest = "package",
+            packageVersion = "1", capabilitySetFingerprint = "grant", registryGeneration = 4,
+            startedAt = Instant.EPOCH, pinLocalBook = false, durableOwner = owner))
+        assertTrue(repository.confirmNativeFavoriteMutation(remove, removed.identity as BookIdentity.Remote,
+            "REMOVE", accepted = false, now = Instant.EPOCH, displayAuthority = authority) {})
+        val partial = RemoteMirrorReplaceRequest(sourceId, "Source", listOf(RemoteMirrorBookSnapshot(observed, null)),
+            emptyList(), Instant.ofEpochSecond(30), membershipComplete = false)
+        repository.publishProtectedMirror(partial, authority, durableOwner = owner) {}
+        assertEquals(false, repository.protectedFavoritesMembershipComplete(authority) {})
+        suspend fun present(id: String) = repository.knownFavoriteMembership(BookIdentity.Remote(sourceId, id), owner) {}
+        assertEquals(true, present("retained"))
+        assertEquals(true, present("observed"))
+        assertEquals(false, present("removed"))
+        assertNull(present("unknown"))
+        repository.publishProtectedMirror(partial.copy(books = emptyList()), authority, durableOwner = owner) {}
+        assertEquals(true, present("observed"))
+        repository.publishProtectedMirror(partial.copy(books = emptyList(), membershipComplete = true), authority, durableOwner = owner) {}
+        assertEquals(true, repository.protectedFavoritesMembershipComplete(authority) {})
+        assertEquals(false, present("retained"))
+        assertEquals(false, present("unknown"))
+        assertNull(repository.knownFavoriteMembership(BookIdentity.Remote(sourceId, "retained"), "private:owner-b") {})
+    }
+
+    @Test
+    fun partialProtectedMirrorMergesSameActorUntilCompleteSyncAndReplacesChangedActor() = runBlocking {
+        val sourceId = "fixture.partial-mirror"
+        val authority = ProtectedSourceAuthority(sourceId, "a".repeat(64), "grant", "b".repeat(64), "revision", 4)
+        val owner = "private:owner-a"
+        fun book(id: String, title: String = id) = LibraryBook(BookIdentity.Remote(sourceId, id), title, Instant.EPOCH, Instant.EPOCH)
+        fun request(vararg books: LibraryBook, complete: Boolean = true) = RemoteMirrorReplaceRequest(sourceId, "Source",
+            books.map { RemoteMirrorBookSnapshot(it, null) }, emptyList(), Instant.EPOCH, membershipComplete = complete)
+        suspend fun mirrored() = requireNotNull(repository.protectedMirrorSnapshot(authority) {}).books.associateBy { it.book.identity }
+        val retained = book("retained")
+        val observed = book("observed")
+        val added = book("added")
+        repository.publishProtectedMirror(request(retained, observed), authority, durableOwner = owner) {}
+        val refreshed = observed.copy(title = "Refreshed positive observation")
+        repository.publishProtectedMirror(request(refreshed, added, complete = false), authority, durableOwner = owner) {}
+        assertEquals(setOf(retained.identity, observed.identity, added.identity), mirrored().keys)
+        assertEquals(refreshed.title, mirrored().getValue(observed.identity).book.title)
+        repository.publishProtectedMirror(request(complete = false), authority, durableOwner = owner) {}
+        assertEquals(setOf(retained.identity, observed.identity, added.identity), mirrored().keys)
+        repository.publishProtectedMirror(request(refreshed), authority, durableOwner = owner) {}
+        assertEquals(setOf(observed.identity), mirrored().keys)
+        val nextActor = book("other-actor")
+        repository.publishProtectedMirror(request(nextActor, complete = false), authority, durableOwner = "private:owner-b") {}
+        assertEquals(setOf(nextActor.identity), mirrored().keys)
+    }
+
+    @Test
+    fun partialLegacyMirrorMergesOnlyKnownSameOwnerAndCompleteSyncRemovesUnobservedBooks() = runBlocking {
+        val sourceId = "fixture.partial-legacy-mirror"
+        val owner = "private:owner-a"
+        fun book(id: String) = LibraryBook(BookIdentity.Remote(sourceId, id), id, Instant.EPOCH, Instant.EPOCH)
+        val retained = book("retained")
+        val observed = book("observed")
+        val initial = RemoteMirrorReplaceRequest(sourceId, "Source", listOf(RemoteMirrorBookSnapshot(retained, null)),
+            emptyList(), Instant.EPOCH, durableOwner = owner)
+        repository.saveRemoteMirrorSnapshot(initial)
+        val partial = initial.copy(books = listOf(RemoteMirrorBookSnapshot(observed, "new-target")), membershipComplete = false)
+        repository.saveRemoteMirrorSnapshot(partial)
+        val merged = requireNotNull(repository.remoteMirrorSnapshot(sourceId, expectedDurableOwner = owner))
+        assertEquals(setOf(retained.identity, observed.identity), merged.books.map { it.book.identity }.toSet())
+        assertEquals("new-target", merged.books.single { it.book.identity == observed.identity }.targetId)
+        repository.saveRemoteMirrorSnapshot(partial.copy(membershipComplete = true))
+        assertEquals(listOf(observed.identity), repository.remoteMirrorSnapshot(sourceId, expectedDurableOwner = owner)?.books?.map { it.book.identity })
+        repository.saveRemoteMirrorSnapshot(initial.copy(durableOwner = "private:owner-b", membershipComplete = false))
+        assertNull(repository.remoteMirrorSnapshot(sourceId, expectedDurableOwner = owner))
+        assertEquals(listOf(retained.identity), repository.remoteMirrorSnapshot(sourceId, expectedDurableOwner = "private:owner-b")?.books?.map { it.book.identity })
+    }
+
+    @Test
+    fun legacyMirrorIsHiddenAfterDurableOwnerRotation() = runBlocking {
+        val sourceId = "fixture.legacy-owner"
+        val policy = SourceRemotePolicy(sourceId, "publisher", "grant", "https://example.invalid")
+        repository.saveSourceRemotePolicy(policy)
+        repository.setSourceAvailability(sourceId, "1", true, 4)
+        val book = LibraryBook(BookIdentity.Remote(sourceId, "account-a-book"), "A", Instant.EPOCH, Instant.EPOCH)
+        val request = RemoteMirrorReplaceRequest(sourceId, "Source", listOf(RemoteMirrorBookSnapshot(book, null)),
+            emptyList(), Instant.EPOCH, durableOwner = "private:owner-a")
+        // Historical mirrors have no owner marker, and neither interactive partition may adopt them.
+        repository.saveRemoteMirrorSnapshot(request.copy(durableOwner = null))
+        assertEquals(book.identity, repository.remoteMirrorSnapshot(sourceId)?.books?.single()?.book?.identity)
+        assertNull(repository.remoteMirrorSnapshot(sourceId, expectedDurableOwner = "private:owner-a"))
+        assertNull(repository.remoteMirrorSnapshot(sourceId, expectedDurableOwner = "private:owner-b"))
+        assertTrue(repository.saveRemoteMirrorSnapshotIfSourceCurrent(request, "1", 4, "grant"))
+        assertEquals(book.identity, repository.remoteMirrorSnapshot(sourceId, expectedDurableOwner = "private:owner-a")?.books?.single()?.book?.identity)
+        assertNull(repository.remoteMirrorSnapshot(sourceId, expectedDurableOwner = "private:owner-b"))
+        assertEquals(book.identity, repository.remoteMirrorSnapshot(sourceId)?.books?.single()?.book?.identity)
+        repository.saveRemoteMirrorSnapshot(request.copy(books = emptyList(), durableOwner = "private:owner-b"))
+        assertNull(repository.remoteMirrorSnapshot(sourceId, expectedDurableOwner = "private:owner-a"))
+        assertTrue(requireNotNull(repository.remoteMirrorSnapshot(sourceId, expectedDurableOwner = "private:owner-b")).books.isEmpty())
+        // An out-of-band/unowned replacement must not inherit the preceding partition's marker.
+        repository.saveRemoteMirrorSnapshot(request.copy(durableOwner = null))
+        assertNull(repository.remoteMirrorSnapshot(sourceId, expectedDurableOwner = "private:owner-a"))
+        assertNull(repository.remoteMirrorSnapshot(sourceId, expectedDurableOwner = "private:owner-b"))
+    }
+
+    @Test
     fun durableOwnerScopesConflictsLatestAndRecoveryWhileUnknownHistoryStaysUnknown() = runBlocking {
         val identity = BookIdentity.Remote("fixture.durable-owner", "book")
         val book = LibraryBook(identity, "Retained", Instant.EPOCH, Instant.EPOCH)
@@ -591,5 +703,69 @@ class RoomRemoteLibraryInstrumentedTest {
         assertTrue(repository.confirmNativeFavoriteMutation(id, identity, "ADD", false, Instant.EPOCH.plusSeconds(1)) {})
         assertEquals(RemoteReconciliationState.CONFIRMED, repository.bookReconciliation(identity.sourceId, identity.remoteBookId)?.state)
         assertTrue(repository.libraryEntries().none { it.book.identity == identity })
+    }
+    @Test
+    fun confirmedMembershipPointersSurviveRecreationAndOnlyLaterCompleteSameActorSnapshotReconciles() = runBlocking {
+        val identity = BookIdentity.Remote("fixture.native.known-membership", "book")
+        val book = LibraryBook(identity, "Retained", Instant.EPOCH, Instant.EPOCH)
+        val actor = "a".repeat(64)
+        val otherActor = "b".repeat(64)
+        val authority = ProtectedSourceAuthority(identity.sourceId, "c".repeat(64), "grant", "d".repeat(64), "credential", 4, "42")
+        suspend fun snapshot(present: Boolean, owner: String = actor, admission: suspend () -> Unit = {}) {
+            repository.publishProtectedMirror(RemoteMirrorReplaceRequest(identity.sourceId, "Native",
+                if (present) listOf(RemoteMirrorBookSnapshot(book, null)) else emptyList(), emptyList(), Instant.EPOCH),
+                authority, durableOwner = owner, admission = admission)
+        }
+        suspend fun confirm(present: Boolean): String {
+            val id = repository.beginRemoteMutation(RemoteMutationRequest(book, operation = if (present) "ADD" else "REMOVE",
+                packageDigest = authority.packageSha256, packageVersion = "1", capabilitySetFingerprint = "grant",
+                registryGeneration = 4, startedAt = Instant.EPOCH, pinLocalBook = false, durableOwner = actor))
+            assertTrue(repository.confirmNativeFavoriteMutation(id, identity, if (present) "ADD" else "REMOVE", false,
+                Instant.EPOCH, displayAuthority = authority) {})
+            return id
+        }
+        snapshot(false)
+        assertEquals(false, repository.knownFavoriteMembership(identity, actor) {})
+        val added = confirm(true)
+        val recreated = RoomLibraryRepository(fixture.database)
+        assertEquals(true, recreated.knownFavoriteMembership(identity, actor) {})
+        assertNull(recreated.knownFavoriteMembership(identity, otherActor) {})
+        assertTrue(requireNotNull(repository.protectedMirrorSnapshot(authority) {}).books.isEmpty())
+        var admissions = 0
+        assertTrue(runCatching { snapshot(false, admission = {
+            if (++admissions == 2) throw kotlinx.coroutines.CancellationException("Retired complete publication")
+        }) }.isFailure)
+        assertEquals(true, recreated.knownFavoriteMembership(identity, actor) {})
+        confirm(false)
+        assertEquals(false, recreated.knownFavoriteMembership(identity, actor) {})
+        // All timestamps deliberately tie: transaction order, not wall-clock resolution, decides.
+        snapshot(true)
+        assertEquals(true, recreated.knownFavoriteMembership(identity, actor) {})
+        assertEquals(RemoteReconciliationState.CONFIRMED.name, fixture.database.libraryDao().reconciliation(added)?.state)
+        snapshot(false, owner = otherActor)
+        assertNull(recreated.knownFavoriteMembership(identity, actor) {})
+        assertEquals(false, recreated.knownFavoriteMembership(identity, otherActor) {})
+    }
+    @Test
+    fun historicalFavoriteSnapshotNeedsAdmittedAuthorityAndNeverOverridesConflictingUnorderedConfirmation() = runBlocking {
+        val identity = BookIdentity.Remote("fixture.native.historical-membership", "book")
+        val book = LibraryBook(identity, "Historical", Instant.EPOCH, Instant.EPOCH)
+        val actor = "a".repeat(64)
+        val authority = ProtectedSourceAuthority(identity.sourceId, "b".repeat(64), "grant", "c".repeat(64), "credential", 4, "42")
+        suspend fun snapshot(present: Boolean) = repository.publishProtectedMirror(
+            RemoteMirrorReplaceRequest(identity.sourceId, "Native", if (present) listOf(RemoteMirrorBookSnapshot(book, null)) else emptyList(),
+                emptyList(), Instant.EPOCH), authority) {}
+        snapshot(false)
+        assertNull(repository.knownFavoriteMembership(identity, actor) {})
+        assertEquals(false, repository.knownFavoriteMembership(identity, actor, baselineAuthority = authority) {})
+        val id = repository.beginRemoteMutation(RemoteMutationRequest(book, packageDigest = authority.packageSha256,
+            packageVersion = "1", capabilitySetFingerprint = "grant", registryGeneration = 4, startedAt = Instant.EPOCH,
+            pinLocalBook = false, durableOwner = actor))
+        assertTrue(repository.confirmNativeFavoriteMutation(id, identity, "ADD", false, Instant.EPOCH) {})
+        assertNull(repository.knownFavoriteMembership(identity, actor, baselineAuthority = authority) {})
+        assertEquals(false, repository.knownFavoriteMembership(identity.copy(remoteBookId = "unrelated"), actor,
+            baselineAuthority = authority) {})
+        snapshot(true)
+        assertEquals(true, repository.knownFavoriteMembership(identity, actor, baselineAuthority = authority) {})
     }
 }

@@ -444,7 +444,7 @@ internal fun LibraryFlowController.tagProjection(
     isRootProjection = false,
 )
 
-private fun LibraryFlowController.tagSourceLabels(): Map<String, String> =
+internal fun LibraryFlowController.tagSourceLabels(): Map<String, String> =
     state.mirrorShortcuts
         .filter { it.targetId == null }
         .associate { it.sourceId to it.label } + sourceTagLabels

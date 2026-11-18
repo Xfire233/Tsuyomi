@@ -12,6 +12,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -163,12 +164,30 @@ internal open class NormalizedSourceStore(context: Context) {
         catch (error: org.tsuyomi.core.files.StorageException) { throw java.io.IOException("forum-private-storage", error) }
     }
 
-    suspend fun writeDetail(detail: SourceBookDetail, authority: String? = null, commit: suspend (() -> Unit) -> Unit = { it() }) {
-        files.writeSuspending(detailPath(detail.summary.identity, authority), SourceValueCodec.encodeDetail(detail), commit)
+    suspend fun writeDetail(
+        detail: SourceBookDetail,
+        authority: String? = null,
+        commit: suspend (() -> Unit) -> Unit = { it() },
+    ) = writeDetail(detail, authority, packageRevision = null, commit = commit)
+
+    suspend fun writeDetail(
+        detail: SourceBookDetail,
+        authority: String?,
+        packageRevision: String?,
+        commit: suspend (() -> Unit) -> Unit = { it() },
+    ) {
+        files.writeSuspending(detailPath(detail.summary.identity, authority), SourceValueCodec.encodeDetail(detail, packageRevision), commit)
     }
 
-    fun readDetail(identity: BookIdentity.Remote, authority: String? = null): SourceBookDetail? = runCatching {
-        readOwned({ detailPath(identity, it) }, authority)?.let(SourceValueCodec::decodeDetail)
+    fun readDetail(
+        identity: BookIdentity.Remote,
+        authority: String? = null,
+        expectedPackageRevision: String? = null,
+        requirePackageRevision: Boolean = false,
+    ): SourceBookDetail? = runCatching {
+        readOwned({ detailPath(identity, it) }, authority)?.let { bytes ->
+            SourceValueCodec.decodeDetail(bytes, expectedPackageRevision, requirePackageRevision)
+        }
     }.getOrNull()
 
     suspend fun writeDirectory(directory: SourceDirectory, authority: String? = null, commit: suspend (() -> Unit) -> Unit = { it() }) {
@@ -199,6 +218,7 @@ internal open class NormalizedSourceStore(context: Context) {
         selectedFilters: Map<String, String>,
         cursor: String?,
         page: SourceHomePage,
+        missingMediaPurpose: Boolean = false,
         commit: suspend (() -> Unit) -> Unit = { it() },
     ) {
         require(page.sections.all { section ->
@@ -206,7 +226,7 @@ internal open class NormalizedSourceStore(context: Context) {
         }) { "Source Home page contains a foreign source identity" }
         files.writeSuspending(
             homePaths(sourceId, packageRevision, credentialRevision, selectedFilters, cursor).first(),
-            SourceValueCodec.encodeHome(page),
+            SourceValueCodec.encodeHome(page, missingMediaPurpose),
             commit,
         )
     }
@@ -217,14 +237,22 @@ internal open class NormalizedSourceStore(context: Context) {
         credentialRevision: String,
         selectedFilters: Map<String, String>,
         cursor: String?,
+        onMissingMediaPurpose: (SourceHomePage) -> Unit = {},
     ): SourceHomePage? = runCatching {
+        var missingMediaPurpose = false
         homePaths(sourceId, packageRevision, credentialRevision, selectedFilters, cursor).firstNotNullOfOrNull(files::read)
-            ?.let(SourceValueCodec::decodeHome)
+            ?.let { bytes -> SourceValueCodec.decodeHome(bytes) { missingMediaPurpose = it } }
             ?.takeIf { page ->
                 page.sections.all { section ->
                     section.items.all { item -> item.identity.sourceId == sourceId }
                 }
             }
+            ?.let { page ->
+                val authorities = homeCoverAuthorities(sourceId, packageRevision, credentialRevision)
+                page.copy(sections = page.sections.map { section ->
+                    section.copy(items = section.items.map { book -> bookWithPersistedCover(book, authorities) })
+                })
+            }?.also { page -> if (missingMediaPurpose) onMissingMediaPurpose(page) }
     }.getOrNull()
 
 
@@ -247,6 +275,37 @@ internal open class NormalizedSourceStore(context: Context) {
         return (listOf(path("$sourceId\u0000owner:$owner")) +
             authorityCandidates(owner).filterNotNull().map { path("$sourceId\u0000owner:$it") } +
             identities.map(::path)).distinct()
+    }
+
+    /** A book decoration belongs to the actor, not one Home filter/cursor alias. */
+    suspend fun persistBookCoverUrl(book: SourceBookSummary, packageRevision: String, credentialRevision: String,
+        authority: String? = null, commit: suspend (() -> Unit) -> Unit = { it() }) {
+        if (book.coverUrl.isNullOrBlank()) return
+        val owner = authority ?: homeCoverAuthorities(book.identity.sourceId, packageRevision, credentialRevision).first()
+        files.writeSuspending("book-covers/${key(book.identity, authority = owner)}.json",
+            SourceValueCodec.encodeSummary(book).toString().encodeToByteArray(), commit)
+    }
+
+    fun bookWithPersistedCover(book: SourceBookSummary, authority: String): SourceBookSummary =
+        bookWithPersistedCover(book, authorityCandidates(authority).filterNotNull())
+
+    private fun bookWithPersistedCover(book: SourceBookSummary, authorities: List<String>): SourceBookSummary {
+        val saved = authorities.firstNotNullOfOrNull { owner ->
+            runCatching {
+                files.read("book-covers/${key(book.identity, authority = owner)}.json")?.let {
+                    val value = Json.parseToJsonElement(it.decodeToString()).jsonObject
+                    // A compatibility default is not verified media-purpose provenance.
+                    if (value.nullableString("coverPurpose") == null) null else SourceValueCodec.decodeSummary(value)
+                }?.takeIf { it.identity == book.identity && !it.coverUrl.isNullOrBlank() }
+            }.getOrNull()
+        } ?: return book
+        return book.copy(coverUrl = saved.coverUrl, coverPurpose = saved.coverPurpose)
+    }
+
+    private fun homeCoverAuthorities(sourceId: String, packageRevision: String, credentialRevision: String): List<String> {
+        val identity = "$sourceId\u0000$packageRevision\u0000$credentialRevision"
+        val owner = files.read("home-owners/${SourceSearchStore.digest(identity)}.json")?.decodeToString()
+        return if (owner == null) listOf(SourceSearchStore.digest(identity)) else authorityCandidates(owner).filterNotNull()
     }
 
     /**
@@ -317,10 +376,11 @@ internal object SourceValueCodec {
     private const val SCHEMA = 1
     private val json = Json { ignoreUnknownKeys = false }
 
-    fun encodeDetail(value: SourceBookDetail): ByteArray = encode(
+    fun encodeDetail(value: SourceBookDetail, packageRevision: String? = null): ByteArray = encode(
         buildJsonObject {
             put("schema", JsonPrimitive(SCHEMA))
             put("kind", JsonPrimitive("detail"))
+            putNullableString("packageRevision", packageRevision)
             put("summary", encodeSummary(value.summary))
             putNullableString("description", value.description)
             put("tags", buildJsonArray { value.tags.forEach { add(JsonPrimitive(it)) } })
@@ -330,8 +390,17 @@ internal object SourceValueCodec {
         },
     )
 
-    fun decodeDetail(bytes: ByteArray): SourceBookDetail {
+    fun decodeDetail(
+        bytes: ByteArray,
+        expectedPackageRevision: String? = null,
+        requirePackageRevision: Boolean = false,
+    ): SourceBookDetail? {
         val value = decode(bytes, "detail")
+        val storedRevision = value.nullableString("packageRevision")
+        if (expectedPackageRevision != null &&
+            (if (storedRevision == null) requirePackageRevision else storedRevision != expectedPackageRevision)) {
+            return null
+        }
         return SourceBookDetail(
             summary = decodeSummary(value.requiredObject("summary")),
             description = value.nullableString("description"),
@@ -348,6 +417,7 @@ internal object SourceValueCodec {
             put("kind", JsonPrimitive("directory"))
             put("identity", encodeIdentity(value.bookIdentity))
             put("unit", JsonPrimitive(value.unit.name))
+            put("complete", JsonPrimitive(value.complete))
             put("chapters", buildJsonArray {
                 value.chapters.forEach { chapter ->
                     add(buildJsonObject {
@@ -369,6 +439,7 @@ internal object SourceValueCodec {
             // metadata, documents and durable reading progress remain independently available.
             unit = SourceDirectoryUnit.valueOf(value.requiredString("unit")),
             chapters = value.requiredArray("chapters").map { decodeChapter(it.jsonObject) },
+            complete = value["complete"]?.jsonPrimitive?.booleanOrNull ?: true,
         )
     }
 
@@ -393,10 +464,11 @@ internal object SourceValueCodec {
     fun decodeDocument(bytes: ByteArray): ReaderDocument =
         ReaderDocumentJsonCodec.decodeHost(bytes.toString(Charsets.UTF_8))
 
-    fun encodeHome(value: SourceHomePage): ByteArray = encode(
+    fun encodeHome(value: SourceHomePage, missingMediaPurpose: Boolean = false): ByteArray = encode(
         buildJsonObject {
             put("schema", JsonPrimitive(SCHEMA))
             put("kind", JsonPrimitive("home"))
+            put("missingMediaPurpose", JsonPrimitive(missingMediaPurpose))
             put("title", JsonPrimitive(value.title))
             put("homeSchemaVersion", JsonPrimitive(value.schemaVersion))
             put("filters", buildJsonArray {
@@ -440,8 +512,16 @@ internal object SourceValueCodec {
         },
     )
 
-    fun decodeHome(bytes: ByteArray): SourceHomePage {
+    fun decodeHome(bytes: ByteArray, onMissingMediaPurpose: (Boolean) -> Unit = {}): SourceHomePage {
         val value = decode(bytes, "home")
+        // Inspect serialized summaries before decodeSummary supplies its legacy purpose default.
+        onMissingMediaPurpose(value["missingMediaPurpose"]?.jsonPrimitive?.booleanOrNull == true ||
+            value.requiredArray("sections").any { section ->
+                section.jsonObject.requiredArray("items").any { item ->
+                    !item.jsonObject.nullableString("coverUrl").isNullOrBlank() &&
+                        item.jsonObject.nullableString("coverPurpose") == null
+                }
+            })
         return SourceHomePage(
             title = value.requiredString("title"),
             schemaVersion = value.requiredInt("homeSchemaVersion"),

@@ -401,6 +401,7 @@ internal class AggregateSearchRouteOwnerInstrumentedTest : SourceFlowInstrumente
         credentials.withExclusiveAccess {
             val changed = record.readBytes().apply { val index = size - 17; this[index] = (this[index].toInt() xor 1).toByte() }
             record.writeBytes(changed)
+            credentials.invalidateMemoryCache(partition)
         }
 
         assertNotEquals(revision, SourceGatewayFactory.credentialStorageRevision(context, pkg))

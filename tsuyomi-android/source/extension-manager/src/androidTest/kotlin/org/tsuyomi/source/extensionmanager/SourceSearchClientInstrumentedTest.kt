@@ -192,6 +192,49 @@ class SourceSearchClientInstrumentedTest {
         }
     }
 
+    @Test fun explicitReadRefreshBypassesRetainedRawCacheWithoutChangingOrdinaryOrOfflineReads() = runBlocking {
+        for (operation in listOf("home", "detail", "directory")) {
+            val records = HashMap<HostNetworkCacheKey, SourceNetworkResponse>()
+            var cacheReads = 0
+            val cache = object : HostNetworkCache {
+                override fun get(key: HostNetworkCacheKey): SourceNetworkResponse? { cacheReads++; return records[key] }
+                override fun put(key: HostNetworkCacheKey, response: SourceNetworkResponse) { records[key] = response }
+                override fun remove(key: HostNetworkCacheKey) { records.remove(key) }
+            }
+            var body = "retained"
+            fixture(source = "org.tsuyomi.wenku8", origin = "https://www.wenku8.net", ordinaryReads = true,
+                cache = cache, native = { response(it, body) }, mutation = """
+                    const cachedNet=url=>({...net(url),cache:'default'});
+                    api.buildHomeRequest=()=>cachedNet(origin+'/ordinary-home');
+                    api.parseHome=html=>({schemaVersion:1,title:html,filters:[],selectedFilters:{},
+                      sections:[{id:'books',title:'Books',items:[summary()]}],nextCursor:null,complete:true});
+                    api.buildDetailRequest=id=>cachedNet(origin+'/book/'+id);
+                    api.parseDetail=html=>({summary:{...summary(),title:html},description:null,tags:[],status:null});
+                    api.buildDirectoryRequest=id=>cachedNet(origin+'/directory/'+id);
+                    api.parseDirectory=(html,id)=>({sourceId:source,remoteBookId:id,
+                      chapters:[{chapterId:'one',title:html,url:origin+'/chapter/one'}]});
+                """.trimIndent()).use { fixture ->
+                suspend fun read(offlineOnly: Boolean = false): String = when (operation) {
+                    "home" -> fixture.client.home(offlineOnly = offlineOnly).title
+                    "detail" -> fixture.client.detail("123", offlineOnly = offlineOnly).summary.title
+                    else -> fixture.client.directory("123", offlineOnly = offlineOnly).chapters.single().title
+                }
+                assertEquals("retained", read())
+                body = "refreshed"
+                assertEquals("retained", read())
+                assertEquals(1, fixture.nativeUrls.size)
+
+                val readsBeforeRefresh = cacheReads
+                assertEquals("refreshed", withSourceReadRefresh { read() })
+                assertEquals("Fresh reads must bypass the real gateway's raw-cache lookup", readsBeforeRefresh, cacheReads)
+                assertEquals(2, fixture.nativeUrls.size)
+                assertEquals("refreshed", read())
+                assertEquals("refreshed", withSourceReadRefresh { read(offlineOnly = true) })
+                assertEquals("Ordinary and offline reads must retain the newly classified cache", 2, fixture.nativeUrls.size)
+            }
+        }
+    }
+
     @Test fun resumeStepZeroConsumesSnapshotOnceThenUsesOriginalNativeStepOne() = runBlocking {
         fixture(native = { request -> response(request, if (request.url.path == "/bootstrap") "verification" else "page") },
             mutation = "api.buildSearchRequestV1=()=>net(origin+'/bootstrap');").use { fixture ->
@@ -424,9 +467,8 @@ class SourceSearchClientInstrumentedTest {
 /** Original producer archives + raw synthetic producer snapshots; all egress is the real fake-transport gateway. */
 @RunWith(AndroidJUnit4::class)
 class SourcePolicyClientCustodyInstrumentedTest {
-    @Test fun originalForumV2ArchivesUseNegotiatedClientApiAndNativeRawSourceAdmission() = runBlocking {
+    @Test fun originalForumV3ArchivesPreserveListedPhysicalOrderAndIndependentAllAuthorChronology() = runBlocking {
         for (signed in listOf(true, false)) candidate("yamibo", signed).use { fixture ->
-            assertEquals(2, fixture.packageInfo.sourcePolicy!!.forum!!.pageVersion)
             fun row(pid: String, author: String, number: String?, body: String): String =
                 """{"pid":"$pid","tid":"86420","authorid":"$author","author":"Fixture author",${if (number == null) "" else "\"number\":\"$number\","}"message":${JsonPrimitive(body)}}"""
             fun response(vararg rows: String) = """{"Variables":{"page":"1","ppp":"3","thread":{"tid":"86420","authorid":"2468","author":"Fixture owner","subject":"Synthetic native catalogue","replies":"5"},"postlist":[${rows.joinToString(",")}]}}"""
@@ -435,14 +477,17 @@ class SourcePolicyClientCustodyInstrumentedTest {
             val ordinaryReply = row("9002", "9753", "2", "<p>Reply.</p>")
             val continuation = row("9003", "2468", "3", "<p>Owner continuation.</p>")
             val cases = listOf(
-                response(row("9001", "2468", "1", links), ordinaryReply, continuation) to
+                Triple(response(row("9001", "2468", "1", links), continuation, ordinaryReply),
                     ForumCatalogueSource(ForumCatalogueSourceKind.FIRST, "9001", "2468", 0, 1),
-                response(intro, row("9006", "2468", "9", links), ordinaryReply, continuation) to
+                    listOf("9001", "9003", "9002")),
+                Triple(response(intro, row("9006", "2468", "9", links), ordinaryReply, continuation),
                     ForumCatalogueSource(ForumCatalogueSourceKind.LISTED_SECOND, "9006", "2468", 1, 9),
-                response(intro, row("9002", "9753", null, "<p>Floorless reply.</p>"), row("9003", "2468", "2", links)) to
+                    listOf("9001", "9002", "9003")),
+                Triple(response(intro, row("9002", "9753", null, "<p>Floorless reply.</p>"), row("9003", "2468", "2", links)),
                     ForumCatalogueSource(ForumCatalogueSourceKind.DECLARED_FLOOR_TWO, "9003", "2468", 2, 2),
+                    listOf("9001", "9002", "9003")),
             )
-            for ((body, expected) in cases) {
+            for ((body, expected, physicalOrder) in cases) {
                 fixture.responseOverride = { request -> fixture.response(request, body) }
                 val revision = fixture.revision; val generation = fixture.generation
                 val lease = SourceReadLease("org.tsuyomi.yamibo", fixture.packageInfo.packageSha256,
@@ -456,6 +501,12 @@ class SourcePolicyClientCustodyInstrumentedTest {
                 assertEquals(expected, page.catalogueSource)
                 assertEquals(listOf("9004", "9005"), page.candidates.map { it.startPid })
                 assertTrue(page.candidates.all { it.provenancePostId == expected.postId })
+                val posts = page.document.blocks.filterIsInstance<ReaderBlock.Post>()
+                val chapterOrder = requireNotNull(page.postOrder)
+                assertEquals(physicalOrder, posts.map { it.postId })
+                assertEquals(listOf("9001", "9002", "9003"), chapterOrder)
+                assertEquals(posts.map { it.postId }.toSet(), chapterOrder.toSet())
+                assertEquals("9753", posts.single { it.postId == "9002" }.authorId)
                 if (expected.kind == ForumCatalogueSourceKind.LISTED_SECOND)
                     assertFalse(page.document.blocks.filterIsInstance<ReaderBlock.Post>().any { it.postId == expected.postId })
                 assertEquals(before + 1, fixture.urls.size)

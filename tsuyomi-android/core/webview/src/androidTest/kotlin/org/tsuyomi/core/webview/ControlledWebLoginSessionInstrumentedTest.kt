@@ -5,6 +5,7 @@
 package org.tsuyomi.core.webview
 
 import android.net.Uri
+import java.net.URI
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -20,6 +21,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -151,6 +153,118 @@ class ControlledWebLoginSessionInstrumentedTest {
         val stored = requireNotNull(VerifiedBrowserSessionStore(credentials).getSnapshot(partition)).session
         assertEquals("session=fixture", stored.requestCookies)
         assertEquals(expectedUserAgent, stored.userAgent)
+    }
+
+    @Test
+    fun interactive_completion_retires_proven_owner_and_legacy_private_partition() = runBlocking(Dispatchers.Main) {
+        val sessions = VerifiedBrowserSessionStore(credentials)
+        sessions.put(partition, VerifiedBrowserSession("session=account-a", "fixture-agent"))
+        sessions.observeDurableAccount(partition, "publisher", "account-a")
+        val previous = sessions.privatePartition(partition.sourceId)
+        val previousCachePartition = requireNotNull(sessions.getSnapshot(partition)).cachePartitionId
+        val session = ControlledWebLoginSession(context, partition.sourceId, setOf(origin), credentials)
+        session.open("${origin.canonical}/login")
+        try {
+            setCookie(origin.canonical, "session=account-b; Secure")
+            assertTrue(session.finish())
+        } finally { session.cancel() }
+        assertNull(sessions.durableAccount(partition, "publisher"))
+        assertNotEquals(previous, sessions.privatePartition(partition.sourceId))
+        assertTrue(requireNotNull(sessions.getSnapshot(partition)).session.requestCookies.contains("account-b"))
+        assertNotEquals(previousCachePartition, requireNotNull(sessions.getSnapshot(partition)).cachePartitionId)
+    }
+
+    @Test
+    fun interactive_logout_with_no_cookies_retires_owner_partition_and_saved_jar() = runBlocking(Dispatchers.Main) {
+        val sessions = VerifiedBrowserSessionStore(credentials)
+        sessions.put(partition, VerifiedBrowserSession("session=account-a", "fixture-agent"))
+        sessions.observeDurableAccount(partition, "publisher", "account-a")
+        val previous = sessions.privatePartition(partition.sourceId)
+        val session = ControlledWebLoginSession(context, partition.sourceId, setOf(origin), credentials)
+        session.open("${origin.canonical}/login")
+        try {
+            clearCookies()
+            assertTrue(session.finish())
+        } finally { session.cancel() }
+        assertNull(sessions.durableAccount(partition, "publisher"))
+        assertNull(sessions.getSnapshot(partition))
+        assertNotEquals(previous, sessions.privatePartition(partition.sourceId))
+    }
+
+    @Test
+    fun automatic_completion_preserves_proven_owner_and_private_partition() = runBlocking(Dispatchers.Main) {
+        val sessions = VerifiedBrowserSessionStore(credentials)
+        sessions.put(partition, VerifiedBrowserSession("session=account-a", "fixture-agent"))
+        sessions.observeDurableAccount(partition, "publisher", "account-a")
+        val previous = sessions.privatePartition(partition.sourceId)
+        val previousCachePartition = requireNotNull(sessions.getSnapshot(partition)).cachePartitionId
+        val session = ControlledWebLoginSession(context, partition.sourceId, setOf(origin), credentials)
+        session.open("${origin.canonical}/login")
+        try {
+            setCookie(origin.canonical, "challenge=renewed; Secure")
+            session.automaticFinish()
+        } finally { session.cancel() }
+        assertEquals("account-a", sessions.durableAccount(partition, "publisher"))
+        assertEquals(previous, sessions.privatePartition(partition.sourceId))
+        assertEquals(previousCachePartition, requireNotNull(sessions.getSnapshot(partition)).cachePartitionId)
+    }
+
+    @Test
+    fun opening_login_evicts_idle_browser_on_main_before_clearing_its_cookies() = runBlocking(Dispatchers.Main) {
+        val previous = ControlledWebLoginSession.idleBrowserEvictor
+        var evicted = false
+        ControlledWebLoginSession.idleBrowserEvictor = {
+            assertEquals(android.os.Looper.getMainLooper(), android.os.Looper.myLooper())
+            evicted = true
+            setCookie(origin.canonical, "idle=old-source; Secure")
+        }
+        val session = ControlledWebLoginSession(context, partition.sourceId, setOf(origin), credentials)
+        try {
+            session.open("${origin.canonical}/login")
+            assertTrue(evicted)
+            assertNull(CookieManager.getInstance().getCookie(origin.canonical))
+        } finally {
+            session.cancel()
+            ControlledWebLoginSession.idleBrowserEvictor = previous
+        }
+    }
+
+    @Test
+    fun browser_read_error_filter_ignores_subresources_and_retired_views() = runBlocking(Dispatchers.Main) {
+        val view = WebView(context)
+        val retired = WebView(context)
+        fun request(mainFrame: Boolean) = object : WebResourceRequest {
+            override fun getUrl(): Uri = Uri.parse("${origin.canonical}/favicon.ico")
+            override fun isForMainFrame(): Boolean = mainFrame
+            override fun isRedirect(): Boolean = false
+            override fun hasGesture(): Boolean = false
+            override fun getMethod(): String = "GET"
+            override fun getRequestHeaders(): Map<String, String> = emptyMap()
+        }
+        try {
+            assertFalse(isActiveMainFrameError(view, view, request(false)))
+            assertFalse(isActiveMainFrameError(retired, view, request(true)))
+            assertFalse(isActiveMainFrameError(view, view, null))
+            assertTrue(isActiveMainFrameError(view, view, request(true)))
+        } finally { view.destroy(); retired.destroy() }
+    }
+
+    @Test
+    fun browser_read_returns_settled_allowed_page_url_and_waits_for_localized_titles() = runBlocking(Dispatchers.Main) {
+        val view = WebView(context)
+        val fallback = URI("${origin.canonical}/reader.php?aid=42")
+        val redirected = "${origin.canonical}/novel/0/42/index.htm"
+        try {
+            view.loadDataWithBaseURL(redirected, "<html><body>Settled directory</body></html>", "text/html", "utf-8", redirected)
+            withTimeout(5_000) { awaitProgress100(view) }
+            assertEquals(URI(redirected), settledAllowedUrl(view.url, fallback, setOf(origin)))
+            assertEquals(fallback, settledAllowedUrl("about:blank", fallback, setOf(origin)))
+            assertEquals(fallback, settledAllowedUrl("https://other.example/", fallback, setOf(origin)))
+            assertEquals(fallback, settledAllowedUrl("not a URI", fallback, setOf(origin)))
+            listOf("Just a moment", "ATTENTION REQUIRED", "Checking your browser", "Security check", "请稍候", "安全检查", "正在验证", "DDoS-Guard")
+                .forEach { assertTrue(isChallengeTitle(it)) }
+            assertFalse(isChallengeTitle("A normal chapter"))
+        } finally { view.destroy() }
     }
 
     @Test

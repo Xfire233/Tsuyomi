@@ -37,7 +37,8 @@ import kotlinx.coroutines.withContext
  */
 class SourceCredentialStore(
     context: Context,
-    private val aead: AeadPort = AndroidKeyStoreAesGcm(),
+    private val aead: AeadPort = defaultAead,
+    private val readPort: ReadPort = defaultRead,
 ) {
     private val directory: File = File(context.noBackupFilesDir, DIRECTORY_NAME).canonicalFile
     private val random = SecureRandom()
@@ -58,15 +59,22 @@ class SourceCredentialStore(
 
     /** All store instances share this directory owner, including replacement and corrupt deletion. */
     fun <T> withExclusiveAccess(block: () -> T): T {
-        if (lifecycle.access.get()?.let { it.active && it.mutating } == true) return block()
+        if (lifecycle.access.get()?.let { it.active && it.mutating } == true) {
+            return synchronized(lifecycle) { block() }
+        }
         lifecycle.permit.acquire()
         lifecycle.access.set(lifecycle.synchronousAccess)
-        try { return block() }
+        try { return synchronized(lifecycle) { block() } }
         finally { lifecycle.access.remove(); lifecycle.permit.release() }
     }
-    /** Publication tokens permit admission reads and their proven-corrupt cleanup, never put/delete. */
-    internal fun <T> withSnapshotAccess(block: () -> T): T =
-        if (lifecycle.access.get()?.active == true) block() else withExclusiveAccess(block)
+    /** Cold reads and corrupt cleanup share the directory's IO exclusion with credential writers. */
+    internal fun <T> withSnapshotAccess(block: () -> T): T {
+        if (lifecycle.access.get()?.active == true) return synchronized(lifecycle) { block() }
+        lifecycle.permit.acquire()
+        lifecycle.access.set(CredentialAccess())
+        try { return synchronized(lifecycle) { block() } }
+        finally { lifecycle.access.remove(); lifecycle.permit.release() }
+    }
 
 
     /** Acquire/release on IO so a synchronous browser writer cannot block the releasing UI thread. */
@@ -98,6 +106,10 @@ class SourceCredentialStore(
         val permit = Semaphore(1)
         val access = ThreadLocal<CredentialAccess?>()
         val synchronousAccess = CredentialAccess(mutating = true)
+        val snapshots = HashMap<String, CachedSnapshot>()
+        val owners = HashMap<String, CachedOwner>()
+        val revisions = HashMap<String, String?>()
+        val files = HashMap<SourceCredentialPartition, File>()
     }
 
     /** A copied context on a foreign writer Job has no snapshot/cleanup access to this owner. */
@@ -114,6 +126,37 @@ class SourceCredentialStore(
         override fun restoreThreadContext(context: CoroutineContext, oldState: CredentialAccess?) {
             lifecycle.access.set(oldState)
         }
+    }
+
+    private sealed interface CachedSnapshot {
+        class Present(val aead: AeadPort, val snapshot: SourceCredentialSnapshot) : CachedSnapshot
+        data object Absent : CachedSnapshot
+    }
+    private sealed interface CachedOwner {
+        class Present(val aead: AeadPort, val custody: String, val publisher: String, val account: String?) : CachedOwner
+        data object Absent : CachedOwner
+    }
+
+    /** Custom read ports deliberately bypass memoization so injected IO failures stay observable. */
+    fun interface ReadPort { fun readBytes(file: File): ByteArray }
+
+    private fun clearMemo() {
+        lifecycle.snapshots.values.forEach { (it as? CachedSnapshot.Present)?.snapshot?.plaintext?.fill(0) }
+        lifecycle.snapshots.clear()
+        lifecycle.owners.clear()
+        lifecycle.revisions.clear()
+    }
+
+    /** Invalidate shared memos after an out-of-band credential-file change, without touching files. */
+    fun invalidateMemoryCache(partition: SourceCredentialPartition? = null) = withSnapshotAccess {
+        if (partition == null) clearMemo() else forget(fileFor(partition))
+    }
+
+    private fun forget(file: File) {
+        (lifecycle.snapshots.remove(file.name) as? CachedSnapshot.Present)?.snapshot?.plaintext?.fill(0)
+        lifecycle.revisions.remove(file.name)
+        lifecycle.owners.remove(file.name)
+        lifecycle.owners.remove(file.name + ".owner")
     }
 
     init {
@@ -168,9 +211,35 @@ class SourceCredentialStore(
     }
 
     /** Returns the decrypted value together with an opaque revision for credential-bound caches. */
-    fun getSnapshot(partition: SourceCredentialPartition): SourceCredentialSnapshot? = withSnapshotAccess {
+    fun getSnapshot(partition: SourceCredentialPartition): SourceCredentialSnapshot? {
+        synchronized(lifecycle) {
+            cachedSnapshot(partition)?.let { return copySnapshot(it) }
+            if (readPort === defaultRead && lifecycle.snapshots[fileFor(partition).name] === CachedSnapshot.Absent) return null
+        }
+        return withSnapshotAccess { authenticatedSnapshot(partition)?.let(::copySnapshot) }
+    }
+
+    private fun copySnapshot(snapshot: SourceCredentialSnapshot) = SourceCredentialSnapshot(
+        snapshot.plaintext.copyOf(), snapshot.cachePartitionId, snapshot.storageRevision,
+    )
+
+    private fun cachedSnapshot(partition: SourceCredentialPartition): SourceCredentialSnapshot? =
+        if (readPort !== defaultRead) null else
+            (lifecycle.snapshots[fileFor(partition).name] as? CachedSnapshot.Present)
+                ?.takeIf { it.aead === aead }?.snapshot
+
+    private fun authenticatedSnapshot(partition: SourceCredentialPartition): SourceCredentialSnapshot? {
+        cachedSnapshot(partition)?.let { return it }
         val source = fileFor(partition)
-        if (!source.exists()) return@withSnapshotAccess null
+        if (readPort === defaultRead && lifecycle.snapshots[source.name] === CachedSnapshot.Absent) return null
+        if (!source.exists()) {
+            forget(source)
+            if (readPort === defaultRead) {
+                lifecycle.snapshots[source.name] = CachedSnapshot.Absent
+                lifecycle.revisions[source.name] = null
+            }
+            return null
+        }
         val encoded = readRecord(source)
         val record = try {
             CredentialRecord.decode(encoded)
@@ -179,33 +248,38 @@ class SourceCredentialStore(
             throw CredentialStorageException(CredentialStorageError.CORRUPT_OR_UNAUTHENTICATED)
         }
         val plaintext = try {
-            aead.decrypt(
-                AeadCiphertext(record.iv, record.ciphertext),
-                partition.aad(record.schemaVersion, record.cachePartitionId),
-            )
+            aead.decrypt(AeadCiphertext(record.iv, record.ciphertext), partition.aad(record.schemaVersion, record.cachePartitionId))
         } catch (failure: CredentialStorageException) {
-            if (failure.error == CredentialStorageError.CORRUPT_OR_UNAUTHENTICATED) {
-                invalidate(source)
-            }
+            if (failure.error == CredentialStorageError.CORRUPT_OR_UNAUTHENTICATED) invalidate(source)
             throw failure
         }
         val revision = sha256(encoded)
-        SourceCredentialSnapshot(
-            plaintext = plaintext,
-            cachePartitionId = record.cachePartitionId?.toHex() ?: revision,
-            storageRevision = revision,
-        )
+        val snapshot = SourceCredentialSnapshot(plaintext, record.cachePartitionId?.toHex() ?: revision, revision)
+        if (readPort === defaultRead) {
+            forget(source)
+            lifecycle.snapshots[source.name] = CachedSnapshot.Present(aead, snapshot)
+            lifecycle.revisions[source.name] = revision
+        }
+        return snapshot
     }
 
     /** Live change detection only: this fingerprint does not decode or authenticate the record. */
-    fun recordRevision(partition: SourceCredentialPartition): String? = withSnapshotAccess {
-        val source = fileFor(partition)
-        if (!source.exists()) return@withSnapshotAccess null
-        sha256(readRecord(source))
+    fun recordRevision(partition: SourceCredentialPartition): String? {
+        synchronized(lifecycle) {
+            val name = fileFor(partition).name
+            if (readPort === defaultRead && lifecycle.revisions.containsKey(name)) return lifecycle.revisions[name]
+        }
+        return withSnapshotAccess {
+            val source = fileFor(partition)
+            if (readPort === defaultRead && lifecycle.revisions.containsKey(source.name)) return@withSnapshotAccess lifecycle.revisions[source.name]
+            val revision = if (source.exists()) sha256(readRecord(source)) else null
+            if (readPort === defaultRead) lifecycle.revisions[source.name] = revision
+            revision
+        }
     }
 
     private fun readRecord(source: File): ByteArray = try {
-        source.readBytes()
+        readPort.readBytes(source)
     } catch (_: IOException) {
         throw CredentialStorageException(CredentialStorageError.UNAVAILABLE)
     }
@@ -216,12 +290,16 @@ class SourceCredentialStore(
     /** Deletes exactly one source/origin partition and leaves every other record untouched. */
     fun delete(partition: SourceCredentialPartition): Boolean = withExclusiveAccess { deleteLocked(partition) }
 
-    internal fun discardCorruptSnapshot(partition: SourceCredentialPartition): Boolean =
-        withSnapshotAccess { deleteLocked(partition) }
+    internal fun discardCorruptSnapshot(partition: SourceCredentialPartition, storageRevision: String): Boolean =
+        withSnapshotAccess {
+            if (recordRevision(partition) == storageRevision) deleteLocked(partition) else false
+        }
 
     private fun deleteLocked(partition: SourceCredentialPartition): Boolean {
         val target = fileFor(partition)
         val owner = File(directory, target.name + ".owner")
+        forget(target)
+        forget(owner)
         val existed = target.exists() || owner.exists()
         if (target.exists() && !target.delete() || owner.exists() && !owner.delete())
             throw CredentialStorageException(CredentialStorageError.DELETE_FAILED)
@@ -256,6 +334,7 @@ class SourceCredentialStore(
         }
         val target = fileFor(partition)
         listOf(target, File(directory, target.name + ".owner")).zip(records).forEach { (file, record) ->
+            forget(file)
             if (record == null) {
                 if (file.exists() && !file.delete()) throw CredentialStorageException(CredentialStorageError.DELETE_FAILED)
             } else writeAtomically(file, record)
@@ -263,40 +342,94 @@ class SourceCredentialStore(
     }
 
     /** Account ownership metadata has a separate encrypted envelope, never a live request revision. */
-    fun durableAccount(partition: SourceCredentialPartition, publisher: String): String? = withSnapshotAccess {
-        readDurableAccount(partition, publisher)
+    fun durableAccount(partition: SourceCredentialPartition, publisher: String): String? {
+        synchronized(lifecycle) {
+            if (readPort === defaultRead) {
+                val name = fileFor(partition).name
+                if (lifecycle.snapshots[name] === CachedSnapshot.Absent) return null
+                val custody = cachedSnapshot(partition)?.cachePartitionId
+                when (val owner = lifecycle.owners[name + ".owner"]) {
+                    CachedOwner.Absent -> if (custody != null) return null
+                    is CachedOwner.Present -> if (owner.aead === aead && owner.custody == custody) return owner.account.takeIf { owner.publisher == publisher }
+                    null -> Unit
+                }
+            }
+        }
+        return withSnapshotAccess { readDurableAccount(partition, publisher) }
     }
 
     fun observeDurableAccount(partition: SourceCredentialPartition, publisher: String, accountId: String) = withExclusiveAccess {
-        require(publisher.isNotBlank() && accountId.isNotBlank() && accountId.length <= 4096)
-        val custody = getSnapshot(partition)?.cachePartitionId ?: return@withExclusiveAccess
+        require(publisher.isNotBlank() && publisher.none(Char::isISOControl) &&
+            accountId.isNotBlank() && accountId.length <= 4096 && accountId.none(Char::isISOControl))
+        val custody = authenticatedSnapshot(partition)?.cachePartitionId ?: return@withExclusiveAccess
         if (readDurableAccount(partition, publisher) == accountId) return@withExclusiveAccess
         writeDurableAccount(partition, publisher, custody, accountId)
     }
 
     /** Explicit signer transfer only. Cookies, UA and metadata remain in their original envelope. */
     fun transferDurableAccount(partition: SourceCredentialPartition, oldPublisher: String, newPublisher: String) = withExclusiveAccess {
-        val custody = getSnapshot(partition)?.cachePartitionId ?: return@withExclusiveAccess
+        val custody = authenticatedSnapshot(partition)?.cachePartitionId ?: return@withExclusiveAccess
         val account = readDurableAccount(partition, oldPublisher)
         writeDurableAccount(partition, newPublisher, custody, account)
     }
 
-    private fun readDurableAccount(partition: SourceCredentialPartition, publisher: String): String? {
-        val custody = getSnapshot(partition)?.cachePartitionId ?: return null
+    /** Interactive identity handoff retires proof even if no replacement cookies were captured. */
+    fun clearDurableAccount(partition: SourceCredentialPartition, renewPrivatePartition: Boolean = true) = withExclusiveAccess {
         val file = File(directory, fileFor(partition).name + ".owner")
-        if (!file.exists()) return null
-        val record = CredentialRecord.decode(readRecord(file))
-        val bytes = aead.decrypt(AeadCiphertext(record.iv, record.ciphertext),
-            partition.aad() + "durable-owner:$custody".encodeToByteArray())
-        return DataInputStream(ByteArrayInputStream(bytes)).use { input ->
-            val savedPublisher = input.readUTF()
-            val account = input.readUTF().takeIf(String::isNotEmpty)
-            require(input.read() == -1)
-            account.takeIf { savedPublisher == publisher }
+        val existed = file.exists()
+        invalidate(file)
+        if (existed || renewPrivatePartition) retirePrivatePartition(partition.sourceId)
+    }
+
+    fun clearDurableAccounts(partitions: Collection<SourceCredentialPartition>) = withExclusiveAccess {
+        partitions.forEach { invalidate(File(directory, fileFor(it).name + ".owner")) }
+        partitions.map { it.sourceId }.distinct().forEach(::retirePrivatePartition)
+    }
+
+    private fun readDurableAccount(partition: SourceCredentialPartition, publisher: String): String? {
+        val custody = authenticatedSnapshot(partition)?.cachePartitionId ?: return null
+        val file = File(directory, fileFor(partition).name + ".owner")
+        if (readPort === defaultRead) when (val owner = lifecycle.owners[file.name]) {
+            CachedOwner.Absent -> return null
+            is CachedOwner.Present -> if (owner.aead === aead && owner.custody == custody) return owner.account.takeIf { owner.publisher == publisher }
+            null -> Unit
         }
+        if (!file.exists()) {
+            if (readPort === defaultRead) lifecycle.owners[file.name] = CachedOwner.Absent
+            return null
+        }
+        try {
+            val record = CredentialRecord.decode(readRecord(file))
+            val bytes = aead.decrypt(AeadCiphertext(record.iv, record.ciphertext),
+                partition.aad() + "durable-owner:$custody".encodeToByteArray())
+            return try {
+                DataInputStream(ByteArrayInputStream(bytes)).use { input ->
+                    val savedPublisher = input.readUTF()
+                    val account = input.readUTF().takeIf(String::isNotEmpty)
+                    savedPublisher.encodeToByteArray(throwOnInvalidSequence = true)
+                    account?.encodeToByteArray(throwOnInvalidSequence = true)
+                    require(savedPublisher.isNotBlank() && savedPublisher.none(Char::isISOControl))
+                    require(account != null && account.isNotBlank() && account.none(Char::isISOControl))
+                    require(input.read() == -1)
+                    if (readPort === defaultRead) lifecycle.owners[file.name] = CachedOwner.Present(aead, custody, savedPublisher, account)
+                    account.takeIf { savedPublisher == publisher }
+                }
+            } finally { bytes.fill(0) }
+        } catch (_: CredentialStorageException) {
+            // A poisoned ownership envelope must not keep an old actor alive.
+        } catch (_: IOException) {
+        } catch (_: IllegalArgumentException) {
+        }
+        invalidate(file)
+        if (readPort === defaultRead) lifecycle.owners[file.name] = CachedOwner.Absent
+        return null
     }
 
     private fun writeDurableAccount(partition: SourceCredentialPartition, publisher: String, custody: String, account: String?) {
+        if (account == null) {
+            invalidate(File(directory, fileFor(partition).name + ".owner"))
+            return
+        }
         val bytes = ByteArrayOutputStream().use { output ->
             DataOutputStream(output).use { it.writeUTF(publisher); it.writeUTF(account.orEmpty()) }
             output.toByteArray()
@@ -309,18 +442,24 @@ class SourceCredentialStore(
     fun noBackupDirectory(): File = directory
 
     private fun invalidate(file: File) {
+        forget(file)
         // Failure remains scoped to this file. Do not scan or clear adjacent source partitions.
         if (file.exists() && !file.delete()) {
             throw CredentialStorageException(CredentialStorageError.DELETE_FAILED)
         }
+        if (readPort === defaultRead && file.name.endsWith(".record")) {
+            lifecycle.snapshots[file.name] = CachedSnapshot.Absent
+            lifecycle.revisions[file.name] = null
+        }
     }
 
-    private fun fileFor(partition: SourceCredentialPartition): File {
+    private fun fileFor(partition: SourceCredentialPartition): File = lifecycle.files.getOrPut(partition) {
         val digest = sha256("${partition.sourceId}\u0000${partition.origin.value}".toByteArray(StandardCharsets.UTF_8))
-        return File(directory, "$digest.record")
+        File(directory, "$digest.record")
     }
 
     private fun writeAtomically(destination: File, content: ByteArray) {
+        forget(destination)
         val temporary = File(directory, ".${destination.name}.${UUID.randomUUID()}.tmp")
         try {
             FileOutputStream(temporary).use { output ->
@@ -397,6 +536,8 @@ class SourceCredentialStore(
     }
 
     private companion object {
+        val defaultAead: AeadPort = AndroidKeyStoreAesGcm()
+        val defaultRead = ReadPort { it.readBytes() }
         val lifecycles = ConcurrentHashMap<String, CredentialLifecycle>()
         const val DIRECTORY_NAME = "source-credentials"
         const val RECORD_MAGIC = 0x54534352 // TSCR

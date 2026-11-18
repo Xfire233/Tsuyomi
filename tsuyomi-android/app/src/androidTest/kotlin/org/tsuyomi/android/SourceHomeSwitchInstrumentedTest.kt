@@ -352,12 +352,14 @@ internal class SourceHomeSwitchInstrumentedTest : SourceFlowInstrumentedTestFixt
         val release = CompletableDeferred<Unit>()
         val store = object : NormalizedSourceStore(context) {
             override fun readHome(sourceId: String, packageRevision: String, credentialRevision: String,
-                selectedFilters: Map<String, String>, cursor: String?): org.tsuyomi.shared.sourcecontract.SourceHomePage? {
+                selectedFilters: Map<String, String>, cursor: String?,
+                onMissingMediaPurpose: (org.tsuyomi.shared.sourcecontract.SourceHomePage) -> Unit,
+            ): org.tsuyomi.shared.sourcecontract.SourceHomePage? {
                 if (sourceId == first.manifest.sourceId.value) {
                     entered.complete(Unit)
                     runBlocking { withTimeout(10_000) { release.await() } }
                 }
-                return super.readHome(sourceId, packageRevision, credentialRevision, selectedFilters, cursor)
+                return super.readHome(sourceId, packageRevision, credentialRevision, selectedFilters, cursor, onMissingMediaPurpose)
             }
         }
         val opened = mutableListOf<String>()

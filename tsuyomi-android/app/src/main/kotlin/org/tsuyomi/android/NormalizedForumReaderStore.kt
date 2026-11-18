@@ -42,13 +42,16 @@ internal class NormalizedForumReaderStore(
     private suspend fun <T> read(lease: ForumSourceLease, suffix: String, decode: (JsonObject) -> T): T? = withContext(Dispatchers.IO) {
         if (!source.isCurrent(lease)) throw CancellationException("Forum cache read retired")
         runCatching {
-            records.readForumRecord(key(lease, suffix))?.let {
+            val bytes = records.readForumRecord(key(lease, suffix)) ?: if (lease.verifierVersion == 3 && !suffix.startsWith("span:")) {
+                records.readForumRecord(key(lease.copy(verifierVersion = 2), suffix))
+            } else null
+            bytes?.let {
                 require(it.size <= 16 * 1024 * 1024)
                 val stored = Json.parseToJsonElement(it.decodeToString()).jsonObject
                 require(stored.int("schema") == 1 && source.rebindCachedLease(ForumCacheCodec.decodeLease(stored.obj("lease"))) == lease)
-                // Rebind only durable offline compatibility; live package/credential fences stay current.
-                val value = JsonObject(stored + ("lease" to ForumCacheCodec.lease(lease)))
-                decode(value)
+                // Rebind durable semantic compatibility only; live package/credential fences stay current.
+                decode(if (stored.text("kind") == "catalogue") stored
+                    else JsonObject(stored + ("lease" to ForumCacheCodec.lease(lease))))
             }
         }.getOrNull()
     }
@@ -213,7 +216,7 @@ internal object ForumCacheCodec {
     private fun document(v: JsonObject, key: String = "document") = ReaderDocumentJsonCodec.decodeHost(v.obj(key).toString())
     fun page(lease: ForumSourceLease, v: ForumPageResult): JsonObject {
         require(v.book == lease.book && v.threadId == lease.threadId && v.ownerId == lease.ownerId)
-        require(v.candidates.size <= 256 || lease.verifierVersion == 2)
+        require(v.candidates.size <= 256 || lease.verifierVersion >= 2)
         return record(lease, "page") {
             put("page", v.physicalPage); put("complete", v.pageComplete); put("next", v.nextPhysicalPage?.let(::JsonPrimitive) ?: JsonNull)
             put("end", v.threadEnd); put("bytes", v.normalizedBytes); put("document", ReaderDocumentJsonCodec.encodeHost(v.document))
@@ -231,6 +234,7 @@ internal object ForumCacheCodec {
             } }))
             put("candidates", JsonArray(v.candidates.map(::candidate))); put("candidatesComplete", v.candidatesComplete)
             put("catalogueBoundariesAvailable", v.catalogueBoundariesAvailable)
+            v.postOrder?.let { put("postOrder", JsonArray(it.map(::JsonPrimitive))) }
             put("catalogueSource", v.catalogueSource?.let { selected -> buildJsonObject {
                 put("kind", selected.kind.wireValue); put("postId", selected.postId); put("authorId", selected.authorId)
                 put("listedIndex", selected.listedIndex); put("floor", selected.floor?.let(::JsonPrimitive) ?: JsonNull)
@@ -244,7 +248,7 @@ internal object ForumCacheCodec {
     }
     fun decodePage(v: JsonObject, lease: ForumSourceLease): ForumPageResult {
         require(v.text("kind") == "page")
-        require(v.array("candidates").size <= 256 || lease.verifierVersion == 2)
+        require(v.array("candidates").size <= 256 || lease.verifierVersion >= 2)
         val nav = v.obj("navigation")
         val boundariesAvailable = v["catalogueBoundariesAvailable"]?.jsonPrimitive?.boolean ?: false
         val candidates = v.array("candidates").map { value ->
@@ -272,10 +276,11 @@ internal object ForumCacheCodec {
                 "absent" -> ForumCoverEvidence.Absent
                 "unresolved" -> ForumCoverEvidence.Unresolved
                 else -> error("Unknown cached cover evidence")
-            } }, v.int("bytes"), boundariesAvailable)
+            } }, v.int("bytes"), boundariesAvailable,
+            v["postOrder"]?.jsonArray?.map { it.jsonPrimitive.content })
     }
     fun catalogue(v: VerifiedForumCatalogue) = record(v.lease, "catalogue") {
-        require(v.entries.size <= if (v.lease.verifierVersion == 2) 4096 else 256)
+        require(v.entries.size <= if (v.lease.verifierVersion >= 2) 4096 else 256)
         put("catalogueFormat", 2)
         put("fingerprint", v.fingerprint); put("verifiedAt", v.verifiedAt.toString()); put("dependencies", dependencies(v.dependencies))
         put("entries", JsonArray(v.entries.map { e -> buildJsonObject {
@@ -285,7 +290,7 @@ internal object ForumCacheCodec {
     }
     fun decodeCatalogue(v: JsonObject, lease: ForumSourceLease): VerifiedForumCatalogue {
         require(v.text("kind") == "catalogue")
-        require(v.array("entries").size <= if (lease.verifierVersion == 2) 4096 else 256)
+        require(v.array("entries").size <= if (lease.verifierVersion >= 2) 4096 else 256)
         val format = v["catalogueFormat"]?.jsonPrimitive?.int ?: 1
         require(format in 1..2)
         var entries = v.array("entries").map { element ->
@@ -304,7 +309,8 @@ internal object ForumCacheCodec {
             val next = chronological.mapIndexed { index, entry -> entry.candidate.entryId to chronological.getOrNull(index + 1)?.candidate?.startPid }.toMap()
             entries = entries.map { it.copy(candidate = it.candidate.copy(nextStartPid = next[it.candidate.entryId])) }
         }
-        val fingerprint = if (format == 1) org.tsuyomi.reader.engine.forumCatalogueFingerprint(lease, entries, dependencies) else v.text("fingerprint")
+        val fingerprint = if (format == 1 || decodeLease(v.obj("lease")).verifierVersion != lease.verifierVersion)
+            org.tsuyomi.reader.engine.forumCatalogueFingerprint(lease, entries, dependencies) else v.text("fingerprint")
         return VerifiedForumCatalogue(lease, fingerprint, Instant.parse(v.text("verifiedAt")), entries, dependencies)
     }
     fun span(v: VerifiedForumSpan) = record(v.lease, "span") {

@@ -355,6 +355,7 @@ data class SourceDirectory(
     val bookIdentity: BookIdentity.Remote,
     val chapters: List<SourceChapter>,
     val unit: SourceDirectoryUnit = SourceDirectoryUnit.CHAPTER,
+    val complete: Boolean = true,
 ) {
     init {
         require(chapters.isNotEmpty()) { "Directory cannot be empty" }

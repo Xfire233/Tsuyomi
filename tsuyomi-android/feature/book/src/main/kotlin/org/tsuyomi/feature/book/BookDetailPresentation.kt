@@ -564,7 +564,6 @@ private fun DetailContent(
         localState.completedChapterIds,
         localState.updatedChapterIds,
         descending,
-        cacheState.chapters,
     ) {
         allChapters
             .mapIndexed { ordinal, chapter ->
@@ -573,7 +572,6 @@ private fun DetailContent(
                     current = chapter.contentId == currentChapterId && chapter.fragment == localState.progressFragment,
                     read = chapter.contentId in localState.completedChapterIds,
                     updated = chapter.contentId in localState.updatedChapterIds,
-                    downloaded = cacheState.chapters[chapter.contentId] == DetailChapterCachePhase.CACHED,
                     navigationOrdinal = ordinal,
                     authoredOccurrence = authoredNavigation,
                 )
@@ -724,6 +722,7 @@ private fun DetailContent(
                             onToggleOrder = onToggleOrder,
                             unit = resolvedDirectoryState.value.unit,
                         )
+                        DetailDirectoryCompletenessNote(resolvedDirectoryState.value.complete)
                     }
                     if (directoryRecoveryVisible) item(key = "directory-refresh-failure") {
                         DetailFailure(requireNotNull(directoryRefreshFailure), onRetryDirectory, onUseOfflineCache,
@@ -765,7 +764,7 @@ private fun DetailContent(
                                         onCacheAction = onCacheAction,
                                     )
                                 } else {
-                                    DetailChapterRow(chapter, onSelectChapter)
+                                    DetailChapterRow(chapter, onSelectChapter, cacheState)
                                 }
                             }
                         }
@@ -919,13 +918,12 @@ private fun EinkBookDetailContent(
     val directory = (directoryState as? BookScreenState.Content)?.value?.takeIf { directoryAvailable && it.identity == identity }
     val chapters = directory?.navigationTargets.orEmpty()
     val visible = remember(chapters, directory?.authoredNavigation, unreadOnly, descending, localState.completedChapterIds,
-        localState.updatedChapterIds, localState.progressChapterId, localState.progressFragment, selectedChapterId, cacheState.chapters) {
+        localState.updatedChapterIds, localState.progressChapterId, localState.progressFragment, selectedChapterId) {
         val rows = chapters.mapIndexed { ordinal, chapter ->
             DetailChapterItem(chapter,
                 current = chapter.contentId == (selectedChapterId ?: localState.progressChapterId) && chapter.fragment == localState.progressFragment,
                 read = chapter.contentId in localState.completedChapterIds,
                 updated = chapter.contentId in localState.updatedChapterIds,
-                downloaded = cacheState.chapters[chapter.contentId] == DetailChapterCachePhase.CACHED,
                 navigationOrdinal = ordinal,
                 authoredOccurrence = directory?.authoredNavigation == true)
         }
@@ -1014,8 +1012,11 @@ private fun EinkBookDetailContent(
                     onOpenMetadataVerification, Modifier.fillMaxWidth())
                 metadataKeys.getOrNull(index) == "directory-refresh-failure" -> DetailFailure(requireNotNull(directoryRefreshFailure), onRetryDirectory,
                     onUseOfflineCache, onOpenVerification, Modifier.fillMaxWidth())
-                metadataKeys.getOrNull(index) == "directory" -> DetailDirectoryHeader(chapters.size, unreadOnly, chapters.isNotEmpty(), descending,
-                    onToggleUnreadOnly, onToggleOrder, unit = requireNotNull(directory).unit)
+                metadataKeys.getOrNull(index) == "directory" -> Column {
+                    DetailDirectoryHeader(chapters.size, unreadOnly, chapters.isNotEmpty(), descending,
+                        onToggleUnreadOnly, onToggleOrder, unit = requireNotNull(directory).unit)
+                    DetailDirectoryCompletenessNote(requireNotNull(directory).complete)
+                }
                 metadataKeys.getOrNull(index) == "cache-selection" -> {
                     val selectable = visible.filter { cacheState.chapters[it.chapter.contentId] != DetailChapterCachePhase.CACHED }.mapTo(linkedSetOf()) { it.chapter.contentId }
                     DetailCacheSelectionToolbar(cacheState, selectable, onCacheAction, remember { FocusRequester() })
@@ -1034,8 +1035,16 @@ private fun EinkBookDetailContent(
                         }, unit = requireNotNull(directory).unit)
                     else {
                         val chapter = chapterItem.chapter
+                        val cachePhaseLabel = when (cacheState.chapters[chapter.contentId]) {
+                            DetailChapterCachePhase.QUEUED -> stringResource(R.string.book_cache_queued)
+                            DetailChapterCachePhase.CACHING -> stringResource(R.string.book_cache_caching)
+                            DetailChapterCachePhase.CACHED -> stringResource(R.string.book_chapter_downloaded)
+                            DetailChapterCachePhase.FAILED -> stringResource(R.string.book_cache_failed)
+                            DetailChapterCachePhase.CANCELLED -> stringResource(R.string.book_cache_cancelled)
+                            null -> null
+                        }
                         val chapterModifier = Modifier.testTag("detail-chapter-${chapter.contentId}").semantics {
-                            stateDescription = listOfNotNull(cacheState.chapters[chapter.contentId]?.name,
+                            stateDescription = listOfNotNull(cachePhaseLabel,
                                 if (chapter.contentId in localState.completedChapterIds) "已读" else "未读",
                                 "当前阅读".takeIf { chapterItem.current },
                                 "有更新".takeIf { chapter.contentId in localState.updatedChapterIds }).joinToString("，")
@@ -1045,7 +1054,7 @@ private fun EinkBookDetailContent(
                             onCheckedChange = { onCacheAction(DetailCacheAction.Toggle(chapter.contentId)) },
                             enabled = !cacheState.working && cacheState.chapters[chapter.contentId] != DetailChapterCachePhase.CACHED,
                             modifier = chapterModifier.testTag("detail-cache-chapter-${chapter.contentId}"))
-                        else DetailChapterRow(chapterItem, onSelectChapter)
+                        else DetailChapterRow(chapterItem, onSelectChapter, cacheState)
                     }
                 }
             } },

@@ -115,7 +115,6 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
         val input = externalProvider()
         withContext(Dispatchers.Main.immediate) {
             val installed = install(input)
-            assertEquals(2, installed.sourcePolicy?.forum?.pageVersion)
             val requests = CopyOnWriteArrayList<HostHttpRequest>()
             lateinit var flow: SourceFlowController
             flow = controller { pkg ->
@@ -177,7 +176,6 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
         val input = externalProvider()
         withContext(Dispatchers.Main.immediate) {
             val installed = install(input)
-            assertEquals(2, installed.sourcePolicy?.forum?.pageVersion)
             val requests = CopyOnWriteArrayList<HostHttpRequest>()
             lateinit var flow: SourceFlowController
             flow = controller { pkg ->
@@ -1299,11 +1297,10 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
     }
 
     @Test
-    fun v2VerifierMigrationRejectsSavedAndInitialLegacyCachesBeforeOfflineOrOnlineStartup() = runBlocking {
+    fun verifierMigrationRejectsSavedAndInitialLegacyCachesBeforeOfflineOrOnlineStartup() = runBlocking {
         val input = externalProvider()
         withContext(Dispatchers.Main.immediate) {
             val installed = install(input)
-            assertEquals(2, requireNotNull(installed.sourcePolicy?.forum).pageVersion)
             val requests = CopyOnWriteArrayList<HostHttpRequest>()
             lateinit var flow: SourceFlowController
             flow = controller { pkg ->
@@ -1324,15 +1321,14 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
                 val initial = source.load(ForumPageTarget.PhysicalPage(1), false, source.limits.deadlineMillis, source.captureOperation())
                 val current = source.lease(initial)
                 val obsolete = current.copy(verifierVersion = 1)
-                assertEquals(2, current.verifierVersion)
                 assertTrue(source.isCurrent(current))
-                assertFalse("The same package/grant/credentials cannot upgrade historical V2 evidence", source.isCurrent(obsolete))
+                assertFalse("The same package/grant/credentials cannot upgrade historical verifier evidence", source.isCurrent(obsolete))
                 val media = SourceCoverCacheState(null, book.sourceId, installed.packageSha256, source.credentialPartition)
                 val store = flow.forumStore(source, media, summary.canonicalUrl)
                 val marker = "obsolete complete-page cache body"
                 val original = initial.document.blocks.filterIsInstance<ReaderBlock.Post>().first()
                 val obsoletePage = initial.copy(document = initial.document.copy(anchors = emptyMap(), blocks = listOf(
-                    original.copy(blocks = listOf(ReaderBlock.Paragraph("obsolete-body", marker))))), postPresentation = emptyList())
+                    original.copy(blocks = listOf(ReaderBlock.Paragraph("obsolete-body", marker))))), postPresentation = emptyList(), postOrder = null)
                 val oldLeaseJson = ForumCacheCodec.lease(obsolete).toString()
                 val pointerKey = SourceSearchStore.digest("forum-initial\u0000${book.storageKey}\u0000${source.fingerprint}")
                 val oldPageKey = SourceSearchStore.digest("$oldLeaseJson\u0000page:1")
@@ -1343,7 +1339,8 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
                         parentFile!!.mkdirs(); writeText(ForumCacheCodec.page(obsolete, obsoletePage).toString())
                     }
                 }
-                for (savedLease in listOf(oldLeaseJson, null, oldLeaseJson.replace("\"verifier\":1", "\"verifier\":3"))) {
+                for (savedLease in listOf(oldLeaseJson, null,
+                    oldLeaseJson.replace("\"verifier\":1", "\"verifier\":${current.verifierVersion + 1}"))) {
                     withContext(Dispatchers.IO) {
                         File(context.noBackupFilesDir, "normalized-source-content/forum/$pointerKey.json").writeText(oldLeaseJson)
                     }
@@ -1368,7 +1365,6 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
                     val beforeOnline = requests.size
                     restoring.start(installed, offline = false)
                     assertNull(restoring.mountedFailure)
-                    assertEquals(2, restoring.state?.lease?.verifierVersion)
                     assertNotNull(restoring.state?.document)
                     assertFalse(restoring.state!!.document!!.blocks.flatMap { it.nestedBlocks() }.any { it.canonicalAnchorText()?.contains(marker) == true })
                     assertEquals("Online recovery must re-enter the native verifier, not relabel old page 1", 1,
@@ -4801,11 +4797,30 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
                 assertEquals(false, detail.favoritePresence(installed, identity))
                 assertNull(flow.modern.confirmedFavoriteChanged(installed, identity))
                 act(true, true)
+                val beforeLocalRestore = requests
+                lateinit var recreated: SourceFlowController
+                recreated = controller { pkg ->
+                    val client = SourceExtensionClient.open(pkg, SourceGatewayFactory.create(context, pkg, wire, directActionTokens),
+                        nativeReadLease = { operation, remote, chapter -> recreated.modern.nativeReadLease(pkg, operation, remote, chapter) },
+                        favoriteWriteAdmission = { lease -> recreated.modern.admitFavoriteWrite(pkg, lease) })
+                    ExtensionSourceFlowSession(client, { throw AssertionError("Local display restore must not verify") },
+                        SourceGatewayFactory.searchCredentialAuthority(context, pkg), SourceGatewayFactory.credentialStorageRevision(context, pkg))
+                }
+                recreated.use {
+                    it.open(installed)
+                    it.prepareBook(book)
+                    assertEquals(true, it.modern.favoritePresence(installed, identity))
+                    assertFalse("Stored membership does not install live account/write readiness", it.modern.authenticated)
+                }
+                assertEquals("Controller/process restoration reads display knowledge without network", beforeLocalRestore, requests)
+                flow.prepareChapter(org.tsuyomi.shared.sourcecontract.SourceChapter("unread-chapter", "Another chapter",
+                    "https://bbs.yamibo.com/thread-86420-2-1.html"))
+                assertEquals("Selecting another chapter does not expire confirmed membership", true, detail.favoritePresence(installed, identity))
                 val other = book.copy(identity = BookIdentity.Remote(id, "86422"), title = "Another selection")
                 flow.prepareBook(other)
                 flow.prepareBook(book)
                 assertNull("Selection ABA cannot revive a target", flow.modern.confirmedFavoriteChanged(installed, identity))
-                assertEquals(false, detail.favoritePresence(installed, identity))
+                assertEquals("Book navigation cannot reveal the older opposite complete snapshot", true, detail.favoritePresence(installed, identity))
                 act(true, false)
                 val beforeSettings = requests
                 library.setFavoritesPullEnabled(id, false)

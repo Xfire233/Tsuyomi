@@ -10,6 +10,23 @@ import org.junit.Test
 import org.tsuyomi.shared.sourcecontract.*
 
 class SourceProjectionJsonCodecTest {
+    @Test fun favoriteMembershipCompletenessDefaultsStrictlyAndIsIndependentOfPagination() {
+        val root = projectionRoot("""{"schemaVersion":1,"sourceId":"$projectionSource","requestId":"request","accountId":null,"topology":"flat","items":[],"nextCursor":null,"complete":true}""")
+        fun decode(value: JsonObject) = SourceProjectionJsonCodec.favorites(value, projectionSource, "request", null, null, projectionOrigins)
+        assertTrue(decode(root).membershipComplete)
+        for (complete in listOf(true, false)) {
+            val page = JsonObject(root + mapOf("complete" to JsonPrimitive(complete),
+                "nextCursor" to if (complete) JsonNull else JsonPrimitive("next")))
+            for (membership in listOf(true, false)) {
+                assertEquals(membership, decode(JsonObject(page + ("membershipComplete" to JsonPrimitive(membership)))).membershipComplete)
+            }
+        }
+        for (value in listOf(JsonNull, JsonPrimitive("false"), JsonPrimitive(0), JsonObject(emptyMap()))) {
+            assertEquals(SourceFailureCodeV1.MALFORMED, assertThrows(SourceProjectionException::class.java) {
+                decode(JsonObject(root + ("membershipComplete" to value)))
+            }.code)
+        }
+    }
     @Test fun rawBodyCredentialsReachTrustedProducerWithoutNativeSiteReparse() {
         val body = """<script>window.session='private';</script>{"Variables":{"formhash":"private","unknown":{"x":1}}}"""
         val original = projectionResponse("https://source.example/arbitrary").copy(text = body)
@@ -70,6 +87,34 @@ class SourceProjectionJsonCodecTest {
         val page = decodeCatalogue(projectionCataloguePage())
         assertEquals(2, page.schemaVersion)
         assertNull(page.candidates.single().nextStartPid)
+    }
+    @Test fun forumV3RequiresAnExactOpaqueAllAuthorPostOrderWithoutReorderingPhysicalBody() {
+        val posts = listOf(projectionCataloguePost("10"), projectionCataloguePost("opaque", author = "other"),
+            projectionCataloguePost("5"), projectionCataloguePost("20"))
+        val legacy = projectionCataloguePage(posts = posts)
+        val root = JsonObject(legacy + mapOf("schemaVersion" to JsonPrimitive(3),
+            "postOrder" to JsonArray(listOf("5", "opaque", "10", "20").map(::JsonPrimitive))))
+        val request = SourceForumRequestV1(projectionSource, "attempt", "86420", "86420", SourceForumTargetV1.PhysicalPage(1))
+        val limits = requireNotNull(projectionPackage().sourcePolicy?.forum).limits
+        val admitted = SourceProjectionJsonCodec.forum(root, request, projectionOrigins, limits, 3)
+        assertEquals(3, admitted.schemaVersion)
+        assertEquals(listOf("5", "opaque", "10", "20"), admitted.postOrder)
+        assertEquals(listOf("10", "opaque", "5", "20"), admitted.document.blocks.map { (it as ReaderBlock.Post).postId })
+        for (order in listOf(listOf("10", "5", "20"), listOf("10", "opaque", "5", "5"),
+            listOf("10", "opaque", "5", "foreign"), emptyList())) {
+            assertThrows(IllegalArgumentException::class.java) {
+                SourceProjectionJsonCodec.forum(JsonObject(root + ("postOrder" to JsonArray(order.map(::JsonPrimitive)))),
+                    request, projectionOrigins, limits, 3)
+            }
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            SourceProjectionJsonCodec.forum(JsonObject(root - "postOrder"), request, projectionOrigins, limits, 3)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            SourceProjectionJsonCodec.forum(JsonObject(legacy + ("postOrder" to root.getValue("postOrder"))),
+                request, projectionOrigins, limits, 2)
+        }
+        assertNull(SourceProjectionJsonCodec.forum(legacy, request, projectionOrigins, limits, 2).postOrder)
     }
     @Test fun forumV2RejectsMissingBoundaryRatherThanTreatingItAsTerminal() {
         val root = projectionCataloguePage()

@@ -66,18 +66,22 @@ class VerifiedBrowserSessionStore(
 ) {
     constructor(context: Context) : this(SourceCredentialStore(context))
 
-    fun put(partition: SourceCredentialPartition, session: VerifiedBrowserSession): Unit = credentials.withExclusiveAccess {
+    fun put(
+        partition: SourceCredentialPartition,
+        session: VerifiedBrowserSession,
+        renewCachePartition: Boolean = false,
+    ): Unit = credentials.withExclusiveAccess {
         // Cookie names and values are request state, never evidence of server account identity.
-        credentials.put(partition, encode(session))
+        credentials.put(partition, encode(session), renewCachePartition)
     }
 
-    fun getSnapshot(partition: SourceCredentialPartition): VerifiedBrowserSessionSnapshot? = credentials.withSnapshotAccess {
-        val encrypted = credentials.getSnapshot(partition) ?: return@withSnapshotAccess null
+    fun getSnapshot(partition: SourceCredentialPartition): VerifiedBrowserSessionSnapshot? {
+        val encrypted = credentials.getSnapshot(partition) ?: return null
         val session = decode(encrypted.plaintext) ?: run {
-            credentials.discardCorruptSnapshot(partition)
-            return@withSnapshotAccess null
+            credentials.discardCorruptSnapshot(partition, encrypted.storageRevision)
+            return null
         }
-        VerifiedBrowserSessionSnapshot(session, encrypted.cachePartitionId, encrypted.storageRevision)
+        return VerifiedBrowserSessionSnapshot(session, encrypted.cachePartitionId, encrypted.storageRevision)
     }
 
     /** Live encrypted-record change detection only, not authentication of a browser session. */
@@ -90,6 +94,9 @@ class VerifiedBrowserSessionStore(
         credentials.observeDurableAccount(partition, publisher, accountId)
     fun transferDurableAccount(partition: SourceCredentialPartition, oldPublisher: String, newPublisher: String) =
         credentials.transferDurableAccount(partition, oldPublisher, newPublisher)
+    fun clearDurableAccount(partition: SourceCredentialPartition, renewPrivatePartition: Boolean = true) =
+        credentials.clearDurableAccount(partition, renewPrivatePartition)
+    fun clearDurableAccounts(partitions: Collection<SourceCredentialPartition>) = credentials.clearDurableAccounts(partitions)
     fun activationSnapshot(partition: SourceCredentialPartition): ByteArray = credentials.activationSnapshot(partition)
     fun restoreActivationSnapshot(partition: SourceCredentialPartition, bytes: ByteArray) = credentials.restoreActivationSnapshot(partition, bytes)
     fun privatePartition(sourceId: String): String = credentials.privatePartition(sourceId)

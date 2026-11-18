@@ -1299,6 +1299,48 @@
       "changes": [
         { "path": ["forum", "pageVersion"], "remove": true }
       ]
+    },
+    {
+      "name": "forum-v3-complete-4096-candidate-budget",
+      "expect": "valid",
+      "base": "forum-v2-complete-4096-candidate-budget",
+      "changes": [{ "path": ["forum", "pageVersion"], "value": 3 }],
+      "context": { "hostMinimum": "1.6.0" }
+    },
+    {
+      "name": "forum-v3-requires-host-api-16-even-for-one-candidate",
+      "expect": "semantic-invalid",
+      "base": "forum-v3-complete-4096-candidate-budget",
+      "changes": [{ "path": ["forum", "limits", "maxCandidates"], "value": 1 }],
+      "context": { "hostMinimum": "1.5.0" },
+      "issues": ["host-api"]
+    },
+    {
+      "name": "forum-v3-prerelease-minimum-rejected",
+      "expect": "semantic-invalid",
+      "base": "forum-v3-complete-4096-candidate-budget",
+      "changes": [],
+      "context": { "hostMinimum": "1.6.0-alpha" },
+      "issues": ["host-api"]
+    },
+    {
+      "name": "forum-v3-4097-candidate-budget-rejected",
+      "expect": "invalid",
+      "base": "forum-v3-complete-4096-candidate-budget",
+      "changes": [{ "path": ["forum", "limits", "maxCandidates"], "value": 4097 }]
+    },
+    {
+      "name": "forum-v3-later-minimum-compatible",
+      "expect": "valid",
+      "base": "forum-v3-complete-4096-candidate-budget",
+      "changes": [],
+      "context": { "hostMinimum": "1.7.0" }
+    },
+    {
+      "name": "unknown-forum-page-version-rejected",
+      "expect": "invalid",
+      "base": "forum-v3-complete-4096-candidate-budget",
+      "changes": [{ "path": ["forum", "pageVersion"], "value": 4 }]
     }
   ]
 }

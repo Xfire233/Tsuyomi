@@ -268,7 +268,7 @@ class HxpArchiveVerifier(
 
     companion object {
         /** Current host support shared by package admission, consent rechecks and catalog UI. */
-        val SUPPORTED_HOST_API_VERSION: SemanticVersion = SemanticVersion.parse("1.5.0")
+        val SUPPORTED_HOST_API_VERSION: SemanticVersion = SemanticVersion.parse("1.6.0")
 
         private const val MANIFEST = "manifest.json"
         private const val SIGNATURE = "signature.ed25519"

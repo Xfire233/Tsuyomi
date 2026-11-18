@@ -662,7 +662,7 @@ private class ReaderLayoutItemBuilder(
                     val metadata = buildList {
                         add(block.authorName ?: block.authorId ?: "#${block.postId}")
                         block.floor?.let { add("$it 楼") }
-                        block.createdAt?.let(::add)
+                        block.createdAt?.let { add(formatReaderPostTimestamp(it)) }
                         block.replyToPostId?.let { add("回复 $it") }
                     }.joinToString(" · ")
                     items += ReaderLayoutItem(
@@ -759,4 +759,15 @@ private fun ReaderBlock.readerRichText(): ReaderRichText? = when (this) {
     is ReaderBlock.Quote -> ReaderRichText.create(canonicalAnchorText(), spans)
     is ReaderBlock.Unsupported -> ReaderRichText.create(visibleText, emptyList())
     else -> null
+}
+
+private val READER_POST_TIMESTAMP_FORMATTER =
+    java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", java.util.Locale.CHINA)
+
+private fun formatReaderPostTimestamp(raw: String): String = try {
+    java.time.OffsetDateTime.parse(raw)
+        .atZoneSameInstant(java.time.ZoneId.systemDefault())
+        .format(READER_POST_TIMESTAMP_FORMATTER)
+} catch (_: Exception) {
+    raw
 }

@@ -874,7 +874,7 @@ internal fun ProductionBookCover(
     modifier: Modifier,
 ) {
     val visible = LocalTsuyomiPagerItemVisible.current
-    DisposableEffect(entryKey(entry), entry.book.coverUrl, entry.book.canonicalUrl, visible) {
+    DisposableEffect(entryKey(entry), entry.book.coverUrl, entry.book.canonicalUrl, entry.book.coverPurpose, visible) {
         if (visible) onCoverVisibility(entry, true)
         onDispose { if (visible) onCoverVisibility(entry, false) }
     }

@@ -431,7 +431,7 @@ private fun modernSourceHomeBookAnchor(key: String): String {
     return if (key.substring(MODERN_SOURCE_HOME_METADATA_PREFIX.length, separator).toIntOrNull() == book.length) book else key
 }
 
-private fun SourceThreadMetadataV1.hasDisplayContent(): Boolean = authorReference != null || typeLabel != null || typeId != null ||
+private fun SourceThreadMetadataV1.hasDisplayContent(): Boolean = authorReference != null || typeLabel != null ||
     replyCount != null || viewCount != null || lastActivity != null || pinned || digest
 
 @Composable
@@ -600,7 +600,7 @@ private fun ModernSourceHomePage(owner: SourceRouteOwner, nav: NavHostController
                                 else if (modern.homeAppendFailure) org.tsuyomi.core.ui.R.string.coreui_retry else R.string.modern_source_refresh),
                                 onClick = {
                                     if (loginRequired) owner.navigateToModernReadVerification("home")
-                                    else { owner.beginExplicitNativeRead(); scope.launch {
+                                    else { owner.beginExplicitNativeRead(); if (modern.homeAppendFailure) flow.retryFailedVisibleCovers(); scope.launch {
                                         modern.loadHome(append = modern.homeAppendFailure, selected = page.selectedFilters, recoveryOwnerId = entry.id)
                                     } }
                                 }, style = TsuyomiButtonStyle.TEXT)
@@ -740,19 +740,14 @@ private fun ModernSourceThreadMetadata(thread: SourceThreadMetadataV1, compact: 
     pageContent: Boolean = false, title: String? = null) {
     val context = LocalContext.current
     val configuration = LocalConfiguration.current
-    val lastActivity = remember(thread.lastActivity, context, configuration) {
+    val lastActivity = remember(thread.lastActivity) {
         thread.lastActivity?.let { value ->
-            DateUtils.formatDateTime(
-                context,
-                OffsetDateTime.parse(value).toInstant().toEpochMilli(),
-                DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_SHOW_YEAR or DateUtils.FORMAT_SHOW_TIME,
-            )
+            runCatching { formatModernLocalTimestamp(OffsetDateTime.parse(value).toInstant()) }.getOrDefault(value)
         }
     }
     val style = MaterialTheme.typography.bodySmall
     val color = MaterialTheme.colorScheme.onSurfaceVariant
     val typeText = thread.typeLabel?.let { stringResource(R.string.modern_source_thread_type, it) }
-        ?: thread.typeId?.let { stringResource(R.string.modern_source_thread_type_id, it) }
     if (pageContent) {
         val lines = listOfNotNull(
             title,
@@ -888,7 +883,7 @@ internal fun NavGraphBuilder.modernAccountRoutes(owner: SourceRouteOwner, nav: N
                     stringResource(R.string.modern_source_imported_count, it.importedCount, it.preservedCount, it.notListedCount)
                 })
                 CookieMetadataRecovery(owner)
-                modern.historyObservedAt?.let { Text(stringResource(R.string.modern_source_observed_at, it.toString()), Modifier.padding(16.dp)) }
+                modern.historyObservedAt?.let { Text(stringResource(R.string.modern_source_observed_at, formatModernLocalTimestamp(it)), Modifier.padding(16.dp)) }
                 TsuyomiButton(stringResource(R.string.modern_source_import_missing), onClick = { scope.launch {
                     modern.importHistory(onCommittedLocalChange = owner::notifyLibraryChanged)
                 } }, enabled = modern.history.isNotEmpty() && !modern.working)
@@ -975,7 +970,7 @@ internal fun ModernSourceMirror(owner: SourceRouteOwner, nav: NavHostController,
     RemoteLibraryScreen(sourceId = packageInfo.manifest.sourceId.value, sourceName = packageInfo.manifest.displayName,
         books = modern.favorites, selectedIds = selected, state = state,
         message = if (modern.working) stringResource(R.string.modern_source_loading) else favoriteFailure?.let { modernFailureMessage(it) }
-            ?: modern.receipt ?: modern.favoritesObservedAt?.let { stringResource(R.string.modern_source_observed_at, it.toString()) },
+            ?: modern.receipt ?: modern.favoritesObservedAt?.let { stringResource(R.string.modern_source_observed_at, formatModernLocalTimestamp(it)) },
         refreshFailure = favoriteFailure != null && modern.favorites.isNotEmpty(),
         failureRecovery = if (modern.cookieMetadataRequiredPackage != null) {
             { CookieMetadataRecovery(owner) }
@@ -1052,7 +1047,7 @@ private fun ModernSourceState(modern: ModernSourceController, retry: () -> Unit,
 private fun CookieMetadataRecovery(owner: SourceRouteOwner) {
     if (owner.flow.modern.cookieMetadataRequiredPackage != null) {
         TsuyomiButton(stringResource(R.string.cookie_metadata_complete), onClick = owner::navigateToCookieMetadataCompletion,
-            enabled = !owner.flow.modern.working)
+            enabled = !owner.flow.modern.working, modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
     }
 }
 
@@ -1101,11 +1096,14 @@ internal fun modernFailureMessage(code: String): String {
         "unsupported", "upgrade-required" -> R.string.modern_source_upgrade
         else -> R.string.modern_source_failed
     })
-    val safeCode = if (networkFailure != null) code else SourceFailureCodeV1.entries.firstOrNull { it.wireValue == code }?.wireValue
-        ?: code.takeIf { it == "network-failure" || it == "source-failure" }
-    return if (safeCode == null) message
-        else stringResource(R.string.modern_source_failure_diagnostic, message, safeCode)
+    return message
 }
+
+private val MODERN_LOCAL_TIMESTAMP_FORMATTER =
+    java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", java.util.Locale.CHINA)
+
+private fun formatModernLocalTimestamp(instant: java.time.Instant): String =
+    instant.atZone(java.time.ZoneId.systemDefault()).format(MODERN_LOCAL_TIMESTAMP_FORMATTER)
 
 @Composable
 internal fun favoriteWriteUnavailableMessage(code: String): String = stringResource(favoriteWriteUnavailableMessageResource(code))

@@ -37,6 +37,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
@@ -62,6 +63,7 @@ data class TsuyomiOverflowAction(
     val section: String? = null,
     val selected: Boolean? = null,
     val stateDescription: String? = null,
+    val testTag: String? = null,
 )
 
 /** Material 3 action menu anchored to its own 48dp overflow trigger. */
@@ -149,7 +151,8 @@ fun TsuyomiOverflowMenu(
                                 label = listOfNotNull(section, action.label).joinToString("\n"),
                                 selected = action.selected == true,
                                 enabled = action.enabled,
-                                modifier = Modifier.semantics { action.stateDescription?.let { stateDescription = it } },
+                                modifier = (action.testTag?.let { Modifier.testTag(it) } ?: Modifier)
+                                    .semantics { action.stateDescription?.let { stateDescription = it } },
                                 onClick = {
                                     if (action.menu.isEmpty()) {
                                         setExpanded(false)
@@ -293,7 +296,7 @@ fun TsuyomiOverflowMenu(
                         else -> null
                     },
                     enabled = action.enabled,
-                    modifier = Modifier.semantics {
+                    modifier = (action.testTag?.let { Modifier.testTag(it) } ?: Modifier).semantics {
                         action.selected?.let { selected = it }
                         action.stateDescription?.let { stateDescription = it }
                     },

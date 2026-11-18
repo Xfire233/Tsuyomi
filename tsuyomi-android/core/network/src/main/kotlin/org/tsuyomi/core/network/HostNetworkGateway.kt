@@ -263,10 +263,12 @@ class HostNetworkGateway(
     private val nativeSingleHandoff: HostNativeSingleHandoffTransport? = null,
     private val nativeCookieAuthorityKey: javax.crypto.SecretKey? = null,
     private val publicResourceTransport: HostPublicResourceTransport? = transport as? HostPublicResourceTransport,
-) {
+) : java.io.Closeable {
     private val cookieJar = SourceCookieJar()
     val hasNativeSingleHandoffTransport: Boolean get() = nativeSingleHandoff != null
     val hasNativeCookieCustodySupport: Boolean get() = nativeSingleHandoff != null && nativeCookieAuthorityKey != null
+
+    override fun close() { (transport as? java.io.Closeable)?.close() }
 
     fun nativeReadResponseSlot(): HostNativeReadResponseSlot = HostNativeReadResponseSlot(this)
 

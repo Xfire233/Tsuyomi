@@ -68,6 +68,54 @@ internal class SourceCoverCacheInstrumentedTest : SourceFlowInstrumentedTestFixt
     val composeRule = createComposeRule()
 
     @Test
+    fun continuously_visible_failed_cover_recovers_on_explicit_retry_without_visibility_toggle() = runBlocking {
+        withContext(Dispatchers.Main.immediate) {
+            val bitmap = Bitmap.createBitmap(4, 6, Bitmap.Config.ARGB_8888)
+            val secondStarted = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            var observations = 0
+            val repository = object : CoverRepository {
+                override suspend fun cacheForOffline(request: CoverRequest, commit: suspend (suspend () -> Unit) -> Unit) =
+                    throw AssertionError("Cover retry must not download Reader resources")
+                override suspend fun readOffline(request: CoverRequest, admission: () -> Unit): CoverUiState.Ready? =
+                    throw AssertionError("Cover retry must not read Reader offline resources")
+                override fun cached(request: CoverRequest): CoverUiState.Ready? = null
+                override fun observe(request: CoverRequest): Flow<CoverUiState> = flow {
+                    observations++
+                    if (observations == 1) emit(CoverUiState.Failed(org.tsuyomi.core.media.api.CoverFailureReason.NETWORK, request.fallback))
+                    else {
+                        secondStarted.complete(Unit)
+                        release.await()
+                        emit(CoverUiState.Ready(bitmap))
+                    }
+                }
+            }
+            val presenter = SourceCoverPresenter()
+            val book = summary("fixture.cover", "visible-failure", "可见封面").copy(coverUrl = "https://example.com/visible.png")
+            try {
+                presenter.configure(repository, book.identity.sourceId, "package", "credential")
+                presenter.setVisible(book, true)
+                withTimeout(5_000) { while (presenter.state(book) !is CoverUiState.Failed) kotlinx.coroutines.yield() }
+                presenter.retryFailedVisible()
+                withTimeout(5_000) { secondStarted.await() }
+                presenter.retryFailedVisible()
+                assertEquals("An active retry must not be duplicated", 2, observations)
+                release.complete(Unit)
+                withTimeout(5_000) { while (presenter.state(book) !is CoverUiState.Ready) kotlinx.coroutines.yield() }
+                assertSame(bitmap, (presenter.state(book) as CoverUiState.Ready).bitmap)
+                presenter.retryFailedVisible()
+                assertEquals("Ready covers must not be reloaded", 2, observations)
+                // One visibility removal must retire the key: retries never add visibility references.
+                presenter.setVisible(book, false)
+                presenter.configure(null, null, null, null)
+                presenter.configure(repository, book.identity.sourceId, "package", "credential")
+                presenter.retryFailedVisible()
+                assertEquals(2, observations)
+            } finally { release.complete(Unit); presenter.close(); bitmap.recycle() }
+        }
+    }
+
+    @Test
     fun forum_reader_loading_preserves_shared_covers_and_resolved_absence_retires_them() =
         exerciseReaderCoverLifetime(forum = true)
 

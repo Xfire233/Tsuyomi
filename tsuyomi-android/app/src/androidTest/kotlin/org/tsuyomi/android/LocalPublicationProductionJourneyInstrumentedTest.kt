@@ -1004,7 +1004,7 @@ class LocalPublicationProductionJourneyInstrumentedTest {
         val flow = ViewModelProvider(composeRule.activity)[LocalBookFlow::class.java]
         val identity = checkNotNull(flow.identity)
         composeRule.onNodeWithContentDescription("更多操作").performClick()
-        composeRule.onNodeWithText(if (originalOnly) "删除私有原书" else "彻底删除该书").performClick()
+        composeRule.onNodeWithText(if (originalOnly) "删除原书文件" else "彻底删除该书").performClick()
         composeRule.onNodeWithText("确认").performClick()
         if (originalOnly) composeRule.waitUntil(15_000) {
             runBlocking { application.libraryRepository.book(identity)?.localPublication?.originalAvailable == false } &&

@@ -58,8 +58,13 @@ internal fun ForumReaderRoute(
         reader.retryAfterRenewal(scope, packageInfo) { partition -> owner.coverCacheState(packageInfo, partition) }
     }
     // An unresolved package is not evidence that the activity's media authority disappeared.
-    val cache = if (requestedPackage.first) owner.coverCacheState(packageInfo, reader.credentialPartition)
+    val mediaOwner = packageInfo?.let(owner.flow::sourceMediaSession)
+    val cache = remember(owner, reader, requestedPackage.first, packageInfo, owner.installer.trustedInstalledPackages,
+        reader.credentialPartition, owner.credentialGeneration, mediaOwner, owner.flow.mediaOwnerGeneration,
+        owner.flow.mediaRetirement, owner.flow.modern.authorityGeneration) {
+        if (requestedPackage.first) owner.coverCacheState(packageInfo, reader.credentialPartition)
         else SourceCoverCacheState.Empty
+    }
     reader.bindMedia(cache)
     DisposableEffect(reader) {
         onDispose {
@@ -102,11 +107,15 @@ internal fun ForumReaderRoute(
     val imageGeneration = reader.imageGeneration
     val adjacentPreloadEnabled = org.tsuyomi.core.display.LocalDisplayEnvironment.current.effectiveProfile !=
         org.tsuyomi.core.display.DisplayProfile.EINK
+    val admittedCover = state?.cover as? org.tsuyomi.shared.sourcecontract.ForumCoverEvidence.Present
     LaunchedEffect(reader, documentGeneration, reader.mountedDocumentGeneration, reader.initialLoading, state?.loading,
         state?.failure, reader.mountedFailure, bookmarks != null, requestedFlow != null, adjacentPreloadEnabled,
-        cache.packageRevision, cache.credentialRevision) {
+        cache.packageRevision, cache.credentialRevision, admittedCover?.url, admittedCover?.purpose) {
         val settled = !reader.initialLoading && state?.loading == false && state.failure == null &&
             reader.mountedFailure == null && bookmarks != null && requestedFlow != null
+        if (settled && admittedCover != null && summary.coverUrl.isNullOrBlank()) {
+            owner.flow.modern.adoptCover(summary.copy(coverUrl = admittedCover.url, coverPurpose = admittedCover.purpose))
+        }
         if (settled && reader.flushMountedObservation()) owner.notifyLibraryChanged()
         reader.preloadAdjacent(scope, enabled = settled && adjacentPreloadEnabled, cache = cache)
     }
@@ -158,6 +167,10 @@ internal fun ForumReaderRoute(
             if (reader.awaitingRenewal) reader.retryAfterRenewal(scope, packageInfo) { partition -> owner.coverCacheState(packageInfo, partition) }
             else reader.retry(scope, packageInfo, offline = false)
         },
+        onRefresh = if (packageInfo != null) ({
+            owner.beginExplicitNativeRead()
+            reader.retry(scope, packageInfo, offline = false)
+        }) else null,
         onUseOfflineCache = {
             owner.beginExplicitNativeRead()
             if (reader.awaitingRenewal) reader.retryAfterRenewal(scope, packageInfo, offline = true) { partition -> owner.coverCacheState(packageInfo, partition) }

@@ -127,7 +127,12 @@ internal object SourceGatewayFactory {
             if (userAgent == null) return request
             return request.copy(headers = request.headers + ("User-Agent" to userAgent))
         }
-        val sessionTransport = HostHttpTransport { request -> transport.execute(withCapturedUserAgent(request)) }
+        val sessionTransport = object : HostHttpTransport, java.io.Closeable {
+            override suspend fun execute(request: HostHttpRequest): HostHttpResponse =
+                transport.execute(withCapturedUserAgent(request))
+
+            override fun close() { (transport as? java.io.Closeable)?.close() }
+        }
         val singleHandoff = (transport as? HostNativeSingleHandoffTransport)?.let { native ->
             HostNativeSingleHandoffTransport { request -> native.executeSingleHandoff(withCapturedUserAgent(request)) }
         }

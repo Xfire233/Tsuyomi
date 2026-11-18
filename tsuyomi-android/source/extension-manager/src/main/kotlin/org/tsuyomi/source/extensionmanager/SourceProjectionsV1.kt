@@ -193,7 +193,8 @@ data class SourceHistoryPageV1(val sourceId: String, val requestId: String, val 
 /** [metadataRevision] is the source's opaque listed-update token; only the host compares revisions. */
 data class SourceFavoriteItemV1(val summary: SourceBookSummary, val recordId: String?, val metadataRevision: String?)
 data class SourceFavoritesPageV1(val sourceId: String, val requestId: String, val accountId: String?,
-    val items: List<SourceFavoriteItemV1>, val nextCursor: String?, val complete: Boolean)
+    val items: List<SourceFavoriteItemV1>, val nextCursor: String?, val complete: Boolean,
+    val membershipComplete: Boolean = true)
 
 sealed interface SourceForumTargetV1 {
     data class PhysicalPage(val page: Int) : SourceForumTargetV1
@@ -227,7 +228,8 @@ data class SourceForumPage(val sourceId: String, val requestId: String, val remo
     val candidates: List<SourceForumCandidateV1>, val candidatesComplete: Boolean, val catalogueSource: ForumCatalogueSource?,
     val coverEvidence: SourceForumCoverV1,
     val normalizedBytes: Int,
-    val schemaVersion: Int = 1)
+    val schemaVersion: Int = 1,
+    val postOrder: List<String>? = null)
 
 enum class SourceFailureCodeV1(val wireValue: String) {
     INVALID_INPUT("invalid-input"), UNSUPPORTED("unsupported"), UPGRADE_REQUIRED("upgrade-required"),

@@ -139,7 +139,7 @@ class TransferCoordinator(
         } catch (_: Exception) {
             importOwner.cancelReview()
             presentation.state = TransferUiState.Failure(
-                appContext.getString(R.string.transfer_import_failed_code, "invalid-transfer"), TransferFailureKind.IMPORT_READ,
+                transferFailureMessage(appContext, "invalid-transfer"), TransferFailureKind.IMPORT_READ,
             )
         } finally {
             withContext(NonCancellable + Dispatchers.IO) { inspection?.close() }

@@ -179,6 +179,12 @@ fun SearchScreen(
             .plus(TsuyomiSpacing.Sm * 2).roundToPx()
     }
     val selected = remember(state.sources, state.draft.selectedSourceIds) { selectedSources(state) }
+    val sourceNames = remember(state.sources, state.statuses) {
+        buildMap {
+            state.sources.forEach { put(it.sourceId, it.name) }
+            state.statuses.forEach { putIfAbsent(it.sourceId, it.name) }
+        }
+    }
     val exclusions = remember(selected) {
         selected.mapNotNull { source ->
             (source.unavailableReason ?: source.exclusionReason)?.let { "${source.name}：$it" }
@@ -384,7 +390,7 @@ fun SearchScreen(
                 index < controls.size -> Column(Modifier.fillMaxWidth().padding(horizontal = TsuyomiSpacing.Md)) { controls[index].content() }
                 index < controls.size + resultRows -> {
                     val start = (index - controls.size) * columns
-                    SearchResultRow(state.items, start, columns, state.layout,
+                    SearchResultRow(state.items, start, columns, state.layout, sourceNames,
                         { onAction(SearchAction.OpenBook(it)) }, coverState, onCoverVisibility)
                 }
                 else -> Column(Modifier.fillMaxWidth().padding(TsuyomiSpacing.Md)) { footer[index - controls.size - resultRows].content() }
@@ -725,6 +731,7 @@ private fun kindLabel(kind: SourceSearchKind): Int = when (kind) {
 @Composable
 private fun SearchResultRow(
     books: List<SourceBookSummary>, start: Int, columns: Int, layout: SearchLayout,
+    sourceNames: Map<String, String>,
     onSelectBook: (SourceBookSummary) -> Unit, coverState: @Composable (SourceBookSummary) -> CoverUiState,
     onCoverVisibility: (SourceBookSummary, Boolean) -> Unit,
 ) {
@@ -735,9 +742,10 @@ private fun SearchResultRow(
             repeat(columns) { offset ->
                 Column(Modifier.weight(1f)) {
                     books.getOrNull(start + offset)?.let { book ->
+                        val sourceLabel = sourceNames[book.identity.sourceId] ?: book.identity.sourceId
                         SearchCoverVisibility(book, onCoverVisibility)
                         TsuyomiCoverGridCard(
-                            title = book.title, supportingText = book.author ?: book.identity.sourceId,
+                            title = book.title, supportingText = book.author ?: sourceLabel,
                             onClick = { onSelectBook(book) }, cover = { CoverImage(coverState(book), Modifier.fillMaxSize()) },
                             modifier = Modifier.testTag("search-grid-${bookKey(book)}"), titleInsideCover = true,
                         )
@@ -747,10 +755,11 @@ private fun SearchResultRow(
         }
     } else {
         val book = books[start]
+        val sourceLabel = sourceNames[book.identity.sourceId] ?: book.identity.sourceId
         if (layout == SearchLayout.LIST) {
             SearchCoverVisibility(book, onCoverVisibility)
-            SearchListRow(book, onSelectBook, coverState(book))
-        } else SearchCompactRow(book, onSelectBook)
+            SearchListRow(book, sourceLabel, onSelectBook, coverState(book))
+        } else SearchCompactRow(book, sourceLabel, onSelectBook)
         HorizontalDivider()
     }
 }
@@ -758,7 +767,7 @@ private fun SearchResultRow(
 @Composable
 private fun SearchCoverVisibility(book: SourceBookSummary, onCoverVisibility: (SourceBookSummary, Boolean) -> Unit) {
     val visible = LocalTsuyomiPagerItemVisible.current
-    DisposableEffect(book.identity, book.coverUrl, book.canonicalUrl, visible) {
+    DisposableEffect(book.identity, book.coverUrl, book.canonicalUrl, book.coverPurpose, visible) {
         if (visible) onCoverVisibility(book, true)
         onDispose { if (visible) onCoverVisibility(book, false) }
     }
@@ -767,7 +776,7 @@ private fun SearchCoverVisibility(book: SourceBookSummary, onCoverVisibility: (S
 private fun bookKey(book: SourceBookSummary): String = "${book.identity.sourceId}:${book.identity.remoteBookId}"
 
 @Composable
-private fun SearchListRow(book: SourceBookSummary, onSelectBook: (SourceBookSummary) -> Unit, coverState: CoverUiState) {
+private fun SearchListRow(book: SourceBookSummary, sourceLabel: String, onSelectBook: (SourceBookSummary) -> Unit, coverState: CoverUiState) {
     val typography = MaterialTheme.typography
     val rowHeight = with(LocalDensity.current) {
         (typography.titleMedium.lineHeight.toDp() * 2 +
@@ -781,19 +790,19 @@ private fun SearchListRow(book: SourceBookSummary, onSelectBook: (SourceBookSumm
         Column(Modifier.weight(1f).height(rowHeight).padding(start = TsuyomiSpacing.Md), verticalArrangement = Arrangement.SpaceBetween) {
             Text(book.title, style = typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
             book.author?.let { Text(stringResource(R.string.search_author, it), style = typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis) }
-            Text(stringResource(R.string.search_source_label, book.identity.sourceId), style = typography.labelMedium,
+            Text(stringResource(R.string.search_source_label, sourceLabel), style = typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }
 
 @Composable
-private fun SearchCompactRow(book: SourceBookSummary, onSelectBook: (SourceBookSummary) -> Unit) {
+private fun SearchCompactRow(book: SourceBookSummary, sourceLabel: String, onSelectBook: (SourceBookSummary) -> Unit) {
     Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable(role = Role.Button) { onSelectBook(book) }
         .padding(horizontal = TsuyomiSpacing.Md, vertical = TsuyomiSpacing.Sm), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text(book.title, style = MaterialTheme.typography.titleSmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Text(listOfNotNull(book.author, book.identity.sourceId).joinToString(" · "), style = MaterialTheme.typography.bodySmall,
+            Text(listOfNotNull(book.author, sourceLabel).joinToString(" · "), style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }

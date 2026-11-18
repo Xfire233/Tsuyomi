@@ -57,15 +57,15 @@
     <string name="remote_library_pending_other_description">网站收藏操作结果待确认</string>
     <string name="collection_kind_manual">手动收藏夹</string>
     <string name="collection_kind_smart">智能收藏夹</string>
-    <string name="collection_kind_disabled_draft">禁用的订阅/兼容性草稿</string>
+    <string name="collection_kind_disabled_draft">待完善的规则草稿</string>
     <string name="collection_delete_action">删除</string>
     <string name="collection_delete_preview">将删除 %1$d 个收藏夹，移除 %2$d 条书籍所属关系。</string>
     <string name="collection_delete_loading">正在计算删除范围…</string>
-    <string name="collection_delete_reparent_consequence">其他子收藏夹上移；书籍、阅读记录和批注保留。失去书架归属的书可能不再显示。</string>
-    <string name="collection_delete_subtree_consequence">下级收藏夹一并删除；书籍、阅读记录和批注保留。失去书架归属的书可能不再显示。</string>
+    <string name="collection_delete_reparent_consequence">子收藏夹将上移一级；书籍本身与阅读进度会保留。</string>
+    <string name="collection_delete_subtree_consequence">下级子收藏夹将一并删除；书籍本身与阅读进度会保留。</string>
     <string name="collection_delete_reparent_confirm">删除所选</string>
     <string name="collection_delete_subtree_confirm">连同子收藏夹删除</string>
-    <string name="collection_delete_reparent">删除所选；子收藏夹移至最近存活父级</string>
+    <string name="collection_delete_reparent">仅删除所选收藏夹（子收藏夹上移一级）</string>
     <string name="collection_delete_subtree">删除所选及全部子收藏夹</string>
     <string name="collection_delete_reparent_title">删除所选收藏夹？</string>
     <string name="collection_delete_subtree_title">删除收藏夹及子收藏夹？</string>
@@ -122,7 +122,7 @@
     <string name="smart_field_rating">评分范围</string>
     <string name="smart_field_added">加入天数</string>
     <string name="smart_field_last_read">最近阅读天数</string>
-    <string name="smart_field_metadata">资料更新时间天数</string>
+    <string name="smart_field_metadata">资料更新天数</string>
     <string name="smart_field_progress">阅读状态</string>
     <string name="smart_field_unresolved_update">有更新</string>
     <string name="smart_field_dormant">来源未安装</string>
@@ -215,7 +215,7 @@
     <string name="updates_reason_verification">需要登录验证</string>
     <string name="updates_reason_unsupported">来源不支持更新检查</string>
     <string name="updates_reason_source_changed">来源状态已变化</string>
-    <string name="updates_reason_directory_changed">来源目录结构变化，未自动更新基线</string>
+    <string name="updates_reason_directory_changed">来源目录结构已变动，请打开书籍详情重新核对章节</string>
     <string name="updates_reason_failed">检查未完成</string>
-    <string name="updates_reason_diagnostic">%1$s\n诊断：%2$s</string>
+    <string name="updates_reason_diagnostic">%1$s</string>
 </resources>

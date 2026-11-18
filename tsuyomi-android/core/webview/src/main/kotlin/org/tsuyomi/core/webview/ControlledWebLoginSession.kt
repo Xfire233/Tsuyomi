@@ -214,6 +214,7 @@ class ControlledWebLoginSession(
         GLOBAL_SESSION.lock(this)
         ownsGlobalSession = true
         try {
+            withContext(Dispatchers.Main.immediate) { idleBrowserEvictor?.invoke() }
             val initial = requireAllowed(Uri.parse(initialUrl))
             clearGlobalCookies()
             val restoredSessions = verifiedSessionsFor(initial)
@@ -395,7 +396,7 @@ class ControlledWebLoginSession(
     }
 
     /** User or host-owned renewal completion. Stores no undeclared-origin cookies and clears WebView state. */
-    suspend fun finish() {
+    suspend fun finish(preserveProvenAccount: Boolean = false): Boolean {
         var failure: Throwable? = null
         try {
             val completion = currentCoroutineContext()
@@ -419,15 +420,22 @@ class ControlledWebLoginSession(
                     else partition to captured
                 }
                 if (requireCookieMetadata && candidates.isEmpty()) incompleteCookieCapture()
+                if (!preserveProvenAccount) {
+                    sessions.clearDurableAccounts(allowedOrigins.map { SourceCredentialPartition(sourceId, it) })
+                    // Logout must not replay the old encrypted jar on the next native read.
+                    allowedOrigins.filter { origin -> candidates.none { it.first.origin == origin } }
+                        .forEach { sessions.delete(SourceCredentialPartition(sourceId, it)) }
+                }
                 // Validate every candidate before replacing any encrypted partition. Writes remain
                 // individually atomic, not a cross-origin transaction.
                 candidates.forEach { (partition, session) ->
                     completion.ensureActive()
                     check(active && ownsGlobalSession && webView === view) { "Session is not active" }
-                    sessions.put(partition, session)
+                    sessions.put(partition, session, renewCachePartition = !preserveProvenAccount)
                 }
             }
             check(active && ownsGlobalSession && webView === view) { "Session is not active" }
+            return true
         } catch (error: Throwable) {
             failure = error
             throw error
@@ -447,7 +455,7 @@ class ControlledWebLoginSession(
 
     suspend fun automaticFinish() {
         check(!requireCookieMetadata) { "Cookie metadata completion requires explicit user completion" }
-        finish()
+        finish(preserveProvenAccount = true)
     }
 
     suspend fun cancel() = close()
@@ -651,8 +659,15 @@ class ControlledWebLoginSession(
         private val GLOBAL_SESSION = Mutex()
         private val CLEANUP_SCOPE = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
         internal const val MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024
+        @Volatile internal var idleBrowserEvictor: (suspend () -> Unit)? = null
 
         fun isCookieMetadataSupported(): Boolean = cookieMetadataSupported()
+
+        internal suspend fun <T> withBrowserCleanup(block: suspend () -> T): T {
+            GLOBAL_SESSION.lock(VerifiedBrowserGetTransport::class.java)
+            try { return withContext(Dispatchers.Main.immediate) { block() } }
+            finally { GLOBAL_SESSION.unlock(VerifiedBrowserGetTransport::class.java) }
+        }
 
         internal suspend fun <T> withIdleBrowser(block: suspend () -> T): T? {
             if (!GLOBAL_SESSION.tryLock(VerifiedBrowserGetTransport::class.java)) return null

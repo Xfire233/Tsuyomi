@@ -107,10 +107,10 @@ fun BookDestinationMenu(
             onClick = { onApplyFlatWebsite(); onDismiss() },
         )
         loadingRemoteTargets -> DestinationStatusRow(
-            if (websiteGroupingEnabled) "正在读取网站目标…" else "正在读取网站书架…",
+            if (websiteGroupingEnabled) "正在读取网站目标…" else "正在读取网站收藏…",
         )
         remoteTargets.isEmpty() -> DestinationStatusRow(
-            if (websiteGroupingEnabled) "没有可用的网站目标" else "网站书架不可用",
+            if (websiteGroupingEnabled) "没有可用的网站目标" else "网站收藏不可用",
         )
         !websiteGroupingEnabled -> {
             val defaultTarget = remoteTargets.firstOrNull { it.targetId == selectedRemoteTargetId }
@@ -147,7 +147,7 @@ fun BookDestinationMenu(
     }
     if ((onApplyWebsite != null || onApplyFlatWebsite != null) && itemIndex <= websiteRows) return
     if (itemIndex == 1 + websiteRows) {
-        DestinationSectionLabel("本地收藏夹")
+        DestinationSectionLabel(if (collections.isEmpty()) "本地收藏夹（暂无）" else "本地收藏夹")
         return
     }
     val destination = collections[itemIndex - websiteRows - 2]

@@ -135,6 +135,10 @@
         },
         "complete": {
           "type": "boolean"
+        },
+        "membershipComplete": {
+          "description": "True when every source-listed row on this page was parsed without omission; false when malformed rows were skipped locally so absent books cannot be treated as unfavorited.",
+          "type": "boolean"
         }
       },
       "allOf": [

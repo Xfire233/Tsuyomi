@@ -53,6 +53,7 @@ fun UpdateSettingsScreen(
     knownSourceIds: Set<String>,
     snapshot: UpdateSnapshot,
     bookLabels: Map<BookIdentity, String>,
+    sourceLabels: Map<String, String> = emptyMap(),
     onSetPolicy: suspend (UpdatePolicy) -> Unit,
     onExcludeBook: suspend (BookIdentity.Remote, Boolean) -> Unit,
     onExcludeSource: suspend (String, Boolean) -> Unit,
@@ -122,12 +123,12 @@ fun UpdateSettingsScreen(
                     val identity = excludedBooks[index - booksStart]
                     TsuyomiMenuItem(bookLabels[identity] ?: identity.remoteBookId, { scope.launch { onExcludeBook(identity, false) } },
                         modifier = Modifier.testTag("updates-restore-book-${updateIdentityKey(identity)}").semantics {
-                            contentDescription = "${bookLabels[identity] ?: identity.remoteBookId}, ${identity.sourceId}"
+                            contentDescription = "${bookLabels[identity] ?: identity.remoteBookId}, ${sourceLabels[identity.sourceId] ?: identity.sourceId}"
                         })
                 }
                 else -> {
                     val sourceId = manageableSourceIds[index - sourcesStart]
-                    TsuyomiMenuItem(sourceId, { scope.launch { onExcludeSource(sourceId, sourceId !in snapshot.excludedSources) } },
+                    TsuyomiMenuItem(sourceLabels[sourceId] ?: sourceId, { scope.launch { onExcludeSource(sourceId, sourceId !in snapshot.excludedSources) } },
                         selected = sourceId in snapshot.excludedSources, modifier = Modifier.testTag("updates-source-${sourceId.hashCode()}"))
                 }
             } })
@@ -274,7 +275,7 @@ fun UpdateSettingsScreen(
             items(snapshot.excludedBooks.toList().sortedWith(compareBy(BookIdentity.Remote::sourceId, BookIdentity.Remote::remoteBookId)), key = ::updateIdentityKey) { identity ->
                 SettingsActionRow(
                     title = bookLabels[identity] ?: identity.remoteBookId,
-                    summary = stringResource(R.string.updates_excluded_book_summary, identity.sourceId),
+                    summary = stringResource(R.string.updates_excluded_book_summary, sourceLabels[identity.sourceId] ?: identity.sourceId),
                     onClick = { scope.launch { onExcludeBook(identity, false) } },
                     modifier = Modifier.testTag("updates-restore-book-${updateIdentityKey(identity)}"),
                 )
@@ -285,7 +286,7 @@ fun UpdateSettingsScreen(
             items(manageableSourceIds, key = { it }) { sourceId ->
                 val excluded = sourceId in snapshot.excludedSources
                 SettingsActionRow(
-                    title = sourceId,
+                    title = sourceLabels[sourceId] ?: sourceId,
                     summary = stringResource(
                         if (excluded) R.string.updates_excluded_source_summary else R.string.updates_exclude_source_summary,
                     ),
@@ -339,13 +340,8 @@ internal fun updateItemStateLabelRes(state: String): Int = when (state) {
 private val UPDATE_DIAGNOSTIC_REASON = Regex("^[a-z][a-z0-9._-]{0,127}$")
 
 @Composable
-private fun updateReasonLabel(reason: String?): String? = reason?.let { reason ->
-    val label = stringResource(updateReasonLabelRes(reason.substringBefore('.')))
-    if (reason.startsWith("source-") && '.' in reason && UPDATE_DIAGNOSTIC_REASON.matches(reason)) {
-        stringResource(R.string.updates_reason_diagnostic, label, reason)
-    } else {
-        label
-    }
+private fun updateReasonLabel(reason: String?): String? = reason?.let { value ->
+    stringResource(updateReasonLabelRes(value.substringBefore('.')))
 }
 
 @StringRes

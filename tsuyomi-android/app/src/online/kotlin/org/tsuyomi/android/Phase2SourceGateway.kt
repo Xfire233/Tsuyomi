@@ -18,7 +18,12 @@ internal object Phase2SourceGateway {
         context: Context,
         packageInfo: VerifiedHxpPackage,
         directActionTokens: DirectActionTokenRegistry,
-    ): HostNetworkGateway = createSession(context, packageInfo, directActionTokens).first
+    ): HostNetworkGateway = SourceGatewayFactory.create(
+        context = context,
+        packageInfo = packageInfo,
+        transport = OkHttpHostHttpTransport(),
+        directActionTokens = directActionTokens,
+    )
 
     fun createSession(
         context: Context,

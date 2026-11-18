@@ -48,6 +48,9 @@ internal interface LibraryDao {
     @Query("SELECT * FROM protected_source_observations WHERE source_id = :sourceId AND kind = :kind")
     suspend fun protectedObservation(sourceId: String, kind: String): org.tsuyomi.core.database.ProtectedSourceObservationEntity?
 
+    @Query("DELETE FROM protected_source_observations WHERE source_id = :sourceId AND kind LIKE :prefix || '%'")
+    suspend fun deleteProtectedObservationPrefix(sourceId: String, prefix: String)
+
     @Query("DELETE FROM protected_source_observations WHERE source_id = :sourceId")
     suspend fun deleteProtectedObservations(sourceId: String)
     @Insert(onConflict = OnConflictStrategy.IGNORE)
@@ -153,6 +156,9 @@ internal interface LibraryDao {
     @Query("DELETE FROM remote_mirror_items WHERE source_id = :sourceId AND remote_book_id = :remoteBookId")
     suspend fun deleteRemoteMirrorBook(sourceId: String, remoteBookId: String): Int
 
+    @Query("SELECT EXISTS(SELECT 1 FROM remote_mirror_items WHERE source_id = :sourceId AND remote_book_id = :remoteBookId)")
+    suspend fun remoteMirrorContains(sourceId: String, remoteBookId: String): Boolean
+
     @Query("SELECT COUNT(*) FROM remote_mirror_items WHERE source_id = :sourceId AND target_id = :targetId")
     suspend fun remoteMirrorTargetCount(sourceId: String, targetId: String): Int
 
@@ -164,6 +170,9 @@ internal interface LibraryDao {
 
     @Query("SELECT * FROM remote_library_reconciliation WHERE source_id = :sourceId AND remote_book_id = :remoteBookId AND durable_owner IS :owner ORDER BY rowid DESC LIMIT 1")
     suspend fun latestReconciliation(sourceId: String, remoteBookId: String, owner: String? = null): RemoteLibraryReconciliationEntity?
+
+    @Query("SELECT * FROM remote_library_reconciliation WHERE source_id = :sourceId AND remote_book_id = :remoteBookId AND durable_owner IS :owner AND state = 'CONFIRMED' AND UPPER(operation) IN ('ADD','REMOVE') ORDER BY rowid DESC LIMIT 1")
+    suspend fun latestConfirmedFavorite(sourceId: String, remoteBookId: String, owner: String): RemoteLibraryReconciliationEntity?
 
     @Query("UPDATE remote_library_reconciliation SET state = :nextState, revision = revision + 1, updated_at_epoch_second = :updatedAt, diagnostic_id = :diagnosticId WHERE id = :id AND durable_owner IS :owner AND revision = :revision AND state = :expectedState")
     suspend fun transitionReconciliation(id: String, expectedState: String, nextState: String, updatedAt: Long, diagnosticId: String?, owner: String?, revision: Long): Int

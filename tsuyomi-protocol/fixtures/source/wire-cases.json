@@ -5875,6 +5875,111 @@
           "value": 0
         }
       ]
+    },
+    {
+      "name": "forum-v3-producer-order-independent-of-listed-document",
+      "schema": "source-forum-v3",
+      "expect": "valid",
+      "base": "forum-v2-first",
+      "changes": [
+        { "path": ["schemaVersion"], "value": 3 },
+        { "path": ["postOrder"], "value": ["p20", "p10"] }
+      ]
+    },
+    {
+      "name": "forum-v3-missing-post-order",
+      "expect": "invalid",
+      "base": "forum-v3-producer-order-independent-of-listed-document",
+      "changes": [{ "path": ["postOrder"], "remove": true }]
+    },
+    {
+      "name": "forum-v3-duplicate-post-order",
+      "expect": "invalid",
+      "base": "forum-v3-producer-order-independent-of-listed-document",
+      "changes": [{ "path": ["postOrder"], "value": ["p10", "p10"] }]
+    },
+    {
+      "name": "forum-v3-omitted-post-order-member",
+      "expect": "semantic-invalid",
+      "base": "forum-v3-producer-order-independent-of-listed-document",
+      "changes": [{ "path": ["postOrder"], "value": ["p10"] }],
+      "issues": ["post-order"]
+    },
+    {
+      "name": "forum-v3-foreign-post-order-member",
+      "expect": "semantic-invalid",
+      "base": "forum-v3-producer-order-independent-of-listed-document",
+      "changes": [{ "path": ["postOrder"], "value": ["p10", "foreign"] }],
+      "issues": ["post-order"]
+    },
+    {
+      "name": "forum-v3-nonstring-post-order",
+      "expect": "invalid",
+      "base": "forum-v3-producer-order-independent-of-listed-document",
+      "changes": [{ "path": ["postOrder"], "value": [10, "p20"] }]
+    },
+    {
+      "name": "forum-v3-unknown-field-rejected",
+      "expect": "invalid",
+      "base": "forum-v3-producer-order-independent-of-listed-document",
+      "changes": [{ "path": ["chronology"], "value": [] }]
+    },
+    {
+      "name": "immutable-forum-v2-rejects-post-order",
+      "schema": "source-forum-v2",
+      "expect": "invalid",
+      "base": "forum-v2-first",
+      "changes": [{ "path": ["postOrder"], "value": ["p10", "p20"] }]
+    },
+    {
+      "name": "immutable-forum-v1-rejects-post-order",
+      "schema": "source-forum-v1",
+      "expect": "invalid",
+      "base": "forum-page",
+      "changes": [{ "path": ["postOrder"], "value": ["p10", "p20"] }]
+    },
+    {
+      "name": "forum-v3-retains-nonowner-declared-divider-delimiter",
+      "expect": "valid",
+      "base": "forum-v3-producer-order-independent-of-listed-document",
+      "changes": [
+        { "path": ["document", "blocks", 1, "authorId"], "value": "reader2" },
+        { "path": ["document", "blocks", 1, "blocks"], "value": [{ "id": "declared-divider:p20", "kind": "divider" }] },
+        { "path": ["coverEvidence"], "value": { "state": "absent" } }
+      ]
+    },
+    {
+      "name": "forum-v3-cannot-omit-nonowner-delimiter",
+      "expect": "semantic-invalid",
+      "base": "forum-v3-retains-nonowner-declared-divider-delimiter",
+      "changes": [{ "path": ["postOrder"], "value": ["p10"] }],
+      "issues": ["post-order"]
+    },
+    {
+      "name": "forum-v3-empty-order-rejected",
+      "expect": "invalid",
+      "base": "forum-v3-producer-order-independent-of-listed-document",
+      "changes": [{ "path": ["postOrder"], "value": [] }]
+    },
+    {
+      "name": "forum-v3-blank-order-id-rejected",
+      "expect": "invalid",
+      "base": "forum-v3-producer-order-independent-of-listed-document",
+      "changes": [{ "path": ["postOrder"], "value": ["", "p20"] }]
+    },
+    {
+      "name": "favorites-page-partial-membership",
+      "schema": "source-favorites-v1",
+      "expect": "valid",
+      "base": "favorites-page",
+      "changes": [{ "path": ["membershipComplete"], "value": false }]
+    },
+    {
+      "name": "favorites-page-nonboolean-membership-complete",
+      "schema": "source-favorites-v1",
+      "expect": "invalid",
+      "base": "favorites-page",
+      "changes": [{ "path": ["membershipComplete"], "value": "partial" }]
     }
   ]
 }

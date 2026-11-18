@@ -165,7 +165,7 @@ internal class PublicationImportCoordinator(
             is LocalBookImportAction.EditNewHeadingTitle -> review.copy(newHeadingTitle = action.value)
             is LocalBookImportAction.EditParagraphsPerSection -> review.copy(paragraphsPerSection = action.value)
             LocalBookImportAction.AddHeading -> {
-                val ordinal = review.newHeadingParagraph.toIntOrNull()
+                val ordinal = review.newHeadingParagraph.toIntOrNull()?.let { if (it >= 1) it - 1 else null }
                 if (ordinal == null || ordinal !in 0..20_000 || review.newHeadingTitle.isBlank() ||
                     review.headings.any { it.paragraphOrdinal == ordinal }
                 ) {
@@ -445,7 +445,7 @@ internal fun publicationCompatibilityMessages(
         else -> null
     }
     val description = label?.let { resources.getString(it) }
-        ?: resources.getString(R.string.publication_compatibility_other, code)
+        ?: resources.getString(R.string.publication_compatibility_other)
     val kind = resources.getString(when (severity) {
         PublicationCompatibilitySeverity.NOTICE -> R.string.publication_compatibility_notice
         PublicationCompatibilitySeverity.DEGRADED -> R.string.publication_compatibility_degraded

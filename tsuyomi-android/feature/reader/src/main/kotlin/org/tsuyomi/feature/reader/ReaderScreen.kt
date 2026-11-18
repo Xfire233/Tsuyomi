@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
@@ -40,6 +41,13 @@ import org.tsuyomi.shared.sourcecontract.ReaderBlock
 import org.tsuyomi.shared.sourcecontract.ReaderNavigationTarget
 import org.tsuyomi.shared.sourcecontract.SourceErrorCode
 import org.tsuyomi.shared.sourcecontract.SourceException
+
+suspend fun precomputeReaderLayoutItems(
+    context: android.content.Context,
+    document: ReaderDocument,
+    showPostHeaders: Boolean = true,
+    postPresentation: List<org.tsuyomi.shared.sourcecontract.ForumPostPresentation> = emptyList(),
+) = org.tsuyomi.reader.ui.precomputeReaderLayoutItems(context, document, showPostHeaders, postPresentation)
 
 @Composable
 fun ReaderScreen(
@@ -96,6 +104,7 @@ fun ReaderScreen(
     dualPageLeadingSkip: Int = 0,
     onMountedLocator: ((ReaderLocator, LocatorPrecision) -> Unit)? = null,
     contentPositionLabel: ((ReaderLocator) -> String?)? = null,
+    onRefresh: (() -> Unit)? = null,
 ) {
     val auxiliarySheetState = rememberReaderAuxiliarySheetState(bookIdentity)
     val returnAnchorState = rememberReaderReturnAnchorState(bookIdentity)
@@ -104,6 +113,14 @@ fun ReaderScreen(
     }
     LaunchedEffect(failure) {
         if (failure != null) returnAnchorState.navigationFailed()
+    }
+    val physicalSectionTitle = stringResource(R.string.reader_forum_physical_directory)
+    val ownerSectionTitle = stringResource(R.string.reader_forum_owner_directory)
+    val forumNavigationTargets = remember(forum?.state?.retired, forum?.state?.catalogueEnabled,
+        forum?.state?.navigation?.catalogueEntries, forum?.state?.acceptedCatalogue?.entries,
+        forum?.state?.storyBoundary?.lease?.threadId, forum?.state?.capabilities?.repliesMode,
+        physicalSectionTitle, ownerSectionTitle) {
+        forum?.navigationTargets(physicalSectionTitle, ownerSectionTitle)
     }
     when {
         !presentationReady && document != null || loading && document == null -> ReaderRouteState(onNavigateUp, modifier) {
@@ -125,10 +142,7 @@ fun ReaderScreen(
             onMountedLocator = forum?.let { binding -> { locator, precision ->
                 binding.onAction(ForumReaderAction.ObservedLocator(binding.state.documentGeneration, document, locator, precision))
             } } ?: onMountedLocator,
-            navigationTargets = forum?.navigationTargets(
-                physicalSectionTitle = stringResource(R.string.reader_forum_physical_directory),
-                ownerSectionTitle = stringResource(R.string.reader_forum_owner_directory),
-            ) ?: navigationTargets,
+            navigationTargets = forumNavigationTargets ?: navigationTargets,
             navigationCountUnit = forum?.navigationCountUnit ?: navigationCountUnit,
             currentContentId = forum?.currentNavigationId() ?: currentContentId,
             bookmarks = bookmarks,
@@ -159,6 +173,7 @@ fun ReaderScreen(
             },
             onSelectPost = forum?.let { binding -> { pid: String -> binding.onAction(ForumReaderAction.SelectPost(pid)) } },
             onNavigateUp = onNavigateUp,
+            onRefresh = onRefresh,
             onChapterCompleted = onChapterCompleted,
             imageStates = imageStates,
             onImageVisible = onImageVisible,
@@ -180,7 +195,6 @@ fun ReaderScreen(
             ) {
                 Text(stringResource(R.string.reader_chapter_failure))
                 Text(message)
-                Text(stringResource(R.string.reader_diagnostic_id, failure.diagnostic.correlationId))
                 TsuyomiButton(
                     text = stringResource(R.string.reader_retry),
                     onClick = onRetry,
@@ -217,16 +231,14 @@ fun ReaderScreen(
             title = stringResource(R.string.reader_chapter_failure),
             text = stringResource(readerFailureMessage(failure.code)),
             body = {
-                val diagnostic = stringResource(R.string.reader_diagnostic_id, failure.diagnostic.correlationId)
                 val needsVerification = verificationAvailable && (failure.code == SourceErrorCode.SESSION_REQUIRED || failure.code == SourceErrorCode.VERIFICATION_REQUIRED)
                 if (LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK) {
                     TsuyomiMeasuredPager(
-                        itemCount = if (needsVerification) 3 else 2,
+                        itemCount = if (needsVerification) 2 else 1,
                         itemKey = { index -> "reader-failure:${failure.diagnostic.correlationId}:$index" },
                         itemContent = { index ->
                             when (index) {
-                                0 -> TsuyomiMeasuredTextPager(diagnostic, fillViewport = false, alwaysShowPageControls = false)
-                                1 -> TsuyomiButton(
+                                0 -> TsuyomiButton(
                                     text = stringResource(R.string.reader_offline),
                                     onClick = onUseOfflineCache,
                                     enabled = offlineCacheEnabled,
@@ -242,7 +254,6 @@ fun ReaderScreen(
                         fillViewport = false,
                     )
                 } else {
-                    Text(diagnostic)
                     TsuyomiButton(
                         text = stringResource(R.string.reader_offline),
                         onClick = onUseOfflineCache,

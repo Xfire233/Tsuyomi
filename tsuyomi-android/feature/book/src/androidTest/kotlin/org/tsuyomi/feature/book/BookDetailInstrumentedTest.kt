@@ -825,8 +825,8 @@ class BookDetailInstrumentedTest {
         val book = sourceBook()
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val added = context.getString(R.string.book_mutation_success, "加入网站收藏")
-        val removed = context.getString(R.string.book_mutation_success, "从远程书架移除")
-        val removing = context.getString(R.string.book_mutation_working, "从远程书架移除")
+        val removed = context.getString(R.string.book_mutation_success, "从网站收藏移除")
+        val removing = context.getString(R.string.book_mutation_working, "从网站收藏移除")
         val inLibrary = context.getString(R.string.book_in_library)
         var localState by mutableStateOf(DetailLocalState(
             inLibrary = true,

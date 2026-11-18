@@ -153,7 +153,10 @@ internal class DefaultCoverRepository(
     }
 
     override fun close() {
-        if (closed.compareAndSet(false, true)) loader.close()
+        if (closed.compareAndSet(false, true)) {
+            loader.close()
+            (mediaFetcher as? java.io.Closeable)?.close()
+        }
     }
 
     private fun MediaFailure.toPublicReason(): CoverFailureReason = when (this) {

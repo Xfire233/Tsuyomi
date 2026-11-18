@@ -7,6 +7,7 @@
 
 ### Changed
 
+- Add optional `membershipComplete?: boolean` to unreleased `source-favorites-v1` pages so producers skipping malformed rows signal partial membership without wiping confirmed per-book favorite pointers or fabricating absence, and reconcile nominated co-translator chapter provenance in `source-projections-v1` forum spans while keeping non-catalogue owner-only mode strictly filtered to `ownerId`.
 - Enlarge only the negotiated forum-V2 complete selected-source candidate envelope to 4096; immutable V1 remains 256. Condition policy limits on explicit required pageVersion and require Host API minimum 1.5.0 for policies above 256 in package/native admission; smaller 1.4 policies stay compatible. Preserve authored order, exact PID/provenance and the whole next-start chain without continuation/truncation or all-target prefetch. Existing raw/result/operation byte, page/post/deadline/depth/memory bounds and wire/cache shapes remain unchanged; add deterministic boundary, provenance, duplicate and compatibility regressions, with execution evidence separate.
 - Document the optional negotiated V2 `parseDirectory(response, remoteBookId, "forumCatalogue")` mode. Reuse producer-selected catalogue metadata and actual member URLs under the existing directory shape, with host provenance admission before owner-ID mapping; preserve physical-page fallback and the two-argument/V1 export. No JSON schema, network permission or body-verification contract changes.
 

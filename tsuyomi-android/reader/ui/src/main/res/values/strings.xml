@@ -1,16 +1,18 @@
 <!-- SPDX-FileCopyrightText: 2026 Tsuyomi Contributors -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <resources>
+    <string name="reader_preparing_layout">正在排版</string>
     <string name="reader_add_bookmark">添加书签</string>
     <string name="reader_remove_bookmark">移除书签</string>
     <string name="reader_search">搜索</string>
+    <string name="reader_refresh_chapter">刷新本章</string>
     <string name="reader_page_progress">%1$d/%2$d 页 · %3$d%%</string>
     <string name="reader_chapter_percent">本章 %1$d%%</string>
     <string name="reader_page_count">%1$d/%2$d 页</string>
     <string name="reader_page_count_seeking">%1$d/%2$d 页 · 松手定位</string>
-    <string name="reader_bounded_content">已载入位置 %1$d · 范围未确认</string>
-    <string name="reader_bounded_page">已载入第 %1$d 页 · 范围未确认</string>
-    <string name="reader_confirm_bounded_seek">确认已载入内容定位</string>
+    <string name="reader_bounded_content">当前显示已加载部分（第 %1$d 段）</string>
+    <string name="reader_bounded_page">当前显示已加载部分（第 %1$d 页）</string>
+    <string name="reader_confirm_bounded_seek">跳转到此位置</string>
     <string name="reader_previous_chapter">上一章</string>
     <string name="reader_contents">目录</string>
     <string name="reader_previous_page">上一页</string>
@@ -39,10 +41,10 @@
     <string name="reader_gallery_scale">缩放 %1$d%%</string>
     <string name="reader_no_bookmarks">还没有保存的书签</string>
     <string name="reader_no_contents">没有可显示的章节</string>
-    <string name="reader_bookmark_legacy_chapter_start">旧版章节起点（降级定位）</string>
+    <string name="reader_bookmark_legacy_chapter_start">章节开头（旧版书签）</string>
     <string name="reader_bookmark_exact_position">%1$s · 第 %2$d 字</string>
-    <string name="reader_bookmark_degraded_progress">降级定位 · 本章 %1$d%%</string>
-    <string name="reader_bookmark_degraded_position">降级定位</string>
+    <string name="reader_bookmark_degraded_progress">大致位置 · 本章 %1$d%%</string>
+    <string name="reader_bookmark_degraded_position">大致位置</string>
     <string name="reader_search_chapters">搜索章节</string>
     <string name="reader_no_search_results">没有匹配章节</string>
     <string name="reader_all_settings">全部设置</string>
@@ -82,10 +84,10 @@
     <string name="reader_first_line_indent">首行缩进</string>
     <string name="reader_vertical_margin">纵向边距</string>
     <string name="reader_text_alignment">对齐</string>
-    <string name="reader_text_alignment_start">起始</string>
+    <string name="reader_text_alignment_start">左对齐</string>
     <string name="reader_text_alignment_justify">两端对齐</string>
     <string name="reader_text_alignment_center">居中</string>
-    <string name="reader_text_alignment_end">末端</string>
+    <string name="reader_text_alignment_end">右对齐</string>
     <string name="reader_foreground_color">文字颜色</string>
     <string name="reader_background_color">背景颜色</string>
     <string name="reader_setting_current_value">当前：%1$s</string>

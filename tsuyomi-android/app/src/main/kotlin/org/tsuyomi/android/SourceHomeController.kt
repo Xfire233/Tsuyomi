@@ -25,7 +25,11 @@ import org.tsuyomi.shared.sourcecontract.SourceHomeFeature
 import org.tsuyomi.shared.sourcecontract.SourceHomePage
 import org.tsuyomi.shared.sourcecontract.SourceException
 
-internal class SourceHomeController : Closeable {
+internal class SourceHomeController(
+    private val retryVisibleCovers: () -> Unit = {},
+    private val canReplayMediaPurpose: () -> Boolean = { false },
+    private val replayMediaPurpose: (suspend (Map<String, String>, () -> Boolean) -> Result<SourceHomePage>)? = null,
+) : Closeable {
     private data class CacheEntry(
         val queryKey: String,
         val selectedFilters: Map<String, String>,
@@ -34,6 +38,10 @@ internal class SourceHomeController : Closeable {
         val cursorIndex: Int = 0,
         val pageIsCurrent: Boolean = true,
         val pageEpoch: Long = 0L,
+        val missingMediaPurpose: Boolean = false,
+        val mediaPurposeReplayAttempted: Boolean = false,
+        val mediaPurposeReplayAllowed: Boolean = true,
+        val mediaPurposeReplayFilters: Map<String, String>? = null,
         val replacing: Boolean = false,
         val appending: Boolean = false,
         val replacementFailure: SourceHomeFailure? = null,
@@ -42,8 +50,14 @@ internal class SourceHomeController : Closeable {
         val firstVisibleItemScrollOffset: Int = 0,
     )
 
+    private data class CachedMediaPurpose(
+        val requestedFilters: Map<String, String>,
+        val allowReplay: Boolean,
+    )
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val cache = LinkedHashMap<String, CacheEntry>(MAX_CACHED_QUERIES, 0.75f, true)
+    private val cachedPagesMissingMediaPurpose = java.util.WeakHashMap<SourceHomePage, CachedMediaPurpose>()
     private val lastQueryByPrimary = linkedMapOf<String, String>()
     private val appendJobs = mutableMapOf<String, Job>()
     private var replacementJob: Job? = null
@@ -67,17 +81,76 @@ internal class SourceHomeController : Closeable {
     val selectedFilters: Map<String, String>
         get() = activeEntry()?.selectedFilters.orEmpty()
 
-    fun adoptCover(summary: org.tsuyomi.shared.sourcecontract.SourceBookSummary) {
-        if (summary.coverUrl == null || summary.identity.sourceId != sourceIdentity) return
-        fun upgrade(page: SourceHomePage?): SourceHomePage? = page?.copy(sections = page.sections.map { section ->
-            section.copy(items = section.items.map { item ->
-                if (item.identity == summary.identity) item.copy(coverUrl = summary.coverUrl, coverPurpose = summary.coverPurpose) else item
+    internal val activePageMissingMediaPurpose: Boolean
+        get() = activeEntry()?.missingMediaPurpose == true
+
+    internal fun markCachedMediaPurposeMissing(
+        page: SourceHomePage,
+        requestedFilters: Map<String, String>,
+        allowReplay: Boolean = true,
+    ) {
+        cachedPagesMissingMediaPurpose[page] = CachedMediaPurpose(requestedFilters, allowReplay)
+    }
+
+    internal fun markMediaPurposeVerified(page: SourceHomePage) {
+        cachedPagesMissingMediaPurpose.remove(page)
+    }
+
+    /** One cache-first reparse per retained query; failure never discards the displayed page. */
+    internal fun replayMissingMediaPurpose() {
+        val replay = replayMediaPurpose ?: return
+        val entry = activeEntry() ?: return
+        val requestedFilters = entry.mediaPurposeReplayFilters ?: return
+        if (!entry.missingMediaPurpose || entry.mediaPurposeReplayAttempted ||
+            !entry.mediaPurposeReplayAllowed || !entry.pageIsCurrent || entry.replacing || entry.appending || !canReplayMediaPurpose()) return
+        val requestGeneration = generation + 1L
+        startReplacement(entry.selectedFilters, activePrimary, force = true, initial = false,
+            mediaPurposeReplay = true, load = { _, _ ->
+                // The displayed query is normalized; repair the exact alias that supplied it too.
+                replay(requestedFilters) {
+                    generation == requestGeneration && activeQueryKey == entry.queryKey
+                }
             })
-        })
+    }
+
+    internal class AdoptedCoverPage(
+        val selectedFilters: Map<String, String>,
+        val cursor: String?,
+        val page: SourceHomePage,
+        val isCurrent: () -> Boolean,
+    )
+
+    fun adoptCover(summary: org.tsuyomi.shared.sourcecontract.SourceBookSummary): List<AdoptedCoverPage> {
+        if (summary.coverUrl == null || summary.identity.sourceId != sourceIdentity) return emptyList()
+        fun upgrade(page: SourceHomePage?): SourceHomePage? {
+            if (page == null || page.sections.none { section -> section.items.any {
+                    it.identity == summary.identity && (it.coverUrl != summary.coverUrl || it.coverPurpose != summary.coverPurpose)
+                } }) return page
+            return page.copy(sections = page.sections.map { section ->
+                section.copy(items = section.items.map { item ->
+                    if (item.identity == summary.identity) item.copy(coverUrl = summary.coverUrl, coverPurpose = summary.coverPurpose) else item
+                })
+            })
+        }
+        val adopted = ArrayList<AdoptedCoverPage>()
         cache.entries.forEach { entry ->
-            entry.setValue(entry.value.copy(page = upgrade(entry.value.page), cursorPages = entry.value.cursorPages.map { requireNotNull(upgrade(it)) }))
+            val previous = entry.value
+            val updated = previous.copy(page = upgrade(previous.page), cursorPages = previous.cursorPages.map { requireNotNull(upgrade(it)) })
+            entry.setValue(updated)
+            updated.cursorPages.forEachIndexed { index, page ->
+                if (page !== previous.cursorPages[index]) {
+                    val key = entry.key
+                    val epoch = updated.pageEpoch
+                    adopted += AdoptedCoverPage(updated.selectedFilters,
+                        if (index == 0) null else updated.cursorPages[index - 1].nextCursor, page) {
+                        val current = cache[key]
+                        current != null && current.pageEpoch == epoch && current.cursorPages.getOrNull(index) === page
+                    }
+                }
+            }
         }
         if (state is SourceHomeViewState.Content) publish()
+        return adopted
     }
     fun acceptVerifiedPage(page: SourceHomePage) {
         generation += 1L
@@ -97,6 +170,8 @@ internal class SourceHomeController : Closeable {
             appending = false,
             replacementFailure = null,
             appendFailure = null,
+            missingMediaPurpose = false,
+            mediaPurposeReplayAttempted = false,
         )
         generation += 1L
         replacementJob?.cancel()
@@ -219,6 +294,7 @@ internal class SourceHomeController : Closeable {
 
 
     fun refresh(load: suspend (Map<String, String>, String?) -> Result<SourceHomePage>) {
+        retryVisibleCovers()
         val entry = activeEntry() ?: return
         startReplacement(
             requestedFilters = entry.selectedFilters,
@@ -230,6 +306,7 @@ internal class SourceHomeController : Closeable {
     }
 
     fun retryReplacement(load: suspend (Map<String, String>, String?) -> Result<SourceHomePage>) {
+        retryVisibleCovers()
         val entry = activeEntry()
         if (entry == null) {
             if (sourceIdentity != null) {
@@ -346,13 +423,18 @@ internal class SourceHomeController : Closeable {
                 if (current.pageEpoch != entry.pageEpoch || appendJobs[key] !== coroutineContext[Job]) return@launch
                 cache[key] = result.fold(
                     onSuccess = { incoming ->
+                        val incomingMediaPurpose = cachedPagesMissingMediaPurpose.remove(incoming)
                         current.copy(
-                            page = mergeHomePages(page, incoming),
+                            page = mergeHomePages(current.page ?: page, incoming),
                             cursorPages = current.cursorPages + incoming,
                             cursorIndex = if (moveToNextCursorPage) current.cursorPages.size else current.cursorIndex,
                             appending = false,
                             appendFailure = null,
                             selectedFilters = normalizedEntrySelection(incoming, current.selectedFilters),
+                            missingMediaPurpose = current.missingMediaPurpose || incomingMediaPurpose != null,
+                            mediaPurposeReplayAllowed = current.mediaPurposeReplayAllowed && incomingMediaPurpose?.allowReplay != false,
+                            // Keep the first-page alias; cursor metadata is repaired at its own load.
+                            mediaPurposeReplayFilters = current.mediaPurposeReplayFilters,
                         )
                     },
                     onFailure = { error ->
@@ -411,6 +493,7 @@ internal class SourceHomeController : Closeable {
         appendJobs.clear()
         appends.forEach(Job::cancel)
         cache.clear()
+        cachedPagesMissingMediaPurpose.clear()
         lastQueryByPrimary.clear()
         title = ""
         primaryFilter = null
@@ -433,6 +516,7 @@ internal class SourceHomeController : Closeable {
         force: Boolean,
         initial: Boolean,
         load: suspend (Map<String, String>, String?) -> Result<SourceHomePage>,
+        mediaPurposeReplay: Boolean = false,
     ) {
         val key = queryKey(requestedFilters)
         val cached = cache[key]
@@ -459,6 +543,10 @@ internal class SourceHomeController : Closeable {
             cursorIndex = seed?.cursorIndex ?: 0,
             pageIsCurrent = seed?.let { it.pageIsCurrent && it.queryKey == key } == true,
             pageEpoch = ++nextPageEpoch,
+            missingMediaPurpose = seed?.missingMediaPurpose == true,
+            mediaPurposeReplayAttempted = mediaPurposeReplay || seed?.let { it.queryKey == key && it.mediaPurposeReplayAttempted } == true,
+            mediaPurposeReplayAllowed = seed?.takeIf { it.queryKey == key }?.mediaPurposeReplayAllowed != false,
+            mediaPurposeReplayFilters = seed?.takeIf { it.queryKey == key }?.mediaPurposeReplayFilters,
             replacing = true,
             firstVisibleItemIndex = if (preserveScroll) seed?.firstVisibleItemIndex ?: 0 else 0,
             firstVisibleItemScrollOffset = if (preserveScroll) seed?.firstVisibleItemScrollOffset ?: 0 else 0,
@@ -471,10 +559,14 @@ internal class SourceHomeController : Closeable {
         if (!initial || primaryFilter != null) publish() else state = SourceHomeViewState.Loading
 
         replacementJob?.cancel()
-        replacementJob = scope.launch {
+        replacementJob = scope.launch(start = CoroutineStart.LAZY) {
             val result = try {
                 load(requestedFilters, null)
             } catch (cancelled: CancellationException) {
+                if (mediaPurposeReplay && generation == requestGeneration) {
+                    cache[key]?.let { cache[key] = it.copy(replacing = false) }
+                    publish()
+                }
                 throw cancelled
             } catch (error: Throwable) {
                 Result.failure(error)
@@ -490,6 +582,7 @@ internal class SourceHomeController : Closeable {
                 },
             )
         }
+        replacementJob?.start()
     }
 
     private fun acceptReplacement(
@@ -499,7 +592,9 @@ internal class SourceHomeController : Closeable {
     ) {
         val incomingPrimaryFilter = incoming.filters.firstOrNull()
         val existing = cache[requestKey]
-        val knownCovers = cache.values.asSequence().flatMap { (it.cursorPages + listOfNotNull(it.page)).asSequence() }
+        val cachedMediaPurpose = cachedPagesMissingMediaPurpose.remove(incoming)
+        val knownCovers = cache.values.asSequence().filterNot { it.missingMediaPurpose }
+            .flatMap { (it.cursorPages + listOfNotNull(it.page)).asSequence() }
             .flatMap { it.sections.asSequence() }.flatMap { it.items.asSequence() }
             .filter { it.coverUrl != null }.associateBy { it.identity }
         val enriched = if (knownCovers.isEmpty()) incoming else incoming.copy(sections = incoming.sections.map { section ->
@@ -534,6 +629,10 @@ internal class SourceHomeController : Closeable {
             page = enriched,
             cursorPages = listOf(enriched),
             pageEpoch = ++nextPageEpoch,
+            missingMediaPurpose = cachedMediaPurpose != null,
+            mediaPurposeReplayAttempted = existing?.mediaPurposeReplayAttempted == true,
+            mediaPurposeReplayAllowed = cachedMediaPurpose?.allowReplay != false,
+            mediaPurposeReplayFilters = cachedMediaPurpose?.requestedFilters,
             firstVisibleItemIndex = existing?.firstVisibleItemIndex ?: 0,
             firstVisibleItemScrollOffset = existing?.firstVisibleItemScrollOffset ?: 0,
         )
@@ -574,6 +673,7 @@ internal class SourceHomeController : Closeable {
             pages = pages,
             featureOpen = featureReturnQueryKey != null,
         )
+        replayMissingMediaPurpose()
     }
 
     private fun activeEntry(): CacheEntry? = activeQueryKey?.let(cache::get)

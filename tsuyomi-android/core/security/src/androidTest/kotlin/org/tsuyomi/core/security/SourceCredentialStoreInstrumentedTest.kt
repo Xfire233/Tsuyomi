@@ -4,6 +4,9 @@
  */
 package org.tsuyomi.core.security
 
+import android.os.StrictMode
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicInteger
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.DataOutputStream
@@ -108,7 +111,6 @@ class SourceCredentialStoreInstrumentedTest {
 
         aead.decryptionFailure = null
         repeat(2) { assertEquals(revision, requireNotNull(credentials.getSnapshot(first)).storageRevision) }
-        assertEquals(3, aead.decryptions)
     }
 
     @Test
@@ -122,7 +124,10 @@ class SourceCredentialStoreInstrumentedTest {
         // Change ciphertext before the 16-byte GCM tag; retain the header, IV and tag verbatim.
         val ciphertextIndex = original.size - 17
         val changed = original.copyOf().apply { this[ciphertextIndex] = (this[ciphertextIndex].toInt() xor 1).toByte() }
-        record.writeBytes(changed)
+        store.withExclusiveAccess {
+            record.writeBytes(changed)
+            store.invalidateMemoryCache(first)
+        }
         assertArrayEquals(original.copyOf(ciphertextIndex), changed.copyOf(ciphertextIndex))
         assertArrayEquals(original.copyOfRange(ciphertextIndex + 1, original.size),
             changed.copyOfRange(ciphertextIndex + 1, changed.size))
@@ -139,6 +144,59 @@ class SourceCredentialStoreInstrumentedTest {
     }
 
     @Test
+    fun changed_ciphertext_cannot_reuse_an_authenticated_snapshot_without_a_revision_probe() {
+        store.put(first, "session=original".encodeToByteArray())
+        assertEquals("session=original", requireNotNull(store.getSnapshot(first)).plaintext.decodeToString())
+        val record = requireNotNull(store.noBackupDirectory().listFiles())
+            .single { it.isFile && it.name.endsWith(".record") }
+        store.withExclusiveAccess {
+            record.writeBytes(record.readBytes().apply { this[lastIndex] = (this[lastIndex].toInt() xor 1).toByte() })
+            store.invalidateMemoryCache(first)
+        }
+
+        val other = SourceCredentialStore(context)
+        assertEquals(CredentialStorageError.CORRUPT_OR_UNAUTHENTICATED,
+            assertStorageFailure { other.getSnapshot(first) }.error)
+        assertNull(store.getSnapshot(first))
+    }
+
+    @Test
+    fun a_different_aead_cannot_borrow_an_authenticated_snapshot() {
+        store.put(first, "session=original".encodeToByteArray())
+        requireNotNull(store.getSnapshot(first))
+        val unavailable = SourceCredentialStore(context, FaultInjectingAead().apply {
+            decryptionFailure = CredentialStorageException(CredentialStorageError.UNAVAILABLE)
+        })
+
+        assertEquals(CredentialStorageError.UNAVAILABLE,
+            assertStorageFailure { unavailable.getSnapshot(first) }.error)
+        assertEquals("session=original", store.get(first)?.decodeToString())
+    }
+
+    @Test
+    fun returned_mutation_and_other_store_updates_cannot_leave_stale_snapshot_or_owner() {
+        val other = SourceCredentialStore(context)
+        store.put(first, "session=original".encodeToByteArray())
+        store.observeDurableAccount(first, "publisher", "account-one")
+        val returned = requireNotNull(store.getSnapshot(first))
+        returned.plaintext.fill(0)
+        assertEquals("session=original", other.get(first)?.decodeToString())
+        assertEquals("account-one", other.durableAccount(first, "publisher"))
+
+        val rollback = other.activationSnapshot(first)
+        other.observeDurableAccount(first, "publisher", "account-two")
+        assertEquals("account-two", store.durableAccount(first, "publisher"))
+        other.restoreActivationSnapshot(first, rollback)
+        assertEquals("account-one", store.durableAccount(first, "publisher"))
+        other.put(first, "session=replaced".encodeToByteArray())
+        assertEquals("session=replaced", store.get(first)?.decodeToString())
+        assertEquals("account-one", store.durableAccount(first, "publisher"))
+        assertTrue(other.delete(first))
+        assertNull(store.getSnapshot(first))
+        assertNull(store.durableAccount(first, "publisher"))
+    }
+
+    @Test
     fun legacyUnpartitionedRecordStillReadsAndUpgradesOnNextWrite() {
         val aead = AndroidKeyStoreAesGcm()
         val plaintext = "session=legacy".toByteArray(StandardCharsets.UTF_8)
@@ -146,14 +204,17 @@ class SourceCredentialStoreInstrumentedTest {
         val digest = MessageDigest.getInstance("SHA-256")
             .digest("${first.sourceId}\u0000${first.origin.value}".toByteArray(StandardCharsets.UTF_8))
             .joinToString(separator = "") { byte -> "%02x".format(byte) }
-        DataOutputStream(FileOutputStream(File(store.noBackupDirectory(), "$digest.record"))).use { output ->
-            output.writeInt(0x54534352)
-            output.writeShort(1)
-            output.writeShort(1)
-            output.writeByte(encrypted.iv.size)
-            output.writeInt(encrypted.ciphertext.size)
-            output.write(encrypted.iv)
-            output.write(encrypted.ciphertext)
+        store.withExclusiveAccess {
+            DataOutputStream(FileOutputStream(File(store.noBackupDirectory(), "$digest.record"))).use { output ->
+                output.writeInt(0x54534352)
+                output.writeShort(1)
+                output.writeShort(1)
+                output.writeByte(encrypted.iv.size)
+                output.writeInt(encrypted.ciphertext.size)
+                output.write(encrypted.iv)
+                output.write(encrypted.ciphertext)
+            }
+            store.invalidateMemoryCache(first)
         }
 
         val legacy = requireNotNull(store.getSnapshot(first))
@@ -179,7 +240,10 @@ class SourceCredentialStoreInstrumentedTest {
         store.put(second, secondSecret)
         val secondRecord = requireNotNull(store.noBackupDirectory().listFiles())
             .single { it.isFile && it.name.endsWith(".record") && it != firstRecord }
-        secondRecord.writeBytes(firstRecord.readBytes())
+        store.withExclusiveAccess {
+            secondRecord.writeBytes(firstRecord.readBytes())
+            store.invalidateMemoryCache(second)
+        }
 
         val failure = assertStorageFailure { store.get(second) }
         assertEquals(CredentialStorageError.CORRUPT_OR_UNAUTHENTICATED, failure.error)
@@ -289,14 +353,20 @@ class SourceCredentialStoreInstrumentedTest {
         store.put(first, "session=one".encodeToByteArray())
         val record = requireNotNull(store.noBackupDirectory().listFiles())
             .single { it.isFile && it.name.endsWith(".record") }
-        assertTrue(record.delete())
-        assertTrue(record.mkdir())
+        store.withExclusiveAccess {
+            assertTrue(record.delete())
+            assertTrue(record.mkdir())
+            store.invalidateMemoryCache(first)
+        }
         try {
             assertEquals(CredentialStorageError.UNAVAILABLE,
                 assertStorageFailure { store.recordRevision(first) }.error)
             assertTrue(record.isDirectory)
         } finally {
-            assertTrue(record.delete())
+            store.withExclusiveAccess {
+                assertTrue(record.delete())
+                store.invalidateMemoryCache(first)
+            }
         }
     }
 
@@ -333,7 +403,10 @@ class SourceCredentialStoreInstrumentedTest {
                 }
             }
         } finally {
-            otherRoot.deleteRecursively()
+            otherStore.withExclusiveAccess {
+                otherRoot.deleteRecursively()
+                otherStore.invalidateMemoryCache()
+            }
         }
     }
 
@@ -401,6 +474,152 @@ class SourceCredentialStoreInstrumentedTest {
         store.withPublication {
             assertNull(VerifiedBrowserSessionStore(SourceCredentialStore(context)).getSnapshot(first))
             assertNull(store.get(first))
+        }
+    }
+
+    @Test
+    fun warm_browser_snapshot_revision_and_owner_survive_noncredential_publication_without_io_or_decrypts() {
+        val decryptions = AtomicInteger()
+        val delegate = AndroidKeyStoreAesGcm()
+        val aead = object : AeadPort by delegate {
+            override fun decrypt(ciphertext: AeadCiphertext, aad: ByteArray): ByteArray {
+                decryptions.incrementAndGet()
+                return delegate.decrypt(ciphertext, aad)
+            }
+        }
+        val credentials = SourceCredentialStore(context, aead)
+        val sessions = VerifiedBrowserSessionStore(credentials)
+        sessions.put(first, VerifiedBrowserSession("session=warm", "fixture-agent"))
+        credentials.observeDurableAccount(first, "publisher", "account-one")
+        val expected = requireNotNull(sessions.getSnapshot(first))
+        assertEquals("account-one", credentials.durableAccount(first, "publisher"))
+        assertEquals(expected.storageRevision, credentials.recordRevision(first))
+        val initialDecryptions = decryptions.get()
+        val diskReads = AtomicInteger()
+        val previousPolicy = StrictMode.getThreadPolicy()
+        StrictMode.setThreadPolicy(StrictMode.ThreadPolicy.Builder()
+            .detectDiskReads()
+            .penaltyListener({ it.run() }) { diskReads.incrementAndGet() }
+            .build())
+        try {
+            repeat(5) {
+                credentials.withExclusiveAccess { /* Normalized/media publication does not change credentials. */ }
+                assertEquals(expected, sessions.getSnapshot(first))
+                assertEquals(expected.storageRevision, credentials.recordRevision(first))
+                assertEquals("account-one", credentials.durableAccount(first, "publisher"))
+            }
+        } finally { StrictMode.setThreadPolicy(previousPolicy) }
+        assertEquals(0, diskReads.get())
+        assertEquals(initialDecryptions, decryptions.get())
+    }
+
+    @Test
+    fun warm_browser_snapshot_does_not_wait_for_the_io_permit() = runBlocking {
+        val sessions = VerifiedBrowserSessionStore(store)
+        sessions.put(first, VerifiedBrowserSession("session=warm", "fixture-agent"))
+        val expected = requireNotNull(sessions.getSnapshot(first))
+        val held = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val holder = async(Dispatchers.IO) {
+            store.withPublication { held.complete(Unit); release.await() }
+        }
+        try {
+            held.await()
+            val reader = async(Dispatchers.Default) { sessions.getSnapshot(first) }
+            assertEquals(expected, withTimeout(5_000) { reader.await() })
+        } finally {
+            release.complete(Unit)
+            holder.join()
+        }
+    }
+
+    @Test
+    fun injected_reads_are_never_hidden_by_another_instances_warm_memo() {
+        store.put(first, "session=warm".encodeToByteArray())
+        requireNotNull(store.getSnapshot(first))
+        val reads = AtomicInteger()
+        val fault = SourceCredentialStore.ReadPort {
+            reads.incrementAndGet()
+            throw IOException("fixture read unavailable")
+        }
+        val credentials = SourceCredentialStore(context, readPort = fault)
+        repeat(2) {
+            assertEquals(CredentialStorageError.UNAVAILABLE, assertStorageFailure { credentials.getSnapshot(first) }.error)
+            assertEquals(CredentialStorageError.UNAVAILABLE, assertStorageFailure { credentials.recordRevision(first) }.error)
+        }
+        assertEquals(4, reads.get())
+        assertEquals("session=warm", store.get(first)?.decodeToString())
+    }
+
+    @Test
+    fun corrupt_owner_is_removed_without_retiring_the_usable_credential() {
+        store.put(first, "session=valid".encodeToByteArray())
+        store.observeDurableAccount(first, "publisher", "account-one")
+        assertEquals("account-one", store.durableAccount(first, "publisher"))
+        val owner = requireNotNull(store.noBackupDirectory().listFiles()).single { it.name.endsWith(".owner") }
+        store.withExclusiveAccess {
+            owner.writeBytes(byteArrayOf(1, 2, 3))
+            store.invalidateMemoryCache(first)
+        }
+        assertNull(store.durableAccount(first, "publisher"))
+        assertFalse(owner.exists())
+        assertNull(store.durableAccount(first, "publisher"))
+        assertEquals("session=valid", store.get(first)?.decodeToString())
+    }
+
+    @Test
+    fun clearing_owner_retires_private_partition_even_without_an_owner() {
+        store.put(first, "session=valid".encodeToByteArray())
+        store.observeDurableAccount(first, "publisher", "account-one")
+        val initial = store.privatePartition(first.sourceId)
+        store.clearDurableAccount(first, renewPrivatePartition = false)
+        val cleared = store.privatePartition(first.sourceId)
+        assertNotEquals(initial, cleared)
+        assertNull(store.durableAccount(first, "publisher"))
+        assertTrue(requireNotNull(store.noBackupDirectory().listFiles()).none { it.name.endsWith(".owner") })
+        store.clearDurableAccount(first)
+        assertNotEquals(cleared, store.privatePartition(first.sourceId))
+    }
+
+    @Test
+    fun malformed_utf_blank_and_control_character_owners_are_deleted() {
+        val delegate = AndroidKeyStoreAesGcm()
+        var replacement: ByteArray? = null
+        val aead = object : AeadPort by delegate {
+            override fun decrypt(ciphertext: AeadCiphertext, aad: ByteArray): ByteArray =
+                replacement?.takeIf { aad.decodeToString().contains("durable-owner:") }?.copyOf()
+                    ?: delegate.decrypt(ciphertext, aad)
+        }
+        val credentials = SourceCredentialStore(context, aead)
+        credentials.put(first, "session=valid".encodeToByteArray())
+        val malformed = java.io.ByteArrayOutputStream().use { bytes ->
+            DataOutputStream(bytes).use { output ->
+                output.writeUTF("publisher")
+                output.writeShort(1)
+                output.writeByte(0xff)
+            }
+            bytes.toByteArray()
+        }
+        val payloads = listOf("", " ", "bad\u0001owner", "\uD800").map { account ->
+            java.io.ByteArrayOutputStream().use { bytes ->
+                DataOutputStream(bytes).use { it.writeUTF("publisher"); it.writeUTF(account) }
+                bytes.toByteArray()
+            }
+        } + listOf(malformed)
+        payloads.forEach { payload ->
+            credentials.withExclusiveAccess {
+                replacement = null
+                credentials.invalidateMemoryCache(first)
+            }
+            credentials.observeDurableAccount(first, "publisher", "account-one")
+            val owner = requireNotNull(credentials.noBackupDirectory().listFiles()).single { it.name.endsWith(".owner") }
+            credentials.withExclusiveAccess {
+                replacement = payload
+                credentials.invalidateMemoryCache(first)
+            }
+            assertNull(credentials.durableAccount(first, "publisher"))
+            assertFalse(owner.exists())
+            assertEquals("session=valid", credentials.get(first)?.decodeToString())
         }
     }
 

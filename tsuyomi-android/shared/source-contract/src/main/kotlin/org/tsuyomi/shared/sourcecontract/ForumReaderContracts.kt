@@ -185,7 +185,16 @@ data class ForumPageResult(
     val coverEvidence: ForumCoverEvidence,
     val normalizedBytes: Int,
     val catalogueBoundariesAvailable: Boolean = false,
+    val postOrder: List<String>? = null,
 ) {
+    /** Source-owned chapter/story order; physical display keeps [document]'s listed order. */
+    val chronologicalPosts: List<ReaderBlock> = postOrder?.let { order ->
+        val posts = document.blocks.associateBy { (it as ReaderBlock.Post).postId }
+        require(order.size in 1..2000 && order.size == document.blocks.size && posts.size == order.size)
+        val seen = HashSet<String>(order.size)
+        order.map { pid -> require(seen.add(pid)); requireNotNull(posts[pid]) }
+    } ?: document.blocks
+
     init {
         forumText(threadId, 1024); forumText(ownerId, 1024)
         require(physicalPage in 1..1_000_000_000 && normalizedBytes in 1..4 * 1024 * 1024)
@@ -235,7 +244,7 @@ data class ForumSourceLease(
         }
         require(sourceFingerprint.matches(Regex("^[a-f0-9]{64}$")))
         // Historical leases remain decodable; the installed source admits only its current verifier.
-        require(verifierVersion in 1..2)
+        require(verifierVersion in 1..3)
     }
 }
 

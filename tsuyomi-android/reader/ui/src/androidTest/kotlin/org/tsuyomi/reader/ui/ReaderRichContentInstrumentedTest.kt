@@ -911,7 +911,7 @@ class ReaderRichContentInstrumentedTest {
             }, kind = org.tsuyomi.shared.sourcecontract.ReaderDocumentKind.THREAD_PAGE)
         val plans = AtomicReference<List<ReaderPageLayout>>()
         composeRule.setContent { ReaderTestTheme {
-            val items = rememberReaderLayoutItems(forum)
+            val items = rememberReaderLayoutItems(forum)?.items ?: return@ReaderTestTheme
             val settings = ReaderSettingsUiState(horizontalMargin = 0f, verticalMargin = 0f, paragraphSpacing = 0f)
             val measured = listOf(false, true).map { dual ->
                 rememberReaderPageLayout(forum, items, emptyMap(), settings,
@@ -920,6 +920,7 @@ class ReaderRichContentInstrumentedTest {
             SideEffect { plans.set(measured) }
             TestReader(forum)
         } }
+        composeRule.waitUntil(5_000) { plans.get() != null }
         for (layout in composeRule.runOnIdle { requireNotNull(plans.get()) }) {
             for (root in endings.indices) {
                 val index = layout.items.indexOfLast { it.rootBlockIndex == root && it.postGroupEnd }
@@ -1024,7 +1025,7 @@ class ReaderRichContentInstrumentedTest {
                         nativeSize.width, 512).single()
                     prepared to measureReaderText(prepared, 0, prepared.displayText.length, style, measurer, density, nativeSize.width)
                 }
-                val items = rememberReaderLayoutItems(overflowDocument)
+                val items = rememberReaderLayoutItems(overflowDocument)?.items ?: return@ReaderTestTheme
                 val layout = rememberReaderPageLayout(overflowDocument, items, emptyMap(), settings, nativeSize, dual = false, enabled = true)
                 SideEffect {
                     layeredMeasurement.set(layered)
@@ -1040,6 +1041,7 @@ class ReaderRichContentInstrumentedTest {
                     onNavigateLink = { target -> lastTarget.set(target); links.incrementAndGet() })
             }
         }
+        composeRule.waitUntil(5_000) { overflowLayout.get() != null }
         val results = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
         composeRule.onNodeWithText(source).performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(results) }
         val layout = results.single()
@@ -1224,11 +1226,12 @@ class ReaderRichContentInstrumentedTest {
         val settings = ReaderSettingsUiState(horizontalMargin = 16f, verticalMargin = 12f, paragraphSpacing = 8f)
         composeRule.setContent {
             ReaderTestTheme {
-                val items = rememberReaderLayoutItems(document)
+                val items = rememberReaderLayoutItems(document)?.items ?: return@ReaderTestTheme
                 val layout = rememberReaderPageLayout(document, items, emptyMap(), settings, pageSize, dual = false, enabled = true)
                 SideEffect { measured.set(layout) }
             }
         }
+        composeRule.waitUntil(5_000) { measured.get() != null }
         val layout = composeRule.runOnIdle { requireNotNull(measured.get()) }
         val allSegments = layout.pages.flatMap { it.segments }
         assertTrue(layout.pages.first().segments.size >= 2)

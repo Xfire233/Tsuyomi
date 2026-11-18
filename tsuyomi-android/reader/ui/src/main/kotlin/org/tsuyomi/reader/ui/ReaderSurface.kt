@@ -609,6 +609,7 @@ fun ReaderSurface(
     dualPageLeadingSkip: Int = 0,
     /** Optional host identity for a bounded local window; null results remain explicitly unknown. */
     contentPositionLabel: ((ReaderLocator) -> String?)? = null,
+    onRefresh: (() -> Unit)? = null,
 ) {
     val effectiveReturnAnchorState = returnAnchorState
         ?: rememberReaderReturnAnchorState(document.identity.book)
@@ -669,6 +670,7 @@ fun ReaderSurface(
             onSelectPost = onSelectPost,
             onNavigateLink = onNavigateLink,
             onNavigateUp = onNavigateUp,
+            onRefresh = onRefresh,
             onChapterCompleted = onChapterCompleted,
             imageStates = imageStates,
             onImageVisible = onImageVisible,
@@ -762,6 +764,7 @@ private fun ReaderSurfaceContent(
     onSelectPost: ((String) -> Unit)?,
     onNavigateLink: (ReaderLinkTarget) -> Unit,
     onNavigateUp: () -> Unit,
+    onRefresh: (() -> Unit)?,
     onChapterCompleted: (String) -> Unit,
     imageStates: Map<String, CoverUiState>,
     onImageVisible: (ReaderBlock.Image) -> Unit,
@@ -771,6 +774,7 @@ private fun ReaderSurfaceContent(
     onReaderAppearanceChanged: (ReaderTheme, String?, String?) -> Unit,
     modifier: Modifier,
 ) {
+    val preparedLayout = rememberReaderLayoutItems(document, showPostHeaders, postPresentation)
     val eInk = LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK
     val illustrations = LocalReaderIllustrations.current
     var eInkFlow by rememberSaveable(document.identity.book.storageKey) { mutableStateOf<String?>(null) }
@@ -792,6 +796,11 @@ private fun ReaderSurfaceContent(
     var viewportSize by remember(document.identity) {
         mutableStateOf(IntSize.Zero)
     }
+    // Preparing replacement content must not remove the canonical Reader's saved presentation
+    // slots. A new content revision can keep the same identity and its hidden chrome/settings.
+    var chromeVisible by rememberSaveable(document.identity) { mutableStateOf(true) }
+    var overlay by rememberSaveable(document.identity) { mutableStateOf<ReaderOverlay?>(null) }
+    val completeLayoutItems = preparedLayout.items
     val density = LocalDensity.current
     val artworkOnly = remember(document) {
         document.identity.book is BookIdentity.Local && document.blocks.all { it is ReaderBlock.Image }
@@ -811,13 +820,13 @@ private fun ReaderSurfaceContent(
         ReaderDocumentSession(document, restoredLocator, effectivePresentation)
     }
     val previewLayoutKey = remember(eInk, document.presentation, document.readingDirection, effectivePresentation,
-        viewportSize, settings, showPostHeaders, restorationGeneration) {
+        viewportSize, settings, preparedLayout.generation, restorationGeneration) {
         LayoutKey(
             "$eInk:${document.presentation}:${document.readingDirection}:${effectivePresentation.name}:" +
                 "${viewportSize.width}x${viewportSize.height}:" +
                 "${settings.fontSize}:${settings.lineHeight}:${settings.horizontalMargin}:${settings.verticalMargin}:" +
                 "${settings.paragraphSpacing}:${settings.fontFamily}:${settings.fontWeight}:${settings.letterSpacing}:" +
-                "${settings.firstLineIndent}:${settings.textAlignment}:postHeaders=$showPostHeaders:document=$restorationGeneration",
+                "${settings.firstLineIndent}:${settings.textAlignment}:prepared=${preparedLayout.generation}:document=$restorationGeneration",
         )
     }
     val previewEpochs = remember(session, previewLayoutKey) {
@@ -840,7 +849,6 @@ private fun ReaderSurfaceContent(
     var scrollStep by remember(session) { mutableStateOf(ReaderScrollStep(0L, 0)) }
     var pageTurnGeneration by remember(session) { mutableLongStateOf(0L) }
     var pageTurnTargetIndex by remember(session) { mutableIntStateOf(-1) }
-    val completeLayoutItems = rememberReaderLayoutItems(document, showPostHeaders, postPresentation)
     val dualPrefixNeedsReset = effectivePresentation == ReaderPresentation.DUAL_PAGE &&
         document.presentation == ReaderDocumentPresentation.FIXED_IMAGE && renderedBlockIndex < dualPageLeadingSkip
     val projectedLeadingSkip = if (effectivePresentation == ReaderPresentation.DUAL_PAGE &&
@@ -973,8 +981,6 @@ private fun ReaderSurfaceContent(
         pageLayout.pages.isNotEmpty() && readerPosition.page + readerPosition.pageStep - 1 >= readerPosition.pageCount
     }
     var chapterCompletionReported by remember(document.identity) { mutableStateOf(false) }
-    var chromeVisible by rememberSaveable(document.identity) { mutableStateOf(true) }
-    var overlay by rememberSaveable(document.identity) { mutableStateOf<ReaderOverlay?>(null) }
     val seekSessionState = remember(session) { mutableStateOf<PreviewSession?>(null) }
     var seekSession by seekSessionState
     val seekTargets = remember(session) { HashMap<Int, PreviewTarget>() }
@@ -1795,6 +1801,7 @@ private fun ReaderSurfaceContent(
                     chapterTitle = document.title,
                     bookmarked = matchedBookmark != null,
                     onUp = onNavigateUp,
+                    onRefresh = onRefresh,
                     onToggleBookmark = {
                         val bookmark = matchedBookmark
                         if (bookmark != null && !bookmark.document.namesSameRevisionAs(document.identity)) {

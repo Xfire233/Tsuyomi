@@ -361,7 +361,7 @@ fun ManualVerificationRoute(
                                 }
                                 val accepted = current() && openBook(url, current) {
                                     try {
-                                        session.finish()
+                                        session.finish(preserveProvenAccount = false)
                                     } finally {
                                         browserFinished = true
                                         webView = null
@@ -439,7 +439,7 @@ fun ManualVerificationRoute(
                             if (accepted) {
                                 leaving = true
                                 try {
-                                    session.finish()
+                                    session.finish(preserveProvenAccount = true)
                                 } catch (cancelled: CancellationException) {
                                     browserFinished = true
                                     webView = null
@@ -482,7 +482,7 @@ fun ManualVerificationRoute(
                                 leaving = false
                             } else {
                                 val completed = onCompleted {
-                                    try { session.finish() }
+                                    try { session.finish(preserveProvenAccount = requireExactRequest) }
                                     finally { browserFinished = true; webView = null }
                                 }
                                 if (!completed) {
@@ -733,17 +733,6 @@ private fun VerificationContent(
                                 modifier = Modifier.padding(top = if (blockedNavigation) TsuyomiSpacing.Sm else 0.dp),
                                 style = MaterialTheme.typography.bodyMedium,
                             )
-                            if (snapshotDiagnostic != null) {
-                                Text(
-                                    text = stringResource(
-                                        R.string.verification_snapshot_diagnostic,
-                                        snapshotDiagnostic.stage,
-                                        snapshotDiagnostic.safeCode,
-                                    ),
-                                    modifier = Modifier.padding(top = TsuyomiSpacing.Sm),
-                                    style = MaterialTheme.typography.labelMedium,
-                                )
-                            }
                         }
                     }
                 }

@@ -152,7 +152,7 @@ internal class SourceCoverCache(
                 SourceGatewayFactory.searchCredentialAuthority(context, packageInfo), ::admitOwner)
             return capturedClient?.mediaOwner(lease) ?: SourceMediaOwner.capture(packageInfo, gateway, grant, lease)
         }
-        val fetcher = object : CoverMediaFetcher {
+        val fetcher = object : CoverMediaFetcher, java.io.Closeable {
             override fun checkCurrent() = requireCurrentOwner()
             override suspend fun admit() = admitOwner()
             override suspend fun fetch(url: String, referrerUrl: String?): CoverMediaPayload {
@@ -255,23 +255,29 @@ internal class SourceCoverCache(
                     }
                 }
             }
+            override fun close() = gateway.close()
         }
         val network = packageInfo.manifest.capabilities.network
         activePartition = null
         activeState.repository?.close()
         activeState = SourceCoverCacheState.Empty
-        CoverRepositoryFactory.migrateOwnedBytes(context, partition.sourceId, partition.packageRevision,
-            SourceGatewayFactory.legacyMediaCredentialRevision(context, packageInfo), durableOwner)
-        val repository = CoverRepositoryFactory.create(
-            context = context,
-            origins = network.origins,
-            maxResponseBytes = network.maxResponseBytes,
-            sourceId = partition.sourceId,
-            packageRevision = partition.packageRevision,
-            credentialRevision = partition.credentialRevision,
-            mediaFetcher = fetcher,
-            durableOwner = durableOwner,
-        )
+        val repository = try {
+            CoverRepositoryFactory.migrateOwnedBytes(context, partition.sourceId, partition.packageRevision,
+                SourceGatewayFactory.legacyMediaCredentialRevision(context, packageInfo), durableOwner)
+            CoverRepositoryFactory.create(
+                context = context,
+                origins = network.origins,
+                maxResponseBytes = network.maxResponseBytes,
+                sourceId = partition.sourceId,
+                packageRevision = partition.packageRevision,
+                credentialRevision = partition.credentialRevision,
+                mediaFetcher = fetcher,
+                durableOwner = durableOwner,
+            )
+        } catch (error: Throwable) {
+            gateway.close()
+            throw error
+        }
         activePartition = partition
         activeSession = capturedSession
         activeOwnerGeneration = ownerGeneration
@@ -357,7 +363,15 @@ internal class SourceCoverPresenter : Closeable {
         visibleBooks[key] = book
         retainedOrder.remove(key)
         retainedOrder += key
-        if (previousCount == 0) start(key, book)
+        if (previousCount == 0 || states[key] !is CoverUiState.Ready && states[key] !is CoverUiState.StaleReady && jobs[key]?.isActive != true)
+            start(key, book)
+    }
+
+    fun retryFailedVisible() {
+        visibleBooks.forEach { (key, book) ->
+            if ((visibleCounts[key] ?: 0) > 0 && states[key] !is CoverUiState.Ready &&
+                jobs[key]?.isActive != true) start(key, book)
+        }
     }
 
     fun state(book: SourceBookSummary): CoverUiState {

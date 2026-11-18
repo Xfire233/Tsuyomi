@@ -4,9 +4,12 @@
  */
 package org.tsuyomi.reader.ui
 
+import android.content.Context
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextMeasurer
@@ -24,6 +27,8 @@ import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import kotlin.math.ceil
 import kotlin.math.roundToInt
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.tsuyomi.shared.sourcecontract.ReaderBlock
 import org.tsuyomi.shared.sourcecontract.ReaderDocument
 import org.tsuyomi.shared.model.BookIdentity
@@ -201,14 +206,55 @@ internal class ReaderPageLayout(
     }
 }
 
+internal class ReaderPreparedLayoutItems(val items: List<ReaderLayoutItem>, val generation: Long)
+
+private data class ReaderLayoutItemsKey(
+    val document: ReaderDocument,
+    val showPostHeaders: Boolean,
+    val postPresentation: List<ForumPostPresentation>,
+    val avatarLabel: String,
+    val signatureLabel: String,
+)
+
+private val readerLayoutItemsCache = object : LinkedHashMap<ReaderLayoutItemsKey, List<ReaderLayoutItem>>(8, 0.75f, true) {
+    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<ReaderLayoutItemsKey, List<ReaderLayoutItem>>): Boolean = size > 8
+}
+
+private fun cachedReaderLayoutItems(key: ReaderLayoutItemsKey): List<ReaderLayoutItem>? =
+    synchronized(readerLayoutItemsCache) { readerLayoutItemsCache[key] }
+
+private fun prepareReaderLayoutItems(key: ReaderLayoutItemsKey): List<ReaderLayoutItem> {
+    cachedReaderLayoutItems(key)?.let { return it }
+    val items = readerLayoutItems(key.document.blocks, key.showPostHeaders, key.postPresentation, key.avatarLabel, key.signatureLabel)
+    return synchronized(readerLayoutItemsCache) { readerLayoutItemsCache.getOrPut(key) { items } }
+}
+
+/** Prepare pure document structure before a route publishes its native reader body. */
+suspend fun precomputeReaderLayoutItems(context: Context, document: ReaderDocument, showPostHeaders: Boolean = true,
+    postPresentation: List<ForumPostPresentation> = emptyList()) {
+    val key = ReaderLayoutItemsKey(document, showPostHeaders, postPresentation,
+        context.resources.getString(R.string.reader_post_avatar), context.resources.getString(R.string.reader_post_signature))
+    withContext(Dispatchers.Default) { prepareReaderLayoutItems(key) }
+}
+
 @Composable
 internal fun rememberReaderLayoutItems(document: ReaderDocument, showPostHeaders: Boolean = true,
-    postPresentation: List<ForumPostPresentation> = emptyList()): List<ReaderLayoutItem> {
+    postPresentation: List<ForumPostPresentation> = emptyList()): ReaderPreparedLayoutItems {
     val avatarLabel = androidx.compose.ui.res.stringResource(R.string.reader_post_avatar)
     val signatureLabel = androidx.compose.ui.res.stringResource(R.string.reader_post_signature)
-    return remember(document, showPostHeaders, postPresentation, avatarLabel, signatureLabel) {
-        readerLayoutItems(document.blocks, showPostHeaders, postPresentation, avatarLabel, signatureLabel)
+    val key = remember(document, showPostHeaders, postPresentation, avatarLabel, signatureLabel) {
+        ReaderLayoutItemsKey(document, showPostHeaders, postPresentation, avatarLabel, signatureLabel)
     }
+    // Route loads hit the cache on frame one. Direct synchronous callers still mount this document,
+    // never a previous body or a loading subtree; same-document presentation changes stay mounted.
+    val prepared = remember(document) { mutableStateOf(ReaderPreparedLayoutItems(prepareReaderLayoutItems(key), 0L)) }
+    LaunchedEffect(document, showPostHeaders, postPresentation, avatarLabel, signatureLabel) {
+        val items = cachedReaderLayoutItems(key) ?: withContext(Dispatchers.Default) { prepareReaderLayoutItems(key) }
+        if (prepared.value.items !== items) {
+            prepared.value = ReaderPreparedLayoutItems(items, prepared.value.generation + 1L)
+        }
+    }
+    return prepared.value
 }
 
 @Composable
@@ -242,11 +288,23 @@ internal fun rememberReaderPageLayout(
         availableWidth
     }
     val pageHeight = (viewportSize.height - verticalMarginPx * 2).coerceAtLeast(0)
-    val preparedItems = remember(items, bodyStyle, headingStyle, columnWidth, pageHeight, density.density, density.fontScale) {
-        if (columnWidth > 0 && pageHeight > 0 && items.any { it.richText?.rubies?.isNotEmpty() == true ||
-                it.tableCells.orEmpty().any { cell -> cell.rubies.isNotEmpty() } }) {
+    val preparedItems = remember(items, enabled, bodyStyle, headingStyle, columnWidth, pageHeight, density.density, density.fontScale) {
+        val fontPx = with(density) { settings.fontSize.sp.toPx() }
+        fun needsPreparation(text: ReaderRichText): Boolean = text.rubies.any { ruby ->
+            enabled || ruby.annotations.size > 1 || ruby.base.length * fontPx * 2f >= columnWidth * 0.85f ||
+                ruby.annotations.any { it.text.length * fontPx >= columnWidth * 0.85f } ||
+                fontPx * 3.5f >= pageHeight * 0.85f
+        }
+        if (columnWidth > 0 && pageHeight > 0 && items.any { item ->
+                item.richText?.let(::needsPreparation) == true || item.tableCells.orEmpty().any(::needsPreparation) }) {
             prepareReaderRubyItems(items, bodyStyle, headingStyle, textMeasurer, density, columnWidth, pageHeight)
         } else items
+    }
+    // Image readiness can repaginate the document without changing native text line breaks.
+    // Keep one full-item plan, rather than laying out the remaining paragraph on every page.
+    val textPlans = remember(preparedItems, bodyStyle, headingStyle, columnWidth,
+        density.density, density.fontScale, textMeasurer) {
+        HashMap<ReaderTextPlanKey, MeasuredReaderText>()
     }
     // SCROLL has a live measured list, not an image-sized page plan. Artwork and 48dp avatars
     // also have fixed geometry: pixel readiness must not retire their mounted body/seek owner.
@@ -263,6 +321,7 @@ internal fun rememberReaderPageLayout(
         enabled,
         document,
         preparedItems,
+        textMeasurer,
         paginationImageSizes,
         bodyStyle,
         headingStyle,
@@ -290,6 +349,7 @@ internal fun rememberReaderPageLayout(
                 items = preparedItems,
                 imageSizesPx = paginationImageSizes,
                 textMeasurer = textMeasurer,
+                textPlans = textPlans,
                 density = density,
                 bodyStyle = bodyStyle,
                 headingStyle = headingStyle,
@@ -340,10 +400,13 @@ private fun String.textAlign(): TextAlign = when (this) {
 }
 
 
+private data class ReaderTextPlanKey(val itemIndex: Int, val style: TextStyle, val widthPx: Int, val cellIndex: Int = -1)
+
 private fun paginateReaderDocument(
     items: List<ReaderLayoutItem>,
     imageSizesPx: Map<String, IntSize>,
     textMeasurer: TextMeasurer,
+    textPlans: MutableMap<ReaderTextPlanKey, MeasuredReaderText>,
     density: Density,
     bodyStyle: TextStyle,
     headingStyle: TextStyle,
@@ -371,6 +434,7 @@ private fun paginateReaderDocument(
                     itemIndex = itemIndex,
                     startCharacterIndex = characterIndex,
                     textMeasurer = textMeasurer,
+                    textPlans = textPlans,
                     density = density,
                     style = bodyStyle,
                     pageWidthPx = pageWidthPx,
@@ -408,6 +472,7 @@ private fun paginateReaderDocument(
                             else -> bodyStyle
                         },
                         textMeasurer = textMeasurer,
+                        textPlans = textPlans,
                         density = density,
                         pageWidthPx = pageWidthPx,
                         availableHeightPx = availableHeight,
@@ -422,6 +487,7 @@ private fun paginateReaderDocument(
                     startCharacterIndex = characterIndex,
                     style = bodyStyle.copy(fontWeight = FontWeight.SemiBold),
                     textMeasurer = textMeasurer,
+                    textPlans = textPlans,
                     density = density,
                     pageWidthPx = pageWidthPx,
                     availableHeightPx = availableHeight,
@@ -435,7 +501,7 @@ private fun paginateReaderDocument(
             ) {
                 val followingStyle = if (next.block is ReaderBlock.Heading) headingStyle else bodyStyle
                 val following = measureTextSegment(next, itemIndex + 1, 0, followingStyle,
-                    textMeasurer, density, pageWidthPx, availableHeightPx = 0, forceOneLine = true)
+                    textMeasurer, textPlans, density, pageWidthPx, availableHeightPx = 0, forceOneLine = true)
                 if (following != null && segment.measuredHeightPx + paragraphSpacingPx + following.measuredHeightPx > availableHeight) break
             }
 
@@ -471,6 +537,7 @@ private fun measureTextSegment(
     startCharacterIndex: Int,
     style: TextStyle,
     textMeasurer: TextMeasurer,
+    textPlans: MutableMap<ReaderTextPlanKey, MeasuredReaderText>,
     density: Density,
     pageWidthPx: Int,
     availableHeightPx: Int,
@@ -483,12 +550,16 @@ private fun measureTextSegment(
     val markerWidth = readerListMarkerWidthPx(item, style, textMeasurer, density)
     val width = (pageWidthPx - quotePadding - markerWidth).coerceAtLeast(1)
     val segmentStyle = if (startCharacterIndex == 0 && !item.continuation) style else style.copy(textIndent = TextIndent.None)
-    val measured = measureReaderText(richText, startCharacterIndex, displayText.length,
-        segmentStyle, textMeasurer, density, width)
+    val planStyle = if (item.continuation) style.copy(textIndent = TextIndent.None) else style
+    val measured = textPlans.getOrPut(ReaderTextPlanKey(itemIndex, planStyle, width)) {
+        measureReaderText(richText, 0, displayText.length, planStyle, textMeasurer, density, width)
+    }
     val result = measured.body
+    val firstLine = result.getLineForOffset(startCharacterIndex)
+    val top = result.getLineTop(firstLine)
     var lastFittingLine = -1
-    for (line in 0 until result.lineCount) {
-        if (ceil(result.getLineBottom(line)).toInt() <= availableHeightPx - quotePadding) {
+    for (line in firstLine until result.lineCount) {
+        if (ceil(result.getLineBottom(line) - top).toInt() <= availableHeightPx - quotePadding) {
             lastFittingLine = line
         } else {
             break
@@ -496,20 +567,58 @@ private fun measureTextSegment(
     }
     if (lastFittingLine < 0) {
         if (!forceOneLine || result.lineCount == 0) return null
-        lastFittingLine = 0
+        lastFittingLine = firstLine
     }
     val minimumEnd = if (startCharacterIndex < displayText.length) {
         Character.charCount(displayText.text.codePointAt(startCharacterIndex))
     } else 0
-    val relativeEnd = result.getLineEnd(lastFittingLine, visibleEnd = false).coerceAtLeast(minimumEnd)
-    val endCharacterIndex = (startCharacterIndex + relativeEnd).coerceAtMost(displayText.length)
+    var endCharacterIndex = result.getLineEnd(lastFittingLine, visibleEnd = false)
+        .coerceAtLeast(startCharacterIndex + minimumEnd).coerceAtMost(displayText.length)
     val sourceCodePointOffset = if (item.kind == ReaderLayoutItemKind.CONTENT) {
         richText.codePointOffsetAt(startCharacterIndex)
     } else {
         0
     }
-    val fitted = measureReaderText(richText, startCharacterIndex, endCharacterIndex,
+    var fitted = measureReaderText(richText, startCharacterIndex, endCharacterIndex,
         segmentStyle, textMeasurer, density, width)
+    // A sliced paragraph can have different native edge/line-height metrics. Keep the full
+    // plan's grapheme/ruby boundaries, but admit only the final native slice that really fits.
+    while (fitted.body.size.height + quotePadding > availableHeightPx && lastFittingLine > firstLine) {
+        lastFittingLine--
+        endCharacterIndex = result.getLineEnd(lastFittingLine, visibleEnd = false)
+            .coerceAtLeast(startCharacterIndex + minimumEnd).coerceAtMost(displayText.length)
+        fitted = measureReaderText(richText, startCharacterIndex, endCharacterIndex,
+            segmentStyle, textMeasurer, density, width)
+    }
+    if (richText.rubies.isNotEmpty() && lastFittingLine < result.lineCount - 1 &&
+        fitted.body.size.height + quotePadding < availableHeightPx) {
+        // Full-paragraph ruby metrics can inflate every line. Search using actual slices,
+        // bounded by the ordinary line height rather than the earlier tall annotation.
+        val baseLineHeightPx = with(density) {
+            when {
+                style.lineHeight.isSp -> style.lineHeight.toPx().roundToInt()
+                style.lineHeight.isEm -> (style.fontSize.toPx() * style.lineHeight.value).roundToInt()
+                else -> fitted.body.size.height / (lastFittingLine - firstLine + 1).coerceAtLeast(1)
+            }
+        }.coerceAtLeast(1)
+        val maxCandidateLine = minOf(result.lineCount - 1,
+            lastFittingLine + ((availableHeightPx - quotePadding) / baseLineHeightPx).coerceAtLeast(1) + 2)
+        var low = lastFittingLine + 1
+        var high = maxCandidateLine
+        while (low <= high) {
+            val middle = (low + high).ushr(1)
+            val candidateEnd = result.getLineEnd(middle, visibleEnd = false)
+            val candidate = measureReaderText(richText, startCharacterIndex, candidateEnd,
+                segmentStyle, textMeasurer, density, width)
+            if (candidate.body.size.height + quotePadding <= availableHeightPx) {
+                lastFittingLine = middle
+                endCharacterIndex = candidateEnd
+                fitted = candidate
+                low = middle + 1
+            } else high = middle - 1
+        }
+    }
+    if (!forceOneLine && fitted.body.size.height + quotePadding > availableHeightPx) return null
     return ReaderPageSegment(
         itemIndex = itemIndex,
         startCharacterIndex = startCharacterIndex,
@@ -526,6 +635,7 @@ private fun measureTableRowSegment(
     itemIndex: Int,
     startCharacterIndex: Int,
     textMeasurer: TextMeasurer,
+    textPlans: MutableMap<ReaderTextPlanKey, MeasuredReaderText>,
     density: Density,
     style: TextStyle,
     pageWidthPx: Int,
@@ -540,9 +650,10 @@ private fun measureTableRowSegment(
     val cellWidth = readerTableColumnWidthPx(item, pageWidthPx, style, density) - cellPaddingPx * 2
     val row = (item.block as ReaderBlock.Table).rows[item.tableRowIndex ?: return null]
     val layouts = cells.mapIndexed { index, richText ->
-        measureReaderText(richText, 0, richText.displayText.length,
-            style.copy(fontWeight = if (row.cells[index].header) FontWeight.SemiBold else style.fontWeight),
-            textMeasurer, density, cellWidth)
+        val cellStyle = style.copy(fontWeight = if (row.cells[index].header) FontWeight.SemiBold else style.fontWeight)
+        textPlans.getOrPut(ReaderTextPlanKey(itemIndex, cellStyle, cellWidth, cellIndex = index)) {
+            measureReaderText(richText, 0, richText.displayText.length, cellStyle, textMeasurer, density, cellWidth)
+        }
     }
     val totalLines = layouts.maxOf { it.body.lineCount }
     val startLine = startCharacterIndex

@@ -35,6 +35,42 @@ import kotlinx.serialization.json.jsonObject
 
 internal class NormalizedSourceReplayInstrumentedTest : SourceFlowInstrumentedTestFixture() {
     @Test
+    fun prefetch_reuses_compatible_normalized_document_without_network_chapter_requests() = runBlocking {
+        val packageInfo = installFixture()
+        val book = summary(SOURCE_FLOW_TEST_SOURCE_ID, "prefetch-local", "Local adjacent chapter")
+        val chapter = SourceChapter("cached", "Cached chapter", "https://www.wenku8.net/book/prefetch-local/cached")
+        val document = ReaderDocument(DocumentIdentity(book.identity, chapter.chapterId), chapter.title,
+            listOf(ReaderBlock.Paragraph("body", "Previously admitted adjacent body")))
+        val authority = SourceGatewayFactory.durableOwner(context, packageInfo)
+        NormalizedSourceStore(context).writeDocument(book.identity, document, authority)
+        var chapterRequests = 0
+        controller { FakeSession(chapterResult = { _, _ -> chapterRequests++; document }) }.use { flow ->
+            flow.open(packageInfo)
+            flow.prepareBook(book)
+            val loaded = requireNotNull(flow.prefetchChapter(book, chapter) { true })
+            assertEquals(document, loaded.document)
+            assertTrue(loaded.sourceOwner())
+            assertEquals(0, chapterRequests)
+            assertNull(flow.selectedChapter)
+            assertNull(library.progress(book.identity))
+            assertTrue(library.readerHistoryEntries().isEmpty())
+        }
+    }
+
+    @Test
+    fun directory_completeness_persists_and_legacy_records_default_to_complete() = runBlocking {
+        val book = summary(SOURCE_FLOW_TEST_SOURCE_ID, "partial-directory", "部分目录")
+        val chapter = SourceChapter("native", "站内章节", "https://www.wenku8.net/book/partial-directory/native")
+        val directory = SourceDirectory(book.identity, listOf(chapter), complete = false)
+        val store = NormalizedSourceStore(context)
+        store.writeDirectory(directory)
+        assertEquals(directory, NormalizedSourceStore(context).readDirectory(book.identity))
+        val encoded = Json.parseToJsonElement(SourceValueCodec.encodeDirectory(directory).decodeToString()).jsonObject
+        val legacy = kotlinx.serialization.json.JsonObject(encoded - "complete").toString().encodeToByteArray()
+        assertTrue(SourceValueCodec.decodeDirectory(legacy).complete)
+    }
+
+    @Test
     fun normalized_detail_retains_qualified_author_and_actual_directory_capability() = runBlocking {
         val author = org.tsuyomi.shared.sourcecontract.SourceAuthorReference(SOURCE_FLOW_TEST_SOURCE_ID, "42", "作者")
         val book = summary(SOURCE_FLOW_TEST_SOURCE_ID, "qualified-author", "Metadata").copy(authorReference = author)
@@ -120,6 +156,131 @@ internal class NormalizedSourceReplayInstrumentedTest : SourceFlowInstrumentedTe
         assertEquals(document, offlineReader.document)
         assertNull(offlineReader.failure)
         offline.close()
+    }
+
+    @Test
+    fun online_reentry_reads_admitted_chapter_and_detail_before_source_acquisition_but_refresh_bypasses() = runBlocking {
+        val packageInfo = installFixture()
+        val book = summary(SOURCE_FLOW_TEST_SOURCE_ID, "local-first", "List projection")
+            .copy(coverUrl = "https://images.example.org/old.jpg")
+        val detail = SourceBookDetail(book.copy(title = "Normalized detail", author = "Normalized author", coverUrl = null),
+            "Retained description", emptyList(), null)
+        val chapter = SourceChapter("cached", "Cached chapter", "https://www.wenku8.net/book/local-first/cached")
+        val document = ReaderDocument(DocumentIdentity(book.identity, chapter.chapterId), chapter.title,
+            listOf(ReaderBlock.Paragraph("body", "Previously admitted body")))
+        val owner = SourceGatewayFactory.durableOwner(context, packageInfo)
+        val store = NormalizedSourceStore(context)
+        store.writeDetail(detail, owner, packageRevision = packageInfo.packageSha256)
+        store.writeDocument(book.identity, document, owner)
+        var detailReads = 0
+        var chapterReads = 0
+        controller { FakeSession(detail = { detailReads++; detail }, chapterResult = { _, _ -> chapterReads++; document }) }.use { flow ->
+            flow.open(packageInfo)
+            flow.prepareBook(book)
+            assertEquals(detail, (flow.requestDetail(book) as SourceBookState.Content).value)
+            flow.prepareChapter(chapter)
+            assertEquals(document, flow.requestChapter().document)
+            assertEquals(0, detailReads)
+            assertEquals(0, chapterReads)
+            assertEquals(document, flow.requestChapter(refresh = true).document)
+            assertEquals(1, chapterReads)
+            flow.requestDetail(book, refreshMetadata = true)
+            assertEquals(1, detailReads)
+        }
+    }
+
+    @Test
+    fun adoptedCoverReplaysAcrossAllHomeQueriesWithoutCrossingOwnersOrSources() = runBlocking {
+        val store = NormalizedSourceStore(context)
+        val source = "org.tsuyomi.test.cover-alias"
+        val listed = summary(source, "shared-book", "Listed")
+        val covered = listed.copy(coverUrl = "https://images.example.org/adopted.jpg")
+        val defaults = mapOf("sort" to "postdate")
+        val filters = listOf(SourceHomeFilter("sort", "排序", listOf(
+            SourceHomeFilterOption("postdate", "最新"), SourceHomeFilterOption("other", "其他"))))
+        val page = SourceHomePage("Home", 1, filters, defaults,
+            listOf(SourceHomeSection("books", "Books", listOf(listed))), nextCursor = null, complete = true)
+        for (credential in listOf("credential-a", "credential-b")) {
+            for (query in listOf(emptyMap(), defaults, mapOf("sort" to "other"))) {
+                store.writeHome(source, "package", credential, query, null, page)
+            }
+        }
+        val foreign = listed.copy(identity = listed.identity.copy(sourceId = "org.tsuyomi.test.other-cover"))
+        store.writeHome(foreign.identity.sourceId, "package", "credential-a", emptyMap(), null,
+            page.copy(sections = listOf(SourceHomeSection("books", "Books", listOf(foreign)))))
+        store.persistBookCoverUrl(covered, "package", "credential-a")
+        val recreated = NormalizedSourceStore(context)
+        for (query in listOf(emptyMap(), defaults, mapOf("sort" to "other"))) {
+            assertEquals(covered.coverUrl, recreated.readHome(source, "package", "credential-a", query, null)
+                ?.sections?.single()?.items?.single()?.coverUrl)
+            assertNull(recreated.readHome(source, "package", "credential-b", query, null)
+                ?.sections?.single()?.items?.single()?.coverUrl)
+        }
+        assertNull(recreated.readHome(foreign.identity.sourceId, "package", "credential-a", emptyMap(), null)
+            ?.sections?.single()?.items?.single()?.coverUrl)
+        // Modern Home and other summary consumers use exactly the same durable decoration owner.
+        val actorA = "a".repeat(64)
+        val actorB = "b".repeat(64)
+        store.bindHomeOwner(source, "package", "credential-a", actorA)
+        store.bindHomeOwner(source, "package", "credential-b", actorB)
+        store.persistBookCoverUrl(covered, "package", "credential-a", authority = actorA)
+        assertEquals(covered, recreated.bookWithPersistedCover(listed, actorA))
+        assertEquals(listed, recreated.bookWithPersistedCover(listed, actorB))
+        assertEquals(covered.coverUrl, recreated.readHome(source, "package", "credential-a", emptyMap(), null)
+            ?.sections?.single()?.items?.single()?.coverUrl)
+        assertNull(recreated.readHome(source, "package", "credential-b", defaults, null)
+            ?.sections?.single()?.items?.single()?.coverUrl)
+    }
+
+    @Test
+    fun adopted_home_cover_persists_through_owned_alias_for_process_reentry() = runBlocking {
+        val packageInfo = installFixture()
+        val listed = summary(SOURCE_FLOW_TEST_SOURCE_ID, "adopted-cover", "List title")
+        val covered = listed.copy(coverUrl = "https://images.example.org/detail.jpg")
+        val page = SourceHomePage("Home", 1, emptyList(), emptyMap(),
+            listOf(SourceHomeSection("books", "Books", listOf(listed))), nextCursor = null, complete = true)
+        controller { FakeSession(homeResult = { _, _, _ -> page }, detail = { SourceBookDetail(covered, null, emptyList(), null) }) }.use { flow ->
+            flow.openHome(packageInfo)
+            val admitted = flow.loadHome(emptyMap()).getOrThrow()
+            flow.home.acceptVerifiedPage(admitted)
+            flow.selectBook(listed)
+            assertEquals(covered.coverUrl, flow.home.activePage!!.sections.single().items.single().coverUrl)
+        }
+        controller { FakeSession() }.use { recreated ->
+            recreated.openHome(packageInfo)
+            assertEquals(covered.coverUrl, recreated.home.activePage!!.sections.single().items.single().coverUrl)
+        }
+    }
+
+    @Test
+    fun suspended_home_append_keeps_adopted_cover_and_replacement_retires_its_disk_snapshot() = runBlocking {
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main.immediate) {
+            val home = SourceHomeController()
+            val listed = summary(SOURCE_FLOW_TEST_SOURCE_ID, "append-cover", "Listed")
+            val covered = listed.copy(coverUrl = "https://images.example.org/adopted.jpg")
+            val page = SourceHomePage("Home", 1, emptyList(), emptyMap(),
+                listOf(SourceHomeSection("books", "Books", listOf(listed))), nextCursor = "next", complete = false)
+            val requested = kotlinx.coroutines.CompletableDeferred<Unit>()
+            val release = kotlinx.coroutines.CompletableDeferred<Result<SourceHomePage>>()
+            try {
+                home.bindSource(SOURCE_FLOW_TEST_SOURCE_ID, "package")
+                home.acceptVerifiedPage(page)
+                home.append { _, _ -> requested.complete(Unit); release.await() }
+                requested.await()
+                val adopted = home.adoptCover(covered).single()
+                assertTrue(adopted.isCurrent())
+                val second = listed.copy(identity = listed.identity.copy(remoteBookId = "next-book"))
+                release.complete(Result.success(page.copy(sections = listOf(SourceHomeSection("books", "Books", listOf(second))),
+                    nextCursor = null, complete = true)))
+                kotlinx.coroutines.withTimeout(5_000) {
+                    while (home.activePage!!.sections.single().items.size != 2) kotlinx.coroutines.yield()
+                }
+                assertEquals(covered.coverUrl, home.activePage!!.sections.single().items.first().coverUrl)
+                assertTrue(adopted.isCurrent())
+                home.acceptVerifiedPage(page.copy(title = "Replacement"))
+                assertEquals(false, adopted.isCurrent())
+            } finally { release.cancel(); home.close() }
+        }
     }
 
     @Test
@@ -598,11 +759,39 @@ internal class NormalizedSourceReplayInstrumentedTest : SourceFlowInstrumentedTe
         reject { commit -> store.writeDirectory(directory.copy(chapters = listOf(chapter.copy(title = "Rejected"))), authority, commit) }
         reject { commit -> store.writeDocument(book.identity, document.copy(title = "Rejected"), authority, commit) }
         reject { commit -> store.writeHome(book.identity.sourceId, "package", "credentials", emptyMap(), null,
-            home.copy(title = "Rejected"), commit) }
+            home.copy(title = "Rejected"), commit = commit) }
         assertEquals(detail, store.readDetail(book.identity, authority))
         assertEquals(directory, store.readDirectory(book.identity, authority))
         assertEquals(document, store.readDocument(book.identity, chapter.chapterId, authority))
         assertEquals(home, store.readHome(book.identity.sourceId, "package", "credentials", emptyMap(), null))
+    }
+
+    @Test
+    fun stale_detail_package_refetches_online_while_retaining_offline_fallback() = runBlocking {
+        val packageInfo = installFixture()
+        val authority = SourceGatewayFactory.durableOwner(context, packageInfo)
+        val identity = BookIdentity.Remote(SOURCE_FLOW_TEST_SOURCE_ID, "stale-detail-521519")
+        val staleSummary = summary(identity.sourceId, identity.remoteBookId, "[个人翻译][长篇][羽田宇佐]一周一次买下同班同学的那些事（2026.10.30更新至第433话）")
+        val freshSummary = summary(identity.sourceId, identity.remoteBookId, "一周一次买下同班同学的那些事（2026.11.8更新至第434话）")
+        val staleDetail = SourceBookDetail(staleSummary, "旧简介", emptyList(), null)
+        val freshDetail = SourceBookDetail(freshSummary, "新简介", listOf("个人翻译", "长篇", "羽田宇佐"), null)
+        val store = NormalizedSourceStore(context)
+        store.writeDetail(staleDetail, authority, packageRevision = "old-package-sha")
+        assertNull(store.readDetail(identity, authority, expectedPackageRevision = packageInfo.packageSha256, requirePackageRevision = true))
+        assertEquals(staleDetail, store.readDetail(identity, authority))
+
+        var detailReads = 0
+        controller { FakeSession(detail = { detailReads++; freshDetail }) }.use { flow ->
+            flow.open(packageInfo)
+            flow.prepareBook(freshSummary)
+            assertTrue(flow.prepareDetail(identity))
+            assertEquals("Stale detail must not overwrite the selected summary", freshSummary.title, flow.selectedBook?.title)
+            assertTrue(flow.detailState is SourceBookState.Loading)
+            val resolved = (flow.requestDetail(freshSummary) as SourceBookState.Content).value
+            assertEquals(1, detailReads)
+            assertEquals(freshDetail, resolved)
+            assertEquals(freshDetail, store.readDetail(identity, authority, expectedPackageRevision = packageInfo.packageSha256, requirePackageRevision = true))
+        }
     }
 
     private fun legacyNormalizedFile(identity: BookIdentity.Remote, kind: String, authority: String? = null): File {

@@ -12,7 +12,7 @@
     <string name="coreui_state_selected">已选择</string>
     <string name="coreui_state_not_selected">未选择</string>
     <string name="coreui_state_disabled">不可用</string>
-    <string name="cover_unresolved_pending">待确认</string>
+    <string name="cover_unresolved_pending">结果待确认</string>
     <string name="coreui_switch_on">已开启</string>
     <string name="coreui_switch_off">已关闭</string>
     <string name="coreui_pagination_previous">上一页</string>

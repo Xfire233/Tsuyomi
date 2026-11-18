@@ -123,6 +123,7 @@ class SourcePolicyForum internal constructor(
     val modes: List<SourcePolicyForumMode>,
     val ownerCatalogueCandidates: Boolean,
     val limits: SourcePolicyForumLimits,
+    /** Exact negotiated page/parser version: 1, 2, or Host API 1.6 producer-ordered 3. */
     val pageVersion: Int,
 ) {
     val version: Int get() = 1

@@ -11,7 +11,9 @@ import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 
 const val QUICKJS_NG_VERSION = "0.16.1"
 
@@ -91,17 +93,15 @@ class QuickJsRuntimeLane(
         }
     }
 
-    suspend fun callJson(functionName: String, argumentsJson: String): String {
+    suspend fun callJson(functionName: String, argumentsJson: String): String = withContext(Dispatchers.Default) {
         require(functionName.matches(Regex("^[A-Za-z_$][A-Za-z0-9_$]{0,127}$"))) { "Invalid function name" }
-        require(argumentsJson.encodeToByteArray().size <= 8 * 1024 * 1024) { "Arguments exceed host limit" }
+        val encodedFunction = functionName.encodeToByteArray()
+        val encodedArguments = argumentsJson.encodeToByteArray()
+        require(encodedArguments.size <= 8 * 1024 * 1024) { "Arguments exceed host limit" }
         val output = submit { handle ->
-            QuickJsNative.callJson(
-                handle,
-                functionName.encodeToByteArray(),
-                argumentsJson.encodeToByteArray(),
-            )
+            QuickJsNative.callJson(handle, encodedFunction, encodedArguments)
         }
-        return output.decodeToString(throwOnInvalidSequence = true)
+        output.decodeToString(throwOnInvalidSequence = true)
     }
 
     /** Inspect own data-property functions without executing extension functions/accessors. */

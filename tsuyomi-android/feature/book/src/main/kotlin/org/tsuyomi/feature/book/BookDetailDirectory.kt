@@ -170,11 +170,13 @@ internal fun DetailModuleHeader(icon: ImageVector, title: String) {
 }
 
 @Composable
-internal fun DetailChapterRow(item: DetailChapterItem, onSelectChapter: (ReaderNavigationTarget) -> Unit) {
+internal fun DetailChapterRow(item: DetailChapterItem, onSelectChapter: (ReaderNavigationTarget) -> Unit,
+    cacheState: DetailCacheState) {
+    val downloaded = item.downloaded || cacheState.chapters[item.chapter.contentId] == DetailChapterCachePhase.CACHED
     val status = buildList {
         if (item.updated) add(stringResource(R.string.book_chapter_updated))
         item.read?.let { add(stringResource(if (it) R.string.book_chapter_read else R.string.book_chapter_unread)) }
-        if (item.downloaded) add(stringResource(R.string.book_chapter_downloaded))
+        if (downloaded) add(stringResource(R.string.book_chapter_downloaded))
         if (item.current) add(stringResource(R.string.book_chapter_current))
     }.joinToString("，")
     Surface(
@@ -202,7 +204,7 @@ internal fun DetailChapterRow(item: DetailChapterItem, onSelectChapter: (ReaderN
                 ),
                 color = if (item.read == true) MaterialTheme.colorScheme.outline else MaterialTheme.colorScheme.onSurface,
             )
-            if (item.downloaded) {
+            if (downloaded) {
                 Icon(
                     TsuyomiIcons.Downloaded,
                     contentDescription = stringResource(R.string.book_chapter_downloaded),

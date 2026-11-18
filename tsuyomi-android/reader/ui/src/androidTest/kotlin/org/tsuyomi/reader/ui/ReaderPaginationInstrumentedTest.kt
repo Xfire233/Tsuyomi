@@ -5,6 +5,11 @@
 package org.tsuyomi.reader.ui
 
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.test.DeviceConfigurationOverride
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.ForcedSize
@@ -73,11 +78,55 @@ import org.tsuyomi.shared.sourcecontract.ReaderBlock
 import org.tsuyomi.shared.sourcecontract.ReaderDocument
 import org.tsuyomi.shared.sourcecontract.ReaderNavigationTarget
 import org.tsuyomi.shared.sourcecontract.ReaderResourceRef
+import org.tsuyomi.shared.sourcecontract.ReaderInlineKind
+import org.tsuyomi.shared.sourcecontract.ReaderSpan
 import org.tsuyomi.shared.model.BookIdentity
 
 class ReaderPaginationInstrumentedTest {
     @get:Rule
     val composeRule = createComposeRule()
+
+    @Test
+    fun tallRubyContinuationFillsThePageWithoutOverflowOrTextLoss() {
+        val text = "漢字\n" + (1..35).joinToString("\n") { "続きの本文第${it}行を読む。" }
+        val document = ReaderDocument(
+            DocumentIdentity(BookIdentity.Remote("org.tsuyomi.reader.test", "tall-ruby-continuation"), "body", "stable"),
+            "高いルビの続き", listOf(ReaderBlock.Paragraph("body", text,
+                List(8) { ReaderSpan(0, 2, ReaderInlineKind.Ruby("重ねた注音${it}")) })),
+        )
+        val measured = AtomicReference<ReaderPageLayout>()
+        val availableHeightPx = 320
+        val settings = ReaderSettingsUiState(fontSize = 18f, lineHeight = 1.6f, horizontalMargin = 0f,
+            verticalMargin = 0f, paragraphSpacing = 0f, flow = ReaderFlow.PAGED)
+        val environment = standardEnvironment()
+        composeRule.setContent {
+            CompositionLocalProvider(LocalDensity provides Density(1f, 1f)) {
+                DisplayEnvironmentProvider(environment) { TsuyomiTheme(environment) {
+                    val items = rememberReaderLayoutItems(document).items
+                    val layout = rememberReaderPageLayout(document, items, emptyMap(), settings,
+                        IntSize(360, availableHeightPx), dual = false, enabled = true)
+                    SideEffect { measured.set(layout) }
+                } }
+            }
+        }
+        composeRule.runOnIdle {
+            val layout = requireNotNull(measured.get())
+            assertTrue("The fixture must exercise continuation pages", layout.pages.size > 2)
+            assertTrue("Page two must fill more than 75% of its available height",
+                layout.pages[1].segments.sumOf { it.measuredHeightPx } > availableHeightPx * 0.75f)
+            layout.pages.forEachIndexed { index, page ->
+                assertTrue("Page ${index + 1} must not overflow",
+                    page.segments.sumOf { it.measuredHeightPx } <= availableHeightPx)
+            }
+            val reconstructed = buildString {
+                layout.pages.forEach { page -> page.segments.forEach { segment ->
+                    val richText = requireNotNull(layout.items[segment.itemIndex].richText)
+                    append(richText.accessibleText(segment.startCharacterIndex, segment.endCharacterIndex))
+                } }
+            }
+            assertEquals("Every source character must occur exactly once across pages", text, reconstructed)
+        }
+    }
 
     @Test
     @OptIn(ExperimentalTestApi::class)

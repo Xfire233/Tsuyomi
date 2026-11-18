@@ -41,6 +41,7 @@ internal interface SourceSearchSessionProvider {
     suspend fun open(source: UpdateSource, admission: suspend (SourceSearchRequest) -> Unit): SourceSearchSession
     suspend fun covers(source: UpdateSource): Pair<SourceCoverCache, SourceCoverCacheState>?
     suspend fun isCurrent(source: UpdateSource): Boolean = evidence(source.lease.sourceId)?.lease == source.lease
+    fun decorateSummaries(source: UpdateSource, items: List<org.tsuyomi.shared.sourcecontract.SourceBookSummary>): List<org.tsuyomi.shared.sourcecontract.SourceBookSummary> = items
 }
 
 internal interface SourceSearchSession : Closeable {
@@ -58,8 +59,17 @@ internal class InstalledSourceSearchSessionProvider(
     private val context = context.applicationContext
     private val runtime by lazy { UpdateSourceRuntime(this.context, library, SourceGatewayFactory::searchCredentialAuthority) }
     private val sessionGeneration = AtomicLong()
+    private val normalizedStore by lazy { NormalizedSourceStore(this.context) }
 
     override suspend fun installed(): List<VerifiedHxpPackage> = installer.trustedInstalledSources()
+    override fun decorateSummaries(
+        source: UpdateSource,
+        items: List<org.tsuyomi.shared.sourcecontract.SourceBookSummary>,
+    ): List<org.tsuyomi.shared.sourcecontract.SourceBookSummary> {
+        if (items.isEmpty()) return items
+        val owner = SourceGatewayFactory.durableOwner(context, source.packageInfo)
+        return items.map { normalizedStore.bookWithPersistedCover(it, owner) }
+    }
     override suspend fun evidence(sourceId: String): UpdateSource? = withContext(Dispatchers.IO) { runtime.currentSource(sourceId) }
     override suspend fun sourceEnabled(sourceId: String): Boolean = withContext(Dispatchers.IO) {
         library.sourceRemotePolicy(sourceId)?.sourceEnabled != false
@@ -181,16 +191,18 @@ internal class InstalledSourceSearchSessionProvider(
                     override suspend fun page(request: SourceSearchRequest): SourceSearchPage {
                         admitAuthority()
                         val page = client.searchPage(request)
+                        val decorated = withContext(Dispatchers.IO) { page.copy(items = decorateSummaries(source, page.items)) }
                         admitAuthority()
-                        return page
+                        return decorated
                     }
                     override fun paused(requestId: String): PausedSourceSearch? = if (closed.get()) null else client.pausedSearch(requestId)
                     override suspend fun resume(paused: PausedSourceSearch, snapshot: CapturedVerifiedPage): SourceSearchPage {
                         admitAuthority()
                         val gateway = SourceGatewayFactory.createVerifiedPage(context, source.packageInfo, snapshot, tokens)
                         val page = client.resumeSearchPage(paused, gateway)
+                        val decorated = withContext(Dispatchers.IO) { page.copy(items = decorateSummaries(source, page.items)) }
                         admitAuthority()
-                        return page
+                        return decorated
                     }
                     override fun close() {
                         if (closed.compareAndSet(false, true)) {

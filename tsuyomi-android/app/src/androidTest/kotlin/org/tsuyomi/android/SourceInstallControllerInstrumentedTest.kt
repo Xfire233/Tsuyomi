@@ -695,7 +695,10 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
         assertTrue(install.remoteAddCredentialReady())
         
 
-        File(context.noBackupFilesDir, "source-credentials").deleteRecursively()
+        (context.applicationContext as TsuyomiApplication).sourceCredentials.withExclusiveAccess {
+            File(context.noBackupFilesDir, "source-credentials").deleteRecursively()
+            (context.applicationContext as TsuyomiApplication).sourceCredentials.invalidateMemoryCache()
+        }
         assertFalse(install.remoteAddCredentialReady())
         assertEquals(library.sourceRemotePolicy(sourceId), install.remotePolicy())
         assertEquals(packageInfo.packageSha256, install.activePackage?.packageSha256)

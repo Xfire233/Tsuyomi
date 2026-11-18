@@ -165,7 +165,7 @@ internal class TransferImportSessionOwner(
         } catch (_: Exception) {
             clearPendingPlan()
             presentation.state = TransferUiState.Failure(
-                appContext.getString(R.string.transfer_import_failed_code, "invalid-transfer"),
+                transferFailureMessage(appContext, "invalid-transfer"),
                 TransferFailureKind.IMPORT_READ,
             )
             return
@@ -174,7 +174,7 @@ internal class TransferImportSessionOwner(
             is ImportParseResult.Fatal -> {
                 clearPendingPlan()
                 presentation.state = TransferUiState.Failure(
-                    appContext.getString(R.string.transfer_import_failed_code, parse.safeCode),
+                    transferFailureMessage(appContext, parse.safeCode),
                     TransferFailureKind.IMPORT_READ,
                 )
             }
@@ -196,7 +196,7 @@ internal class TransferImportSessionOwner(
         } catch (_: Exception) {
             clearPendingPlan()
             presentation.state = TransferUiState.Failure(
-                appContext.getString(R.string.transfer_import_failed_code, "conflict-review-failed"),
+                transferFailureMessage(appContext, "conflict-review-failed"),
                 TransferFailureKind.IMPORT_APPLY,
             )
             return false
@@ -279,7 +279,7 @@ internal class TransferImportSessionOwner(
         } catch (_: Exception) {
             clearPendingPlan()
             presentation.state = TransferUiState.Failure(
-                appContext.getString(R.string.transfer_import_failed_code, "conflict-review-failed"),
+                transferFailureMessage(appContext, "conflict-review-failed"),
                 TransferFailureKind.IMPORT_APPLY,
             )
             return
@@ -588,4 +588,15 @@ internal class TransferImportSessionOwner(
                 .map(ImportWarning::safeLabel),
         )
     }
+}
+
+internal fun transferFailureMessage(context: Context, safeCode: String): String {
+    val reasonRes = when (safeCode) {
+        "unsupported-version" -> R.string.transfer_fail_reason_version
+        "transfer-too-large", "record-limit", "warning-limit" -> R.string.transfer_fail_reason_limit
+        "dangling-shelf-reference", "shelf-parent-cycle" -> R.string.transfer_fail_reason_reference
+        "conflict-review-failed" -> R.string.transfer_fail_reason_conflict
+        else -> R.string.transfer_fail_reason_invalid
+    }
+    return context.getString(R.string.transfer_import_failed_code, context.getString(reasonRes))
 }

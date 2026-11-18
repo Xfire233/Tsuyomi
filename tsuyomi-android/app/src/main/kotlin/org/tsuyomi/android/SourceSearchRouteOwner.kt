@@ -104,7 +104,7 @@ internal class SourceSearchRouteOwner(
         val draft = runCatching { SourceSearchStore.decodeDraft(kotlinx.serialization.json.Json.parseToJsonElement(serialized) as kotlinx.serialization.json.JsonObject) }.getOrNull() ?: return
         for (option in uiState.sources.filter { draft.selectedSourceIds?.contains(it.sourceId) != false }) {
             val source = provider.retainedEvidence(option.sourceId) ?: continue
-            val items = withContext(Dispatchers.IO) { store.read(SourceSearchStore.cacheKey(draft, source)) } ?: continue
+            val items = withContext(Dispatchers.IO) { store.read(SourceSearchStore.cacheKey(draft, source))?.let { provider.decorateSummaries(source, it) } } ?: continue
             val sizes = admissionSizes(items)
             if (!current(expected) || provider.retainedEvidence(option.sourceId)?.lease != source.lease) continue
             if (!current(expected)) return
@@ -152,7 +152,7 @@ internal class SourceSearchRouteOwner(
                 (action.sourceId to (uiState.draft.sourceFilters[action.sourceId].orEmpty() - action.id))))
             SearchAction.AuthorNameMode -> edit(uiState.draft.copy(kind = SourceSearchKind.AUTHOR, authorReference = null, authorBindingInvalid = false))
             SearchAction.Submit -> submit(tagSelection = true)
-            SearchAction.Research -> applied?.let { edit(it); submit(force = true, intent = it) }
+            SearchAction.Research -> applied?.let { retryFailedVisibleCovers(); edit(it); submit(force = true, intent = it) }
             SearchAction.Cancel -> cancel()
             is SearchAction.Retry -> retry(action.sourceId)
             SearchAction.LoadMore -> loadMore()
@@ -458,6 +458,10 @@ internal class SourceSearchRouteOwner(
 
     suspend fun retry(sourceId: String) {
         val child = children[sourceId] ?: return
+        if (!child.expired) {
+            child.coverPresenter?.retryFailedVisible()
+            ensureCoverRepository(child)
+        }
         if (child.pending || child.expired || (child.failure == null && !child.retryReady) || terminalPhase == SearchPhase.CAPPED) return
         val expected = revision
         val failedRequest = child.request
@@ -473,7 +477,7 @@ internal class SourceSearchRouteOwner(
         val draft = applied ?: return
         val expected = revision
         if (!valid(child, expected)) { refresh(); return }
-        val cached = withContext(Dispatchers.IO) { store.read(SourceSearchStore.cacheKey(draft, child.source)) }
+        val cached = withContext(Dispatchers.IO) { store.read(SourceSearchStore.cacheKey(draft, child.source))?.let { provider.decorateSummaries(child.source, it) } }
         if (!valid(child, expected)) { refresh(); return }
         if (cached == null) { child.offlineAvailable = false; child.message = "此查询的离线缓存已不可用"; refresh(); return }
         require(cached.all { it.identity.sourceId == sourceId })
@@ -514,6 +518,7 @@ internal class SourceSearchRouteOwner(
             expire(child); refresh(); return VerifiedPageUseResult(false)
         }
         jobs.withPermit { execute(child, binding.revision, child.request?.cursor, paused, snapshot) }
+        if (!child.expired) child.coverPresenter?.retryFailedVisible()
         return VerifiedPageUseResult(child.failure == null && !child.expired, child.failure?.diagnostic)
     }
 
@@ -522,19 +527,25 @@ internal class SourceSearchRouteOwner(
         if (!bindingCurrent(binding, child)) return
         val replacement = provider.evidence(binding.sourceId)
         if (!bindingCurrent(binding, child)) return
+        val presenter = child.coverPresenter
+        child.coverPresenter = null
         child.client?.close(); child.client = null
         closeCovers(child)
+        presenter?.configure(null, null, null, null)
         if (child.paused?.step?.let { it > 0 } == true || replacement == null ||
             replacement.lease.packageSha256 != child.source.lease.packageSha256 ||
             replacement.lease.sourceGeneration != child.source.lease.sourceGeneration || child.request?.cursor != null) {
             expire(child)
+            presenter?.close()
         } else {
             val renewed = Child(replacement, child.descriptor, child.name)
             renewed.admitted.putAll(child.admitted)
             renewed.request = child.request
             renewed.retryReady = true
             renewed.message = "登录已返回，请重试此来源"
+            renewed.coverPresenter = presenter
             children[binding.sourceId] = renewed
+            ensureCoverRepository(renewed)
         }
         refresh()
     }
@@ -582,15 +593,27 @@ internal class SourceSearchRouteOwner(
         children[book.identity.sourceId]?.coverPresenter?.state(book)
             ?: org.tsuyomi.core.media.api.CoverUiState.Fallback(org.tsuyomi.core.media.api.FallbackSpec(book.title, book.identity.sourceId))
 
+    private fun retryFailedVisibleCovers() {
+        children.values.filterNot { it.expired }.forEach { child ->
+            child.coverPresenter?.retryFailedVisible()
+            ensureCoverRepository(child)
+        }
+    }
+
     fun setCoverVisible(book: SourceBookSummary, visible: Boolean) {
         val child = children[book.identity.sourceId] ?: return
         val presenter = child.coverPresenter ?: if (visible) SourceCoverPresenter().also { child.coverPresenter = it } else return
         presenter.setVisible(book, visible)
-        if (!visible || book.coverUrl == null || child.coverCache != null || child.coverJob?.isActive == true) return
+        if (visible && book.coverUrl != null) ensureCoverRepository(child)
+    }
+
+    private fun ensureCoverRepository(child: Child) {
+        val presenter = child.coverPresenter ?: return
+        if (child.expired || child.coverCache != null || child.coverJob?.isActive == true) return
         val expected = revision
         child.coverJob = scope.launch {
             val lease = provider.covers(child.source) ?: return@launch
-            if (!current(expected) || !provider.isCurrent(child.source) || children[book.identity.sourceId] !== child || !current(expected)) {
+            if (!current(expected) || !provider.isCurrent(child.source) || children[child.source.lease.sourceId] !== child) {
                 lease.first.clear(); return@launch
             }
             child.coverCache = lease.first
@@ -771,13 +794,13 @@ internal class SourceSearchRouteOwner(
         SourceErrorCode.VERIFICATION_REQUIRED -> "来源需要人工验证"
         SourceErrorCode.NETWORK_OFFLINE -> "网络不可用，可使用已有离线结果"
         SourceErrorCode.NETWORK_TIMEOUT -> "来源请求超时"
-        SourceErrorCode.ORIGIN_NOT_GRANTED -> "网络安全策略拒绝此地址"
-        SourceErrorCode.NETWORK_REDIRECT_DISALLOWED -> "来源跳转不符合安全约束"
-        SourceErrorCode.NETWORK_RESPONSE_TOO_LARGE -> "来源响应超过大小限制"
-        SourceErrorCode.MALFORMED_SOURCE_RESPONSE -> "来源响应结构不符合约定"
-        SourceErrorCode.EMPTY_SOURCE_RESPONSE -> "来源返回异常空内容"
-        SourceErrorCode.EXTENSION_TIMEOUT -> "来源扩展执行超时"
-        SourceErrorCode.EXTENSION_CANCELLED -> "来源请求已取消，请明确重试"
+        SourceErrorCode.ORIGIN_NOT_GRANTED -> "目标网址不在来源允许范围内"
+        SourceErrorCode.NETWORK_REDIRECT_DISALLOWED -> "网站跳转超出允许范围"
+        SourceErrorCode.NETWORK_RESPONSE_TOO_LARGE -> "网站返回内容超过大小上限"
+        SourceErrorCode.MALFORMED_SOURCE_RESPONSE -> "无法解析网站返回的内容"
+        SourceErrorCode.EMPTY_SOURCE_RESPONSE -> "网站未返回有效内容"
+        SourceErrorCode.EXTENSION_TIMEOUT -> "插件解析超时"
+        SourceErrorCode.EXTENSION_CANCELLED -> "搜索请求已取消，可点击重试"
         SourceErrorCode.SEARCH_UPGRADE_REQUIRED -> "来源需要升级以支持搜索"
         SourceErrorCode.INVALID_SEARCH_INPUT -> "查询条件或编号／链接无效，请修改后搜索"
         SourceErrorCode.SEARCH_CURSOR_EXPIRED, SourceErrorCode.SEARCH_RECOVERY_EXPIRED -> "查询会话已失效，请重新搜索"

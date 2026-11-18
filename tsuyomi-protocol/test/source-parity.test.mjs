@@ -68,7 +68,7 @@ const policies = materializeCases(await load('fixtures/source/policy-cases.json'
 const ajv = new Ajv2020({ strict: true, allErrors: true });
 addFormats(ajv);
 const families = ['source-common-v1', 'source-home-v2', 'source-account-v1', 'source-history-v1',
-  'source-favorites-v1', 'source-forum-v1', 'source-forum-v2', 'source-policy-v1'];
+  'source-favorites-v1', 'source-forum-v1', 'source-forum-v2', 'source-forum-v3', 'source-policy-v1'];
 for (const name of ['source-search-v1', 'source-search-v2', 'reader-document-v2', 'forum-navigation-v1', ...families]) {
   ajv.addSchema(await load(`schemas/${name}.schema.json`));
 }
@@ -127,7 +127,7 @@ function rawEnvelopeIssues(raw, maxBytes, maxDepth) {
 const envelopeIssues = (value, maxBytes, maxDepth) => rawEnvelopeIssues(JSON.stringify(value), maxBytes, maxDepth);
 function wireIssues(value, family, supplied = {}) {
   const context = { ...defaults, ...supplied };
-  const physicalEnvelope = ['source-forum-v1', 'source-forum-v2'].includes(family) && 'document' in value;
+  const physicalEnvelope = ['source-forum-v1', 'source-forum-v2', 'source-forum-v3'].includes(family) && 'document' in value;
   const found = envelopeIssues(value, physicalEnvelope ? 4 * 1024 * 1024 : 256 * 1024, physicalEnvelope ? 398 : 16);
   if (value.sourceId !== context.sourceId) found.push('source');
   if (value.requestId !== context.requestId) found.push('attempt');
@@ -277,7 +277,7 @@ function wireIssues(value, family, supplied = {}) {
     if (!evidence?.recognized || evidence.threadId !== value.threadId || evidence.pid !== value.pid ||
       evidence.physicalPage !== value.physicalPage) found.push('resolution-evidence');
     if (!context.redirectAllowed || context.finalOrigin !== origin) found.push('redirect');
-  } else if (['source-forum-v1', 'source-forum-v2'].includes(family) && 'document' in value) {
+  } else if (['source-forum-v1', 'source-forum-v2', 'source-forum-v3'].includes(family) && 'document' in value) {
     if (!context.fresh) found.push('freshness');
     if (context.credentialRevision !== context.capturedCredentialRevision) found.push('credential');
     if (value.remoteBookId !== context.bookId) found.push('book');
@@ -290,6 +290,8 @@ function wireIssues(value, family, supplied = {}) {
     const posts = value.document.blocks.filter((block) => block.kind === 'post');
     if (posts.length !== value.document.blocks.length || posts.some((post) => !post.authorId)) found.push('post-evidence');
     if (duplicate(posts.map((post) => post.postId))) found.push('duplicate');
+    if (family === 'source-forum-v3' && (value.postOrder.length !== posts.length || duplicate(value.postOrder) ||
+        value.postOrder.some((pid) => !posts.some((post) => post.postId === pid)))) found.push('post-order');
     if (context.target.kind === 'post' && !posts.some((post) => post.postId === context.target.pid)) found.push('target-pid');
     if (context.target.kind === 'post') {
       boundPostResolution(context.threadId, context.target.pid, context.resolvedPhysicalPage);
@@ -313,7 +315,7 @@ function wireIssues(value, family, supplied = {}) {
     }
     if (duplicate(value.candidates.map((candidate) => candidate.entryId)) || duplicate(value.candidates.map((candidate) => candidate.startPid)) ||
       duplicate(value.candidates.map((candidate) => candidate.displayOrder))) found.push('duplicate');
-    if (family === 'source-forum-v2') found.push(...catalogueSourceIssues(value), ...catalogueBoundaryIssues(value.candidates));
+    if (family !== 'source-forum-v1') found.push(...catalogueSourceIssues(value), ...catalogueBoundaryIssues(value.candidates));
     else for (const candidate of value.candidates) {
       if (!posts.slice(0, 2).some((post) => post.postId === candidate.provenancePostId && post.authorId === value.ownerId)) found.push('candidate-owner');
     }
@@ -393,9 +395,11 @@ function policyIssues(policy, supplied = {}) {
   const minimum = /^(\d+)\.(\d+)\.(\d+)(?:-([^+]+))?/.exec(context.hostMinimum);
   if (!minimum || Number(minimum[1]) < 1 || Number(minimum[1]) === 1 &&
       (Number(minimum[2]) < 4 || Number(minimum[2]) === 4 && Number(minimum[3]) === 0 && minimum[4])) found.push('host-api');
-  if (policy.forum?.limits.maxCandidates > 256 && (policy.forum.pageVersion !== 2 || !minimum ||
+  if (policy.forum?.limits.maxCandidates > 256 && (policy.forum.pageVersion === 1 || !minimum ||
       Number(minimum[1]) < 1 || Number(minimum[1]) === 1 && (Number(minimum[2]) < 5 ||
       Number(minimum[2]) === 5 && Number(minimum[3]) === 0 && minimum[4]))) found.push('host-api');
+  if (policy.forum?.pageVersion === 3 && (!minimum || Number(minimum[1]) < 1 || Number(minimum[1]) === 1 &&
+      (Number(minimum[2]) < 6 || Number(minimum[2]) === 6 && Number(minimum[3]) === 0 && minimum[4]))) found.push('host-api');
   if (policy.home && !context.homeEnabled) found.push('home-capability');
   if (policy.favorites && (context.legacyRead || context.legacyWrites.length)) found.push('legacy-root');
   if ((policy.history || policy.favorites) && !policy.account) found.push('account-prerequisite');
@@ -442,6 +446,45 @@ test('forum policy keeps V1 at 256 and negotiates V2 complete candidates up to 4
   assert.deepEqual(policyIssues(policy, { hostMinimum: '1.4.0' }), []);
   delete policy.forum.pageVersion;
   assert.equal(validate(policy), false);
+});
+
+test('forum V3 requires Host API 1.6 without narrowing declared V1/V2 compatibility', () => {
+  const policy = fullPolicy(); policy.forum.pageVersion = 3;
+  for (const count of [1, 256, 4096]) {
+    policy.forum.limits.maxCandidates = count;
+    assert.equal(validators['source-policy-v1'](policy), true);
+    for (const hostMinimum of ['1.4.0', '1.5.0', '1.5.99', '1.6.0-alpha'])
+      assert.ok(policyIssues(policy, { hostMinimum }).includes('host-api'));
+    for (const hostMinimum of ['1.6.0', '1.6.1-alpha', '1.7.0', '2.0.0'])
+      assert.deepEqual(policyIssues(policy, { hostMinimum }), []);
+  }
+  policy.forum.limits.maxCandidates = 4097;
+  assert.equal(validators['source-policy-v1'](policy), false);
+  policy.forum.limits.maxCandidates = 256;
+  for (const pageVersion of [1, 2]) {
+    policy.forum.pageVersion = pageVersion;
+    for (const hostMinimum of ['1.4.0', '1.6.0', '2.0.0'])
+      assert.deepEqual(policyIssues(policy, { hostMinimum }), []);
+  }
+  policy.forum.pageVersion = 4;
+  assert.equal(validators['source-policy-v1'](policy), false);
+});
+
+test('forum V3 admits the complete opaque all-author permutation up to the existing 2000-post ceiling', () => {
+  const page = fixture('forum-v3-retains-nonowner-declared-divider-delimiter');
+  for (let index = page.document.blocks.length; index < 2000; index++) {
+    const postId = `opaque:post-${index}`;
+    page.document.blocks.push({ id: `post:${index}`, kind: 'post', postId, authorId: index % 2 ? 'owner1' : 'reader2',
+      blocks: [{ id: `divider:${index}`, kind: 'divider' }] });
+  }
+  page.postOrder = page.document.blocks.map((post) => post.postId).reverse();
+  assert.equal(validators['source-forum-v3'](page), true, ajv.errorsText(validators['source-forum-v3'].errors));
+  assert.deepEqual(wireIssues(page, 'source-forum-v3'), []);
+  page.postOrder.push('foreign:overflow');
+  assert.equal(validators['source-forum-v3'](page), false);
+  page.postOrder.pop();
+  page.postOrder[0] = 'x'.repeat(1025);
+  assert.equal(validators['source-forum-v3'](page), false);
 });
 
 test('complete V2 candidate envelope preserves authored order, exact provenance and one chronology chain above 256', () => {
@@ -664,7 +707,7 @@ test('every forum hard or smaller signed cap produces explicit capped, never acc
   assert.equal(operationBudget({ ...limits, maxCandidates: 2 }, usage), 'capped');
 });
 
-function resolveSpan(posts, startPid, endExclusivePid, threadEndProved) {
+function resolveSpan(posts, startPid, endExclusivePid, threadEndProved, ownerId = 'owner1') {
   const distinct = [];
   const evidence = new Map();
   for (const post of posts) {
@@ -675,21 +718,53 @@ function resolveSpan(posts, startPid, endExclusivePid, threadEndProved) {
     evidence.set(post.postId, post); distinct.push(post);
   }
   const start = distinct.findIndex((post) => post.postId === startPid);
-  const end = endExclusivePid === null ? distinct.length : distinct.findIndex((post) => post.postId === endExclusivePid);
-  if (start < 0 || end <= start || endExclusivePid === null && !threadEndProved) throw new Error('unproved-boundary');
-  return distinct.slice(start, end).map((post) => post.postId);
+  if (start < 0 || !distinct[start].body) throw new Error('unproved-start');
+  const chapterAuthor = distinct[start].authorId ?? ownerId;
+  const allowedAuthors = new Set([ownerId, chapterAuthor]);
+  if (endExclusivePid !== null) {
+    const end = distinct.findIndex((post) => post.postId === endExclusivePid);
+    if (end <= start) throw new Error('unproved-boundary');
+    return distinct.slice(start, end).filter((post) => Boolean(post.body) && allowedAuthors.has(post.authorId ?? ownerId)).map((post) => post.postId);
+  }
+  if (chapterAuthor !== ownerId) {
+    const members = [];
+    for (let index = start; index < distinct.length; index++) {
+      const post = distinct[index];
+      const author = post.authorId ?? ownerId;
+      if (!allowedAuthors.has(author)) break;
+      if (post.body) members.push(post.postId);
+    }
+    return members;
+  }
+  if (!threadEndProved) throw new Error('unproved-boundary');
+  return distinct.slice(start).filter((post) => Boolean(post.body) && (post.authorId ?? ownerId) === ownerId).map((post) => post.postId);
 }
-test('host span chronology is start-inclusive/next-start-exclusive, not source display order or floor', () => {
+test('host span chronology is start-inclusive/next-start-exclusive and admits nominated co-translator chapters without absorbing reader comments', () => {
   const posts = [
-    { postId: 'p10', body: 'A' }, { postId: 'p20', body: 'B' },
-    { postId: 'p20', body: 'B' }, { postId: 'p30', body: 'C' },
+    { postId: 'p10', authorId: 'owner1', body: 'A' }, { postId: 'p20', authorId: 'owner1', body: 'B' },
+    { postId: 'p20', authorId: 'owner1', body: 'B' }, { postId: 'p30', authorId: 'owner1', body: 'C' },
   ];
   assert.deepEqual(resolveSpan(posts, 'p10', 'p30', false), ['p10', 'p20']);
   assert.deepEqual(resolveSpan(posts, 'p30', null, true), ['p30']);
   assert.throws(() => resolveSpan(posts, 'p30', null, false));
   assert.throws(() => resolveSpan(posts, 'missing', 'p30', false));
   assert.throws(() => resolveSpan(posts, 'p30', 'p10', false));
-  assert.throws(() => resolveSpan([...posts, { postId: 'p20', body: 'different' }], 'p10', 'p30', false));
+  assert.throws(() => resolveSpan([...posts, { postId: 'p20', authorId: 'owner1', body: 'different' }], 'p10', 'p30', false));
+  const collaborative = [
+    { postId: 'p100', authorId: 'cotranslator2', body: 'Ch19 part 1' },
+    { postId: 'p101', authorId: 'reader9', body: 'Thanks for translating!' },
+    { postId: 'p102', authorId: 'cotranslator2', body: 'Ch19 part 2' },
+    { postId: 'p103', authorId: 'owner1', body: 'Editor note' },
+    { postId: 'p104', authorId: 'reader8', body: 'Delimiter floor' },
+  ];
+  assert.deepEqual(resolveSpan(collaborative, 'p100', 'p104', false, 'owner1'), ['p100', 'p102', 'p103']);
+  const finalCollaborative = [
+    { postId: 'p200', authorId: 'cotranslator2', body: 'Final ch part 1' },
+    { postId: 'p201', authorId: 'cotranslator2', body: 'Final ch part 2' },
+    { postId: 'p202', authorId: 'reader9', body: 'Congrats on finishing!' },
+    { postId: 'p203', authorId: 'cotranslator2', body: 'Reply to reader' },
+  ];
+  assert.deepEqual(resolveSpan(finalCollaborative, 'p200', null, false, 'owner1'), ['p200', 'p201']);
 });
 
 test('stale owner/package/grant results cannot publish any modern projection', () => {

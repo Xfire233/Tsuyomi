@@ -9,6 +9,7 @@ import java.nio.file.Files
 import kotlinx.serialization.json.*
 import org.junit.Assert.*
 import org.junit.Test
+import org.tsuyomi.shared.sourcecontract.SourceId
 
 class HxpSourcePolicyAdmissionTest {
     private val host = SemanticVersion.parse("1.4.0")
@@ -79,6 +80,50 @@ class HxpSourcePolicyAdmissionTest {
         val overflow = fixture(projectionForumPolicy(4097, 2), minimum = "1.5.0")
         assertEquals(HxpVerificationError.CAPABILITY_POLICY_VIOLATION,
             assertThrows(HxpVerificationException::class.java) { verifier(overflow, HxpArchiveVerifier.SUPPORTED_HOST_API_VERSION).verify(overflow.bytes) }.error)
+    }
+    @Test fun v3RequiresHostApi16BeforeActivationAndSelectsOnlyItsOwnParser() {
+        for (count in listOf(1, 256, 4096)) {
+            val archive = fixture(projectionForumPolicy(count, 3), minimum = "1.6.0")
+            for (hostVersion in listOf("1.6.0", "1.7.0")) {
+                val policy = requireNotNull(verifier(archive, SemanticVersion.parse(hostVersion)).verify(archive.bytes).sourcePolicy)
+                assertEquals(3, policy.forum!!.pageVersion)
+                assertTrue(policy.requiredExports.contains("parseForumPageV3"))
+                assertFalse(policy.requiredExports.contains("parseForumPageV2"))
+                assertFalse(policy.requiredExports.contains("parseForumPageV1"))
+            }
+            for (hostVersion in listOf("1.4.0", "1.5.0", "1.6.0-alpha")) {
+                val oldVerifier = verifier(archive, SemanticVersion.parse(hostVersion))
+                assertEquals(HxpVerificationError.HOST_API_INCOMPATIBLE,
+                    assertThrows(HxpVerificationException::class.java) { oldVerifier.verify(archive.bytes) }.error)
+                val installer = newInstaller(Files.createTempDirectory("v3-old-host-install").toFile(), oldVerifier)
+                assertEquals(HxpVerificationError.HOST_API_INCOMPATIBLE,
+                    assertThrows(HxpVerificationException::class.java) { installer.prepare(archive.writeToTemporaryFile()) }.error)
+                assertNull(installer.readVerifiedActive(SourceId(projectionSource)))
+            }
+            for (minimum in listOf("1.4.0", "1.5.0", "1.6.0-alpha")) {
+                val understated = fixture(projectionForumPolicy(count, 3), minimum = minimum)
+                assertEquals(HxpVerificationError.HOST_API_INCOMPATIBLE,
+                    assertThrows(HxpVerificationException::class.java) {
+                        verifier(understated, HxpArchiveVerifier.SUPPORTED_HOST_API_VERSION).verify(understated.bytes)
+                    }.error)
+            }
+        }
+        val overflow = fixture(projectionForumPolicy(4097, 3), minimum = "1.6.0")
+        assertEquals(HxpVerificationError.CAPABILITY_POLICY_VIOLATION,
+            assertThrows(HxpVerificationException::class.java) {
+                verifier(overflow, HxpArchiveVerifier.SUPPORTED_HOST_API_VERSION).verify(overflow.bytes)
+            }.error)
+    }
+    @Test fun v1AndV2KeepDeclaredRangesAndExactParserOnNewHosts() {
+        for (pageVersion in 1..2) {
+            val archive = fixture(projectionForumPolicy(256, pageVersion))
+            for (hostVersion in listOf("1.4.0", "1.5.0", "1.6.0", "1.7.0")) {
+                val policy = requireNotNull(verifier(archive, SemanticVersion.parse(hostVersion)).verify(archive.bytes).sourcePolicy)
+                assertEquals(pageVersion, policy.forum!!.pageVersion)
+                assertTrue(policy.requiredExports.contains("parseForumPageV$pageVersion"))
+                assertFalse(policy.requiredExports.contains("parseForumPageV3"))
+            }
+        }
     }
     @Test fun oldDevelopmentPolicyIsRejectedBeforeActivation() {
         for (policy in listOf(JsonObject(projectionPolicy() - "revision"), JsonObject(projectionPolicy() + ("revision" to JsonPrimitive(1))))) {

@@ -526,7 +526,7 @@ fun SourceHomeBookCard(
     onOpenBook: (SourceBookSummary) -> Unit,
 ) {
     val visible = active && LocalTsuyomiPagerItemVisible.current
-    DisposableEffect(book.identity, book.coverUrl, book.canonicalUrl, visible) {
+    DisposableEffect(book.identity, book.coverUrl, book.canonicalUrl, book.coverPurpose, visible) {
         if (visible) onCoverVisibility(book, true)
         onDispose { if (visible) onCoverVisibility(book, false) }
     }

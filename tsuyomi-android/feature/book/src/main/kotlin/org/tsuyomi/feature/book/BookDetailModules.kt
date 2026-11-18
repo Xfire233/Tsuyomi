@@ -95,6 +95,16 @@ private val DetailTitleToggleTarget = 48.dp
 private val DetailActionHeight = 48.dp
 
 @Composable
+internal fun DetailDirectoryCompletenessNote(complete: Boolean) {
+    if (!complete) Text(
+        text = stringResource(R.string.book_directory_incomplete),
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(horizontal = TsuyomiSpacing.Md, vertical = TsuyomiSpacing.Xs),
+    )
+}
+
+@Composable
 fun BookDetailTopBar(
     title: String,
     inLibrary: Boolean,
@@ -1002,9 +1012,9 @@ internal fun mutationMessage(status: DetailMutationStatus): String {
         DetailMutationOperation.ADD_TAG -> stringResource(R.string.book_mutation_tag)
         DetailMutationOperation.TOGGLE_READ_LATER -> stringResource(R.string.book_mutation_read_later)
         DetailMutationOperation.ADD_TO_REMOTE -> "加入网站收藏"
-        DetailMutationOperation.REMOVE_FROM_REMOTE -> "从远程书架移除"
-        DetailMutationOperation.MOVE_REMOTE -> "移动远程分类"
-        DetailMutationOperation.RECONCILE_RETRY -> "重试远端同步"
+        DetailMutationOperation.REMOVE_FROM_REMOTE -> "从网站收藏移除"
+        DetailMutationOperation.MOVE_REMOTE -> "移动网站收藏"
+        DetailMutationOperation.RECONCILE_RETRY -> "重试网站收藏同步"
     }
     val reason = status.reason?.let { detailMutationReasonMessage(it) }
     return when (status.phase) {
