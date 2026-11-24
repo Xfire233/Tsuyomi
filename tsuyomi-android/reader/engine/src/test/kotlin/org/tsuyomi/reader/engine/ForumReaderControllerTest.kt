@@ -7,6 +7,12 @@ import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.startCoroutine
 import kotlin.coroutines.suspendCoroutine
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -522,16 +528,39 @@ class ForumReaderControllerTest {
         val storedPages = f.store.pages.toMap()
         val storedSpans = f.store.spans.toMap()
         f.source.requests.clear()
-        runImmediate { f.controller.prefetchAdjacent() }
+        f.source.pauseNext = true
+        val preload = start { f.controller.prefetchAdjacent() }
+        val heldPage = requireNotNull(f.source.pending)
+        assertFalse(preload.finished)
         assertTrue(origin === f.controller.state)
+        val foreground = start { f.controller.navigateOwner(true) }
+        assertFalse(foreground.finished)
+        assertTrue(f.controller.state.loading)
+        assertEquals(origin.unit, f.controller.state.unit)
+        assertEquals(origin.document, f.controller.state.document)
+        assertEquals(origin.locator, f.controller.state.locator)
         assertEquals(storedPages, f.store.pages)
         assertEquals(storedSpans, f.store.spans)
         assertEquals(listOf(ForumPageTarget.PhysicalPage(4)), f.source.requests)
-        runImmediate { f.controller.navigateOwner(true) }
+
+        heldPage.resume(f.pages.getValue(4))
+        assertTrue(preload.finished)
+        assertNull(preload.failure)
+        assertTrue(foreground.finished)
+        assertNull(foreground.failure)
         assertNull(f.controller.state.failure)
         val span = (f.controller.state.unit as ForumReadingUnit.OwnerChapter).span
         assertEquals("b", span.entryId)
         assertEquals(listOf("start-b", "last-owner"), span.orderedOwnerPids)
+        val selected = requireNotNull(f.controller.state.document)
+        assertEquals(span.document, selected)
+        assertEquals(f.book, selected.identity.book)
+        assertEquals(listOf(f.pages.getValue(3).document.blocks.first(), f.pages.getValue(4).document.blocks.single()), selected.blocks)
+        val locator = requireNotNull(f.controller.state.locator)
+        assertEquals(selected.identity, locator.document)
+        assertEquals("start-b", locator.blockId)
+        assertEquals(0, locator.characterOffset)
+        assertEquals(LocatorPrecision.EXACT, ReaderDocumentSession(selected, locator, ReaderPresentation.SCROLL).position.precision)
         assertEquals(listOf(ForumPageTarget.PhysicalPage(4)), f.source.requests)
         assertTrue(f.store.pages.containsKey(f.lease to 4))
         val offline = f.newController()
@@ -2356,18 +2385,137 @@ class ForumReaderControllerTest {
         assertFalse(fresh.state.tailResumePending)
     }
 
+    @Test fun degradedResumeRoundTripsEvidencedPhysicalOwnerAndTailUnits() {
+        val f = Fixture(); f.open(); f.build()
+        fun capture(index: Int) = ReaderDocumentSession(requireNotNull(f.controller.state.document), null, ReaderPresentation.SCROLL)
+            .navigateToBlock(index, 5, exact = false).locator
+        runImmediate { f.controller.loadPhysical(physicalPage = 2) }
+        val physical = capture(0)
+        f.controller.observeDisplayed(f.controller.state.document!!, physical, LocatorPrecision.DEGRADED)
+        runImmediate { f.controller.resume(physical) }
+        assertNull(f.controller.state.failure) // Displayed same-unit fallback is not an exact mode transform.
+        runImmediate { f.controller.selectOwner("a") }
+        val owner = capture(1)
+        runImmediate { f.controller.selectTrailingReplies() }
+        val tail = capture(0)
+
+        for ((saved, expectedPage) in listOf(physical to 2, owner to null, tail to 3)) {
+            val reads = f.source.requests.size
+            val restored = f.newController()
+            runImmediate { restored.loadPhysical(offlineOnly = true); restored.restoreCatalogue() }
+            var progress = if (expectedPage == 2) saved.copy(blockId = null) else saved
+            repeat(2) {
+                runImmediate { restored.resume(progress, offlineOnly = true) }
+                val state = restored.state
+                assertNull(state.failure)
+                assertTrue(state.resumedFrom === progress)
+                when (expectedPage) {
+                    2 -> assertEquals(2, (state.unit as ForumReadingUnit.Physical).page)
+                    3 -> assertEquals(3, (state.unit as ForumReadingUnit.TrailingReplies).page)
+                    else -> assertEquals("a", (state.unit as ForumReadingUnit.OwnerChapter).entryId)
+                }
+                val session = ReaderDocumentSession(requireNotNull(state.document), state.locator, ReaderPresentation.PAGED)
+                assertEquals(LocatorPrecision.DEGRADED, session.position.precision)
+                assertEquals(saved.blockId, session.position.locator.blockId)
+                assertEquals(5, session.position.characterOffset)
+                progress = session.capture()
+            }
+            assertEquals(reads, f.source.requests.size)
+        }
+    }
+
+    @Test fun degradedResumeDoesNotGuessAnotherUnitAndStaleExactStillFails() {
+        val f = Fixture(); f.open(); f.build()
+        runImmediate { f.controller.loadPhysical(physicalPage = 2) }
+        val physical = ReaderDocumentSession(f.controller.state.document!!, null, ReaderPresentation.SCROLL).navigateToBlock(0, 5).locator
+        runImmediate { f.controller.selectOwner("a") }
+        val owner = ReaderDocumentSession(f.controller.state.document!!, null, ReaderPresentation.SCROLL).navigateToBlock(0, 5).locator
+        runImmediate { f.controller.selectTrailingReplies() }
+        val tail = ReaderDocumentSession(f.controller.state.document!!, null, ReaderPresentation.SCROLL).navigateToBlock(0, 5).locator
+        val fresh = f.newController()
+        runImmediate { fresh.loadPhysical(offlineOnly = true); fresh.restoreCatalogue() }
+        val origin = fresh.state.document
+        val generation = fresh.state.documentGeneration
+        val badDigest = "0".repeat(64)
+        for (invalid in listOf(
+            physical.copy(document = physical.document.copy(contentId = "physical-1"), textAnchorDigest = null),
+            physical.copy(document = physical.document.copy(contentId = "unknown-unit"), textAnchorDigest = null),
+            owner.copy(blockId = "start-b", textAnchorDigest = null),
+            tail.copy(blockId = null, textAnchorDigest = null, characterOffset = null),
+            tail.copy(blockId = "start-b", textAnchorDigest = null),
+            physical.copy(textAnchorDigest = badDigest), owner.copy(textAnchorDigest = badDigest), tail.copy(textAnchorDigest = badDigest),
+        )) {
+            val reads = f.source.requests.size
+            runImmediate { fresh.resume(invalid, offlineOnly = true) }
+            assertNotNull(fresh.state.failure)
+            assertEquals(origin, fresh.state.document)
+            assertEquals(generation, fresh.state.documentGeneration)
+            assertNull(fresh.state.resumedFrom)
+            assertEquals(reads, f.source.requests.size)
+        }
+
+        runImmediate { f.controller.loadPhysical(physicalPage = 2) }
+        f.controller.observeDisplayed(f.controller.state.document!!, physical, LocatorPrecision.EXACT)
+        val mounted = f.controller.state
+        runImmediate { f.controller.resume(physical.copy(textAnchorDigest = badDigest)) }
+        assertEquals("resume-content-transform", f.controller.state.failure?.reason)
+        assertEquals(mounted.document, f.controller.state.document)
+        assertEquals(mounted.documentGeneration, f.controller.state.documentGeneration)
+        assertNull(f.controller.state.resumedFrom)
+
+        val waiting = Fixture(); waiting.open()
+        val before = waiting.controller.state
+        waiting.source.pauseNext = true
+        val pending = start { waiting.controller.resume(physical.copy(textAnchorDigest = null)) }
+        assertFalse(pending.finished)
+        waiting.controller.cancel()
+        requireNotNull(waiting.source.pending).resume(waiting.pages.getValue(2))
+        assertTrue(pending.finished)
+        assertEquals(before.document, waiting.controller.state.document)
+        assertEquals(before.documentGeneration, waiting.controller.state.documentGeneration)
+        assertNull(waiting.controller.state.resumedFrom)
+    }
+
     @Test fun adjacentPrefetchIsMemoryOnlyAndForwardNavigationConsumesItWithoutAnotherRequest() {
         val f = Fixture(); f.open()
+        val originDocument = requireNotNull(f.controller.state.document)
+        val originLocator = ReaderDocumentSession(originDocument, null, ReaderPresentation.SCROLL).navigateToBlock(1, 3).locator
+        f.controller.observeDisplayed(originDocument, originLocator, LocatorPrecision.EXACT)
         val before = f.controller.state
         val stored = f.store.pages.toMap()
-        runImmediate { f.controller.prefetchAdjacent() }
+        f.source.pauseNext = true
+        val preload = start { f.controller.prefetchAdjacent() }
+        val heldPage = requireNotNull(f.source.pending)
+        assertFalse(preload.finished)
         assertTrue(before === f.controller.state)
+        val foreground = start { f.controller.navigatePhysical(true) }
+        f.controller.cancelPrefetch() // Route cleanup cannot cancel the foreground-owned read.
+        assertFalse(foreground.finished)
+        assertTrue(f.controller.state.loading)
+        assertEquals(before.unit, f.controller.state.unit)
+        assertEquals(before.document, f.controller.state.document)
+        assertEquals(before.locator, f.controller.state.locator)
         assertEquals(stored, f.store.pages)
         assertEquals(listOf(ForumPageTarget.PhysicalPage(2)), f.source.requests)
-        assertEquals(1, f.source.boundaryRequests)
-        runImmediate { f.controller.prefetchAdjacent(); f.controller.navigatePhysical(true) }
+
+        heldPage.resume(f.pages.getValue(2))
+        assertTrue(preload.finished)
+        assertNull(preload.failure)
+        assertTrue(foreground.finished)
+        assertNull(foreground.failure)
         assertEquals(listOf(ForumPageTarget.PhysicalPage(2)), f.source.requests)
+        assertEquals(1, f.source.boundaryRequests)
         assertEquals(ForumReadingUnit.Physical(2, "page-2"), f.controller.state.unit)
+        val document = requireNotNull(f.controller.state.document)
+        val expected = f.pages.getValue(2).document
+        assertEquals(expected.identity, document.identity)
+        assertEquals(expected.blocks.take(1), document.blocks) // The reply is not part of the story projection.
+        assertNull(f.controller.state.locator) // Forward navigation leaves the surface at its default start.
+        val start = ReaderDocumentSession(document, f.controller.state.locator, ReaderPresentation.SCROLL).position
+        assertEquals(expected.identity, start.locator.document)
+        assertEquals("middle-a", start.locator.blockId)
+        assertEquals(0, start.blockIndex)
+        assertEquals(0, start.characterOffset)
         assertEquals(f.pages.getValue(2), f.store.pages[f.lease to 2])
         assertNull(f.controller.state.failure)
     }
@@ -2476,14 +2624,86 @@ class ForumReaderControllerTest {
         }
     }
 
+    @Test fun claimedPhysicalPrefetchCannotRenewRevokedReadBeforeExplicitRetry() {
+        val f = Fixture(); f.open()
+        val originDocument = requireNotNull(f.controller.state.document)
+        val originLocator = ReaderDocumentSession(originDocument, null, ReaderPresentation.SCROLL).navigateToBlock(1, 3).locator
+        f.controller.observeDisplayed(originDocument, originLocator, LocatorPrecision.EXACT)
+        val origin = f.controller.state
+        val target = ForumPageTarget.PhysicalPage(2)
+        f.source.pauseNext = true
+        val preload = start { f.controller.prefetchAdjacent() }
+        val heldPage = requireNotNull(f.source.pending)
+        val captures = f.source.operationCaptures
+        val foreground = start { f.controller.navigatePhysical(true) }
+        assertFalse(preload.finished)
+        assertFalse(foreground.finished)
+        assertEquals(listOf(target), f.source.requests)
+
+        // The installed book lease remains valid, but the captured read cannot cross this option ABA.
+        f.source.setEnabled(false); f.source.setEnabled(true)
+        assertTrue(f.source.isCurrent(f.lease))
+        heldPage.resume(f.pages.getValue(2))
+
+        assertTrue(preload.finished)
+        assertTrue(preload.failure is CancellationException)
+        assertTrue(foreground.finished)
+        assertTrue(foreground.failure is CancellationException)
+        assertEquals(captures, f.source.operationCaptures)
+        assertEquals(listOf(target), f.source.requests)
+        assertFalse(f.controller.state.loading)
+        assertNull(f.controller.state.failure)
+        assertEquals(origin.documentGeneration, f.controller.state.documentGeneration)
+        assertEquals(originDocument, f.controller.state.document)
+        assertEquals(originLocator, f.controller.state.locator)
+        assertEquals(LocatorPrecision.EXACT, f.controller.state.locationPrecision)
+        assertFalse(f.store.pages.containsKey(f.lease to 2))
+
+        runImmediate { f.controller.navigatePhysical(true) }
+        assertEquals(captures + 1, f.source.operationCaptures)
+        assertEquals(listOf(target, target), f.source.requests)
+        assertEquals(ForumReadingUnit.Physical(2, "page-2"), f.controller.state.unit)
+        assertNull(f.controller.state.failure)
+    }
+
+    @Test fun cancellingForegroundJobRetiresClaimedPhysicalPrefetchBeforeLateResult() = runBlocking {
+        val f = Fixture(); f.open()
+        val origin = f.controller.state
+        val target = ForumPageTarget.PhysicalPage(2)
+        f.source.pauseNext = true
+        val preload = launch(start = CoroutineStart.UNDISPATCHED) { f.controller.prefetchAdjacent() }
+        val heldPage = requireNotNull(f.source.pending)
+        try {
+            val foreground = launch(start = CoroutineStart.UNDISPATCHED) { f.controller.navigatePhysical(true) }
+            assertTrue(f.controller.state.loading)
+            withTimeout(5_000) { foreground.cancelAndJoin() }
+            assertTrue(preload.isCancelled)
+            assertFalse(f.controller.state.loading)
+            assertEquals(listOf(target), f.source.requests)
+        } finally {
+            heldPage.resume(f.pages.getValue(2))
+        }
+        withTimeout(5_000) { preload.join() }
+        assertEquals(origin.documentGeneration, f.controller.state.documentGeneration)
+        assertEquals(origin.document, f.controller.state.document)
+        assertEquals(origin.locator, f.controller.state.locator)
+        assertEquals(listOf(target), f.source.requests)
+        assertFalse(f.store.pages.containsKey(f.lease to 2))
+        assertNull(f.controller.state.failure)
+    }
+
     @Test fun foregroundNavigationDiscardsLateAdjacentPrefetchInsteadOfCachingIt() {
         val f = Fixture(); f.open(); f.source.pauseNext = true
         val preload = start { f.controller.prefetchAdjacent() }
+        val heldPage = requireNotNull(f.source.pending)
         assertFalse(preload.finished)
         runImmediate { f.controller.prefetchAdjacent() } // Only one speculative operation can be in flight.
         runImmediate { f.controller.loadPhysical(physicalPage = 3) }
         val mounted = f.controller.state
-        f.source.pending!!.resume(f.pages.getValue(2))
+        assertEquals(ForumReadingUnit.Physical(3, "page-3"), mounted.unit)
+        assertEquals(f.pages.getValue(3).document.identity, mounted.document?.identity)
+        assertEquals(listOf(ForumPageTarget.PhysicalPage(2), ForumPageTarget.PhysicalPage(3)), f.source.requests)
+        heldPage.resume(f.pages.getValue(2))
         assertTrue(preload.finished)
         assertTrue(preload.failure is java.util.concurrent.CancellationException)
         assertTrue(mounted === f.controller.state)
@@ -2619,7 +2839,12 @@ class ForumReaderControllerTest {
             override suspend fun commit(action: suspend () -> Unit) { admit(); action() }
             override fun publish(action: () -> Unit) { admitCurrent(); action() }
         }
-        override suspend fun captureOperation(): ForumReaderOperation = CapturedOperation(optionRevision)
+        var operationCaptures = 0
+            private set
+        override suspend fun captureOperation(): ForumReaderOperation {
+            operationCaptures++
+            return CapturedOperation(optionRevision)
+        }
         private suspend fun admitNetwork(operation: ForumReaderOperation) {
             val captured = operation as CapturedOperation
             captured.admitNetwork()
@@ -2719,7 +2944,7 @@ class ForumReaderControllerTest {
         override suspend fun writeSpan(lease: ForumSourceLease, span: VerifiedForumSpan, fence: ForumCacheWriteFence) {
             fence.commit { if (fence.lease == lease && fence.isCurrent()) spans[Triple(lease, span.catalogueFingerprint, span.entryId)] = span }
         }
-        override suspend fun cacheResources(lease: ForumSourceLease, images: List<ReaderBlock.Image>, remainingMillis: Long, fence: ForumCacheWriteFence) {
+        override suspend fun cacheResources(lease: ForumSourceLease, images: List<ReaderBlock.Image>, remainingMillis: Long, fence: ForumCacheWriteFence): ForumResourceReadback {
             check(remainingMillis > 0)
             lastResourceFence = fence
             if (images.any { it !in resources }) fence.networkAdmission()
@@ -2729,6 +2954,7 @@ class ForumReaderControllerTest {
                 if (fence.lease == lease && fence.isCurrent()) resources += images
                 else throw java.util.concurrent.CancellationException("resource fence retired")
             }
+            return ForumResourceReadback { remaining -> verifyResources(lease, images, remaining, fence) }
         }
         override suspend fun verifyResources(lease: ForumSourceLease, images: List<ReaderBlock.Image>, remainingMillis: Long, fence: ForumCacheWriteFence) {
             check(remainingMillis > 0)

@@ -7,13 +7,17 @@ package org.tsuyomi.android
 import android.net.Uri
 import java.io.File
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
 import org.json.JSONObject
+import org.tsuyomi.core.database.RemoteMirrorReplaceRequest
+import org.tsuyomi.feature.browse.BrowseSessionChoice
 import org.tsuyomi.feature.browse.BrowseUiState
 import org.erdtman.jcs.JsonCanonicalizer
 import org.tsuyomi.source.extensionmanager.VerifiedHxpPackage
@@ -32,11 +36,13 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.tsuyomi.shared.librarydomain.RemoteMirrorBookSnapshot
 import org.tsuyomi.shared.librarydomain.RemoteReconciliationState
 import org.tsuyomi.shared.sourcecontract.RemoteLibraryAddOutcome
 import org.tsuyomi.shared.sourcecontract.RemoteLibraryAddResult
 import org.tsuyomi.shared.sourcecontract.RemoteLibraryMoveOutcome
 import org.tsuyomi.shared.sourcecontract.RemoteLibraryMoveResult
+import org.tsuyomi.shared.sourcecontract.RemoteLibraryPage
 import org.tsuyomi.shared.sourcecontract.RemoteLibraryRemoveOutcome
 import org.tsuyomi.shared.sourcecontract.RemoteLibraryRemoveResult
 import org.tsuyomi.shared.sourcecontract.RemoteLibraryTargetsResult
@@ -146,7 +152,7 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
         for (operation in listOf(RemoteOperation.ADD, RemoteOperation.REMOVE, RemoteOperation.MOVE)) {
             for (change in listOf("disable", "off-on")) {
                 val book = summary(sourceId, "atomic-${operation.name}-$change", "Atomic physical admission")
-                val callbackSuspended = CompletableDeferred<Unit>()
+                val callbackSuspended = CompletableDeferred<Future<Boolean>>()
                 val release = CountDownLatch(1)
                 val armed = AtomicBoolean()
                 val continuationExecutor = Executors.newSingleThreadExecutor()
@@ -181,13 +187,7 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
                             sql.contains("FROM source_remote_policy", ignoreCase = true) &&
                             armed.compareAndSet(true, false)
                         ) {
-                            // Block only the caller's continuation after its authority lookup, not
-                            // Room's query thread/connection. The user change commits before the
-                            // acceptance transaction; no production callback or query count seam.
-                            continuationExecutor.submit {
-                                callbackSuspended.complete(Unit)
-                                release.await(10, TimeUnit.SECONDS)
-                            }
+                            callbackSuspended.complete(continuationExecutor.parkPolicyLookupCaller(release))
                         }
                     }
                     val mutation = async(dispatcher) {
@@ -198,12 +198,13 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
                             else -> error("Unsupported operation")
                         }
                     }
-                    withTimeout(5_000) { callbackSuspended.await() }
+                    val continuationGate = withTimeout(5_000) { callbackSuspended.await() }
                     assertFalse(mutation.isCompleted)
                     library.setSourceEnabled(sourceId, false)
                     if (change == "off-on") library.setSourceEnabled(sourceId, true)
                     flow.sourceOptionsChanged(sourceId, sourceEnabledChanged = true, favoritesPullChanged = false)
                     release.countDown()
+                    assertTrue("Source option change must precede acceptance ($operation/$change)", continuationGate.get(5, TimeUnit.SECONDS))
                     val expected = if (operation == RemoteOperation.ADD) RemoteAddUiResult.Cancelled else RemoteMutationUiResult.Cancelled
                     assertEquals(expected, withTimeout(5_000) { mutation.await() })
                     assertEquals(0, writes)
@@ -312,8 +313,10 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
                 flow.open(packageInfo)
                 flow.copyRemoteLibraryToLocal(packageInfo, listOf(book))
                 val local = requireNotNull(library.book(book.identity))
-                library.ensureRemoteMirrorBinding(sourceId, packageInfo.manifest.displayName, SOURCE_FLOW_TEST_TIME)
-                library.upsertRemoteMirrorBook(local, "default", SOURCE_FLOW_TEST_TIME)
+                library.saveRemoteMirrorSnapshot(RemoteMirrorReplaceRequest(
+                    sourceId, packageInfo.manifest.displayName, listOf(RemoteMirrorBookSnapshot(local, "default")),
+                    emptyList(), SOURCE_FLOW_TEST_TIME, durableOwner = SourceGatewayFactory.durableOwner(context, packageInfo),
+                ))
                 val mutation = async {
                     if (operation == RemoteOperation.REMOVE) flow.removeBookFromWebsite(book)
                     else flow.moveBookOnWebsite(book, "favorites", "特别收藏")
@@ -460,34 +463,40 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
 
     @Test
     fun capturedLegacyMutationCannotExecuteAgainstSameSourceModernReplacement() = runBlocking {
-        val readReached = CompletableDeferred<Unit>()
+        val readReached = CompletableDeferred<Future<Boolean>>()
         val releaseRead = CountDownLatch(1)
-        val armed = AtomicBoolean()
+        val armed = AtomicBoolean(true)
         val legacy = installUnsignedLegacyFixture()
         val sourceId = legacy.manifest.sourceId.value
         putCredential(sourceId)
+        val legacyOwner = SourceGatewayFactory.durableOwner(context, legacy)
         val book = summary(sourceId, "retired-legacy-write", "Captured legacy mutation")
         val installer = SourceInstallController(context, library)
         val archive = replacementArchive(legacy, modern = true)
-        val flow = controller { FakeSession() }
+        val writes = AtomicInteger()
+        val flow = controller {
+            FakeSession(removeRemote = { _, _ ->
+                writes.incrementAndGet()
+                error("A retired legacy authorization must not dispatch REMOVE")
+            })
+        }
         val continuationExecutor = Executors.newSingleThreadExecutor()
         val continuationDispatcher = continuationExecutor.asCoroutineDispatcher()
         try {
-            flow.open(legacy)
+            assertEquals("Legacy session must be ready", SourceSessionOpenResult.PACKAGE_CHANGED, flow.open(legacy))
             queryObserver = { sql ->
                 if (sql.startsWith("SELECT", ignoreCase = true) &&
                     sql.contains("FROM source_remote_policy", ignoreCase = true) &&
                     armed.compareAndSet(true, false)
-                ) readReached.complete(Unit)
+                ) {
+                    readReached.complete(continuationExecutor.parkPolicyLookupCaller(releaseRead))
+                }
             }
-            armed.set(true)
-            // Hold the captured readiness lookup, never Room's query thread or connection.
-            val continuationGate = continuationExecutor.submit<Boolean> { releaseRead.await(10, TimeUnit.SECONDS) }
-            val staleAuthorization = async(continuationDispatcher, start = CoroutineStart.UNDISPATCHED) {
+            val staleAuthorization = async(continuationDispatcher) {
                 flow.removeBookFromWebsite(book)
             }
-            withTimeout(5_000) { readReached.await() }
-            assertFalse("The admitted policy lookup must still be suspended before replacement", staleAuthorization.isCompleted)
+            val continuationGate = withTimeout(5_000) { readReached.await() }
+            assertFalse("The legacy policy lookup must not resume before replacement", staleAuthorization.isCompleted)
             installer.prepare(Uri.fromFile(archive), context.contentResolver)
             val approval = requirePackageApproval(installer, "Modern replacement must reach real package admission")
             installer.approve(allowDowngrade = false, allowUnsignedRisk = true, allowUnsignedIdentityTransition = true,
@@ -496,13 +505,18 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
             val modern = requireNotNull(installer.activePackage)
             assertEquals(legacy.manifest.sourceId, modern.manifest.sourceId)
             assertEquals(legacy.publisherIdentity, modern.publisherIdentity)
+            assertEquals(legacyOwner, SourceGatewayFactory.durableOwner(context, modern))
             assertNotNull(modern.sourcePolicy?.home)
             assertFalse(modern.manifest.capabilities.remoteLibrary.read)
             assertTrue(modern.manifest.capabilities.remoteLibrary.writeOperations.isEmpty())
-            flow.open(modern)
+            assertEquals("Replacement session must be ready", SourceSessionOpenResult.PACKAGE_CHANGED, flow.open(modern))
             releaseRead.countDown()
             assertTrue("Replacement must precede authorization continuation", continuationGate.get(5, TimeUnit.SECONDS))
-            assertEquals(RemoteMutationUiResult.Cancelled, withTimeout(5_000) { staleAuthorization.await() })
+            // No durable begin or transport acceptance occurred under either package.
+            assertEquals(RemoteMutationUiResult.Failure("source-changed"), withTimeout(5_000) { staleAuthorization.await() })
+            assertEquals(0, writes.get())
+            assertEquals(null, library.bookReconciliation(sourceId, book.identity.remoteBookId, legacyOwner))
+            assertEquals(null, flow.remoteReconciliation(book.identity))
             val replacementPolicy = requireNotNull(library.sourceRemotePolicy(sourceId))
             assertEquals(modern.effectiveGrantFingerprint, replacementPolicy.capabilitySetFingerprint)
         } finally {
@@ -515,6 +529,19 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
         }
     }
 
+    private fun ExecutorService.parkPolicyLookupCaller(release: CountDownLatch): Future<Boolean> {
+        val callerSuspended = CountDownLatch(1)
+        val gate = submit<Boolean> {
+            callerSuspended.countDown()
+            release.await(10, TimeUnit.SECONDS)
+        }
+        // The query callback must not return until the gate actually runs. Merely queueing it
+        // lets a fast Room result complete before withContext suspends, bypassing the queue.
+        // Room waits only for that handoff, not for the option change or replacement install.
+        check(callerSuspended.await(5, TimeUnit.SECONDS)) { "Policy lookup caller did not yield its dispatcher" }
+        return gate
+    }
+
     private suspend fun installUnsignedLegacyFixture(): VerifiedHxpPackage {
         val signed = installFixture()
         val archive = replacementArchive(signed, modern = false)
@@ -524,6 +551,8 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
             fixtureInstaller.prepare(Uri.fromFile(archive), context.contentResolver)
             val approval = requirePackageApproval(fixtureInstaller, "Unsigned legacy baseline must reach package admission")
             assertTrue(approval.requiresUnsignedIdentityTransition)
+            assertTrue(approval.requiresSessionChoice)
+            fixtureInstaller.selectSessionChoice(BrowseSessionChoice.CLEAR)
             fixtureInstaller.approve(allowDowngrade = false, allowUnsignedRisk = true, allowUnsignedIdentityTransition = true,
                 expectedPackageSha256 = approval.packageSha256)
             assertTrue("Unsigned legacy baseline must be activated", fixtureInstaller.state is BrowseUiState.Installed)
@@ -554,7 +583,7 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
         }
         val contents = linkedMapOf(legacy.manifest.entry to legacy.readVerifiedEntryModule())
         if (modern) {
-            val policy = JSONObject().put("schemaVersion", 1).put("sourceId", legacy.manifest.sourceId.value)
+            val policy = JSONObject().put("schemaVersion", 1).put("revision", 2).put("sourceId", legacy.manifest.sourceId.value)
             policy.put("home", JSONObject().put("version", 2))
             listOf("account", "history", "favorites", "forum").forEach { policy.put(it, JSONObject.NULL) }
             contents["assets/source-policy-v1.json"] = policy.toString().toByteArray(Charsets.UTF_8)
@@ -760,10 +789,17 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
         val sourceId = packageInfo.manifest.sourceId.value
         val book = summary(sourceId, "4004", "锁定测试")
         putCredential(sourceId)
+        val owner = SourceGatewayFactory.durableOwner(context, packageInfo)
         val accepted = CompletableDeferred<Unit>()
         val releaseResponse = CompletableDeferred<Unit>()
         var removeCalls = 0
+        var reads = 0
         val session = FakeSession(
+            listRemote = { cursor ->
+                assertEquals(null, cursor)
+                reads++
+                RemoteLibraryPage(listOf(book), null, true)
+            },
             removeRemote = { remoteBookId, token ->
                 removeCalls++
                 if (removeCalls > 1) error("retry failed before token acceptance")
@@ -797,16 +833,26 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
             controller.open(packageInfo)
             controller.selectBook(book)
 
-            val beforeMoveRetry = requireNotNull(library.bookReconciliation(sourceId, book.identity.remoteBookId, SourceGatewayFactory.durableOwner(context, packageInfo)))
+            val beforeMoveRetry = requireNotNull(library.bookReconciliation(sourceId, book.identity.remoteBookId, owner))
             val moveOnlyResult = controller.retryRemoteMutation(
                 book,
                 SOURCE_FLOW_TEST_TIME.plusSeconds(1),
                 expectedOperation = RemoteOperation.MOVE,
                 options = null,
             )
-            assertEquals("MOVE-only retry must not dispatch the replacement REMOVE", 1, removeCalls)
-            assertEquals(RemoteReconciliationState.CURRENT_STATE_OBSERVED, library.bookReconciliation(sourceId, book.identity.remoteBookId, SourceGatewayFactory.durableOwner(context, packageInfo))?.state)
-            assertEquals(RemoteMutationUiResult.CurrentStateObserved, moveOnlyResult)
+            assertEquals(RemoteMutationUiResult.Failure("reconciliation-operation-changed"), moveOnlyResult)
+            assertEquals(beforeMoveRetry, library.bookReconciliation(sourceId, book.identity.remoteBookId, owner))
+            assertEquals(1, removeCalls)
+            assertEquals(0, reads)
+            assertEquals(
+                RemoteMutationUiResult.CurrentStateObserved,
+                controller.retryRemoteMutation(book, expectedOperation = RemoteOperation.REMOVE, options = null),
+            )
+            val observed = requireNotNull(library.bookReconciliation(sourceId, book.identity.remoteBookId, owner))
+            assertEquals(beforeMoveRetry.id, observed.id)
+            assertEquals(RemoteReconciliationState.CURRENT_STATE_OBSERVED, observed.state)
+            assertEquals("prior-outcome-unknown", observed.diagnosticId)
+            assertEquals(1, reads)
 
             assertEquals(
                 RemoteMutationUiResult.Failure("reconciliation-not-retryable"),
@@ -815,7 +861,8 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
             assertEquals(RemoteReconciliationState.CURRENT_STATE_OBSERVED, controller.remoteLibrary.selectedBookReconciliation)
             assertEquals(1, removeCalls)
             assertFalse(controller.acknowledgeUnresolved(book.identity))
-            assertTrue(library.unresolvedReconciliationsForSource(sourceId, SourceGatewayFactory.durableOwner(context, packageInfo)).isEmpty())
+            assertTrue(library.unresolvedReconciliationsForSource(sourceId, owner).isEmpty())
+            assertEquals(1, reads)
 
             // Now mutations are unblocked
             val unblockedSession = FakeSession(

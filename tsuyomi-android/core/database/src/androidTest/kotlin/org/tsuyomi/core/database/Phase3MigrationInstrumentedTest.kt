@@ -663,7 +663,7 @@ class Phase3MigrationInstrumentedTest {
             db.execSQL("INSERT INTO library_entries(identity_key,source_id,remote_book_id,added_at_epoch_second,added_at_nano) VALUES (?,?,?,10,0)",
                 arrayOf(remote.storageKey, remote.sourceId, remote.remoteBookId))
             db.execSQL("INSERT INTO library_entries(identity_key,added_at_epoch_second,added_at_nano) VALUES (?,10,0)", arrayOf(local.storageKey))
-            db.execSQL("INSERT INTO reading_progress(identity_key,source_id,remote_book_id,content_id,character_offset,book_progress,updated_at_epoch_second,updated_at_nano) VALUES (?,?,?,'chapter',7,0.5,30,0)",
+            db.execSQL("INSERT INTO reading_progress(identity_key,source_id,remote_book_id,content_id,block_id,character_offset,book_progress,updated_at_epoch_second,updated_at_nano) VALUES (?,?,?,'chapter','p-3',7,0.5,30,0)",
                 arrayOf(remote.storageKey, remote.sourceId, remote.remoteBookId))
             db.execSQL("INSERT INTO remote_mirror_bindings VALUES ('fixture.options','Retained mirror',0,30)")
             db.execSQL("INSERT INTO remote_mirror_items VALUES ('fixture.options','retained',NULL,30)")
@@ -705,7 +705,7 @@ class Phase3MigrationInstrumentedTest {
                 arrayOf(identity.storageKey, identity.sourceId, identity.remoteBookId))
             db.execSQL("INSERT INTO library_entries(identity_key,source_id,remote_book_id,added_at_epoch_second,added_at_nano) VALUES (?,?,?,10,0)",
                 arrayOf(identity.storageKey, identity.sourceId, identity.remoteBookId))
-            db.execSQL("INSERT INTO reading_progress(identity_key,source_id,remote_book_id,content_id,character_offset,updated_at_epoch_second,updated_at_nano) VALUES (?,?,?,'chapter',7,30,0)",
+            db.execSQL("INSERT INTO reading_progress(identity_key,source_id,remote_book_id,content_id,block_id,character_offset,updated_at_epoch_second,updated_at_nano) VALUES (?,?,?,'chapter','p-3',7,30,0)",
                 arrayOf(identity.storageKey, identity.sourceId, identity.remoteBookId))
             db.execSQL("INSERT INTO remote_mirror_bindings VALUES ('fixture.consent','Retained mirror',0,30)")
             db.execSQL("INSERT INTO remote_mirror_items VALUES ('fixture.consent','retained',NULL,30)")
@@ -779,6 +779,7 @@ class Phase3MigrationInstrumentedTest {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val name = "durable-owner-room17-to20"
         val identity = BookIdentity.Remote("fixture.stage3", "retained")
+        val invalid = BookIdentity.Remote(identity.sourceId, "invalid-offset")
         val plan = org.tsuyomi.shared.backup.ImportPlan(org.tsuyomi.shared.backup.ImportKind.TSUYOMI_TRANSFER, Instant.EPOCH,
             listOf(org.tsuyomi.shared.backup.TransferBook(identity, "Incoming", updatedAt = Instant.EPOCH)), emptyList(), null)
         val bytes = org.tsuyomi.shared.backup.ImportPlanCodec.encode(plan)
@@ -789,19 +790,31 @@ class Phase3MigrationInstrumentedTest {
             helper.createDatabase(name, 17).use { db ->
                 db.execSQL("INSERT INTO books(identity_key,origin,source_id,remote_book_id,title,added_at_epoch_second,added_at_nano,metadata_updated_at_epoch_second,metadata_updated_at_nano) VALUES (?,'remote',?,?,'Existing',10,0,20,0)", arrayOf(identity.storageKey, identity.sourceId, identity.remoteBookId))
                 db.execSQL("INSERT INTO library_entries(identity_key,source_id,remote_book_id,added_at_epoch_second,added_at_nano) VALUES (?,?,?,10,0)", arrayOf(identity.storageKey, identity.sourceId, identity.remoteBookId))
-                db.execSQL("INSERT INTO reading_progress(identity_key,source_id,remote_book_id,content_id,character_offset,updated_at_epoch_second,updated_at_nano) VALUES (?,?,?,'chapter',7,30,0)", arrayOf(identity.storageKey, identity.sourceId, identity.remoteBookId))
+                db.execSQL("INSERT INTO reading_progress(identity_key,source_id,remote_book_id,content_id,block_id,character_offset,updated_at_epoch_second,updated_at_nano) VALUES (?,?,?,'chapter','p-3',7,30,0)", arrayOf(identity.storageKey, identity.sourceId, identity.remoteBookId))
+                // Unrelated corrupt legacy row: an offset without a block never identifies readable text.
+                db.execSQL("INSERT INTO books(identity_key,origin,source_id,remote_book_id,title,added_at_epoch_second,added_at_nano,metadata_updated_at_epoch_second,metadata_updated_at_nano) VALUES (?,'remote',?,?,'Invalid',10,0,20,0)", arrayOf(invalid.storageKey, invalid.sourceId, invalid.remoteBookId))
+                db.execSQL("INSERT INTO reading_progress(identity_key,source_id,remote_book_id,content_id,character_offset,updated_at_epoch_second,updated_at_nano) VALUES (?,?,?,'chapter',7,30,0)", arrayOf(invalid.storageKey, invalid.sourceId, invalid.remoteBookId))
                 db.execSQL("INSERT INTO remote_library_reconciliation(id,source_id,remote_book_id,package_digest,package_version,capability_set_fingerprint,registry_generation,state,created_at_epoch_second,updated_at_epoch_second,operation,account_id) VALUES ('unknown',?,?,'old-package','1','old-grant',4,'UNRESOLVED',10,20,'REMOVE','42')", arrayOf(identity.sourceId, identity.remoteBookId))
                 db.execSQL("INSERT INTO import_sessions(id,kind,plan_digest,normalized_plan_path,status,source_created_at_epoch_second,started_at_epoch_second,preference_patch_json) VALUES ('pending','TSUYOMI_TRANSFER',?,?,'PREPARED',0,0,'{}')", arrayOf(org.tsuyomi.shared.backup.TransferCodec.digest(bytes), file.absolutePath))
             }
             helper.runMigrationsAndValidate(name, 20, true, MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20).use { db ->
                 db.query("SELECT title FROM books WHERE identity_key=?", arrayOf(identity.storageKey)).use { cursor -> assertTrue(cursor.moveToFirst()); assertEquals("Existing", cursor.getString(0)) }
-                db.query("SELECT content_id,character_offset FROM reading_progress WHERE identity_key=?", arrayOf(identity.storageKey)).use { cursor -> assertTrue(cursor.moveToFirst()); assertEquals("chapter", cursor.getString(0)); assertEquals(7, cursor.getInt(1)) }
                 db.query("SELECT state,package_digest,account_id,durable_owner,revision FROM remote_library_reconciliation WHERE id='unknown'").use { cursor ->
                     assertTrue(cursor.moveToFirst()); assertEquals("UNRESOLVED", cursor.getString(0)); assertEquals("old-package", cursor.getString(1)); assertEquals("42", cursor.getString(2)); assertTrue(cursor.isNull(3)); assertEquals(0L, cursor.getLong(4))
                 }
                 db.query("SELECT COUNT(*) FROM import_isolation WHERE session_id='pending'").use { cursor -> assertTrue(cursor.moveToFirst()); assertEquals(3, cursor.getInt(0)) }
                 assertTrue(runCatching { db.execSQL("UPDATE books SET title='Forbidden' WHERE identity_key=?", arrayOf(identity.storageKey)) }.isFailure)
                 db.query("PRAGMA foreign_key_check").use { assertEquals(0, it.count) }
+            }
+            val expected = ReaderLocator(DocumentIdentity(identity, "chapter"), blockId = "p-3", characterOffset = 7,
+                capturedAt = Instant.ofEpochSecond(30))
+            runBlocking {
+                val migrated = androidx.room.Room.databaseBuilder(context, TsuyomiDatabase::class.java, name).build()
+                try {
+                    val library = RoomLibraryRepository(migrated)
+                    assertNull(library.progress(invalid))
+                    assertEquals(expected, library.progress(identity)?.locator)
+                } finally { migrated.close() }
             }
         } finally { file.delete(); context.deleteDatabase(name) }
     }

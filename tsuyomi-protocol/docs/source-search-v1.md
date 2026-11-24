@@ -14,7 +14,7 @@ parseSearchStepV1(html: string, finalUrl: string, request: SearchRequest,
                   step: 0 | 1): SearchStep
 ```
 
-The descriptor is pure and network-free. Missing `getSearchDescriptorV1` means **search-upgrade-required**, not an empty result or fabricated keyword capability. Only the native missing-function result indicates absence; exceptions, nulls and malformed descriptors are visible failures. Legacy-only packages remain installable for their existing nonsearch operations. Deployed `buildSearchRequest(query,page)`, `buildAuthorSearchRequest(author,page)` and `parseSearch` signatures and historical replay fixtures remain immutable; maintained production search uses only v1.
+The descriptor is pure and network-free. A host that supports [Search V2](source-search-v2.md) negotiates that descriptor first. If neither V2 nor V1 is declared, aggregate search is **search-upgrade-required**, not an empty result or fabricated keyword capability. Only the native missing-function result indicates absence; exceptions, nulls and malformed descriptors are visible failures. Legacy-only packages remain installable for their existing nonsearch operations. Deployed `buildSearchRequest(query,page)`, `buildAuthorSearchRequest(author,page)` and `parseSearch` signatures and historical replay fixtures remain immutable.
 
 ```ts
 type SearchKind = "keyword" | "title" | "fullText" | "tag" | "author" | "bookId" | "bookUrl";

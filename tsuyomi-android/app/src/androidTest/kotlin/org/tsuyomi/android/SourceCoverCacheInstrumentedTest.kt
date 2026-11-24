@@ -167,7 +167,7 @@ internal class SourceCoverCacheInstrumentedTest : SourceFlowInstrumentedTestFixt
                             popEnterTransition = { androidx.compose.animation.EnterTransition.None },
                             popExitTransition = { androidx.compose.animation.ExitTransition.None }) {
                             composable("cover-origin") {}
-                            sourceRoutes(nav, routes, libraryFlow, PortableReaderPreferences(), {}, { _, _, _ -> },
+                            sourceRoutes(nav, routes, libraryFlow, PortableReaderPreferences(), {}, { _, _, _, _, _ -> },
                                 {}, {}, localBook, imports, sourceHomeList = false)
                         }
                     }
@@ -394,17 +394,21 @@ internal class SourceCoverCacheInstrumentedTest : SourceFlowInstrumentedTestFixt
                         throw CancellationException("Original image operation retired")
                 }
                 val retained = inheritedImageRequest(state, "retained-$forum", forum, originalAdmission)
-                repository.cacheForOffline(retained) { it() }
+                val originalReadback = repository.cacheForOffline(retained) { it() }
+                assertTrue(originalReadback.verify {})
                 val initialTransportCount = Phase2SourceGateway.acceptedCredentialCoverCount()
                 inheritedNetworkUsed = false
 
                 library.setSourceEnabled(sourceId, false)
                 library.setSourceEnabled(sourceId, true)
+                assertTrue(runCatching { originalReadback.verify {} }.exceptionOrNull() is CancellationException)
+                assertTrue(inheritedNetworkUsed)
+                inheritedNetworkUsed = false
                 val retainedStates = mutableListOf<CoverUiState>()
                 repository.observe(retained).collect { retainedStates += it }
                 assertTrue(retainedStates.last() is CoverUiState.Ready)
                 assertTrue(repository.readOffline(retained) {} != null)
-                repository.cacheForOffline(retained) { it() }
+                assertTrue(repository.cacheForOffline(retained) { it() }.verify {})
                 assertEquals(false, inheritedNetworkUsed)
                 assertEquals(initialTransportCount, Phase2SourceGateway.acceptedCredentialCoverCount())
 

@@ -18,6 +18,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import org.tsuyomi.core.database.RemoteMirrorReplaceRequest
 import org.tsuyomi.shared.librarydomain.RemoteReconciliationState
 import org.tsuyomi.shared.sourcecontract.RemoteLibraryAddOutcome
 import org.tsuyomi.shared.sourcecontract.RemoteLibraryAddResult
@@ -25,6 +26,10 @@ import org.tsuyomi.shared.sourcecontract.RemoteLibraryPage
 import org.tsuyomi.shared.sourcecontract.RemoteLibraryMoveOutcome
 import org.tsuyomi.shared.sourcecontract.RemoteLibraryMoveResult
 import org.tsuyomi.shared.sourcecontract.SourceBookDetail
+import org.tsuyomi.shared.sourcecontract.SourceDiagnostic
+import org.tsuyomi.shared.sourcecontract.SourceErrorCode
+import org.tsuyomi.shared.sourcecontract.SourceException
+import org.tsuyomi.source.extensionmanager.VerifiedHxpPackage
 
 @RunWith(AndroidJUnit4::class)
 internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTestFixture() {
@@ -74,6 +79,7 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
         val sourceId = packageInfo.manifest.sourceId.value
         val book = summary(sourceId, "accepted-optout-add", "Accepted ADD")
         putCredential(sourceId)
+        seedEmptyOwnedMirror(packageInfo)
         val accepted = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
         var adds = 0
@@ -507,9 +513,16 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
         var calls = 0
         var reads = 0
         var complete = false
+        val unrelated = summary(sourceId, "7000", "Unrelated favorite on first page")
         val acceptedIds = mutableListOf<String>()
         val session = FakeSession(
-            listRemote = { reads++; RemoteLibraryPage(emptyList(), null, complete) },
+            listRemote = { cursor ->
+                reads++
+                if (complete) RemoteLibraryPage(emptyList(), null, true)
+                else if (cursor == null) RemoteLibraryPage(listOf(unrelated), "next", false)
+                else throw SourceException(SourceErrorCode.MALFORMED_SOURCE_RESPONSE,
+                    SourceDiagnostic("incomplete-fixture", "remote-library", "incomplete-page"))
+            },
             addRemote = { remoteBookId, token ->
                 calls++
                 val binding = directActionTokens.accept(sourceId, remoteBookId, token)
@@ -530,7 +543,7 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
             assertEquals(RemoteReconciliationState.CURRENT_STATE_OBSERVED, flow.remoteLibrary.selectedBookReconciliation)
             assertEquals("CURRENT_STATE_OBSERVED", reconciliationState(acceptedIds.single()))
             assertEquals(1, calls)
-            assertEquals(2, reads)
+            assertEquals(3, reads)
             assertTrue(requireNotNull(flow.remoteMirrorSnapshot(packageInfo)).books.isEmpty())
             assertTrue(library.libraryEntry(selected.identity)?.localMembership == true)
             assertEquals(RemoteAddUiResult.Confirmed, flow.addSelectedBookToWebsite(SOURCE_FLOW_TEST_TIME.plusSeconds(1)))
@@ -541,14 +554,21 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
     }
 
     @Test
-    fun targetedAddKeepsConfirmedAddAndRetriesOnlyMove() = runBlocking {
+    fun targetedAddKeepsConfirmedAddAndReadsBackBeforeNewMove() = runBlocking {
         val packageInfo = installFixture()
         val sourceId = packageInfo.manifest.sourceId.value
         val selected = summary(sourceId, "7002", "分步移动")
         putCredential(sourceId)
+        seedEmptyOwnedMirror(packageInfo)
         var addCalls = 0
         var moveCalls = 0
+        var reads = 0
         val session = FakeSession(
+            listRemote = { cursor ->
+                assertEquals(null, cursor)
+                reads++
+                RemoteLibraryPage(listOf(selected.copy(remoteTargetId = "default")), null, true)
+            },
             addRemote = { remoteBookId, token ->
                 addCalls += 1
                 directActionTokens.accept(sourceId, remoteBookId, token)
@@ -580,22 +600,24 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
             assertEquals(1, moveCalls)
             assertEquals(
                 "default",
-                requireNotNull(library.remoteMirrorSnapshot(sourceId)).books.single().targetId,
+                requireNotNull(controller.remoteMirrorSnapshot(packageInfo)).books.single().targetId,
             )
             assertEquals(RemoteReconciliationState.UNRESOLVED, controller.remoteLibrary.selectedBookReconciliation)
             assertEquals("move", controller.remoteLibrary.selectedBookReconciliationOperation)
+            assertEquals(0, reads)
 
             assertEquals(
                 RemoteMutationUiResult.CurrentStateObserved,
                 controller.retryRemoteMutation(selected, SOURCE_FLOW_TEST_TIME.plusSeconds(1), options = null),
             )
+            assertEquals(1, reads)
             assertEquals(1, moveCalls)
             assertEquals(RemoteMutationUiResult.Confirmed, controller.moveBookOnWebsite(selected, "favorites", "特别收藏", SOURCE_FLOW_TEST_TIME.plusSeconds(2)))
             assertEquals(1, addCalls)
             assertEquals(2, moveCalls)
             assertEquals(
                 "favorites",
-                requireNotNull(library.remoteMirrorSnapshot(sourceId)).books.single().targetId,
+                requireNotNull(controller.remoteMirrorSnapshot(packageInfo)).books.single().targetId,
             )
         } finally {
             controller.close()
@@ -607,12 +629,15 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
         val sourceId = packageInfo.manifest.sourceId.value
         val selected = summary(sourceId, "7003", "持久目标移动")
         putCredential(sourceId)
+        seedEmptyOwnedMirror(packageInfo)
         var addCalls = 0
         var moveCalls = 0
         val session = FakeSession(
             addRemote = { remoteBookId, token ->
                 addCalls += 1
                 directActionTokens.accept(sourceId, remoteBookId, token)
+                // Retire the follow-up MOVE only after the original ADD is accepted.
+                library.setSourceEnabled(sourceId, false)
                 RemoteLibraryAddResult(selected.identity, RemoteLibraryAddOutcome.APPLIED)
             },
             moveRemote = { remoteBookId, targetId, token ->
@@ -626,13 +651,14 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
 
         controller { session }.use { firstController ->
             firstController.open(packageInfo)
-            assertTrue(
+            assertEquals(
+                RemoteTargetedAddResult.Partial("default", "favorites", "特别收藏", "source-disabled"),
                 firstController.addBookToWebsiteTarget(
                     selected,
                     "favorites",
                     "特别收藏",
                     "default",
-                ) is RemoteTargetedAddResult.Partial,
+                ),
             )
         }
 
@@ -643,14 +669,25 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
         assertEquals(1, addCalls)
         assertEquals(0, moveCalls)
 
-        
+        library.setSourceEnabled(sourceId, true)
         controller { session }.use { restoredController ->
             restoredController.open(packageInfo)
             assertEquals(RemoteMutationUiResult.Confirmed, restoredController.retryRemoteMutation(selected, options = null))
+            assertEquals("favorites", requireNotNull(restoredController.remoteMirrorSnapshot(packageInfo)).books.single().targetId)
         }
         assertEquals(1, addCalls)
         assertEquals(1, moveCalls)
-        assertEquals("favorites", requireNotNull(library.remoteMirrorSnapshot(sourceId)).books.single().targetId)
+    }
+
+    private suspend fun seedEmptyOwnedMirror(packageInfo: VerifiedHxpPackage) {
+        library.saveRemoteMirrorSnapshot(RemoteMirrorReplaceRequest(
+            sourceId = packageInfo.manifest.sourceId.value,
+            sourceName = packageInfo.manifest.displayName,
+            books = emptyList(),
+            targets = emptyList(),
+            updatedAt = SOURCE_FLOW_TEST_TIME,
+            durableOwner = SourceGatewayFactory.durableOwner(context, packageInfo),
+        ))
     }
 
 }

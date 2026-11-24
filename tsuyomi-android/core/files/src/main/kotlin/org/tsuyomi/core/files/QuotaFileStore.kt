@@ -4,9 +4,12 @@
  */
 package org.tsuyomi.core.files
 
+import java.io.DataInput
+import java.io.DataInputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.util.UUID
@@ -68,6 +71,32 @@ class QuotaFileStore(
         }
     }
 
+    /**
+     * Reserves quota on the caller's IO context before [commit] enters its authority scope.
+     * Use only where one external writer lock covers every quota-changing operation in this
+     * namespace (including across store instances), from reservation through replacement.
+     * A refused replacement preserves the target but need not undo disposable LRU evictions.
+     */
+    @Throws(StorageException::class)
+    suspend fun writeWithReservedQuota(
+        relativePath: String,
+        bytes: ByteArray,
+        preflight: suspend () -> Unit,
+        commit: suspend (() -> Unit) -> Unit,
+    ): StoredFile {
+        val context = currentCoroutineContext()
+        context.ensureActive()
+        return withStagedWrite(relativePath, bytes) { staged ->
+            context.ensureActive()
+            preflight()
+            context.ensureActive()
+            synchronized(this) { reserve(staged) }
+            context.ensureActive()
+            commit { context.ensureActive(); replace(staged) }
+            requirePublished(staged)
+        }
+    }
+
     private inline fun <T> withStagedWrite(relativePath: String, bytes: ByteArray, action: (StagedWrite) -> T): T {
         if (bytes.size.toLong() > quota.maxBytes) throw StorageException("File exceeds configured byte quota")
         val staged = synchronized(this) {
@@ -100,10 +129,19 @@ class QuotaFileStore(
 
     @Synchronized
     private fun publish(staged: StagedWrite, beforeMove: (() -> Unit)? = null) {
+        reserve(staged)
+        beforeMove?.invoke()
+        replace(staged)
+    }
+
+    private fun reserve(staged: StagedWrite) {
         check(!staged.published) { "Private storage replacement already committed" }
         touch(staged.temporary)
         cleanupForWrite(staged.target, staged.bytes)
-        beforeMove?.invoke()
+    }
+
+    private fun replace(staged: StagedWrite) {
+        check(!staged.published) { "Private storage replacement already committed" }
         moveAtomically(staged.temporary, staged.target)
         staged.published = true
     }
@@ -116,16 +154,59 @@ class QuotaFileStore(
     @Synchronized
     @Throws(StorageException::class)
     fun read(relativePath: String): ByteArray? {
-        val target = resolve(relativePath)
-        if (!target.exists()) return null
-        if (!target.isFile || !isDescendant(namespaceDirectory, target.canonicalFile)) {
-            throw StorageException("Invalid storage path")
-        }
+        val target = readableFile(relativePath) ?: return null
         return try {
             target.readBytes().also { touch(target) }
         } catch (error: IOException) {
             throw StorageException("Unable to read private storage", error)
         }
+    }
+
+    /** Reads through a scoped stream and preserves normal read access/eviction ordering. */
+    @Synchronized
+    @Throws(StorageException::class)
+    fun <T> readStream(relativePath: String, read: (InputStream) -> T): T? {
+        val target = readableFile(relativePath) ?: return null
+        return try {
+            target.inputStream().use(read).also { touch(target) }
+        } catch (error: IOException) {
+            throw StorageException("Unable to read private storage", error)
+        }
+    }
+
+    /** Reads binary metadata through a scoped input without changing the entry's LRU timestamp. */
+    @Synchronized
+    @Throws(StorageException::class)
+    fun <T> inspect(relativePath: String, read: (DataInput) -> T): T? {
+        return try {
+            val target = readableFile(relativePath) ?: return null
+            DataInputStream(target.inputStream()).use(read)
+        } catch (error: IOException) {
+            throw StorageException("Unable to inspect private storage", error)
+        }
+    }
+
+    /**
+     * Atomically renames an entry to an unused path without reserving extra quota. Callers with
+     * multiple store instances must coordinate mutations of these paths across instances.
+     */
+    @Synchronized
+    @Throws(StorageException::class)
+    fun relocate(relativePath: String, destination: String): Boolean {
+        val source = readableFile(relativePath) ?: return false
+        val target = resolve(destination)
+        if (target.exists()) return false
+        moveAtomically(source, target)
+        return true
+    }
+
+    private fun readableFile(relativePath: String): File? {
+        val target = resolve(relativePath)
+        if (!target.exists()) return null
+        if (!target.isFile || !isDescendant(namespaceDirectory, target.canonicalFile)) {
+            throw StorageException("Invalid storage path")
+        }
+        return target
     }
 
     @Synchronized

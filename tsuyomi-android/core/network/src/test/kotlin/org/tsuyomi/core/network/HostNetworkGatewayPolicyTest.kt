@@ -180,13 +180,13 @@ class HostNetworkGatewayPolicyTest {
     }
 
     @Test
-    fun cache_is_shared_across_extension_versions_and_offline_returns_stale_marker() = runBlocking {
+    fun semantic_cache_aliases_share_within_a_version_and_offline_returns_stale_marker() = runBlocking {
         val transport = RecordingTransport()
         val gateway = HostNetworkGateway(transport)
         val request = request(cache = NetworkCacheMode.DEFAULT, semanticCacheKey = "detail:1234")
 
         assertEquals(NetworkCacheState.MISS, gateway.request(grant, request).cacheState)
-        assertEquals(NetworkCacheState.FRESH, gateway.request(grant, request).cacheState)
+        assertEquals(NetworkCacheState.FRESH, gateway.request(grant, request.copy(url = "https://www.wenku8.net/alias.htm")).cacheState)
         assertEquals(1, transport.requests.size)
 
         val offline = gateway.request(grant, request.copy(cache = NetworkCacheMode.OFFLINE_ONLY))
@@ -194,8 +194,10 @@ class HostNetworkGatewayPolicyTest {
         assertEquals(1, transport.requests.size)
 
         val updatedGrant = grant.copy(extensionVersion = "0.1.1")
-        assertEquals(NetworkCacheState.FRESH, gateway.request(updatedGrant, request).cacheState)
-        assertEquals(1, transport.requests.size)
+        val miss = assertHostFailure { gateway.request(updatedGrant, request.copy(cache = NetworkCacheMode.OFFLINE_ONLY)) }
+        assertEquals(HostNetworkError.OFFLINE_MISS, miss.error)
+        assertEquals(NetworkCacheState.MISS, gateway.request(updatedGrant, request).cacheState)
+        assertEquals(2, transport.requests.size)
     }
 
     @Test
@@ -466,7 +468,7 @@ class HostNetworkGatewayPolicyTest {
         }
         assertEquals(HostNetworkError.OFFLINE_MISS, miss.error)
         gateway.rememberLastGood(grant, live, challenge)
-        val offline = gateway.request(grant.copy(extensionVersion = "0.2.29"), live.copy(cache = NetworkCacheMode.OFFLINE_ONLY))
+        val offline = gateway.request(grant, live.copy(cache = NetworkCacheMode.OFFLINE_ONLY))
         assertEquals("fixture", offline.text)
         assertEquals(NetworkCacheState.STALE_OFFLINE, offline.cacheState)
         gateway.forgetLastGood(grant, live)

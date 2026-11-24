@@ -5,6 +5,7 @@ package org.tsuyomi.reader.engine
 import java.security.MessageDigest
 import java.time.Instant
 import java.util.LinkedHashMap
+import kotlin.math.roundToLong
 import org.tsuyomi.shared.locator.DocumentIdentity
 import org.tsuyomi.shared.locator.LocatorPrecision
 import org.tsuyomi.shared.locator.ReaderLocator
@@ -103,28 +104,23 @@ class ReaderDocumentSession(
         val blockIndex = candidate.blockId?.let { id ->
             document.blocks.indexOfFirst { it.semanticBlockId() == id || it.blockId == id }
         } ?: -1
-        if (blockIndex >= 0) {
-            val block = document.blocks[blockIndex]
-            val offset = candidate.characterOffset ?: 0
-            if (candidate.textAnchorDigest == block.anchorDigest()) {
-                if (candidate.characterOffset != null && offset <= blockCodePointLengths[blockIndex]) {
-                    return exactPosition(blockIndex, offset)
-                }
-                return degradedAt(blockIndex, offset)
-            }
-            if (candidate.textAnchorDigest == null) return degradedAt(blockIndex, offset)
+        val digest = candidate.textAnchorDigest
+        val offset = candidate.characterOffset
+        if (blockIndex >= 0 && digest != null && digest == document.blocks[blockIndex].anchorDigest()) {
+            if (offset != null && offset <= blockCodePointLengths[blockIndex]) return exactPosition(blockIndex, offset)
+            return degradedInBlock(blockIndex, candidate)
         }
-        candidate.textAnchorDigest?.let { digest ->
+        if (digest != null) {
             val anchorIndex = document.blocks.indexOfFirst { it.anchorDigest() == digest }
-            if (anchorIndex >= 0) return degradedAt(anchorIndex, candidate.characterOffset ?: 0)
+            if (anchorIndex >= 0) return degradedInBlock(anchorIndex, candidate)
         }
-        if (blockIndex >= 0) return degradedAt(blockIndex, 0)
+        if (blockIndex >= 0) return degradedInBlock(blockIndex, candidate)
         val progress = candidate.chapterProgress ?: return degradedAt(0, 0)
         if (totalCodePoints == 0L) {
             val fallbackIndex = (progress * (document.blocks.size - 1)).toInt().coerceIn(document.blocks.indices)
             return degradedAt(fallbackIndex, 0)
         }
-        val target = (progress.coerceIn(0.0, 1.0) * totalCodePoints).toLong().coerceAtMost(totalCodePoints)
+        val target = codePointAtProgress(progress)
         val search = cumulativeCodePoints.binarySearch(target)
         val fallbackIndex = if (search >= 0) {
             search.coerceAtMost(document.blocks.lastIndex)
@@ -136,6 +132,17 @@ class ReaderDocumentSession(
             .toInt()
         return degradedAt(fallbackIndex, fallbackOffset)
     }
+
+    private fun degradedInBlock(index: Int, candidate: ReaderLocator): ResolvedReaderPosition {
+        val offset = candidate.characterOffset ?: candidate.chapterProgress?.let { progress ->
+            (codePointAtProgress(progress) - cumulativeCodePoints[index])
+                .coerceIn(0L, blockCodePointLengths[index].toLong()).toInt()
+        } ?: 0
+        return degradedAt(index, offset)
+    }
+
+    // Recover a captured code-point boundary despite floating-point division/multiplication.
+    private fun codePointAtProgress(progress: Double): Long = (progress * totalCodePoints).roundToLong()
 
     private fun exactPosition(index: Int, offset: Int): ResolvedReaderPosition = positionAt(
         index = index,
@@ -158,7 +165,7 @@ class ReaderDocumentSession(
         includeExactAnchor: Boolean,
     ): ResolvedReaderPosition {
         val block = document.blocks[index]
-        val boundedOffset = offset.coerceIn(0, block.textLengthCodePoints())
+        val boundedOffset = offset.coerceIn(0, blockCodePointLengths[index])
         val progress = if (totalCodePoints == 0L) {
             if (document.blocks.size == 1) 0.0 else index.toDouble() / (document.blocks.size - 1)
         } else {
@@ -167,7 +174,7 @@ class ReaderDocumentSession(
         val locator = ReaderLocator(
             document = identity,
             blockId = block.semanticBlockId(),
-            textAnchorDigest = block.anchorDigest().takeIf { includeExactAnchor },
+            textAnchorDigest = if (includeExactAnchor) block.anchorDigest() else null,
             characterOffset = boundedOffset.takeIf { includeExactAnchor },
             chapterProgress = progress,
             capturedAt = Instant.now(),

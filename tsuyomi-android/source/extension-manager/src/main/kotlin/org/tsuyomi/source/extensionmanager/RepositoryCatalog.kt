@@ -80,7 +80,10 @@ data class RepositoryHostApi(
 data class RepositoryLegacyMigration(
     val fromPublisherFingerprint: String,
     val fromPackageSha256: String,
-)
+) {
+    fun matchesActive(active: VerifiedHxpPackage): Boolean =
+        fromPublisherFingerprint == active.publisherFingerprint && fromPackageSha256 == active.packageSha256
+}
 
 /** Immutable metadata for one root-authorized downloadable HXP package. */
 data class RepositoryPackage(

@@ -41,9 +41,10 @@ data class BookDirectory(
     val authoredNavigation: Boolean = false,
     val unit: SourceDirectoryUnit = SourceDirectoryUnit.CHAPTER,
     val complete: Boolean = true,
+    val unavailableChapterRanges: List<IntRange> = emptyList(),
 ) {
     init {
-        require(navigationTargets.isNotEmpty()) { "Directory cannot be empty" }
+        require(navigationTargets.isNotEmpty() || unavailableChapterRanges.isNotEmpty()) { "Directory cannot be empty" }
         require(!authoredNavigation || identity is BookIdentity.Local) { "Authored publication navigation requires a local book" }
         require(authoredNavigation || navigationTargets.map { it.contentId }.distinct().size == navigationTargets.size) {
             "Duplicate chapter identity"
@@ -120,6 +121,7 @@ fun BookDetailScreen(
     directoryRefreshFailure: BookScreenState.Failure? = null,
     onRetryDirectory: () -> Unit = onRetry,
     onOpenDirectoryVerification: () -> Unit = onOpenVerification,
+    remoteResyncEnabled: Boolean = true,
 ) {
     StandardBookDetailScreen(
         state = state,
@@ -178,6 +180,7 @@ fun BookDetailScreen(
         onRetryRemoteReconciliation = onRetryRemoteReconciliation,
         onResyncRemoteLibrary = onResyncRemoteLibrary,
         resyncMessage = resyncMessage,
+        remoteResyncEnabled = remoteResyncEnabled,
         focusChapterId = focusChapterId,
         onFocusHandled = onFocusHandled,
         einkPagination = LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK,

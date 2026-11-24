@@ -47,6 +47,7 @@ import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.assertIsNotDisplayed
@@ -71,6 +72,7 @@ import java.io.ByteArrayInputStream
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.test.captureToImage
@@ -394,7 +396,94 @@ class ManualVerificationHandoffInstrumentedTest {
     }
 
     @Test
-    fun standard_search_consumes_one_explicit_verified_page_without_native_retry() {
+    fun standard_search_auto_returns_from_one_explicit_open_without_saving_cookies() {
+        pauseStandardSearchForVerification()
+        val mainFrames = AtomicInteger()
+        val imageStarted = CountDownLatch(1)
+        val releaseImage = CountDownLatch(1)
+        val imageUrl = "https://www.wenku8.net/held-search-image.png"
+        val html = searchFixture("search.html").replace(
+            "<body>",
+            """<body><script>document.cookie='foreground_probe=browser_only; Path=/; Secure';
+                if(document.cookie.includes('foreground_probe=browser_only')){
+                    var image=document.createElement('img');image.src='$imageUrl';document.body.appendChild(image);
+                }
+                </script>""",
+        )
+        try {
+            openInitialSearchFixture(html, onMainFrameRequest = { mainFrames.incrementAndGet() }, onSubresourceRequest = { url ->
+                if (url == imageUrl) {
+                    imageStarted.countDown()
+                    releaseImage.await(90, TimeUnit.SECONDS)
+                }
+            })
+            waitForVerifiedOutcome("雾港纪事", targetContext.getString(R.string.verification_snapshot_unbound))
+            assertEquals("The result must return while the cookie-gated image request is held", 0L, imageStarted.count)
+        } finally {
+            releaseImage.countDown()
+        }
+        composeRule.onNode(hasSetTextAction()).assertTextContains("challenge")
+        assertEquals(null, VerifiedBrowserSessionStore(targetContext).getSnapshot(
+            SourceCredentialPartition(WENKU8_SOURCE_ID, WENKU8_ORIGIN),
+        ))
+        assertEquals(1, mainFrames.get())
+        assertEquals(1, Phase2SourceGateway.searchRequestCount())
+        assertEquals(0, Phase2SourceGateway.websiteMutationCount())
+    }
+
+    @Test
+    fun standard_search_challenge_keeps_manual_controls() {
+        pauseStandardSearchForVerification()
+        val html = searchFixture("challenge.html")
+        val mainFrames = AtomicInteger()
+        openInitialSearchFixture(html, onMainFrameRequest = { mainFrames.incrementAndGet() })
+        waitForWebViewSettled(searchFixtureUrl("challenge"), html)
+        assertSearchVerificationRemainsManual()
+        assertEquals(1, mainFrames.get())
+        composeRule.onNodeWithContentDescription("取消验证").performClick()
+        waitForTextGone(targetContext.getString(R.string.verification_complete_action))
+    }
+
+    @Test
+    fun standard_search_session_required_stays_manual_even_on_normal_page() {
+        pauseStandardSearchForVerification("login")
+        val html = searchFixture("search.html")
+        val url = searchFixtureUrl("login")
+        val mainFrames = AtomicInteger()
+        openInitialSearchFixture(html, url, onMainFrameRequest = { mainFrames.incrementAndGet() })
+        waitForWebViewSettled(url, html)
+        assertSearchVerificationRemainsManual()
+        composeRule.onNodeWithText("使用当前页面").performClick()
+        waitForVerifiedOutcome("雾港纪事", targetContext.getString(R.string.verification_snapshot_unbound))
+        assertEquals(1, mainFrames.get())
+        assertEquals(1, Phase2SourceGateway.searchRequestCount())
+    }
+
+    @Test
+    fun standard_search_touching_webview_keeps_an_exact_normal_page_manual() {
+        pauseStandardSearchForVerification()
+        val mainFrames = AtomicInteger()
+        val allowResponse = CountDownLatch(1)
+        val html = searchFixture("search.html")
+        try {
+            openInitialSearchFixture(html, onMainFrameRequest = {
+                mainFrames.incrementAndGet()
+                allowResponse.await(15, TimeUnit.SECONDS)
+            })
+            composeRule.onNodeWithTag("verification-webview", useUnmergedTree = true)
+                .assertIsDisplayed().performTouchInput { click(center) }
+        } finally {
+            allowResponse.countDown()
+        }
+        waitForWebViewSettled(searchFixtureUrl("challenge"), html)
+        assertSearchVerificationRemainsManual()
+        composeRule.onNodeWithText("使用当前页面").performClick()
+        waitForVerifiedOutcome("雾港纪事", targetContext.getString(R.string.verification_snapshot_unbound))
+        assertEquals(1, mainFrames.get())
+        assertEquals(1, Phase2SourceGateway.searchRequestCount())
+    }
+
+    private fun pauseStandardSearchForVerification(query: String = "challenge") {
         cleanSessionState()
         Phase2SourceGateway.resetOperationCounts()
         runBlocking {
@@ -406,15 +495,83 @@ class ManualVerificationHandoffInstrumentedTest {
         waitForText("聚合搜索")
         performPlatformClick("聚合搜索")
         waitForText("输入查询后搜索")
-        composeRule.onNode(hasSetTextAction()).performTextInput("login")
-        waitForText("login")
+        composeRule.onNode(hasSetTextAction()).performTextInput(query)
         performPlatformClick("提交搜索")
         waitForText("来源请求未完成")
-        performPlatformClick("来源请求未完成")
-        waitForText("来源需要登录")
         assertEquals(1, Phase2SourceGateway.searchRequestCount())
+        composeRule.onNodeWithTag("verification-webview", useUnmergedTree = true).assertDoesNotExist()
+    }
 
-        performPlatformClick("手动登录或验证")
+    private fun assertSearchVerificationRemainsManual() {
+        val observeUntil = SystemClock.elapsedRealtime() + 3_000L
+        composeRule.waitUntil(5_000) {
+            composeRule.onNodeWithText("使用当前页面").assertIsDisplayed()
+            composeRule.onNodeWithText("保存会话并返回").assertIsDisplayed()
+            assertEquals(1, Phase2SourceGateway.searchRequestCount())
+            SystemClock.elapsedRealtime() >= observeUntil
+        }
+    }
+
+    private fun openSearchStatus() {
+        // The failure heading isn't the status trigger and per-source actions may be offscreen.
+        val trigger = composeRule.onNode(hasText("来源状态") and hasClickAction())
+        composeRule.waitUntil(15_000) { trigger.isDisplayed() }
+        trigger.performClick()
+        waitForText("完成")
+    }
+
+    private fun waitForRequestPageAction(label: String) {
+        val control = composeRule.onNodeWithContentDescription(label)
+        composeRule.waitUntil("Verification route did not expose $label", 15_000) { control.isDisplayed() }
+        control.assertIsEnabled()
+    }
+
+    private fun searchFixtureUrl(query: String) =
+        "https://www.wenku8.net/modules/article/search.php?searchtype=articlename&searchkey=$query&page=1"
+
+    private fun searchFixture(asset: String): String = targetContext.assets.open(asset).bufferedReader().use { it.readText() }
+
+    private fun openInitialSearchFixture(
+        html: String,
+        url: String = searchFixtureUrl("challenge"),
+        profile: DisplayPreference = DisplayPreference.STANDARD,
+        expectedReason: String? = null,
+        onMainFrameRequest: (String) -> Unit = {},
+        onSubresourceRequest: (String) -> Unit = {},
+    ) {
+        waitForText("来源请求未完成")
+        val openPage = if (profile == DisplayPreference.EINK) {
+            openSearchStatus()
+            expectedReason?.let { waitForText(it) }
+            targetContext.getString(org.tsuyomi.feature.search.R.string.search_open_verification).also { waitForText(it) }
+        } else {
+            val label = targetContext.getString(
+                org.tsuyomi.feature.search.R.string.search_verify_source_action, "Wenku8 搜索测试",
+            )
+            composeRule.onNodeWithTag("search-results-scroll").performScrollToNode(hasText(label))
+            label
+        }
+        val requested = CountDownLatch(1)
+        composeRule.runOnUiThread {
+            verificationFixtureOnWebViewCreated = { view ->
+                interceptVerifiedPages(view, mapOf(url to html), onMainFrameRequest = { requestedUrl ->
+                    if (requestedUrl == url) requested.countDown()
+                    onMainFrameRequest(requestedUrl)
+                }, onSubresourceRequest = onSubresourceRequest)
+            }
+        }
+        try {
+            composeRule.onNodeWithText(openPage).assertIsDisplayed().assertIsEnabled().performClick()
+            composeRule.waitUntil("Initial fixture page was requested", 15_000) { requested.count == 0L }
+        } finally {
+            composeRule.runOnUiThread { verificationFixtureOnWebViewCreated = null }
+        }
+    }
+
+    @Test
+    fun standard_search_consumes_one_explicit_verified_page_without_native_retry() {
+        pauseStandardSearchForVerification("login")
+        openInitialSearchFixture(searchFixture("login.html"), searchFixtureUrl("login"))
         composeRule.onNodeWithContentDescription("打开对应搜索页面").assertIsDisplayed()
         waitForWebViewSettled()
         composeRule.onNodeWithTag("verification-host-identity", useUnmergedTree = true).assertIsDisplayed()
@@ -523,10 +680,11 @@ class ManualVerificationHandoffInstrumentedTest {
         composeRule.onNode(hasSetTextAction()).performTextInput("two-step")
         performPlatformClick("提交搜索")
         waitForText("来源请求未完成")
-        performPlatformClick("来源请求未完成")
-        waitForText("来源需要登录")
         assertEquals(2, Phase2SourceGateway.searchRequestCount())
-        performPlatformClick("手动登录或验证")
+        openInitialSearchFixture(
+            searchFixture("login.html"), searchFixtureUrl("fixture-login-session"),
+            profile = DisplayPreference.EINK, expectedReason = "来源需要登录",
+        )
         waitForWebViewSettled()
 
         val cookieSet = CountDownLatch(1)
@@ -719,7 +877,7 @@ class ManualVerificationHandoffInstrumentedTest {
         assertEquals(1, Phase2SourceGateway.directoryRequestCount())
 
         composeRule.onNodeWithText("打开手动登录或验证").performClick()
-        composeRule.onNodeWithContentDescription("打开对应详情页面").assertIsDisplayed()
+        waitForRequestPageAction("打开对应详情页面")
         waitForWebViewSettled()
         val detailHtml = targetContext.assets.open("detail.html").bufferedReader().use { it.readText() }
         val detailUrl = "https://www.wenku8.net/book/1234.htm"
@@ -776,7 +934,7 @@ class ManualVerificationHandoffInstrumentedTest {
         assertEquals(1, Phase2SourceGateway.directoryRequestCount())
 
         performPlatformClick("打开手动登录或验证")
-        composeRule.onNodeWithContentDescription("打开对应章节页面").assertIsDisplayed()
+        waitForRequestPageAction("打开对应章节页面")
         waitForWebViewSettled()
         val chapterHtml = targetContext.assets.open("chapter.html").bufferedReader().use { it.readText() }
         val chapterUrl = "https://www.wenku8.net/modules/article/reader.php?aid=1234&cid=10001"
@@ -790,11 +948,13 @@ class ManualVerificationHandoffInstrumentedTest {
             successText = "第一章 雾中的灯塔",
             unboundText = "当前页面未与暂停的章节请求绑定。请点击“打开对应章节页面”，等待自动跳转和页面加载完成后重试。",
         )
-        assertEquals(1, Phase2SourceGateway.chapterRequestCount())
+        assertEquals(1, Phase2SourceGateway.chapterRequestCount("10001"))
+        assertEquals(1, Phase2SourceGateway.directoryRequestCount())
 
         composeRule.onNodeWithText("下一章").assertIsEnabled().performClick()
-        composeRule.waitUntil(timeoutMillis = 15_000) { Phase2SourceGateway.chapterRequestCount() == 2 }
         waitForText("第二章 旧船票")
+        assertEquals(1, Phase2SourceGateway.chapterRequestCount("10001"))
+        assertEquals(1, Phase2SourceGateway.chapterRequestCount("10002"))
     }
 
 
@@ -814,9 +974,7 @@ class ManualVerificationHandoffInstrumentedTest {
         performPlatformClick("聚合搜索")
         composeRule.onNode(hasSetTextAction()).performTextInput("challenge")
         performPlatformClick("提交搜索")
-        waitForText("来源请求未完成")
-        performPlatformClick("来源请求未完成")
-        performPlatformClick("手动登录或验证")
+        openInitialSearchFixture(searchFixture("challenge.html"))
         waitForWebViewSettled()
 
         val homeUrl = "${WENKU8_ORIGIN.canonical}/fixture-verification-home.php"
@@ -928,9 +1086,7 @@ class ManualVerificationHandoffInstrumentedTest {
         performPlatformClick("聚合搜索")
         composeRule.onNode(hasSetTextAction()).performTextInput("challenge")
         performPlatformClick("提交搜索")
-        waitForText("来源请求未完成")
-        performPlatformClick("来源请求未完成")
-        performPlatformClick("手动登录或验证")
+        openInitialSearchFixture(searchFixture("challenge.html"), profile = DisplayPreference.EINK)
         waitForWebViewSettled()
         val url = "https://www.wenku8.net/login.php"
         // Keep viewport-relative content: a WRAP_CONTENT native binding incorrectly collapses vh.
@@ -1162,9 +1318,7 @@ class ManualVerificationHandoffInstrumentedTest {
         cleanSessionState()
         runBlocking {
             val application = composeRule.activity.application as TsuyomiApplication
-            application.libraryRepository.libraryEntries()
-                .filter { it.book.title == "雾港纪事" }
-                .forEach { application.libraryRepository.removeFromLibrary(it.book.identity) }
+            clearFixtureShelfMembership(application)
             application.displayController.setDisplayPreference(DisplayPreference.STANDARD)
         }
         waitForText("书架")
@@ -1297,9 +1451,7 @@ class ManualVerificationHandoffInstrumentedTest {
         cleanSessionState()
         runBlocking {
             val application = composeRule.activity.application as TsuyomiApplication
-            application.libraryRepository.libraryEntries()
-                .filter { it.book.title == "雾港纪事" }
-                .forEach { application.libraryRepository.removeFromLibrary(it.book.identity) }
+            clearFixtureShelfMembership(application)
             application.displayController.setDisplayPreference(DisplayPreference.STANDARD)
         }
         waitForText("书架")
@@ -1351,9 +1503,7 @@ class ManualVerificationHandoffInstrumentedTest {
 
         runBlocking {
             val application = composeRule.activity.application as TsuyomiApplication
-            application.libraryRepository.libraryEntries()
-                .filter { it.book.title == "雾港纪事" }
-                .forEach { application.libraryRepository.removeFromLibrary(it.book.identity) }
+            clearFixtureShelfMembership(application)
         }
     }
     @Test
@@ -1649,14 +1799,14 @@ class ManualVerificationHandoffInstrumentedTest {
 
         waitForText("书架")
         performPlatformClick("浏览")
-        waitForText("Wenku8")
+        waitForFixtureSourceRow()
         Phase2SourceGateway.requireVerificationForNextHomeRequest()
-        performPlatformClick("Wenku8")
-        waitForText("来源主页需要登录验证")
+        fixtureSourceRow().performClick()
+        waitForText("网站返回了验证页面")
         assertEquals(1, Phase2SourceGateway.homeRequestCount())
 
         composeRule.onNodeWithText("前往登录验证").performClick()
-        composeRule.onNodeWithContentDescription("打开对应主页").assertIsDisplayed()
+        waitForRequestPageAction("打开对应主页")
         waitForWebViewSettled()
         val homeHtml = targetContext.assets.open("home-index.html").bufferedReader().use { it.readText() }
         val homeUrl = "https://www.wenku8.net/index.php"
@@ -1686,8 +1836,8 @@ class ManualVerificationHandoffInstrumentedTest {
 
         waitForText("书架")
         performPlatformClick("浏览")
-        waitForText("Wenku8")
-        performPlatformClick("Wenku8")
+        waitForFixtureSourceRow()
+        fixtureSourceRow().performClick()
         waitForText("Wenku8 书库")
         assertTrue(composeRule.onAllNodesWithText("来源主页").fetchSemanticsNodes().isEmpty())
         assertTrue(composeRule.onAllNodesWithText("Wenku8 · 本页 2 本").fetchSemanticsNodes().isEmpty())
@@ -1752,8 +1902,8 @@ class ManualVerificationHandoffInstrumentedTest {
             runBlocking { displayController.setDisplayPreference(DisplayPreference.STANDARD) }
             waitForText("书架")
             performPlatformClick("浏览")
-            waitForText("Wenku8")
-            performPlatformClick("Wenku8")
+            waitForFixtureSourceRow()
+            fixtureSourceRow().performClick()
             waitForText("Wenku8 书库")
             composeRule.waitUntil(timeoutMillis = 15_000) { Phase2SourceGateway.homeRequestCount() == 1 }
 
@@ -1780,8 +1930,8 @@ class ManualVerificationHandoffInstrumentedTest {
             assertEquals(categoryRequestCount, Phase2SourceGateway.homeRequestCount())
 
             pressBack()
-            waitForText("Wenku8")
-            performPlatformClick("Wenku8")
+            waitForFixtureSourceRow()
+            fixtureSourceRow().performClick()
             waitForText("Wenku8 书库")
             assertEquals(categoryRequestCount, Phase2SourceGateway.homeRequestCount())
 
@@ -1817,8 +1967,10 @@ class ManualVerificationHandoffInstrumentedTest {
 
         waitForText("书架")
         performPlatformClick("浏览")
-        waitForText("Wenku8")
-        composeRule.onNodeWithContentDescription("更多 Wenku8 操作").performClick()
+        waitForFixtureSourceRow()
+        val actions = targetContext.getString(org.tsuyomi.feature.browse.R.string.browse_source_more_actions, "Wenku8 搜索测试")
+        waitForText(actions)
+        composeRule.onNodeWithContentDescription(actions).assertIsDisplayed().performClick()
         waitForText("网站收藏")
         composeRule.onNodeWithText("网站收藏").performClick()
         composeRule.waitUntil(timeoutMillis = 15_000) {
@@ -1965,16 +2117,16 @@ class ManualVerificationHandoffInstrumentedTest {
             composeRule.onAllNodesWithContentDescription("聚合搜索").fetchSemanticsNodes().isNotEmpty()
         }
         composeRule.onNodeWithContentDescription("聚合搜索").performClick()
-        composeRule.waitUntil(timeoutMillis = 15_000) {
-            composeRule.onAllNodes(hasSetTextAction()).fetchSemanticsNodes().isNotEmpty()
-        }
-        composeRule.onNode(hasSetTextAction()).performTextInput("challenge")
+        val query = composeRule.onNodeWithTag("search-query")
+        composeRule.waitUntil(timeoutMillis = 15_000) { query.isDisplayed() }
+        query.performTextInput("challenge")
         waitForText("challenge")
-        composeRule.onNodeWithContentDescription("提交搜索").performClick()
-        waitForText("来源请求未完成")
-        performPlatformClick("来源请求未完成")
-        performPlatformClick("手动登录或验证")
+        composeRule.onNodeWithContentDescription("提交搜索").assertIsEnabled()
+        // Submit from the editor instead of clicking a trailing icon that can detach during IME relayout.
+        query.performImeAction()
+        openInitialSearchFixture(searchFixture("challenge.html"), profile = profile)
         val searchRequestsBeforeLogin = Phase2SourceGateway.searchRequestCount()
+        assertEquals(1, searchRequestsBeforeLogin)
         val completionLabel = targetContext.getString(
             if (profile == DisplayPreference.EINK) R.string.verification_done else R.string.verification_complete_action,
         )
@@ -2014,7 +2166,7 @@ class ManualVerificationHandoffInstrumentedTest {
         assertTrue(storedSession.requestCookies.contains("fixture_session=accepted"))
         assertTrue(storedSession.userAgent.isNotBlank())
         waitForText("challenge")
-        performPlatformClick("来源请求未完成")
+        openSearchStatus()
         waitForText("登录已返回，请重试此来源")
         performPlatformClick("重试此来源")
         performPlatformClick("完成")
@@ -2031,10 +2183,8 @@ class ManualVerificationHandoffInstrumentedTest {
 
 
         pressBack()
-        composeRule.waitUntil(15_000) {
-            composeRule.onAllNodesWithTag("browse-source-identity-$WENKU8_SOURCE_ID").fetchSemanticsNodes().isNotEmpty()
-        }
-        composeRule.onNodeWithTag("browse-source-identity-$WENKU8_SOURCE_ID").performClick()
+        waitForFixtureSourceRow()
+        fixtureSourceRow().performClick()
         waitForText("Wenku8 书库")
         composeRule.onNodeWithContentDescription("更多操作").performClick()
         waitForText("登录验证")
@@ -2060,6 +2210,12 @@ class ManualVerificationHandoffInstrumentedTest {
         ).session
         assertTrue(preservedSession.requestCookies.contains("fixture_session=accepted"))
         assertEquals(storedSession.userAgent, preservedSession.userAgent)
+    }
+
+    private fun fixtureSourceRow() = composeRule.onNodeWithTag("browse-source-identity-$WENKU8_SOURCE_ID")
+
+    private fun waitForFixtureSourceRow() {
+        composeRule.waitUntil(15_000) { fixtureSourceRow().isDisplayed() }
     }
 
     private fun findWebView(view: View): WebView? = when (view) {
@@ -2107,50 +2263,69 @@ class ManualVerificationHandoffInstrumentedTest {
         val fixtureRequested = CountDownLatch(1)
         composeRule.runOnUiThread {
             val webView = requireNotNull(findWebView(composeRule.activity.window.decorView))
-            val delegate = webView.webViewClient
-            webView.webViewClient = object : WebViewClient() {
-                override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean =
-                    delegate.onRenderProcessGone(view, detail)
-
-                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
-                    delegate.shouldOverrideUrlLoading(view, request)
-
-                override fun shouldInterceptRequest(
-                    view: WebView,
-                    request: WebResourceRequest,
-                ): WebResourceResponse? {
-                    val page = pages[request.url.toString()].takeIf { request.isForMainFrame }
-                    return when {
-                        page != null -> {
-                            if (request.url.toString() == url) fixtureRequested.countDown()
-                            WebResourceResponse(
-                                "text/html",
-                                "utf-8",
-                                200,
-                                "OK",
-                                emptyMap(),
-                                ByteArrayInputStream(page.encodeToByteArray()),
-                            )
-                        }
-                        request.url.host == "www.wenku8.net" -> WebResourceResponse(
-                            "text/plain",
-                            "utf-8",
-                            ByteArrayInputStream(ByteArray(0)),
-                        )
-                        else -> delegate.shouldInterceptRequest(view, request)
-                    }
-                }
-
-                override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
-                    delegate.onPageStarted(view, url, favicon)
-                }
-
-                override fun onPageFinished(view: WebView, url: String) {
-                    delegate.onPageFinished(view, url)
-                }
-            }
+            interceptVerifiedPages(webView, pages, onMainFrameRequest = { requestedUrl ->
+                if (requestedUrl == url) fixtureRequested.countDown()
+            })
         }
         return fixtureRequested
+    }
+
+    private fun interceptVerifiedPages(
+        webView: WebView,
+        pages: Map<String, String>,
+        onMainFrameRequest: (String) -> Unit,
+        onSubresourceRequest: (String) -> Unit = {},
+    ) {
+        val delegate = webView.webViewClient
+        webView.webViewClient = object : WebViewClient() {
+            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean =
+                delegate.onRenderProcessGone(view, detail)
+
+            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
+                delegate.shouldOverrideUrlLoading(view, request)
+
+            override fun shouldInterceptRequest(
+                view: WebView,
+                request: WebResourceRequest,
+            ): WebResourceResponse? {
+                val url = request.url.toString()
+                val page = if (request.isForMainFrame) {
+                    onMainFrameRequest(url)
+                    pages[url]
+                } else {
+                    onSubresourceRequest(url)
+                    null
+                }
+                return when {
+                    page != null -> WebResourceResponse(
+                        "text/html",
+                        "utf-8",
+                        200,
+                        "OK",
+                        emptyMap(),
+                        ByteArrayInputStream(page.encodeToByteArray()),
+                    )
+                    request.url.host == "www.wenku8.net" -> WebResourceResponse(
+                        "text/plain",
+                        "utf-8",
+                        ByteArrayInputStream(ByteArray(0)),
+                    )
+                    else -> delegate.shouldInterceptRequest(view, request)
+                }
+            }
+
+            override fun onPageStarted(view: WebView, url: String, favicon: android.graphics.Bitmap?) {
+                delegate.onPageStarted(view, url, favicon)
+            }
+
+            override fun onPageCommitVisible(view: WebView, url: String) {
+                delegate.onPageCommitVisible(view, url)
+            }
+
+            override fun onPageFinished(view: WebView, url: String) {
+                delegate.onPageFinished(view, url)
+            }
+        }
     }
 
     private fun waitForVerifiedOutcome(successText: String, unboundText: String) {
@@ -2187,6 +2362,15 @@ class ManualVerificationHandoffInstrumentedTest {
             )
         }
         failure?.let(::error)
+    }
+
+    private suspend fun clearFixtureShelfMembership(application: TsuyomiApplication) {
+        val identity = BookIdentity.Remote(WENKU8_SOURCE_ID, "1234")
+        val library = application.libraryRepository
+        val entry = library.libraryEntry(identity) ?: return
+        // Unpinning preserves the Read Later bit and reading history.
+        if (entry.readLater) library.setReadLater(identity, false)
+        if (entry.localMembership) library.removeFromLibrary(identity)
     }
 
     private suspend fun prepareFixtureScrollReader(application: TsuyomiApplication) {
@@ -2458,7 +2642,8 @@ class ManualVerificationHandoffInstrumentedTest {
             Phase2SourceGateway.clearCredentialCoverFixture()
             Phase2SourceGateway.clearLiveValidationMode(targetContext)
             File(targetContext.noBackupFilesDir, "normalized-source-content").deleteRecursively()
-            File(targetContext.noBackupFilesDir, "source-credentials").deleteRecursively()
+            File(targetContext.cacheDir, "chapter-acquisition").deleteRecursively()
+            VerifiedBrowserSessionStore(targetContext).delete(SourceCredentialPartition(WENKU8_SOURCE_ID, WENKU8_ORIGIN))
             File(targetContext.cacheDir, "source-network-cache").deleteRecursively()
             File(targetContext.cacheDir, "normalized-aggregate-search").deleteRecursively()
             File(targetContext.noBackupFilesDir, "aggregate-search-history").deleteRecursively()

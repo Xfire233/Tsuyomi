@@ -47,6 +47,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavBackStackEntry
 import androidx.navigation.compose.NavHost
@@ -97,9 +98,8 @@ import org.tsuyomi.feature.settings.FeatureIntroductionDialog
 import org.tsuyomi.feature.settings.featureIntroductionDefinition
 import org.tsuyomi.feature.browse.SourceHomeViewState
 import org.tsuyomi.feature.reader.ReaderScreen
-import org.tsuyomi.feature.search.SearchLayout
+import org.tsuyomi.feature.search.SearchAction
 import org.tsuyomi.source.extensionmanager.VerifiedHxpPackage
-import org.tsuyomi.feature.search.SearchScreen
 import org.tsuyomi.feature.search.SearchTopBar
 import org.tsuyomi.shared.backup.PortableReaderPreferences
 import org.tsuyomi.source.extensionmanager.RemoteOperation
@@ -280,8 +280,12 @@ internal fun TsuyomiApp(
     val ownedMirrorProvider = remember<suspend (String) -> org.tsuyomi.shared.librarydomain.RemoteMirrorSnapshot?>(sourceOwner, application.libraryRepository) {
         { sourceId ->
             val installed = sourceOwner.installer.trustedInstalledPackages.firstOrNull { it.manifest.sourceId.value == sourceId }
-            if (installed?.sourcePolicy != null) sourceOwner.flow.modern.libraryMirrorSnapshot(sourceId)
-            else installed?.let { sourceOwner.flow.remoteMirrorSnapshot(it) }
+            try {
+                installed?.let { pkg -> sourceOwner.flow.remoteMirrorSnapshot(pkg)?.takeIf {
+                    sourceOwner.installer.trustedInstalledPackages.any { current -> current.manifest.sourceId == pkg.manifest.sourceId &&
+                        current.packageSha256 == pkg.packageSha256 && current.effectiveGrantFingerprint == pkg.effectiveGrantFingerprint }
+                } }
+            } catch (_: org.tsuyomi.core.security.CredentialStorageException) { null }
         }
     }
     SideEffect { libraryFlow.configureSourceMirrorSnapshots(ownedMirrorProvider) }
@@ -329,19 +333,21 @@ internal fun TsuyomiApp(
         presentationPreferences.sourceHomeList(it.manifest.sourceId.value, environment.effectiveProfile.name)
     } == true
     val credentialGeneration = sourceOwner.credentialGeneration
-    val coverSourceId = when (currentRoute) {
-        Routes.Detail, Routes.Reader -> sourceOwner.flow.selectedBook?.identity?.sourceId
-        Routes.LibraryMirror, Routes.LibraryMirrorFolder -> currentEntry?.arguments?.getString("bindingId")
-        else -> activeSourcePackage?.manifest?.sourceId?.value
-    }
-    val coverSourcePackage = trustedSourcePackages.firstOrNull {
-        it.manifest.sourceId.value == coverSourceId && sourceOwner.installer.isSourceEnabled(it.manifest.sourceId.value)
-    }
-    val mediaSession = coverSourcePackage?.let(sourceOwner.flow::sourceMediaSession)
-    remember(sourceOwner, coverSourcePackage?.packageSha256, credentialGeneration,
-        mediaSession, sourceOwner.flow.mediaOwnerGeneration, sourceOwner.flow.mediaRetirement) {
-        sourceOwner.coverCacheState(coverSourcePackage)
-        Unit // The cache owner publishes the current repository; do not retain a replaceable snapshot.
+    // The remote Reader binds its exact media partition itself. Do not replace it from the shell.
+    if (currentRoute != Routes.Reader) {
+        val coverSourceId = when (currentRoute) {
+            Routes.Detail -> sourceOwner.flow.selectedBook?.identity?.sourceId
+            Routes.LibraryMirror, Routes.LibraryMirrorFolder -> currentEntry?.arguments?.getString("bindingId")
+            else -> activeSourcePackage?.manifest?.sourceId?.value
+        }
+        val coverSourcePackage = trustedSourcePackages.firstOrNull {
+            it.manifest.sourceId.value == coverSourceId && sourceOwner.installer.isSourceEnabled(it.manifest.sourceId.value)
+        }
+        val mediaSession = coverSourcePackage?.let(sourceOwner.flow::sourceMediaSession)
+        LaunchedEffect(sourceOwner, coverSourcePackage?.packageSha256, credentialGeneration,
+            mediaSession, sourceOwner.flow.mediaOwnerGeneration, sourceOwner.flow.mediaRetirement) {
+            sourceOwner.coverCacheState(coverSourcePackage)
+        }
     }
     val libraryMediaSession = trustedSourcePackages.firstNotNullOfOrNull(sourceOwner.flow::sourceMediaSession)
     val libraryCoverProvider = remember<(String) -> LibraryCoverLease?>(
@@ -450,14 +456,23 @@ internal fun TsuyomiApp(
     val metadataRemediation = sourceOwner.flow.modern
     if (metadataRemediation.cookieMetadataPromptVisible && metadataRemediation.cookieMetadataRequiredPackage != null) {
         val unsupported = metadataRemediation.cookieMetadataProviderUnsupported
+        val readPreview = unsupported && sourceOwner.cookieReadPreviewAvailable()
         TsuyomiDialog(
             onDismissRequest = metadataRemediation::dismissCookieMetadataPrompt,
             title = stringResource(R.string.cookie_metadata_title),
-            text = stringResource(if (unsupported) R.string.cookie_metadata_provider_unsupported else R.string.cookie_metadata_required),
-            confirmLabel = stringResource(if (unsupported) R.string.verification_back else R.string.cookie_metadata_complete),
-            dismissLabel = if (unsupported) null else stringResource(R.string.modern_source_cancel),
+            text = stringResource(when {
+                readPreview -> R.string.cookie_read_preview_instructions
+                unsupported -> R.string.cookie_metadata_provider_unsupported
+                else -> R.string.cookie_metadata_required
+            }),
+            confirmLabel = stringResource(when {
+                readPreview -> R.string.cookie_read_preview
+                unsupported -> R.string.title_verification
+                else -> R.string.cookie_metadata_complete
+            }),
+            dismissLabel = stringResource(R.string.modern_source_cancel),
             onConfirm = {
-                if (unsupported) metadataRemediation.dismissCookieMetadataPrompt()
+                if (unsupported) sourceOwner.navigateToCookieReadPreviewOrLogin()
                 else sourceOwner.navigateToCookieMetadataCompletion()
             },
         )
@@ -607,7 +622,7 @@ internal fun TsuyomiApp(
             },
         )
     }
-    val detailChrome: @Composable (SourceDetailRouteOwner, VerifiedHxpPackage?, NavBackStackEntry) -> Unit = { detail, routePackage, entry ->
+    val detailChrome: @Composable (SourceDetailRouteOwner, VerifiedHxpPackage?, NavBackStackEntry, Boolean?, TsuyomiOverflowAction?) -> Unit = { detail, routePackage, entry, detailBookInRemoteLibrary, refreshWebsiteFavorites ->
         val selectedPackage = routePackage?.takeIf { packageInfo ->
             sourceOwner.installer.trustedInstalledPackages.any {
                 it.manifest.sourceId == packageInfo.manifest.sourceId &&
@@ -626,13 +641,9 @@ internal fun TsuyomiApp(
                     } != false
             }
         val selectedBook = detailContent?.summary
-        val detailRemoteMembershipFlow = remember(entry) {
-            entry.savedStateHandle.getStateFlow<Boolean?>(RemoteBookMembershipKey, null)
-        }
-        val savedDetailBookInRemoteLibrary by detailRemoteMembershipFlow.collectAsStateWithLifecycle()
-        val detailBookInRemoteLibrary = if (selectedPackage?.sourcePolicy != null) {
-            selectedBook?.let { detail.favoritePresence(selectedPackage, it.identity) }
-        } else savedDetailBookInRemoteLibrary
+        val selectedDirectory = (detail.directoryState as? org.tsuyomi.feature.book.SourceBookState.Content)?.value
+            ?.takeIf { it.bookIdentity == selectedBook?.identity }
+        val directoryAvailable = detailContent?.directoryAvailable == true && selectedDirectory != null
         val sameRouteSource = selectedBook != null &&
             selectedPackage?.manifest?.sourceId?.value == selectedBook.identity.sourceId
         val remotePolicies = selectedPackage?.manifest?.capabilities?.remoteLibrary?.policies
@@ -682,10 +693,10 @@ internal fun TsuyomiApp(
                     }
                 }
             },
-            directoryAvailable = detailContent?.directoryAvailable == true &&
-                (detail.directoryState as? org.tsuyomi.feature.book.SourceBookState.Content)?.value
-                    ?.bookIdentity == selectedBook?.identity,
+            directoryAvailable = directoryAvailable,
+            cacheAvailable = directoryAvailable && selectedDirectory?.chapters?.isNotEmpty() == true,
             onOpenWebsite = websiteUrl?.let { url -> { uriHandler.openUri(url) } },
+            refreshWebsiteFavorites = refreshWebsiteFavorites.takeIf { sameRouteSource },
         )
     }
     BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -829,13 +840,22 @@ internal fun TsuyomiApp(
                             },
                         )
                     } else if (chromeRoute == Routes.Search) {
-                        val routeSearchLayout by chromeEntry.savedStateHandle
-                            .getStateFlow(SourceSearchRouteOwner.LayoutKey, SearchLayout.LIST)
-                            .collectAsStateWithLifecycle()
+                        val search = rememberSourceSearchRouteOwner(chromeEntry, sourceOwner)
+                        val layout by search.layout.collectAsStateWithLifecycle()
+                        val state = search.uiState
                         SearchTopBar(
-                            layout = routeSearchLayout,
+                            layout = layout,
+                            loadedCount = state.items.size,
+                            sort = state.sort,
                             onCycleLayout = {
-                                chromeEntry.savedStateHandle[SourceSearchRouteOwner.LayoutKey] = routeSearchLayout.next()
+                                chromeEntry.lifecycleScope.launch(Dispatchers.Main.immediate) {
+                                    search.handle(SearchAction.SetLayout(search.layout.value.next()))
+                                }
+                            },
+                            onSelectSort = { sort ->
+                                chromeEntry.lifecycleScope.launch(Dispatchers.Main.immediate) {
+                                    search.handle(SearchAction.SetSort(sort))
+                                }
                             },
                             onNavigateUp = { navController.navigateUp() },
                         )

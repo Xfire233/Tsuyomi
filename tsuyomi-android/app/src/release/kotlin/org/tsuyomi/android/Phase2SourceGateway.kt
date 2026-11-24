@@ -35,11 +35,12 @@ internal object Phase2SourceGateway {
             context = context,
             packageInfo = packageInfo,
             nativeTransport = OkHttpHostHttpTransport(),
-            verifiedGetTransport = VerifiedBrowserGetTransport(
+            verifiedGetTransport = if (SourceGatewayFactory.automaticVerifiedGetAllowed(packageInfo)) VerifiedBrowserGetTransport(
                 context = context,
                 sourceId = packageInfo.manifest.sourceId.value,
                 allowedOrigins = origins,
-            ),
+                idleBrowser = (context.applicationContext as TsuyomiApplication).verifiedBrowserIdleSlot,
+            ) else null,
             directActionTokens = directActionTokens,
         )
     }

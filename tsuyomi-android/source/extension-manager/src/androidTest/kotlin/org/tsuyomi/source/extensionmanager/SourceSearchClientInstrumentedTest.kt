@@ -17,6 +17,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonPrimitive
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -40,10 +41,12 @@ import org.tsuyomi.core.network.HostNetworkError
 import org.tsuyomi.core.network.HostNetworkException
 import org.tsuyomi.core.network.HostResponseHeaders
 import org.tsuyomi.core.network.HostNativeSingleHandoffTransport
+import org.tsuyomi.core.network.InMemoryHostNetworkCache
 import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.sourcecontract.HttpsOrigin
 import org.tsuyomi.shared.sourcecontract.NetworkMethod
 import org.tsuyomi.shared.sourcecontract.SourceNetworkRequest
+import org.tsuyomi.shared.sourcecontract.SourceChapter
 import org.tsuyomi.shared.sourcecontract.SourceErrorCode
 import org.tsuyomi.shared.sourcecontract.SourceException
 import org.tsuyomi.shared.sourcecontract.SourceDiagnostic
@@ -82,6 +85,19 @@ class SourceSearchClientInstrumentedTest {
         }
     }
 
+    @Test fun documentedModuleRegistersAndCompletesAHostDrivenSearch() = runBlocking {
+        val module = InstrumentationRegistry.getInstrumentation().context.assets.open("catalog.mjs").use { it.readBytes() }
+        val source = "org.example.catalog"
+        fixture(source, "https://catalog.example", moduleBytes = module, native = { response(it, "[]") }).use { fixture ->
+            val page = fixture.client.searchPage(query(source))
+            assertEquals("attempt-1", page.requestId)
+            assertEquals(source, page.sourceId)
+            assertTrue(page.items.isEmpty())
+            assertNull(page.nextCursor)
+            assertEquals(listOf("https://catalog.example/search?q=%E6%B5%8B%E8%AF%95"), fixture.nativeUrls)
+        }
+    }
+
     @Test fun onlyMissingDescriptorMeansUpgradeAndUnexpectedExceptionsRemainRuntimeFailures() = runBlocking {
         fixture(mutation = "delete api.getSearchDescriptorV1;").use { fixture ->
             assertNull(fixture.client.searchDescriptor())
@@ -98,6 +114,59 @@ class SourceSearchClientInstrumentedTest {
         }
         fixture(mutation = "api.getSearchDescriptorV1=()=>{throw new Error('unexpected');};").use { fixture ->
             expect(SourceErrorCode.EXTENSION_RUNTIME_FAILURE) { fixture.client.searchDescriptor() }
+        }
+    }
+
+    @Test fun onlyAbsentV2DescriptorFallsBackToV1() = runBlocking {
+        fixture().use { fixture -> assertEquals(1, requireNotNull(fixture.client.searchDescriptor()).schemaVersion) }
+        for ((declaration, expected) in listOf(
+            "api.getSearchDescriptorV2=undefined;" to SourceErrorCode.EXTENSION_RUNTIME_FAILURE,
+            "api.getSearchDescriptorV2=1;" to SourceErrorCode.EXTENSION_RUNTIME_FAILURE,
+            "Object.setPrototypeOf(api,{getSearchDescriptorV2:()=>descriptor});" to SourceErrorCode.EXTENSION_RUNTIME_FAILURE,
+            "Object.defineProperty(api,'getSearchDescriptorV2',{get(){api.parseSearch=()=>({items:[]}); throw new Error('accessor');}});" to
+                SourceErrorCode.EXTENSION_RUNTIME_FAILURE,
+            "api.getSearchDescriptorV2=()=>{throw new Error('function body');};" to SourceErrorCode.EXTENSION_RUNTIME_FAILURE,
+            "api.getSearchDescriptorV2=()=>null;" to SourceErrorCode.MALFORMED_SOURCE_RESPONSE,
+            "api.getSearchDescriptorV2=()=>({...descriptor,schemaVersion:2,automaticReadRecovery:false});" to
+                SourceErrorCode.MALFORMED_SOURCE_RESPONSE,
+        )) {
+            fixture(mutation = declaration).use { fixture ->
+                expect(expected) { fixture.client.searchDescriptor() }
+                assertTrue(fixture.nativeUrls.isEmpty())
+                assertEquals("legacy-7", fixture.client.search("query", page = 7).single().title)
+            }
+        }
+    }
+
+    @Test fun v2ChapterChecksParserBeforeTransportAndNeverUsesLegacyParser() = runBlocking {
+        val exports = """
+            api.getSearchDescriptorV2=()=>({...descriptor,schemaVersion:2,automaticReadRecovery:false});
+            api.buildSearchRequestV2=()=>null;
+            api.parseSearchStepV2=()=>null;
+            api.parseDetailV2=()=>null;
+            api.buildChapterRequest=url=>net(url);
+            api.parseChapter=()=>{throw new Error('never fall back');};
+        """.trimIndent()
+        val origin = "https://www.wenku8.net"
+        val chapter = SourceChapter("chapter-1", "Chapter", "$origin/read/123/1")
+        for (declaration in listOf("", "api.parseChapterV2=42;",
+            "Object.defineProperty(api,'parseChapterV2',{get(){throw new Error('getter');}});")) {
+            fixture("org.tsuyomi.wenku8", origin, mutation = exports + "\n" + declaration).use { fixture ->
+                val descriptor = requireNotNull(fixture.client.searchDescriptor())
+                assertEquals(2, descriptor.schemaVersion)
+                assertTrue(descriptor.directoryAvailable)
+                expect(SourceErrorCode.MALFORMED_SOURCE_RESPONSE) { fixture.client.chapterRequestUrl(chapter, "123") }
+                expect(SourceErrorCode.MALFORMED_SOURCE_RESPONSE) { fixture.client.chapter(chapter, "123") }
+                assertTrue(fixture.nativeUrls.isEmpty())
+            }
+        }
+        fixture("org.tsuyomi.wenku8", origin, mutation = exports + """
+            api.parseChapterV2=(html,remoteBookId,contentId)=>({version:2,kind:'chapter',
+              identity:{sourceId:source,remoteBookId,contentId},title:'V2 Chapter',revision:'fixture',
+              contentDigest:'1'.repeat(64),anchors:[],blocks:[{id:'body',kind:'paragraph',text:html,spans:[]}]});
+        """).use { fixture ->
+            assertEquals("V2 Chapter", fixture.client.chapter(chapter, "123").title)
+            assertEquals(listOf(chapter.url), fixture.nativeUrls)
         }
     }
 
@@ -137,6 +206,34 @@ class SourceSearchClientInstrumentedTest {
         fixture(native = { request -> response(request, "page").copy(status = 429) }).use { fixture ->
             expect(SourceErrorCode.RATE_LIMITED) { fixture.client.searchPage(query()) }
             assertNull(fixture.client.pausedSearch("attempt-1"))
+        }
+        val url = "https://www.wenku8.net"
+        for ((status, body, expected) in listOf(
+            Triple(403, "page", SourceErrorCode.ACCESS_DENIED),
+            Triple(403, "login", SourceErrorCode.SESSION_REQUIRED),
+            Triple(403, "verification", SourceErrorCode.VERIFICATION_REQUIRED),
+            Triple(401, "page", SourceErrorCode.SESSION_REQUIRED),
+            Triple(404, "page", SourceErrorCode.EMPTY_SOURCE_RESPONSE),
+            Triple(200, "", SourceErrorCode.EMPTY_SOURCE_RESPONSE),
+        )) {
+            fixture(WENKU8_SOURCE_ID, url,
+                mutation = "api.classifyPage=html=>html==='login'?'session-required':html==='verification'?'verification-required':'ok';",
+                native = { request -> response(request, body).copy(status = status) },
+            ).use { fixture ->
+                val request = query(WENKU8_SOURCE_ID)
+                expect(expected) { fixture.client.searchPage(request) }
+                assertEquals(1, fixture.nativeUrls.size)
+                val paused = fixture.client.pausedSearch(request.requestId)
+                assertEquals(expected in setOf(SourceErrorCode.SESSION_REQUIRED, SourceErrorCode.VERIFICATION_REQUIRED), paused != null)
+            }
+        }
+        fixture(WENKU8_SOURCE_ID, url, native = { request ->
+            response(request, "").copy(status = 403, headers = HostResponseHeaders.of("CF-Mitigated" to "challenge"))
+        }).use { fixture ->
+            val request = query(WENKU8_SOURCE_ID)
+            expect(SourceErrorCode.VERIFICATION_REQUIRED) { fixture.client.searchPage(request) }
+            assertTrue(requireNotNull(fixture.client.pausedSearch(request.requestId)).foregroundPageEligible)
+            assertEquals(1, fixture.nativeUrls.size)
         }
     }
 
@@ -192,6 +289,59 @@ class SourceSearchClientInstrumentedTest {
         }
     }
 
+    @Test fun directoryCompletenessAcceptsOnlyABooleanOrLegacyOmission() = runBlocking {
+        var body = "omitted"
+        fixture(source = "org.tsuyomi.wenku8", origin = "https://www.wenku8.net", native = { response(it, body) },
+            mutation = """
+                api.buildDirectoryRequest=id=>net(origin+'/directory/'+id);
+                api.parseDirectory=(html,id)=>({sourceId:source,remoteBookId:id,
+                  chapters:[{chapterId:'one',title:'Known chapter',url:origin+'/chapter/one'}],
+                  ...(html==='omitted'?{}:{complete:JSON.parse(html)})});
+            """.trimIndent()).use { fixture ->
+            for ((wire, expected) in listOf("omitted" to true, "true" to true, "false" to false)) {
+                body = wire
+                val directory = fixture.client.directory("123")
+                assertEquals(wire, expected, directory.complete)
+                assertEquals("one", directory.chapters.single().chapterId)
+            }
+            for (wire in listOf("null", "\"true\"", "\"false\"", "0", "{}", "[]")) {
+                body = wire
+                expect(SourceErrorCode.MALFORMED_SOURCE_RESPONSE) { fixture.client.directory("123") }
+            }
+        }
+    }
+
+    @Test fun directoryKeepsValidUnavailableRangesAndActualChapters() = runBlocking {
+        var body = "{}"
+        fixture(source = "org.tsuyomi.wenku8", origin = "https://www.wenku8.net", native = { response(it, body) },
+            mutation = """
+                api.buildDirectoryRequest=id=>net(origin+'/directory/'+id);
+                api.parseDirectory=(html,id)=>({sourceId:source,remoteBookId:id,
+                  chapters:[{chapterId:'one',title:'Known chapter',url:origin+'/chapter/one'}],
+                  ...JSON.parse(html)});
+            """.trimIndent()).use { fixture ->
+            val legacy = fixture.client.directory("123")
+            assertTrue(legacy.unavailableChapterRanges.isEmpty())
+            for (field in listOf("null", "{}", "[]", "\"not an array\"")) {
+                body = """{"unavailableChapterRanges":$field}"""
+                assertEquals(field, legacy, fixture.client.directory("123"))
+            }
+            body = """{"complete":false,"unavailableChapterRanges":[
+                {"start":2147483647,"end":2147483647}, null, [], {},
+                {"start":"1","end":2}, {"start":1,"end":true}, {"start":0,"end":2},
+                {"start":2,"end":1}, {"start":1.5,"end":2}, {"start":1,"end":2147483648},
+                {"start":1,"end":238}
+            ]}""".trimIndent()
+            assertEquals(legacy.copy(complete = false, unavailableChapterRanges = listOf(Int.MAX_VALUE..Int.MAX_VALUE, 1..238)),
+                fixture.client.directory("123"))
+
+            body = """{"chapters":[],"unavailableChapterRanges":[{"start":1,"end":238}]}"""
+            assertEquals(legacy.copy(chapters = emptyList(), unavailableChapterRanges = listOf(1..238)), fixture.client.directory("123"))
+            body = """{"chapters":[],"unavailableChapterRanges":[{"start":9,"end":2}]}"""
+            expect(SourceErrorCode.MALFORMED_SOURCE_RESPONSE) { fixture.client.directory("123") }
+        }
+    }
+
     @Test fun explicitReadRefreshBypassesRetainedRawCacheWithoutChangingOrdinaryOrOfflineReads() = runBlocking {
         for (operation in listOf("home", "detail", "directory")) {
             val records = HashMap<HostNetworkCacheKey, SourceNetworkResponse>()
@@ -235,14 +385,70 @@ class SourceSearchClientInstrumentedTest {
         }
     }
 
+    @Test fun foregroundBookResultIsExactReadOnlyEvidenceUntilClaimed() = runBlocking {
+        var signedOut = false
+        fixture(source = "org.tsuyomi.wenku8", origin = "https://www.wenku8.net",
+            native = { request -> response(request, if (signedOut) "login" else "verification") }, mutation = """
+                api.getSearchDescriptorV2=()=>({...descriptor,schemaVersion:2,automaticReadRecovery:false});
+                api.buildSearchRequestV2=r=>({request:{...net(origin+'/book/'+r.value+'.htm'),headers:{}},
+                  semantics:'read-only',automaticReadRecovery:false});
+                api.classifyPage=(html,url,operation)=>html==='verification'?'verification-required':html==='login'?'login-required':
+                  operation==='search-v1'?'ok':'malformed';
+                api.parseDetailV2=()=>null;
+                api.parseSearchStepV2=(html,url,r,step)=>{
+                  if(step!==0||r.schemaVersion!==2||r.kind!=='bookId'||r.value!=='1414'||url!==origin+'/book/1414.htm') throw Error('wrong invocation');
+                  const {coverUrl,...book}=summary();
+                  return {kind:'page',page:{...page(r),schemaVersion:2,requestId:html==='wrong-attempt'?'other':r.requestId,
+                    items:[{...book,remoteBookId:r.value,canonicalUrl:url,cover:null}],nextCursor:null}};
+                };
+            """.trimIndent()).use { fixture ->
+            val client = fixture.client
+            val request = query("org.tsuyomi.wenku8").copy(kind = SourceSearchKind.BOOK_ID, value = "1414")
+            expect(SourceErrorCode.VERIFICATION_REQUIRED) { client.searchPage(request) }
+            val paused = requireNotNull(client.pausedSearch(request.requestId))
+            val url = paused.networkRequest.url
+            assertFalse(client.canUsePausedSearchPage(paused, "$url?different=1", url, "normal"))
+            assertFalse(client.canUsePausedSearchPage(paused, url, "$url?different=1", "normal"))
+            for (html in listOf("verification", "login", "wrong-attempt")) {
+                assertFalse(client.canUsePausedSearchPage(paused, url, url, html))
+            }
+            assertTrue(client.canUsePausedSearchPage(paused, url, url, "normal"))
+            val staged = requireNotNull(client.preparePausedSearchPage(paused, url, url, "normal"))
+            assertTrue(client.pausedSearch(request.requestId) === paused)
+            assertEquals("1414", staged.page.items.single().identity.remoteBookId)
+            assertEquals(listOf(url), fixture.nativeUrls)
+            assertTrue(staged.claim())
+            assertFalse(staged.claim())
+            assertNull(client.pausedSearch(request.requestId))
+            assertFalse(client.canUsePausedSearchPage(paused, url, url, "normal"))
+
+            signedOut = true
+            expect(SourceErrorCode.SESSION_REQUIRED) { client.searchPage(request) }
+            val login = requireNotNull(client.pausedSearch(request.requestId))
+            assertTrue(login.automaticResumeAllowed) // explicit GET continuation remains possible
+            assertFalse(client.canUsePausedSearchPage(login, url, url, "normal"))
+            assertEquals(listOf(url, url), fixture.nativeUrls)
+        }
+    }
+
     @Test fun resumeStepZeroConsumesSnapshotOnceThenUsesOriginalNativeStepOne() = runBlocking {
         fixture(native = { request -> response(request, if (request.url.path == "/bootstrap") "verification" else "page") },
-            mutation = "api.buildSearchRequestV1=()=>net(origin+'/bootstrap');").use { fixture ->
+            mutation = """
+                api.buildSearchRequestV1=()=>net(origin+'/bootstrap');
+                const parse=api.parseSearchStepV1;
+                let bootstraps=0;
+                api.parseSearchStepV1=(html,url,r,step)=>{
+                  if(html==='bootstrap' && ++bootstraps!==1) throw Error('probe changed live runtime');
+                  return parse(html,url,r,step);
+                };
+            """.trimIndent()).use { fixture ->
             expect(SourceErrorCode.VERIFICATION_REQUIRED) { fixture.client.searchPage(query()) }
             val paused = requireNotNull(fixture.client.pausedSearch("attempt-1"))
             assertEquals(0, paused.step)
             assertEquals("https://bbs.yamibo.com/bootstrap", paused.networkRequest.url)
             assertFalse(paused.toString().contains("bootstrap"))
+            assertFalse(fixture.client.canUsePausedSearchPage(paused, paused.networkRequest.url, paused.networkRequest.url, "bootstrap"))
+            assertEquals(1, fixture.nativeUrls.size)
             var snapshots = 0
             val snapshot = gateway { request ->
                 snapshots++
@@ -415,9 +621,10 @@ class SourceSearchClientInstrumentedTest {
         verifiedGet: HostNetworkGateway? = null,
         admission: suspend (SourceSearchRequest) -> Unit = {},
         ordinaryReads: Boolean = false,
+        moduleBytes: ByteArray? = null,
         native: suspend (HostHttpRequest) -> HostHttpResponse = { response(it, "page") },
     ): Fixture {
-        val script = """
+        val script = moduleBytes ?: """
             const source='$source', origin='$origin';
             const kinds=source==='org.tsuyomi.esjzone'?['keyword','tag','bookId','bookUrl']:
               source==='org.tsuyomi.wenku8'?['keyword','title','author','bookId','bookUrl']:['keyword','title','fullText','author','bookId','bookUrl'];
@@ -467,6 +674,89 @@ class SourceSearchClientInstrumentedTest {
 /** Original producer archives + raw synthetic producer snapshots; all egress is the real fake-transport gateway. */
 @RunWith(AndroidJUnit4::class)
 class SourcePolicyClientCustodyInstrumentedTest {
+    @Test fun requiredExactReleasePairInstallsOpensAndReadsAllSources() = runBlocking {
+        val expectedReceipt = InstrumentationRegistry.getArguments().getString("releasePairSha256")
+        org.junit.Assume.assumeNotNull(expectedReceipt) // Ordinary Android runs do not supply this fixture.
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val assets = instrumentation.context.assets
+        val receipt = assets.open("pair.json").use { it.readBytes() }
+        assertEquals(expectedReceipt, sha256(receipt))
+        val pair = JSONObject(receipt.toString(Charsets.UTF_8))
+        val snapshots = pair.getJSONObject("fixtureSha256")
+        val packages = pair.getJSONArray("packages")
+        val fixtureRoot = File(instrumentation.targetContext.cacheDir, "extension-pair-${UUID.randomUUID()}")
+        fun copyAsset(path: String, expected: String) {
+            require('\\' !in path && path.split('/').none { it.isEmpty() || it == "." || it == ".." })
+            val bytes = assets.open(path).use { it.readBytes() }
+            assertEquals("Fixture digest: $path", expected, sha256(bytes))
+            File(fixtureRoot, path).apply { parentFile!!.mkdirs(); writeBytes(bytes) }
+        }
+        try {
+            snapshots.keys().forEach { copyAsset(it, snapshots.getString(it)) }
+            val sources = listOf("wenku8", "esjzone", "yamibo")
+            val records = (0 until packages.length()).map { packages.getJSONObject(it) }
+            assertEquals(sources.map { "org.tsuyomi.$it" }.sorted(), records.map { it.getString("id") }.sorted())
+            for (source in sources) {
+                val record = records.single { it.getString("id") == "org.tsuyomi.$source" }
+                val archivePath = "archives/$source.signed.hxp"
+                assertEquals(archivePath, record.getString("path"))
+                copyAsset(archivePath, record.getString("archiveSha256"))
+                val key = PublisherKey(record.getString("publisherKeyId"), Base64.getDecoder().decode(pair.getString("publicKey")), PublisherTrust.BUILT_IN_TEST)
+                installCandidate(source, true, fixtureRoot, key, true) { restored ->
+                    assertEquals(record.getString("archiveSha256"), restored.packageSha256)
+                    assertEquals(record.getString("version"), restored.manifest.version.original)
+                    assertEquals(record.getString("entry"), restored.manifest.entry)
+                    val files = record.getJSONObject("files")
+                    assertEquals(files.keys().asSequence().associateWith { files.getString(it) }, restored.manifest.files)
+                    assertEquals(files.getString(restored.manifest.entry), sha256(restored.readVerifiedEntryModule()))
+                    assertEquals(source != "wenku8", restored.sourcePolicy != null)
+                }.use { fixture ->
+                    assertEquals(2, requireNotNull(fixture.client.searchDescriptor()).schemaVersion)
+                    when (source) {
+                        "wenku8" -> {
+                            val directoryUrl = "https://www.wenku8.net/modules/article/reader.php?aid=1234"
+                            val chapterUrl = "$directoryUrl&cid=10001"
+                            fixture.responseOverride = { request ->
+                                val snapshot = when (request.url.toString()) {
+                                    directoryUrl -> "directory"
+                                    chapterUrl -> "chapter"
+                                    else -> error("Unexpected Wenku8 fixture request: ${request.url}")
+                                }
+                                fixture.response(request, File(fixtureRoot, "fixtures/wenku8/$snapshot.html").readText())
+                            }
+                            val chapter = fixture.client.directory("1234").chapters.single { it.chapterId == "10001" }
+                            val document = fixture.client.chapter(chapter, "1234")
+                            assertTrue(document.blocks.filterIsInstance<ReaderBlock.Paragraph>().any { it.text.contains("清晨的海雾") })
+                            assertEquals(listOf(directoryUrl, chapterUrl), fixture.urls)
+                        }
+                        "esjzone" -> {
+                            val chapterUrl = "https://www.wenku8.net/novel/2/2569/97438.htm"
+                            val chapter = fixture.client.directory("24680").chapters.single { it.url == chapterUrl }
+                            val document = fixture.client.chapter(chapter, "24680")
+                            assertTrue(document.blocks.filterIsInstance<ReaderBlock.Paragraph>().any { it.text.contains("受控外部前段") })
+                            assertEquals(listOf("https://www.esjzone.one/detail/24680.html", chapterUrl), fixture.urls)
+                        }
+                        "yamibo" -> {
+                            assertEquals(3, fixture.packageInfo.sourcePolicy?.forum?.pageVersion)
+                            val installed = fixture.packageInfo
+                            val lease = SourceReadLease("org.tsuyomi.yamibo", installed.packageSha256,
+                                requireNotNull(installed.effectiveGrantFingerprint), fixture.revision, fixture.generation, "synthetic-forum-authority") {}
+                            val operation = fixture.client.beginForumV1(lease, "86420", "86420")
+                            val page = fixture.client.forumPage(operation, SourceForumTargetV1.PhysicalPage(1))
+                            assertEquals(listOf("9001", "9002", "9003"), page.postOrder)
+                            assertEquals("9753", page.document.blocks.filterIsInstance<ReaderBlock.Post>().single { it.postId == "9002" }.authorId)
+                            assertNativeThreadEndpoint(fixture.urls.single(), "86420")
+                            fixture.client.admitForumPublication(operation)
+                        }
+                    }
+                }
+            }
+        } finally {
+            fixtureRoot.deleteRecursively()
+        }
+        Unit
+    }
+
     @Test fun originalForumV3ArchivesPreserveListedPhysicalOrderAndIndependentAllAuthorChronology() = runBlocking {
         for (signed in listOf(true, false)) candidate("yamibo", signed).use { fixture ->
             fun row(pid: String, author: String, number: String?, body: String): String =
@@ -726,6 +1016,7 @@ class SourcePolicyClientCustodyInstrumentedTest {
     @Test fun directoryCustodyRejectsForgedDtosAndIndependentlyReacquiresAbsentOrStaleProof() = runBlocking {
         for (signed in listOf(true, false)) candidate("esjzone", signed).use { fixture ->
             val directory = fixture.client.directory("24680")
+            assertFalse("The original fixture includes an unsupported external directory member", directory.complete)
             val chapter = directory.chapters.first { it.url == "https://www.wenku8.net/novel/2/2569/97438.htm" }
             fixture.client.chapter(chapter, "24680")
             assertEquals(listOf("https://www.esjzone.one/detail/24680.html", chapter.url), fixture.urls)
@@ -743,6 +1034,17 @@ class SourcePolicyClientCustodyInstrumentedTest {
                 assertEquals(listOf("https://www.esjzone.one/detail/24680.html", chapter.url), fresh.urls)
                 assertEquals(listOf(SourcePolicyNativeReadOperation.CHAPTER, SourcePolicyNativeReadOperation.DIRECTORY), fresh.operations)
             }
+
+            val beforeUnsupported = fixture.urls.size
+            fixture.responseOverride = { request -> fixture.response(request, """
+                <!doctype html><html><body><div id="chapterList">
+                <a href="https://unrelated.example/novel/1/2345/6789.htm">External-only chapter</a>
+                </div></body></html>
+            """.trimIndent()) }
+            val unsupported = runCatching { fixture.client.directory("24680") }.exceptionOrNull() as? SourceProjectionException
+            assertEquals(SourceFailureCodeV1.UNSUPPORTED, unsupported?.code)
+            assertNull(unsupported?.readVerification)
+            assertEquals(listOf("https://www.esjzone.one/detail/24680.html"), fixture.urls.drop(beforeUnsupported))
         }
     }
 
@@ -750,6 +1052,10 @@ class SourcePolicyClientCustodyInstrumentedTest {
         withTimeout(10_000) {
             for (signed in listOf(true, false)) candidate("esjzone", signed).use { fixture ->
                 val book = "24680"
+                val completeDirectory: suspend (HostHttpRequest) -> HostHttpResponse = { request ->
+                    fixture.response(request, """<!doctype html><html><body><div id="chapterList"><a href="https://www.wenku8.net/novel/2/2569/97438.htm">Known chapter</a></div></body></html>""")
+                }
+                fixture.responseOverride = completeDirectory
                 val original = fixture.client.directory(book)
                 val absent = SourceHistoryChapterV1("history-absent", "Absent fixture chapter", "https://www.esjzone.one/forum/$book/9999999999.html")
                 assertFalse(original.chapters.any { it.chapterId == absent.chapterId })
@@ -757,7 +1063,7 @@ class SourcePolicyClientCustodyInstrumentedTest {
                 val responseReturned = CompletableDeferred<Unit>()
                 val paused = CompletableDeferred<Unit>()
                 val release = CompletableDeferred<Unit>()
-                fixture.responseOverride = { request -> fixture.response(request).also { responseReturned.complete(Unit) } }
+                fixture.responseOverride = { request -> completeDirectory(request).also { responseReturned.complete(Unit) } }
                 val older = async {
                     runCatching {
                         fixture.client.directory(book, admission = {
@@ -781,7 +1087,7 @@ class SourcePolicyClientCustodyInstrumentedTest {
                 } catch (failure: SourceProjectionException) { assertEquals(SourceFailureCodeV1.INCOMPLETE, failure.code) }
                 assertEquals(2, fixture.urls.size)
 
-                fixture.responseOverride = null
+                fixture.responseOverride = completeDirectory
                 val fresh = fixture.client.directory(book)
                 fixture.client.admitHistoryChapterAbsence(book, absent, fresh)
                 val chapter = fresh.chapters.first { it.chapterId.startsWith("wenku8:") }
@@ -1088,6 +1394,17 @@ class SourcePolicyClientCustodyInstrumentedTest {
         val fixtures = File(requireNotNull(arguments.getString("sourcePolicyFixtureRoot")) { "Supply the frozen original producer archive/snapshot directory" })
         val key = PublisherKey(requireNotNull(arguments.getString("sourcePolicyPublisherKeyId")),
             Base64.getDecoder().decode(requireNotNull(arguments.getString("sourcePolicyPublisherPublicKeyBase64"))), PublisherTrust.BUILT_IN_TEST)
+        return installCandidate(source, signed, fixtures, key, nativeSingleHandoff)
+    }
+
+    private suspend fun installCandidate(
+        source: String,
+        signed: Boolean,
+        fixtures: File,
+        key: PublisherKey,
+        nativeSingleHandoff: Boolean,
+        verifyRestored: (VerifiedHxpPackage) -> Unit = {},
+    ): PolicyFixture {
         val resolver = InMemoryPublisherKeyStore(listOf(key))
         val root = File(InstrumentationRegistry.getInstrumentation().targetContext.cacheDir, "source-policy-custody-${UUID.randomUUID()}")
         val trust = PackageTrustRegistry(File(root, "trust"))
@@ -1103,6 +1420,7 @@ class SourcePolicyClientCustodyInstrumentedTest {
             installer.activate(prepared, ExtensionInstallApproval.approve(prepared))
             val restored = requireNotNull(installer.readVerifiedActive(prepared.candidate.manifest.sourceId))
             assertEquals(prepared.candidate.effectiveGrantFingerprint, restored.effectiveGrantFingerprint)
+            verifyRestored(restored)
             return PolicyFixture(restored, fixtures, root, nativeSingleHandoff).also { it.open() }
         } catch (failure: Throwable) { root.deleteRecursively(); throw failure }
     }
@@ -1122,7 +1440,7 @@ class SourcePolicyClientCustodyInstrumentedTest {
         val gateway = HostNetworkGateway(HostHttpTransport { request ->
             urls += request.url.toString()
             responseOverride?.invoke(request) ?: response(request)
-        }, object : HostNetworkCache {
+        }, if (packageInfo.sourcePolicy == null) InMemoryHostNetworkCache() else object : HostNetworkCache {
             override fun get(key: HostNetworkCacheKey): SourceNetworkResponse? = throw AssertionError("Raw native cache read")
             override fun put(key: HostNetworkCacheKey, response: SourceNetworkResponse) = throw AssertionError("Raw native cache write")
             override fun remove(key: HostNetworkCacheKey) = throw AssertionError("Raw native cache eviction")

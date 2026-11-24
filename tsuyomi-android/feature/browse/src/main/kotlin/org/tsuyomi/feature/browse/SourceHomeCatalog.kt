@@ -417,7 +417,7 @@ internal fun SourceHomeEinkContent(
                                     val failure = if (replacement) pageState.replacementFailure else pageState.appendFailure
                                     val verification = failure?.code == SourceErrorCode.SESSION_REQUIRED || failure?.code == SourceErrorCode.VERIFICATION_REQUIRED
                                     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-                                        SourceHomePagedText(stringResource(if (verification) R.string.source_home_inline_verification else R.string.source_home_inline_failure))
+                                        SourceHomePagedText(stringResource(sourceHomeFailureMessage(failure?.code, retainingContent = true, append = !replacement)))
                                         TsuyomiButton(
                                             stringResource(if (verification) R.string.source_home_open_verification else R.string.source_home_retry),
                                             if (verification) onOpenVerification else if (replacement) onRetryReplacement else ({ turnPage(onNextPage) }),
@@ -601,14 +601,8 @@ private fun SourceHomeCatalogPage(
             )
             StateView(
                 kind = TsuyomiStateKind.ERROR,
-                title = stringResource(
-                    if (verificationRequired) R.string.source_home_verification_title
-                    else R.string.source_home_failure_title,
-                ),
-                message = stringResource(
-                    if (verificationRequired) R.string.source_home_verification_message
-                    else R.string.source_home_failure_message,
-                ),
+                title = stringResource(sourceHomeFailureTitle(failure.code)),
+                message = stringResource(sourceHomeFailureMessage(failure.code)),
                 actionLabel = stringResource(
                     if (verificationRequired) R.string.source_home_open_verification
                     else R.string.source_home_retry,
@@ -727,7 +721,7 @@ private fun SourceHomeCatalogPage(
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
                             Text(
-                                text = stringResource(R.string.source_home_append_failure),
+                                text = stringResource(sourceHomeFailureMessage(pageState.appendFailure.code, retainingContent = true, append = true)),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.error,
                             )
@@ -868,10 +862,7 @@ private fun SourceHomePageControls(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = stringResource(
-                            if (verificationRequired) R.string.source_home_inline_verification
-                            else R.string.source_home_inline_failure,
-                        ),
+                        text = stringResource(sourceHomeFailureMessage(pageState.replacementFailure.code, retainingContent = true)),
                         modifier = Modifier.weight(1f),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error,

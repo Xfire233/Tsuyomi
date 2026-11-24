@@ -1,19 +1,30 @@
 <!-- SPDX-FileCopyrightText: 2026 Tsuyomi Contributors -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# HXP Host API v1: network boundary
+# HXP Host API v1: invocation and network boundary
 
-This document freezes the network portion of Host API v1. It is normative for Android hosts and HXP extensions once Phase 0 conformance fixtures are added. It does not grant a source API or a WebView object to extension code.
+The Android host evaluates the verified HXP entry module in an isolated QuickJS runtime. The host drives each operation; the extension describes a request and interprets the response. There is no extension-callable `host.network.request`, `fetch`, or WebView object.
 
 ## Invocation
 
-Extension code calls the asynchronous host method:
+Register functions as properties of `globalThis.tsuyomiExtension`. ES module named exports alone are not registered. Arguments and return values cross a bounded JSON boundary; return a value synchronously, not a Promise. The [runnable catalogue entry module](../fixtures/host-api/catalog.mjs) implements one V1 keyword search: the builder returns a GET with an encoded query, and the parser accepts the fixture service's empty `[]` response. Declare `org.example.catalog` and `https://catalog.example` in its manifest. The Android SDK conformance case opens this same module in QuickJS; no real site is required.
 
-```ts
-host.network.request(request: NetworkRequest): Promise<NetworkResponse>
-```
+The host validates the returned request against the operation, manifest, credential scope and live owner *before transport*. It supplies the admitted response to the classifier/parser and validates the result again before publication. Returning another request is legal only where the selected operation explicitly defines a bounded continuation.
 
-The host independently verifies the active extension identity, manifest capability grant, runtime-lane cancellation state, and every field below. An extension must not rely on an unchecked client-side validation result.
+| Operation family | Entry points and owning contract |
+|---|---|
+| Search and versioned media | Prefer [`getSearchDescriptorV2`, `buildSearchRequestV2`, `parseSearchStepV2`](source-search-v2.md); genuine absence of the V2 descriptor permits [V1](source-search-v1.md). A thrown error, malformed descriptor or non-function declaration is not absence. Neither descriptor means no aggregate search; legacy nonsearch operations remain usable. V2 also selects the documented Detail, Chapter and legacy Home/library media parsers. |
+| Detail, directory, chapter | `buildDetailRequest` → `parseDetail`/`parseDetailV2`; `buildDirectoryRequest` → `parseDirectory`; `buildChapterRequest` → `parseChapter`/`parseChapterV2`. [`classifyPage`](source-search-v1.md#bounded-execution-and-recovery) is called with text, final URL, operation and nullable book/chapter IDs. Only the negotiated [forum catalogue mode](source-projections-v1.md) supplies the extra directory argument. |
+| Legacy Home, remote library, update | Builder/parser pairs below: enabled capabilities and signed request policies, not the existence of a function, permit calls. [Update-v2](#signed-update-check-v2) is independent of Search V2. |
+| Companion Home, account, history, favorites and forum | [Source projections](source-projections-v1.md) owns argument lists, parser selection and post/boundary resolution. [Source policy](source-policy-v1.md) owns required exports, exact request bindings and one-use write authority. A missing required function cannot be replaced by a legacy call. |
+
+### Chapter directory hints
+
+The two-argument `parseDirectory(response, remoteBookId)` result may include `unavailableChapterRanges: Array<{ start: number; end: number }>` alongside its `chapters` array. Each range is inclusive with integer endpoints `1 ≤ start ≤ end ≤ 2147483647`. A source emits ranges only for chapter numbers it explicitly observed as listed without a readable target, never from a numbering gap. Producers should sort ascending and merge overlapping or adjacent ranges, and omit the field when they have no such observation.
+
+Hosts ignore an incorrectly shaped field or individual invalid elements without losing valid chapters or valid sibling ranges. They retain valid ranges as reported, including for normalized offline replay. Keep actual chapter rows, identities, order and `complete` semantics unchanged. When a directory explicitly lists only unavailable chapters, return `chapters: []` with at least one valid range; a supporting host admits that as presentation metadata only. Older hosts can still reject an empty directory. An empty `chapters` array without any valid ranges does not become a successful directory.
+
+Ranges confer no chapter membership, target URL, History exact-ID absence proof, Update evidence or request authority. They do not apply to the negotiated `forumCatalogue` result.
 
 ## Request
 
@@ -63,7 +74,7 @@ The response never exposes raw response headers, cookies, peer/TLS data, an OkHt
 
 ## Failures
 
-The promise rejects with one `HostApiError`:
+The following failures belong to the **host transport boundary**. They are not Promise rejections delivered to extension code:
 
 ```ts
 type HostApiError = {
@@ -91,7 +102,7 @@ type HostApiError = {
 };
 ```
 
-Failure text is host-localized for users. Diagnostic detail is redacted: it contains no cookie, authorization, request body, raw HTML, secret query value, or JavaScript stack trace. Ordinary HTTP error statuses remain `NetworkResponse` so the extension can parse a documented source error page safely. The closed native update mode instead recognizes known HTTP failures as the existing bounded host failure types only after exact destination and network-only response checks; their raw private envelopes never reach JavaScript.
+Failure text is host-localized for users. Diagnostic detail is redacted: it contains no cookie, authorization, request body, raw HTML, secret query value, or JavaScript stack trace. A transport response is not proof of successful content: classification and native status/operation admission precede publication. A declared source failure arm, invalid DTO, JavaScript exception, unavailable export and owner cancellation have distinct meanings; none is a successful empty result.
 
 `SESSION_REQUIRED` and `VERIFICATION_REQUIRED` do not open a browser. The feature layer can offer a direct user action to start the manifest-approved controlled WebView flow. Completion, cache refresh, imports, and login checks are read-only.
 
@@ -117,13 +128,13 @@ A source may export `buildAuthorSearchRequest(author, page = 1)` alongside `buil
 
 ### Versioned aggregate search (Host API 1.3)
 
-Maintained production search uses the separately versioned [source-search-v1 contract](source-search-v1.md), negotiated by the existing manifest Host API range and named exports. The preceding legacy signatures remain immutable compatibility entry points, not a parallel production route. V1 introduces a pure descriptor, exact typed request/page identity and closed failure arms with at most two GET-only steps. Every step retains this network boundary, but raw search cache reads/default writes/last-good retention and automatic verified-GET fallback are forbidden; user verification resumes the exact SDK-owned paused step once. Optional qualified author references and descriptor-owned directory availability preserve legacy reader defaults.
+Maintained producers prefer [Search V2](source-search-v2.md); [Search V1](source-search-v1.md) remains a negotiated compatibility path. The preceding legacy signatures remain immutable, not a parallel production search route. V1 introduces a pure descriptor, exact typed request/page identity and closed failure arms with at most two GET-only steps. Every step retains this network boundary; V1 forbids raw search cache reads/default writes/last-good retention and automatic verified-GET fallback. User verification resumes the exact SDK-owned paused step once.
 
 ### Authenticated companion operations (Host API 1.4)
 
 The separately versioned [source-policy-v1](source-policy-v1.md) fixed-path asset and [source projections](source-projections-v1.md) add Home-v2, account/history/flat-favorites/forum-v1 with negotiated page-v2, and native desired-state favorite operations. The asset must be authenticated and admitted by verifier, installer, trust, activation and transport before any named modern export executes. It does not widen the preceding legacy signatures, search-v1, ordinary network headers/bodies or remote-library targeted policies. Read-only history/favorites allow a required null site account ID only under a separate fresh recognized account-status proof bound to the exact native credential-authority HMAC and current package/grant/owner/lease; never synthesize site IDs or reconcile remote membership across credentials. Forum navigation and physical content come from one initial physical-page-1 GET and the parser selected by authenticated `forum.pageVersion`: `parseForumPageV1` or `parseForumPageV2`, under the [negotiated page contract](source-projections-v1.md#negotiated-forum-page-v2-one-selected-raw-catalogue-source). Post jumps instead require an unresolved `resolvedPhysicalPage:null` findpost GET, `parseForumPostResolutionV1` exact thread/PID/page admission, then a second GET with fresh request ID, retained original PID target and typed resolved page; that selected page parser verifies both actual page and PID. A findpost HTTP redirect is never followed; the host passes its single same-origin `Location` to the resolution parser as observed evidence only. At most two explicit GET steps, no recursive/arbitrary-URL/fallback fetch. Favorite confirmation still requires a REAL stable site account ID, exact same-observation complete state proof and independent fresh readback, not read-only account ownership or a mutation success string.
 
-Every companion protected surface, including templated path families, shared read referrer paths and preflight/state/verification routes, is denied as an ordinary target/redirect regardless of method/query/body. The companion's optional closed version-1 `nativeReads` can authorize an exact SDK-captured Home/Detail/directory/chapter/forum GET context on a co-located initial path; account/history/favorites retain their own native contexts. The SDK must bind the named operation, immutable host inputs and exact expanded rule before transport. An unrelated independently admitted ordinary request may carry the exact immutable same-origin root Referer header declared by a read rule, but cannot fetch that protected root or another protected target/redirect; aliases and arbitrary referrer changes do not gain native context. Native secret insertion does not grant extensions Authorization, tokens, cookies or raw preflight responses. Every protected read is network-only without raw cache/last-good or automatic browser retry. Missing grants/exports fail visibly; no modern-to-legacy fallback exists.
+Every companion protected surface, including preflight/state/verification routes, is denied as an ordinary target or redirect. Co-located native reads require the exact SDK-captured operation, immutable host inputs, current lease and admitted read rule. A matching Referer is not permission to fetch a protected root. Revision 2 gives the trusted parser the **complete bounded decoded response body**, including preflight and captured browser bodies: credentials embedded in markup may be visible. It does not expose Cookie/Authorization header or storage APIs. The producer may describe only the [admitted one-use mutation request](source-policy-v1.md); it cannot issue it. Protected reads are network-only, without raw last-good or automatic browser fallback. See [trusted raw-response parsing and passive media](source-policy-v1.md#trusted-raw-response-parsing-and-passive-media) for the trust consequences.
 
 ### Complete large forum catalogues (Host API 1.5)
 
@@ -140,13 +151,13 @@ V3 preserves V2 fields/bounds and adds required `postOrder:string[]`: a bounded 
 
 ## Signed update check v2
 
-An extension declaring `capabilities.updateCheck.version: 2` exports `buildUpdateCheckV2Request(remoteBookId)` and `parseUpdateCheckV2(html, remoteBookId)`. The legacy form resolves to the exact manifest GET origin/path/query/referrer and retains its legacy operation context. The closed `nativeRouting:{version:1}` form requires `update.check` in the authenticated companion: its ENTIRE read rule equals exactly one directory read, and the SDK captures the exact book and full native lease before invoking JS. It sends only the existing protected native context through the existing native single-handoff transport. Physical `nativeAcceptance` rechecks the complete required own-data-function export union and captured lease after TLS validation and immediately before HTTP bytes; missing native support is typed unsupported, never ordinary transport fallback. The host checks exact final URL and BYPASSED transport before recognizing known HTTP failures as bounded native failures, and projects any declared public response view before `classifyPage` or the update parser sees a successful response. Both forms are network-only, bodyless and redirect-free, keep the existing update-v2 proof below, and never fall back to ordinary directory/same-origin transport. Changed query/path/header/referrer, cache reuse, write endpoints, missing exports or stale/cancelled/revoked leases cannot publish. The host's existing archive lifecycle and credential-directory owners surround the short network-free durable commit, with exact captured authority/cancellation admission before its evidence writes and after its last staged write; retirement rolls those writes back together. This does not authorize website writes or modify their grant, proof, readback or confirmation requirements.
+An extension declaring `capabilities.updateCheck.version: 2` exports `buildUpdateCheckV2Request(remoteBookId)` and `parseUpdateCheckV2(html, remoteBookId)`. Legacy routing retains the exact manifest GET origin/path/query/referrer. `nativeRouting:{version:1}` requires `update.check` in the authenticated companion: its entire rule equals one directory read. The SDK captures the book and lease before invoking JS; native acceptance rechecks required own-data function exports and that lease immediately before HTTP bytes. Missing support is typed unsupported, never ordinary transport fallback. The host checks final URL, BYPASSED transport and HTTP failure status; the trusted revision-2 parser receives the bounded decoded body of an admitted success, not a host-sanitized site projection. Both forms are network-only, bodyless and redirect-free. Changed request, stale lease or cancellation cannot authorize publication. The short durable commit retains package/credential/cancellation admission around its staged writes. Checking updates grants no website write or confirmation authority.
 
 The parser returns only `{ sourceId, remoteBookId, complete: true, order: "source", chapters: [{ chapterId, title }], lastUpdatedDate }`. `complete: true` is emitted only after a source adapter has admitted a complete closed source-directory document and its canonical directory container; `order: "source"` declares canonical source order. The host requires both exact assertions, so future adapters cannot imply completeness from a merely nonempty list. The chapter list is duplicate-free; URLs, HTML, chapter body text, cookies and server metadata are forbidden. `lastUpdatedDate` is an optional labelled ISO source date and remains null when absent or invalid. The Android adapter owns a bounded opaque anchor over source, book, and ordered chapter IDs; titles are current display metadata rather than identity. Its first accepted check is `UNCHANGED` with a real anchor and no delta; an `UPDATED` result is admitted only when the new full chapter-ID sequence reproduces the anchor's exact prior ordered prefix, with all extra chapter IDs as the delta. Reordered, shortened, missing or unmatched prior evidence is `UNAVAILABLE`, never silently rebased.
 
 ## WebView and credentials
 
-This method does not expose a WebView or cookies. A separate host-controlled UI flow may transfer declared-origin request-cookie pairs to the source credential partition after user completion or the host's visible foreground automatic renewal of a non-interactive site check. It must clear the process-global WebView cookie store before and after each serialized session, disable third-party cookies and local-file/content access, and expose no JavaScript bridge/message channel. Every login and interactive challenge requires user interaction; extensions can neither request nor observe automatic renewal.
+No builder or parser receives a WebView or the cookie store. A separate host-controlled UI flow may transfer declared-origin request-cookie pairs to the source credential partition after user completion or visible foreground renewal of a non-interactive site check. Clear the process-global WebView cookie store before and after each serialized session, disable third-party cookies and local-file/content access, and expose no JavaScript bridge/message channel. Interactive challenges require user interaction; extensions cannot request or observe the renewal process.
 
 ## Conformance minimum
 

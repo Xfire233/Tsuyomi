@@ -119,8 +119,8 @@ internal class RoomRemoteLibraryStore(
     }
 
 
-    suspend fun saveRemoteMirrorSnapshot(request: RemoteMirrorReplaceRequest) = database.withTransaction {
-        replaceRemoteMirrorSnapshot(request)
+    suspend fun saveRemoteMirrorSnapshot(request: RemoteMirrorReplaceRequest, allowRetainingUnobserved: Boolean = true) = database.withTransaction {
+        replaceRemoteMirrorSnapshot(request, allowRetainingUnobserved)
     }
 
     suspend fun saveRemoteMirrorSnapshotIfSourceCurrent(
@@ -147,19 +147,19 @@ internal class RoomRemoteLibraryStore(
         true
     }
 
-    private suspend fun replaceRemoteMirrorSnapshot(request: RemoteMirrorReplaceRequest) {
+    private suspend fun replaceRemoteMirrorSnapshot(request: RemoteMirrorReplaceRequest, allowRetainingUnobserved: Boolean = true): Boolean {
         require(request.sourceId.isNotBlank() && request.sourceName.isNotBlank())
         require(request.books.map { it.book.identity }.distinct().size == request.books.size)
         require(request.books.all { it.book.identity.requireRemoteIdentity().sourceId == request.sourceId })
         require(request.targets.all { it.sourceId == request.sourceId })
         require(request.durableOwner == null || request.durableOwner.isNotBlank())
-        val retainUnobservedBooks = !request.membershipComplete && request.durableOwner != null &&
+        val retainUnobservedBooks = allowRetainingUnobserved && !request.membershipComplete && request.durableOwner != null &&
             storedMirrorDurableOwner(request.sourceId) == request.durableOwner
         val updatedAt = request.updatedAt.epochSecond
         dao.upsertRemoteMirrorBinding(
             RemoteMirrorBindingEntity(request.sourceId, request.sourceName, frozen = false, updatedAt),
         )
-        dao.freezeRemoteMirrorTargets(request.sourceId)
+        if (!retainUnobservedBooks) dao.freezeRemoteMirrorTargets(request.sourceId)
         if (request.targets.isNotEmpty()) {
             dao.upsertRemoteMirrorTargets(
                 request.targets.map {
@@ -197,7 +197,11 @@ internal class RoomRemoteLibraryStore(
                 effectiveGrant = "", credentialHmac = "", credentialRevision = "", ownerGeneration = 0,
                 accountId = null, normalizedJson = request.durableOwner, observedAtEpochMilli = request.updatedAt.toEpochMilli(),
             ))
+            if (request.membershipComplete && dao.protectedObservation(request.sourceId, "favorites") == null) {
+                dao.deleteProtectedObservationPrefix(request.sourceId, "favorite-target:${request.durableOwner}:")
+            }
         }
+        return retainUnobservedBooks
     }
 
     private suspend fun storedMirrorDurableOwner(sourceId: String): String? {
@@ -237,7 +241,9 @@ internal class RoomRemoteLibraryStore(
         val binding = dao.remoteMirrorBinding(sourceId) ?: return@withTransaction null
         RemoteMirrorSnapshot(
             binding = RemoteMirrorBinding(binding.sourceId, binding.displayName, binding.frozen, binding.updatedAtEpochSecond),
-            targets = dao.remoteMirrorTargets(sourceId).map {
+            // Frozen rows are retained for local bookkeeping, not another scoped shelf's folders.
+            targets = if (authority != null) emptyList() else dao.remoteMirrorTargets(sourceId)
+                .filter { expectedDurableOwner == null || !it.frozen }.map {
                 RemoteMirrorTargetSnapshot(
                     sourceId = it.sourceId,
                     targetId = it.targetId,
@@ -399,7 +405,6 @@ internal class RoomRemoteLibraryStore(
         val row = dao.reconciliation(id) ?: return@withTransaction false
         require(next in expected.allowedNextStates()) { "Invalid reconciliation transition: $expected -> $next" }
         if (expectedSourceEnabledRevision != null) {
-            val row = dao.reconciliation(id) ?: return@withTransaction false
             val policy = dao.sourceRemotePolicy(row.sourceId) ?: return@withTransaction false
             if (!policy.sourceEnabled || policy.sourceEnabledRevision != expectedSourceEnabledRevision) return@withTransaction false
         }
@@ -421,6 +426,8 @@ internal class RoomRemoteLibraryStore(
         operation: String,
         resolvesPriorUnresolved: Boolean,
         now: Instant,
+        addMirrorTargetId: String? = null,
+        moveMirrorBook: LibraryBook? = null,
     ): Boolean = database.withTransaction {
         val row = dao.reconciliation(id) ?: return@withTransaction false
         if (row.sourceId != identity.sourceId || row.remoteBookId != identity.remoteBookId || !row.operation.equals(operation, true)) return@withTransaction false
@@ -445,22 +452,38 @@ internal class RoomRemoteLibraryStore(
                 ) > 0,
             ) { "Remote retry lost its unresolved predecessor" }
         }
+        if (row.durableOwner != null && row.credentialAuthority == null &&
+            dao.protectedObservation(identity.sourceId, "favorites") == null &&
+            (operation.equals("ADD", true) || operation.equals("REMOVE", true))
+        ) {
+            dao.upsertProtectedObservation(ProtectedSourceObservationEntity(
+                sourceId = identity.sourceId, kind = "favorite-target:${row.durableOwner}:${identity.remoteBookId}",
+                packageSha256 = "", effectiveGrant = "", credentialHmac = "", credentialRevision = "", ownerGeneration = 0,
+                accountId = null, normalizedJson = id, observedAtEpochMilli = now.toEpochMilli(),
+            ))
+        }
+        // A typed write result can amend its actor's retained mirror, not establish ownership of
+        // unowned rows or represent a complete pull. Settle the write and amend together.
+        if (row.durableOwner != null && row.credentialAuthority == null &&
+            dao.protectedObservation(identity.sourceId, "favorites") == null &&
+            storedMirrorDurableOwner(identity.sourceId) == row.durableOwner
+        ) {
+            if (operation.equals("REMOVE", ignoreCase = true)) {
+                dao.deleteRemoteMirrorBook(identity.sourceId, identity.remoteBookId)
+            } else {
+                val targetId = if (operation.equals("MOVE", ignoreCase = true)) row.targetId else addMirrorTargetId
+                if (targetId != null) {
+                    if (moveMirrorBook != null) {
+                        require(moveMirrorBook.identity == identity)
+                        saveRemoteBook(moveMirrorBook)
+                    }
+                    dao.upsertRemoteMirrorItems(listOf(RemoteMirrorItemEntity(
+                        identity.sourceId, identity.remoteBookId, targetId, now.epochSecond,
+                    )))
+                }
+            }
+        }
         true
-    }
-
-    suspend fun cancelUnresolvedMutations(
-        identity: BookIdentity.Remote,
-        operation: String,
-        now: Instant,
-        owner: String? = null,
-    ): Boolean = database.withTransaction {
-        dao.cancelUnresolvedMutations(
-            identity.sourceId,
-            identity.remoteBookId,
-            operation,
-            now.epochSecond,
-            owner,
-        ) > 0
     }
 
     suspend fun confirmRemoteAdd(
@@ -468,7 +491,8 @@ internal class RoomRemoteLibraryStore(
         identity: BookIdentity.Remote,
         resolvesPriorUnresolved: Boolean,
         now: Instant,
-    ): Boolean = confirmRemoteMutation(id, identity, "ADD", resolvesPriorUnresolved, now)
+        addMirrorTargetId: String? = null,
+    ): Boolean = confirmRemoteMutation(id, identity, "ADD", resolvesPriorUnresolved, now, addMirrorTargetId)
 
     suspend fun unresolvedReconciliations(): List<RemoteReconciliationRecord> =
         dao.unresolvedReconciliations().map { it.toDomain() }
@@ -525,8 +549,8 @@ private fun RemoteReconciliationState.allowedNextStates(): Set<RemoteReconciliat
         setOf(RemoteReconciliationState.IN_FLIGHT, RemoteReconciliationState.CANCELLED)
     RemoteReconciliationState.IN_FLIGHT ->
         setOf(RemoteReconciliationState.CONFIRMED, RemoteReconciliationState.UNRESOLVED)
-    RemoteReconciliationState.UNRESOLVED ->
-        setOf(RemoteReconciliationState.IN_FLIGHT, RemoteReconciliationState.CONFIRMED, RemoteReconciliationState.CANCELLED, RemoteReconciliationState.CURRENT_STATE_OBSERVED)
+    // Only the readback CAS may settle an already accepted and unresolved operation.
+    RemoteReconciliationState.UNRESOLVED,
     RemoteReconciliationState.CONFIRMED,
     RemoteReconciliationState.CANCELLED,
     RemoteReconciliationState.CURRENT_STATE_OBSERVED,

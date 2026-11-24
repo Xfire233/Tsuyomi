@@ -110,6 +110,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="high is required for local runs; ci is restricted to GitHub Actions",
     )
     parser.add_argument(
+        "--linux-ci",
+        action="store_true",
+        help="use the Linux CI Gradle flags with the planner-selected device lane",
+    )
+    parser.add_argument(
         "--test-class",
         help="focused diagnostic instrumentation class, optionally with #method",
     )
@@ -136,6 +141,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         parser.error("--mode low is not available locally; choose explicit --mode high for local work")
     if args.mode == "ci" and os.environ.get("GITHUB_ACTIONS") != "true":
         parser.error("--mode ci is reserved for GitHub Actions (GITHUB_ACTIONS=true)")
+    if args.linux_ci and (
+        not sys.platform.startswith("linux") or args.build or args.prepare_only or args.task or args.test_class
+    ):
+        parser.error("--linux-ci requires Linux and the planner-selected device lane without diagnostic overrides")
     if args.test_class and not TEST_CLASS_PATTERN.fullmatch(args.test_class):
         parser.error("--test-class must be a Java/Kotlin qualified class, optionally followed by #method")
     for task in args.task:
@@ -815,6 +824,16 @@ def require_renderer(tools: SdkTools, profile: Profile, env: dict[str, str], log
         )
 
 
+def require_kvm(tools: SdkTools, env: dict[str, str], log: Path) -> None:
+    if not os.access("/dev/kvm", os.R_OK | os.W_OK):
+        raise RunnerError("Linux API 29 instrumentation requires read/write access to /dev/kvm.")
+    result = capture_command(
+        [str(tools.emulator), "-accel-check"], log=log, cwd=None, env=env, timeout=30,
+    )
+    if result.returncode != 0:
+        raise RunnerError(f"Emulator KVM acceleration is unavailable; see {log}")
+
+
 def start_emulator(
     tools: SdkTools,
     profile: Profile,
@@ -842,6 +861,8 @@ def start_emulator(
         "-dpi-device",
         str(profile.density),
     ]
+    if sys.platform.startswith("linux"):
+        command.extend(("-accel", "on"))
     append_log(log, f"$ {display_command(command)}")
     try:
         with log.open("a", encoding="utf-8", newline="") as handle:
@@ -1423,6 +1444,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     profile_path = SCRIPT_DIR / "android_api29_profile.json"
     run_id = f"tsuyomi-ci-{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{secrets.token_hex(4)}"
     run_directory = android_root / "build" / "api29-ci" / run_id
+    gradle_mode = "ci" if args.linux_ci else args.mode
     run_directory.mkdir(parents=True, exist_ok=True)
     run_started = time.monotonic()
 
@@ -1445,6 +1467,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "repo_root": str(repo_root),
         "android_root": str(android_root),
         "mode": args.mode,
+        "gradle_mode": gradle_mode,
         "scope": scope,
         "full_gate": full_preflight,
         "invocation": {
@@ -1532,9 +1555,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         version_env = clean_gradle_environment(sdk)
         evidence["versions"] = version_evidence(tools, version_env, versions_log)
         write_evidence(evidence_path, evidence)
+        if sys.platform.startswith("linux") and (selected_tasks or args.prepare_only):
+            require_kvm(tools, version_env, emulator_log)
 
         if not args.prepare_only and precompile_tasks:
-            command = build_command(android_root, args.mode, precompile_tasks)
+            command = build_command(android_root, gradle_mode, precompile_tasks)
             evidence.setdefault("commands", []).append({"phase": "precompile", "command": list(command)})
             write_evidence(evidence_path, evidence)
             phase_started = time.monotonic()
@@ -1602,7 +1627,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         evidence["timings_seconds"]["emulator_prepare"] = round(time.monotonic() - phase_started, 3)
 
         if not args.prepare_only:
-            command = instrumentation_command(android_root, selected_tasks, args.test_class, args.mode)
+            command = instrumentation_command(android_root, selected_tasks, args.test_class, gradle_mode)
             evidence.setdefault("commands", []).append({"phase": "instrumentation", "command": list(command)})
             write_evidence(evidence_path, evidence)
             phase_started = time.monotonic()

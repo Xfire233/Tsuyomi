@@ -156,7 +156,7 @@ private fun NavGraphBuilder.libraryHomeRoute(
                     controller.openOrToggleEntry(entry)
                     scope.launch(Dispatchers.Main.immediate) {
                         if (controller.state.filter == SystemLibraryFilter.CONTINUE && entry.sourceAvailable) {
-                            if (!resumeReading(entry)) openBookDetail(entry)
+                            if (!resumeReading(entry) && navController.currentBackStackEntry === backStackEntry) openBookDetail(entry)
                         } else {
                             openBookDetail(entry)
                         }

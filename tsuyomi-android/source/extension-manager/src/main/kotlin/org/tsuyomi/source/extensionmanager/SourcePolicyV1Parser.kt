@@ -186,7 +186,27 @@ internal object SourcePolicyV1Parser {
         }
         admission.admitUpdateRouting(nativeReads, manifest.capabilities.updateCheck?.nativeRouting != null)
         admission.rejectConflictingHomeDefaults(nativeReads)
-        val recognizedBookUrls = root["recognizedBookUrls"]?.objectValue()?.let(admission::bookUrls)
+        val recognizedBookUrls = root["recognizedBookUrls"]?.objectValue()?.let { declaration ->
+            val preflights = listOfNotNull(favorites?.add?.preflight?.request, favorites?.remove?.preflight?.request)
+            val privateUris = buildList {
+                fun reserve(read: SourcePolicyRequest?) { read?.forEachUri { add(it) } }
+                fun reserveFavorite(sequence: SourcePolicyFavoriteSequence?) {
+                    if (sequence == null) return
+                    reserve(sequence.stateRead)
+                    reserve(sequence.verifyRead)
+                }
+                reserve(account?.read)
+                reserve(history?.read)
+                reserve(favorites?.read)
+                reserveFavorite(favorites?.add)
+                reserveFavorite(favorites?.remove)
+                preflights.forEach { preflight ->
+                    preflight.referrer?.let { add(it) }
+                    addAll(preflight.redirects)
+                }
+            }
+            admission.bookUrls(declaration, privateUris, preflights, nativeReads)
+        }
         check(listOf(home, account, history, favorites, forum, nativeReads, recognizedBookUrls).any { it != null })
         SourcePolicyV1(sourceId, home, account, history, favorites, forum,
             JsonCanonicalizer(root.toString()).encodedString, nativeReads, recognizedBookUrls)
@@ -293,7 +313,8 @@ internal object SourcePolicyV1Parser {
             }
         }
 
-        fun bookUrls(obj: JsonObject): SourcePolicyRecognizedBookUrls {
+        fun bookUrls(obj: JsonObject, privateUris: List<SourcePolicyUri>, preflights: List<SourcePolicyRequest>,
+            nativeReads: SourcePolicyNativeReads?): SourcePolicyRecognizedBookUrls {
             obj.keysExactly("version", "routes"); obj.integer("version", 1, 1)
             val declarations = obj.array("routes", 1, 32)
             check(declarations.map { JsonCanonicalizer(it.toString()).encodedString }.toSet().size == declarations.size)
@@ -326,7 +347,12 @@ internal object SourcePolicyV1Parser {
                 }.immutable()
                 query.map { it.name }.unique()
                 check((path + query.map { it.value }).count { it is SourcePolicyBookUrlValue.BookId } == 1)
-                SourcePolicyBookUrlRule(origin(route), path, query)
+                val rule = SourcePolicyBookUrlRule(origin(route), path, query)
+                // Query changes cannot relabel a private route. Separately prove any public Detail
+                // URL sharing a path family with a book-bound POST preflight primary.
+                check(privateUris.none { rule.overlapsPath(it) })
+                check(preflights.none { rule.overlapsPath(it.destination) && !isSeparateDetailUrl(rule, it, nativeReads) })
+                rule
             }.immutable()
             for (left in routes.indices) for (right in left + 1 until routes.size) {
                 val a = routes[left]; val b = routes[right]
@@ -337,6 +363,61 @@ internal object SourcePolicyV1Parser {
             }
             return SourcePolicyRecognizedBookUrls(routes)
         }
+
+        private fun SourcePolicyBookUrlRule.overlapsPath(uri: SourcePolicyUri): Boolean =
+            uri.origin.canonical == origin.canonical && uri.path.size == path.size && path.indices.all { index ->
+                val reserved = uri.path[index] as? SourcePolicyValue.Literal
+                reserved == null || when (val segment = path[index]) {
+                    is SourcePolicyBookUrlValue.Literal -> segment.value == reserved.value
+                    is SourcePolicyBookUrlValue.BookId -> acceptsBookId(segment, reserved.value)
+                }
+            }
+
+        private fun isSeparateDetailUrl(rule: SourcePolicyBookUrlRule, preflight: SourcePolicyRequest,
+            nativeReads: SourcePolicyNativeReads?): Boolean {
+            if (preflight.method != NetworkMethod.POST || rule.query.isNotEmpty()) return false
+            // The POST uses the bare captured ID; public Detail must add a fixed decoration.
+            if (!rule.matchesQuerylessPath(preflight.destination) { value, segment ->
+                    value.isBookIdBinding() && (segment.prefix.isNotEmpty() || segment.suffix.isNotEmpty())
+                }) return false
+            return nativeReads?.routes.orEmpty().any { route ->
+                val read = route.read
+                route.operation == SourcePolicyNativeReadOperation.DETAIL && read.method == NetworkMethod.GET &&
+                    read.redirects.isEmpty() && rule.matchesQuerylessPath(read.destination, ::matchesDecoratedBookId)
+            }
+        }
+
+        private inline fun SourcePolicyBookUrlRule.matchesQuerylessPath(uri: SourcePolicyUri,
+            matchesBookId: (SourcePolicyValue, SourcePolicyBookUrlValue.BookId) -> Boolean): Boolean =
+            uri.query.isEmpty() && uri.origin.canonical == origin.canonical && uri.path.size == path.size &&
+                path.indices.all { index ->
+                    val value = uri.path[index]
+                    when (val segment = path[index]) {
+                        is SourcePolicyBookUrlValue.Literal -> (value as? SourcePolicyValue.Literal)?.value == segment.value
+                        is SourcePolicyBookUrlValue.BookId -> matchesBookId(value, segment)
+                    }
+                }
+
+        private fun matchesDecoratedBookId(value: SourcePolicyValue, bookId: SourcePolicyBookUrlValue.BookId): Boolean {
+            val parts = (value as? SourcePolicyValue.Template)?.parts ?: return false
+            var seenBookId = false
+            var offset = 0
+            for (part in parts) {
+                val decoration = if (seenBookId) bookId.suffix else bookId.prefix
+                when {
+                    part is SourcePolicyValue.Literal && decoration.startsWith(part.value, offset) -> offset += part.value.length
+                    !seenBookId && part.isBookIdBinding() && offset == decoration.length -> {
+                        seenBookId = true
+                        offset = 0
+                    }
+                    else -> return false
+                }
+            }
+            return seenBookId && offset == bookId.suffix.length
+        }
+
+        private fun SourcePolicyValue?.isBookIdBinding(): Boolean =
+            this is SourcePolicyValue.Binding && name == SourcePolicyBindingName.BOOK_ID && type == SourcePolicyBindingType.ID
 
         private fun acceptsBookId(value: SourcePolicyBookUrlValue.BookId, text: String): Boolean =
             text.length > value.prefix.length + value.suffix.length && text.startsWith(value.prefix) && text.endsWith(value.suffix) &&

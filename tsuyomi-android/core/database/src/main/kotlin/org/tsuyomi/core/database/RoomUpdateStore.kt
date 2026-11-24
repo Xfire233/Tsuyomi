@@ -123,6 +123,7 @@ class RoomUpdateStore(
         candidates: List<UpdateCandidate>,
         now: Long,
         leaseExpiresAt: Long,
+        unavailableMirrors: Map<String, String>,
     ): UpdateSessionLease? = database.withTransaction {
         require(id.isNotBlank()) { "Update session ID is required" }
         require(leaseExpiresAt > now) { "Update lease must expire in the future" }
@@ -132,6 +133,11 @@ class RoomUpdateStore(
         claimQueuedSessionLocked(leaseExpiresAt)?.let { return@withTransaction it }
         itemLimit.value = INITIAL_ITEM_PAGE_SIZE
         val ownerToken = UUID.randomUUID().toString()
+        val mirrorReasons = if (unavailableMirrors.isEmpty()) emptyList() else buildSet {
+            for ((sourceId, reason) in unavailableMirrors) {
+                if (dao.sourceExclusionCount(sourceId) == 0) add(reason)
+            }
+        }.sorted()
 
         val captured = LinkedHashMap<BookIdentity.Remote, UpdateCandidate>()
         candidates.forEach { candidate -> captured.putIfAbsent(candidate.identity, candidate) }
@@ -144,7 +150,8 @@ class RoomUpdateStore(
                 completed = 0,
                 updated = 0,
                 failed = 0,
-                reason = null,
+                reason = mirrorReasons.takeIf { it.isNotEmpty() }
+                    ?.joinToString("; ") { "$MIRROR_REASON_PREFIX$it" },
                 leaseExpiresAt = leaseExpiresAt,
                 leaseOwnerToken = ownerToken,
                 cancellationRequested = false,
@@ -415,7 +422,7 @@ class RoomUpdateStore(
             completed = counts.completed,
             updated = counts.updated,
             failed = counts.failed,
-            reason = counts.reason(),
+            reason = counts.reason(active.unavailableMirrorReasons()),
         ) == 1
     }
     override suspend fun relinquishLease(lease: UpdateSessionLease, now: Long): Boolean = database.withTransaction {
@@ -522,7 +529,7 @@ class RoomUpdateStore(
             completed = counts.completed,
             updated = counts.updated,
             failed = counts.failed,
-            reason = counts.reason(),
+            reason = counts.reason(active.unavailableMirrorReasons()),
         ) == 1
     }
 
@@ -553,10 +560,11 @@ class RoomUpdateStore(
         if (current.state != UpdateSessionStates.RUNNING || current.leaseOwnerToken != lease.ownerToken) return
         val counts = dao.sessionCounts(lease.id)
         val terminal = counts.completed == counts.total
+        val mirrorReasons = current.unavailableMirrorReasons()
         val state = when {
             !terminal -> UpdateSessionStates.RUNNING
             counts.total != 0 && counts.failed == counts.total -> UpdateSessionStates.FAILED
-            counts.failed != 0 || counts.unavailable != 0 -> UpdateSessionStates.PARTIAL
+            counts.failed != 0 || counts.unavailable != 0 || mirrorReasons.isNotEmpty() -> UpdateSessionStates.PARTIAL
             else -> UpdateSessionStates.COMPLETED
         }
         dao.updateRunningSession(
@@ -566,7 +574,7 @@ class RoomUpdateStore(
             completed = counts.completed,
             updated = counts.updated,
             failed = counts.failed,
-            reason = counts.reason(),
+            reason = counts.reason(mirrorReasons),
             leaseExpiresAt = if (terminal) null else current.leaseExpiresAt,
             ownerToken = if (terminal) null else lease.ownerToken,
             finishedAt = if (terminal) now else null,
@@ -605,6 +613,7 @@ class RoomUpdateStore(
         failed = failed,
         reason = reason,
         finishedAt = finishedAt,
+        unavailableMirrorReasons = unavailableMirrorReasons(),
     )
 
     private fun UpdateSessionItemEntity.toSummaryOrNull(): UpdateSessionItemSummary? = runCatching {
@@ -632,11 +641,17 @@ class RoomUpdateStore(
         batteryNotLow = batteryNotLow,
     )
 
-    private fun UpdateSessionCounts.reason(): String? = buildList {
+    private fun UpdateSessionEntity.unavailableMirrorReasons(): List<String> =
+        reason?.takeIf { MIRROR_REASON_PREFIX in it }?.split("; ")?.mapNotNull { entry ->
+            entry.takeIf { it.startsWith(MIRROR_REASON_PREFIX) }?.removePrefix(MIRROR_REASON_PREFIX)
+        }.orEmpty()
+
+    private fun UpdateSessionCounts.reason(mirrorReasons: List<String>): String? = buildList {
         if (skipped != 0) add("skipped=$skipped")
         if (cancelled != 0) add("cancelled=$cancelled")
         if (unavailable != 0) add("unavailable=$unavailable")
         if (failed != 0) add("failed=$failed")
+        mirrorReasons.forEach { add("$MIRROR_REASON_PREFIX$it") }
     }.joinToString(separator = "; ").ifBlank { null }
 
     private fun UnresolvedUpdateEntity.toDomainOrNull(): UnresolvedUpdate? = runCatching {
@@ -686,6 +701,7 @@ class RoomUpdateStore(
         const val ITEM_EXCLUDED_REASON = "excluded"
         const val ITEM_INELIGIBLE_REASON = "ineligible"
         const val PROTECTED_MIRROR_UNAVAILABLE = "protected-mirror-proof-unavailable"
+        const val MIRROR_REASON_PREFIX = "mirror:"
         const val INVALID_PROBE_RESULT = "invalid-probe-result"
         const val PROBE_FAILED = "probe-failed"
         const val INITIAL_ITEM_PAGE_SIZE = 100

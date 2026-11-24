@@ -165,7 +165,11 @@ internal class ForumReaderRouteOwner(
         this.source = source
     }
     fun bindMedia(cache: SourceCoverCacheState) { mediaCache = cache }
-    fun beginRenewal() { awaitingRenewal = true }
+    fun beginRenewal() {
+        awaitingRenewal = true
+        operation?.cancel(); operation = null
+        cancelPreload()
+    }
     fun clearReadVerification() {
         readVerification = null
         failure?.takeIf { it.nativeReadVerification() != null }?.let { failure = SourceException(it.code, it.diagnostic) }
@@ -291,11 +295,9 @@ internal class ForumReaderRouteOwner(
                             entryOwnerTarget != null -> (next.unit as? ForumReadingUnit.OwnerChapter)?.entryId == entryOwnerTarget
                             entryTarget != null -> (next.unit as? ForumReadingUnit.Physical)?.selectedEntryId == entryTarget?.entryId ||
                                 (next.unit as? ForumReadingUnit.TrailingReplies)?.page == entryTarget?.physicalPage
-                            progress != null -> next.locator?.let { restored ->
-                                restored.document.book == progress.document.book && restored.blockId == progress.blockId &&
-                                    restored.textAnchorDigest == progress.textAnchorDigest && restored.characterOffset == progress.characterOffset &&
-                                    (!next.tailResumePending || next.unit is ForumReadingUnit.TrailingReplies)
-                            } == true
+                            // The current engine mount proved the requested unit and body; a
+                            // degraded restore need not reproduce the original locator fields.
+                            progress != null -> next.resumedFrom === progress && next.locator?.document == next.document?.identity
                             else -> true
                         }
                         if (entryAdmissionPending && targetAdmitted) {
@@ -308,7 +310,7 @@ internal class ForumReaderRouteOwner(
                             publishPreparedState(next)
                         } else {
                             // Startup metadata/dialogs are usable; provisional body and resources are never mounted.
-                            assignVisibleState(next.copy(document = null, locator = null, unit = null))
+                            assignVisibleState(next.copy(document = null, locator = null, resumedFrom = null, unit = null))
                             next.failure?.let { failure = forumStartupFailure(it) }
                         }
                         if (!entryAdmissionPending) {
@@ -453,7 +455,16 @@ internal class ForumReaderRouteOwner(
     fun dispatch(scope: CoroutineScope, action: ForumReaderAction) {
         val engine = controller ?: return
         if (closed || source?.isCurrent(engine.lease) != true) { invalidateIfRetired(null); return }
-        if (action !is ForumReaderAction.ControlsVisible && action !is ForumReaderAction.OwnerHeaderVisible &&
+        // A matching selection must claim before either dispatch or the loading-state effect
+        // cancels speculation. Other actions retain their existing cancellation behavior.
+        val canHandoff = !offlineOnly && !awaitingRenewal && readVerification == null && mountedFailure == null &&
+            !engine.state.loading && when (action) {
+                is ForumReaderAction.SelectPhysical, is ForumReaderAction.SelectOwner -> true
+                is ForumReaderAction.Adjacent -> action.forward &&
+                    (engine.state.unit is ForumReadingUnit.Physical || engine.state.unit is ForumReadingUnit.OwnerChapter)
+                else -> false
+            }
+        if (!canHandoff && action !is ForumReaderAction.ControlsVisible && action !is ForumReaderAction.OwnerHeaderVisible &&
             action !is ForumReaderAction.ObservedLocator) cancelPreload()
         when (action) {
             is ForumReaderAction.ControlsVisible -> engine.setControlsVisible(action.visible)
@@ -478,8 +489,9 @@ internal class ForumReaderRouteOwner(
             ForumReaderAction.DismissFailure -> dismissFailure()
             ForumReaderAction.Cancel -> if (!abortEntry()) { operation?.cancel(); engine.cancel() }
             else -> {
-                operation?.cancel(); engine.cancel()
-                operation = scope.launch {
+                operation?.cancel()
+                if (!canHandoff) engine.cancel()
+                operation = scope.launch(start = if (canHandoff) CoroutineStart.UNDISPATCHED else CoroutineStart.DEFAULT) {
                     when (action) {
                         is ForumReaderAction.CatalogueEnabled -> engine.setCatalogueEnabled(action.enabled, offlineOnly)
                         is ForumReaderAction.RepliesEnabled -> engine.setRepliesEnabled(action.enabled, offlineOnly)
@@ -500,6 +512,7 @@ internal class ForumReaderRouteOwner(
                     if (source?.isCurrent(engine.lease) != true) invalidateIfRetired(null)
                     layoutJob?.join()
                 }
+                if (canHandoff) cancelPreload()
             }
         }
     }
@@ -540,15 +553,16 @@ internal class ForumReaderRouteOwner(
             observed.precision != precision || mounted.identity != locator.document) return@withContext false
         if (snapshot.rootOnly) return@withContext false
         if (snapshot.tailResumePending && snapshot.unit !is ForumReadingUnit.TrailingReplies) return@withContext false
-        // Decorations and layout changes cannot replace a saved canonical body position.
-        if ((precision != LocatorPrecision.EXACT || locator.precision != LocatorPrecision.EXACT) &&
+        if (precision != locator.precision) return@withContext false
+        // Room retains exact body progress, but the first visit still belongs in its transaction.
+        val firstVisit = !visited
+        if (!firstVisit && precision != LocatorPrecision.EXACT &&
             flow.selectedReadingProgress?.locator?.precision == LocatorPrecision.EXACT) return@withContext false
         engine.observeDisplayed(mounted, locator, precision)
         val admittedState = engine.state
         val selectionGeneration = flow.selectionGeneration
         val ownerGeneration = flow.mediaOwnerGeneration
         val retirement = flow.mediaRetirement
-        val firstVisit = !visited
         // Check the engine and credential authority once, inside the publication lock but before
         // Room's transaction. Transaction callbacks read only immutable/volatile owner snapshots.
         val admitted = withContext(Dispatchers.IO) {
@@ -597,12 +611,13 @@ internal class ForumReaderRouteOwner(
             layoutJob?.join()
         }
     }
-    fun preloadAdjacent(scope: CoroutineScope, enabled: Boolean, cache: SourceCoverCacheState) {
+    fun preloadAdjacent(scope: CoroutineScope, enabled: Boolean, cache: SourceCoverCacheState, isActive: () -> Boolean = { true }) {
         val snapshot = latestControllerState ?: state
         val document = snapshot?.document
         val engine = controller
         val captured = source
-        if (!enabled || closed || initialLoading || entryAdmissionPending || offlineOnly || mountedFailure != null ||
+        if (!enabled || !isActive() || closed || initialLoading || entryAdmissionPending || offlineOnly ||
+            awaitingRenewal || readVerification != null || mountedFailure != null ||
             snapshot == null || snapshot.loading || snapshot.failure != null || document == null || engine == null || captured == null ||
             mountedObservation?.generation != snapshot.documentGeneration || mountedObservation?.document != document ||
             !captured.isCurrent(snapshot.lease) || cache.sourceId != summary.identity.sourceId ||
@@ -618,7 +633,8 @@ internal class ForumReaderRouteOwner(
         val token = preloadGeneration
         preloadJob = scope.launch {
             val job = currentCoroutineContext()[Job]
-            fun current() = job?.isActive != false && token == preloadGeneration && !closed && !offlineOnly &&
+            fun current() = job?.isActive != false && token == preloadGeneration && isActive() && !closed && !offlineOnly &&
+                !awaitingRenewal && readVerification == null &&
                 controller === engine && source === captured && captured.isCurrent(snapshot.lease) &&
                 state?.documentGeneration == context.documentGeneration && state?.document == document &&
                 state?.loading == false && state?.failure == null && mountedFailure == null
@@ -631,7 +647,12 @@ internal class ForumReaderRouteOwner(
                     if (!current()) return@launch
                     loadImage(image, cache, scope, silentFailure = true)
                 }
-            if (current()) engine.prefetchAdjacent(offlineOnly = false, isCurrent = ::current)
+            if (current()) {
+                // The controller now owns cancellation of this job. Effect cleanup can still
+                // cancel the delay and images, but must not cancel an acquired body flight.
+                preloadJob = null
+                engine.prefetchAdjacent(offlineOnly = false, isCurrent = ::current)
+            }
         }
     }
 

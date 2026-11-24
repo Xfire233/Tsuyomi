@@ -33,6 +33,7 @@ import org.tsuyomi.shared.librarydomain.LibraryBook
 import org.tsuyomi.core.database.RoomLibraryRepository
 import org.tsuyomi.core.library.UpdateCoordinator
 import org.tsuyomi.shared.librarydomain.UpdateCandidate
+import org.tsuyomi.shared.librarydomain.UpdateCandidateCapture
 import org.tsuyomi.shared.librarydomain.UpdateProbe
 import org.tsuyomi.shared.librarydomain.UpdateProbeResult
 import org.tsuyomi.shared.librarydomain.UpdateRunOutcome
@@ -62,7 +63,7 @@ class UpdateCoordinatorInstrumentedTest {
                     checks++
                     return baseline(candidate.identity, previousAnchor) { false }
                 }
-            }, { listOf(candidate, candidate) })
+            }, { UpdateCandidateCapture(listOf(candidate, candidate)) })
 
             withTimeout(10_000) { coordinator.run() }
 
@@ -119,7 +120,7 @@ class UpdateCoordinatorInstrumentedTest {
                             newChapterIds = listOf("chapter-2"),
                         ))
                     }
-                }, { listOf(candidate) })
+                }, { UpdateCandidateCapture(listOf(candidate)) })
                 val run = async { coordinator.run() }
                 withTimeout(10_000) { enteredPublication.await() }
                 val repository = RoomLibraryRepository(database)
@@ -166,7 +167,7 @@ class UpdateCoordinatorInstrumentedTest {
                 }
             }, {
                 captures++
-                listOf(first, second)
+                UpdateCandidateCapture(listOf(first, second))
             })
             val running = async { coordinator.run() }
             withTimeout(10_000) { enteredSecond.await() }
@@ -208,8 +209,8 @@ class UpdateCoordinatorInstrumentedTest {
                     return baseline(candidate.identity, previousAnchor)
                 }
             }
-            val first = UpdateCoordinator(store, probe, { listOf(candidate) })
-            val second = UpdateCoordinator(store, probe, { listOf(candidate) })
+            val first = UpdateCoordinator(store, probe, { UpdateCandidateCapture(listOf(candidate)) })
+            val second = UpdateCoordinator(store, probe, { UpdateCandidateCapture(listOf(candidate)) })
             val running = async { first.runDetailed("manual") }
             try {
                 withTimeout(10_000) { entered.await() }
@@ -249,7 +250,7 @@ class UpdateCoordinatorInstrumentedTest {
             fun coordinator() = UpdateCoordinator(
                 store = store,
                 probe = probe,
-                candidates = { listOf(candidate) },
+                candidates = { UpdateCandidateCapture(listOf(candidate)) },
                 leaseDurationMillis = 120L,
                 leaseHeartbeatMillis = 30L,
             )
@@ -283,7 +284,7 @@ class UpdateCoordinatorInstrumentedTest {
                     checks++
                     return baseline(candidate.identity, previousAnchor)
                 }
-            }, { listOf(candidate) })
+            }, { UpdateCandidateCapture(listOf(candidate)) })
 
             coordinator.runDetailed(onSessionStarted = { false })
             val deferred = store.snapshots.first()

@@ -4,6 +4,7 @@
  */
 package org.tsuyomi.feature.book
 
+import android.os.Trace
 import org.tsuyomi.core.display.DisplayProfile
 import org.tsuyomi.core.display.LocalDisplayEnvironment
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
@@ -263,6 +264,7 @@ internal fun StandardBookDetailScreen(
     directoryRefreshFailure: BookScreenState.Failure? = null,
     onRetryDirectory: () -> Unit = onRetry,
     onOpenDirectoryVerification: () -> Unit = onOpenVerification,
+    remoteResyncEnabled: Boolean = true,
 ) {
     val detailStateHolder = rememberSaveableStateHolder()
     val loadedDetail = (state as? BookScreenState.Content)?.value
@@ -356,6 +358,7 @@ internal fun StandardBookDetailScreen(
                 resyncMessage = resyncMessage,
                 onResync = onResyncRemoteLibrary,
                 readOnly = localState.reconciliationReadOnly,
+                resyncEnabled = remoteResyncEnabled,
             )
         }
     }
@@ -556,36 +559,9 @@ private fun DetailContent(
     } else emptyList()
     val authoredNavigation = directoryAvailable && (resolvedDirectoryState as? BookScreenState.Content)?.value?.authoredNavigation == true
     val currentChapterId = selectedChapterId ?: localState.progressChapterId
-    val chapterItems = remember(
-        allChapters,
-        authoredNavigation,
-        currentChapterId,
-        localState.progressFragment,
-        localState.completedChapterIds,
-        localState.updatedChapterIds,
-        descending,
-    ) {
-        allChapters
-            .mapIndexed { ordinal, chapter ->
-                DetailChapterItem(
-                    chapter = chapter,
-                    current = chapter.contentId == currentChapterId && chapter.fragment == localState.progressFragment,
-                    read = chapter.contentId in localState.completedChapterIds,
-                    updated = chapter.contentId in localState.updatedChapterIds,
-                    navigationOrdinal = ordinal,
-                    authoredOccurrence = authoredNavigation,
-                )
-            }
-            .let { if (descending) it.reversed() else it }
-    }
-    val visibleChapters = remember(chapterItems, unreadOnly) {
-        if (unreadOnly) chapterItems.filter { it.read != true } else chapterItems
-    }
-    val cacheSelectableChapterIds = remember(visibleChapters, cacheState.chapters) {
-        visibleChapters
-            .filter { cacheState.chapters[it.chapter.contentId] != DetailChapterCachePhase.CACHED }
-            .mapTo(linkedSetOf()) { it.chapter.contentId }
-    }
+    val visibleChapters = rememberDetailChapterItems(allChapters, authoredNavigation, currentChapterId,
+        localState, unreadOnly, descending)
+    val cacheSelectableChapterIds = rememberDetailCacheSelectableIds(visibleChapters, cacheState)
     val unnamedVolume = stringResource(R.string.book_ungrouped_volume)
     val volumeGroups = remember(visibleChapters, unnamedVolume) {
         detailVolumeGroups(visibleChapters, unnamedVolume)
@@ -716,13 +692,14 @@ private fun DetailContent(
                         DetailDirectoryHeader(
                             totalChapters = resolvedDirectoryState.value.navigationTargets.size,
                             unreadOnly = unreadOnly,
-                            unreadFilterAvailable = chapterItems.isNotEmpty(),
+                            unreadFilterAvailable = allChapters.isNotEmpty(),
                             descending = descending,
                             onToggleUnreadOnly = onToggleUnreadOnly,
                             onToggleOrder = onToggleOrder,
                             unit = resolvedDirectoryState.value.unit,
                         )
                         DetailDirectoryCompletenessNote(resolvedDirectoryState.value.complete)
+                        DetailUnavailableChapters(resolvedDirectoryState.value)
                     }
                     if (directoryRecoveryVisible) item(key = "directory-refresh-failure") {
                         DetailFailure(requireNotNull(directoryRefreshFailure), onRetryDirectory, onUseOfflineCache,
@@ -735,6 +712,7 @@ private fun DetailContent(
                                 selectableChapterIds = cacheSelectableChapterIds,
                                 onCacheAction = onCacheAction,
                                 focusRequester = cacheSelectionFocusRequester,
+                                hasReadableChapters = allChapters.isNotEmpty(),
                             )
                         }
                     }
@@ -818,6 +796,7 @@ private fun UnresolvedReconciliationBanner(
     onResync: () -> Unit,
     modifier: Modifier = Modifier,
     readOnly: Boolean = false,
+    resyncEnabled: Boolean = true,
 ) {
     val operationKey = operation?.uppercase()
     val operationLabel = when (operationKey) {
@@ -857,6 +836,7 @@ private fun UnresolvedReconciliationBanner(
                     text = stringResource(if (readOnly) R.string.book_reconciliation_read_only else R.string.book_reconciliation_resync),
                     onClick = onResync,
                     style = TsuyomiButtonStyle.TEXT,
+                    enabled = resyncEnabled,
                 )
                 if (!readOnly) {
                     Spacer(Modifier.width(8.dp))
@@ -876,6 +856,61 @@ private fun detailChapterPagerItemKey(identity: BookIdentity, chapterId: String)
 private fun detailChapterOccurrenceKey(item: DetailChapterItem): String =
     if (!item.authoredOccurrence && item.chapter.fragment == null) item.chapter.contentId
     else "${item.navigationOrdinal}:${item.chapter.contentId}:${item.chapter.fragment}"
+
+@Composable
+private fun rememberDetailChapterItems(
+    chapters: List<ReaderNavigationTarget>,
+    authoredNavigation: Boolean,
+    currentChapterId: String?,
+    localState: DetailLocalState,
+    unreadOnly: Boolean,
+    descending: Boolean,
+): List<DetailChapterItem> {
+    val rows = remember(chapters, authoredNavigation, currentChapterId, localState.progressFragment,
+        localState.completedChapterIds, localState.updatedChapterIds) {
+        Trace.beginSection("Tsuyomi.Detail.chapterRows")
+        try {
+            chapters.mapIndexed { ordinal, chapter ->
+                DetailChapterItem(
+                    chapter = chapter,
+                    current = chapter.contentId == currentChapterId && chapter.fragment == localState.progressFragment,
+                    read = chapter.contentId in localState.completedChapterIds,
+                    updated = chapter.contentId in localState.updatedChapterIds,
+                    navigationOrdinal = ordinal,
+                    authoredOccurrence = authoredNavigation,
+                )
+            }
+        } finally {
+            Trace.endSection()
+        }
+    }
+    val visible = remember(rows, unreadOnly) {
+        if (unreadOnly) rows.filterNot { it.read == true } else rows
+    }
+    return if (descending) remember(visible) { visible.asReversed() } else visible
+}
+
+@Composable
+private fun rememberDetailCacheSelectableIds(
+    visible: List<DetailChapterItem>,
+    cacheState: DetailCacheState,
+): Set<String> {
+    if (!cacheState.selecting) return emptySet()
+    val phases = cacheState.chapters
+    return remember(visible, phases) {
+        Trace.beginSection("Tsuyomi.Detail.cacheSelectable")
+        try {
+            buildSet {
+                for (item in visible) {
+                    val contentId = item.chapter.contentId
+                    if (phases[contentId] != DetailChapterCachePhase.CACHED) add(contentId)
+                }
+            }
+        } finally {
+            Trace.endSection()
+        }
+    }
+}
 
 private fun detailVolumeGroups(items: List<DetailChapterItem>, unnamedVolume: String): List<DetailVolumeGroup> {
     if (items.any { it.authoredOccurrence || it.chapter.fragment != null }) return buildList {
@@ -917,19 +952,9 @@ private fun EinkBookDetailContent(
     val directoryAvailable = detail?.directoryAvailable ?: (directoryState is BookScreenState.Content)
     val directory = (directoryState as? BookScreenState.Content)?.value?.takeIf { directoryAvailable && it.identity == identity }
     val chapters = directory?.navigationTargets.orEmpty()
-    val visible = remember(chapters, directory?.authoredNavigation, unreadOnly, descending, localState.completedChapterIds,
-        localState.updatedChapterIds, localState.progressChapterId, localState.progressFragment, selectedChapterId) {
-        val rows = chapters.mapIndexed { ordinal, chapter ->
-            DetailChapterItem(chapter,
-                current = chapter.contentId == (selectedChapterId ?: localState.progressChapterId) && chapter.fragment == localState.progressFragment,
-                read = chapter.contentId in localState.completedChapterIds,
-                updated = chapter.contentId in localState.updatedChapterIds,
-                navigationOrdinal = ordinal,
-                authoredOccurrence = directory?.authoredNavigation == true)
-        }
-        val filtered = if (unreadOnly) rows.filter { it.read != true } else rows
-        if (descending) filtered.asReversed() else filtered
-    }
+    val visible = rememberDetailChapterItems(chapters, directory?.authoredNavigation == true,
+        selectedChapterId ?: localState.progressChapterId, localState, unreadOnly, descending)
+    val cacheSelectableChapterIds = rememberDetailCacheSelectableIds(visible, cacheState)
     val unnamedVolume = stringResource(R.string.book_ungrouped_volume)
     val volumes = remember(visible, unnamedVolume) { detailVolumeGroups(visible, unnamedVolume) }
     var expandedVolumes by rememberSaveable(identity.storageKey) {
@@ -1016,10 +1041,11 @@ private fun EinkBookDetailContent(
                     DetailDirectoryHeader(chapters.size, unreadOnly, chapters.isNotEmpty(), descending,
                         onToggleUnreadOnly, onToggleOrder, unit = requireNotNull(directory).unit)
                     DetailDirectoryCompletenessNote(requireNotNull(directory).complete)
+                    DetailUnavailableChapters(requireNotNull(directory))
                 }
                 metadataKeys.getOrNull(index) == "cache-selection" -> {
-                    val selectable = visible.filter { cacheState.chapters[it.chapter.contentId] != DetailChapterCachePhase.CACHED }.mapTo(linkedSetOf()) { it.chapter.contentId }
-                    DetailCacheSelectionToolbar(cacheState, selectable, onCacheAction, remember { FocusRequester() })
+                    DetailCacheSelectionToolbar(cacheState, cacheSelectableChapterIds, onCacheAction, remember { FocusRequester() },
+                        hasReadableChapters = chapters.isNotEmpty())
                 }
                 directory == null -> when (directoryState) {
                     is BookScreenState.Failure -> DetailFailure(directoryState, onRetryDirectory, onUseOfflineCache,

@@ -29,6 +29,8 @@ import org.tsuyomi.feature.book.SourceBookState
 import org.tsuyomi.shared.sourcecontract.*
 import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.source.extensionmanager.VerifiedHxpPackage
+import java.io.File
+import java.io.IOException
 import java.util.concurrent.atomic.AtomicInteger
 
 private const val SYNTHETIC_POST_SEARCH_URL = "https://www.wenku8.net/modules/article/search.php?fixture=read-only-post"
@@ -80,7 +82,12 @@ internal class AggregateSearchRouteOwnerInstrumentedTest : SourceFlowInstrumente
             override suspend fun installed() = listOf(first, second)
             override suspend fun evidence(sourceId: String): UpdateSource? {
                 val evidence = installed.evidence(sourceId)
-                if (capturing && sourceId == other && ++captures == 2) queuedCaptured.complete(Unit)
+                if (capturing && sourceId == other && ++captures == 2) {
+                    checkNotNull(evidence) { "The queued sibling must capture an installed source lease" }
+                    // Keep the captured sibling from taking the third slot before the unaffected page does.
+                    threePages.await()
+                    queuedCaptured.complete(Unit)
+                }
                 return evidence
             }
             override suspend fun open(source: UpdateSource, admission: suspend (SourceSearchRequest) -> Unit): SourceSearchSession {
@@ -207,13 +214,11 @@ internal class AggregateSearchRouteOwnerInstrumentedTest : SourceFlowInstrumente
                         }
                     }
                 }
-                override fun cacheAuthorityMatches(source: UpdateSource): Boolean {
+                override suspend fun cacheAuthorityMatches(source: UpdateSource): Boolean {
                     val current = installed.cacheAuthorityMatches(source)
                     if (source.lease.sourceId == id && retireAtCommit.compareAndSet(true, false)) {
                         assertTrue("Retirement must happen after a successful installed authority check", current)
-                        runBlocking {
-                            library.setSourceEnabled(id, false); library.setSourceEnabled(id, true)
-                        }
+                        library.setSourceEnabled(id, false); library.setSourceEnabled(id, true)
                         retiredAfterCurrentCheck.set(true)
                     }
                     return current
@@ -237,8 +242,9 @@ internal class AggregateSearchRouteOwnerInstrumentedTest : SourceFlowInstrumente
                     release.complete(Unit)
                 }
                 withTimeout(10_000) { pending.await() }
-                assertTrue(search.uiState.items.isNotEmpty())
-                assertTrue(search.uiState.items.all { it.identity.sourceId == other })
+                assertTrue(search.uiState.items.any { it.identity.sourceId == other })
+                assertEquals("Only retirement before page admission may reject the visible page", lateCommit,
+                    search.uiState.items.any { it.identity.sourceId == id })
                 assertFalse(search.uiState.statuses.single { it.sourceId == id }.retryAvailable)
                 assertEquals(lateCommit, retiredAfterCurrentCheck.get())
                 assertEquals("ABA after the current check must preserve the original disk partition", baseline,
@@ -249,7 +255,8 @@ internal class AggregateSearchRouteOwnerInstrumentedTest : SourceFlowInstrumente
                 restored.initialize()
                 assertTrue(restored.uiState.items.isNotEmpty())
                 assertTrue(restored.uiState.items.any { it.identity.sourceId == other })
-                assertEquals(baseline.orEmpty(), restored.uiState.items.filter { it.identity.sourceId == id })
+                assertTrue("An older cache is not an admitted result of this invocation",
+                    restored.uiState.items.none { it.identity.sourceId == id })
             }
         }
     }
@@ -279,6 +286,7 @@ internal class AggregateSearchRouteOwnerInstrumentedTest : SourceFlowInstrumente
             }
             override suspend fun publishCache(source: UpdateSource, commit: () -> Unit) {
                 installed.publishCache(source) {
+                    assertNotSame("Final cache replacement must not run on Main", android.os.Looper.getMainLooper(), android.os.Looper.myLooper())
                     if (source.lease.sourceId == id && pause.compareAndSet(true, false)) {
                         // The production publisher has completed its real preflight and entered
                         // its final publication scope. The original route/move closure follows.
@@ -846,6 +854,39 @@ internal class AggregateSearchRouteOwnerInstrumentedTest : SourceFlowInstrumente
         owner(provider, saved).use { restored ->
             restored.initialize(); assertTrue(restored.uiState.items.isEmpty()); assertEquals(1, provider.requests.size)
         }
+
+        val pages = AggregateSearchTestProvider(listOf(pkg)) { page(it, cursor = "retired continuation") }
+        val cacheEntered = CompletableDeferred<Unit>()
+        val releaseCache = CompletableDeferred<Unit>()
+        val commitReached = CompletableDeferred<Unit>()
+        val lateCache = object : SourceSearchSessionProvider by pages {
+            override suspend fun publishCache(source: UpdateSource, commit: () -> Unit) = withContext(NonCancellable) {
+                cacheEntered.complete(Unit)
+                releaseCache.await()
+                try { commit() } finally { commitReached.complete(Unit) }
+            }
+        }
+        val duringCache = SavedStateHandle()
+        owner(lateCache, duringCache).use { search ->
+            search.handle(SearchAction.EditQuery("cancel after admission"))
+            val pending = async { search.submit() }
+            try {
+                withTimeout(10_000) { cacheEntered.await() }
+                assertEquals(1, search.uiState.items.size)
+                search.cancel()
+            } finally { releaseCache.complete(Unit) }
+            withTimeout(10_000) { commitReached.await(); pending.join() }
+            assertEquals(SearchPhase.CANCELLED, search.uiState.phase)
+            assertEquals(1, search.uiState.items.size)
+            assertFalse(search.uiState.canLoadMore)
+            val key = SourceSearchStore.cacheKey(search.uiState.draft, requireNotNull(pages.evidence(pkg.manifest.sourceId.value)))
+            assertNull(withContext(Dispatchers.IO) { SourceSearchStore(context).read(key) })
+        }
+        owner(lateCache, duringCache).use { restored ->
+            restored.initialize()
+            assertTrue(restored.uiState.items.isEmpty())
+            assertEquals(1, pages.requests.size)
+        }
     }
 
     @Test fun partial_success_targeted_retry_and_incremental_identity_merge_preserve_other_sources() = runBlocking(Dispatchers.Main) {
@@ -1239,6 +1280,133 @@ internal class AggregateSearchRouteOwnerInstrumentedTest : SourceFlowInstrumente
             search.handle(SearchAction.EditQuery("https://example.com/book?token=secret")); search.submit()
             assertEquals(20, search.uiState.history.size)
             assertTrue(search.uiState.history.none { it.draft.query.contains("secret") })
+        }
+    }
+
+    @Test fun unavailable_storage_constructors_do_not_prevent_online_search_or_page_continuation() = runBlocking(Dispatchers.Main) {
+        val pkg = installFixture()
+        val provider = AggregateSearchTestProvider(listOf(pkg)) { request ->
+            if (request.cursor == null) page(request, "first", "next") else page(request, "second")
+        }
+        val cache = File(context.cacheDir, "normalized-aggregate-search")
+        val history = File(context.noBackupFilesDir, "aggregate-search-history")
+        withContext(Dispatchers.IO) {
+            check(cache.createNewFile())
+            check(history.createNewFile())
+        }
+        try {
+            val saved = SavedStateHandle()
+            owner(provider, saved).use { search ->
+                search.initialize()
+                assertEquals(SearchHistoryIssue.READ, search.uiState.historyIssue)
+                search.handle(SearchAction.EditQuery("storage unavailable")); search.submit()
+                assertEquals(SearchHistoryIssue.SAVE, search.uiState.historyIssue)
+                assertTrue(search.uiState.history.isEmpty())
+                assertTrue(search.uiState.statuses.single().cacheSaveFailed)
+                assertNull(search.uiState.statuses.single().failureReason)
+                assertFalse(search.uiState.statuses.single().retryAvailable)
+                assertTrue(search.uiState.canLoadMore)
+                search.loadMore()
+                assertEquals(SearchPhase.COMPLETE, search.uiState.phase)
+                assertEquals(listOf("first", "second"), search.uiState.items.map { it.identity.remoteBookId })
+                assertTrue(search.uiState.statuses.single().cacheSaveFailed)
+                assertEquals(listOf(null, "next"), provider.requests.map { it.cursor })
+            }
+            owner(provider, saved).use { restored ->
+                restored.initialize()
+                assertTrue(restored.uiState.items.isEmpty())
+                assertEquals(SearchPhase.EXPIRED, restored.uiState.phase)
+                assertEquals(2, provider.requests.size)
+            }
+        } finally { withContext(Dispatchers.IO) { cache.delete(); history.delete() } }
+    }
+
+    @Test fun failed_delete_and_clear_keep_durable_history_and_remain_explicitly_retryable() = runBlocking(Dispatchers.Main) {
+        val provider = AggregateSearchTestProvider(listOf(installFixture())) { page(it) }
+        val store = SourceSearchStore(context)
+        SourceSearchRouteOwner(provider, SavedStateHandle(), store, tagUsage).use { search ->
+            search.handle(SearchAction.EditQuery("keep history")); search.submit()
+            val original = search.uiState.history.single()
+            val blocker = File(context.noBackupFilesDir, "aggregate-search-history/quota-blocker")
+            withContext(Dispatchers.IO) { check(blocker.createNewFile()) }
+            try {
+                search.handle(SearchAction.DeleteHistory(original.id))
+                assertEquals(SearchHistoryIssue.DELETE, search.uiState.historyIssue)
+                assertEquals(listOf(original), search.uiState.history)
+                search.handle(SearchAction.ClearHistory)
+                assertEquals(SearchHistoryIssue.CLEAR, search.uiState.historyIssue)
+                assertEquals(listOf(original), search.uiState.history)
+                assertEquals(listOf(original), store.readHistory())
+            } finally { withContext(Dispatchers.IO) { blocker.delete() } }
+            search.handle(SearchAction.ClearHistory)
+            assertNull(search.uiState.historyIssue)
+            assertTrue(search.uiState.history.isEmpty())
+            assertEquals(emptyList<SearchHistoryEntry>(), store.readHistory())
+            assertEquals(1, provider.requests.size)
+        }
+    }
+
+    @Test fun append_publishes_while_cache_is_suspended_and_failed_append_cannot_restore_an_older_snapshot() = runBlocking(Dispatchers.Main) {
+        val pkg = installFixture()
+        val sourceId = pkg.manifest.sourceId.value
+        val pages = AggregateSearchTestProvider(listOf(pkg)) { request -> when (request.cursor) {
+            null -> page(request, "first", "next")
+            "next" -> page(request, "second", "last")
+            else -> page(request, "third")
+        } }
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val writes = AtomicInteger()
+        val provider = object : SourceSearchSessionProvider by pages {
+            override suspend fun publishCache(source: UpdateSource, commit: () -> Unit) {
+                if (writes.incrementAndGet() == 2) {
+                    entered.complete(Unit)
+                    release.await()
+                    throw IOException("fixture append storage failure")
+                }
+                pages.publishCache(source, commit)
+            }
+        }
+        val saved = SavedStateHandle()
+        owner(provider, saved).use { search ->
+            search.handle(SearchAction.EditQuery("append persistence")); search.submit()
+            val resultSet = search.uiState.resultSetId
+            val key = SourceSearchStore.cacheKey(search.uiState.draft, requireNotNull(pages.evidence(sourceId)))
+            val store = SourceSearchStore(context)
+            val append = async { search.loadMore() }
+            try {
+                withTimeout(10_000) { entered.await() }
+                assertEquals(listOf("first", "second"), search.uiState.items.map { it.identity.remoteBookId })
+                assertTrue(search.uiState.canLoadMore)
+                assertFalse(search.uiState.loadingMore)
+                assertFalse(search.uiState.statuses.single().retryAvailable)
+            } finally { release.complete(Unit) }
+            withTimeout(10_000) { append.await() }
+            assertTrue(search.uiState.statuses.single().cacheSaveFailed)
+            assertNull(search.uiState.statuses.single().failureReason)
+            assertNotNull(search.packageFor(search.uiState.items.last()))
+            assertTrue(search.uiState.statuses.single().offlineAvailable)
+            assertEquals(BookIdentity.Remote(sourceId, "first"), withContext(Dispatchers.IO) { store.read(key) }?.single()?.identity)
+            owner(provider, saved).use { restored ->
+                restored.initialize()
+                assertEquals(resultSet, restored.uiState.resultSetId)
+                assertTrue(restored.uiState.items.isEmpty())
+                assertEquals(SearchPhase.EXPIRED, restored.uiState.phase)
+                assertFalse(restored.uiState.canLoadMore)
+                assertEquals(2, pages.requests.size)
+            }
+            search.handle(SearchAction.EditQuery("unsubmitted draft"))
+            search.loadMore()
+            assertEquals(listOf("first", "second", "third"), search.uiState.items.map { it.identity.remoteBookId })
+            assertEquals(listOf(null, "next", "last"), pages.requests.map { it.cursor })
+            assertTrue(pages.requests.all { it.value == "append persistence" })
+            assertFalse(search.uiState.statuses.single().cacheSaveFailed)
+            assertEquals(SearchPhase.COMPLETE, search.uiState.phase)
+            owner(provider, saved).use { restored ->
+                restored.initialize()
+                assertEquals(listOf("first", "second", "third"), restored.uiState.items.map { it.identity.remoteBookId })
+                assertEquals(3, pages.requests.size)
+            }
         }
     }
 

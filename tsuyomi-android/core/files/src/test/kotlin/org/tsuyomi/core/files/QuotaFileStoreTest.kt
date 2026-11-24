@@ -38,6 +38,28 @@ class QuotaFileStoreTest {
     }
 
     @Test
+    fun quotaReservationPrecedesFinalAuthorityAndDenialKeepsTarget() = runBlocking {
+        var evicted = false
+        val store = QuotaFileStore(roots, StorageRoot.CACHE, "guard-final-move", StorageQuota(6, 2),
+            deleteFile = { file -> file.delete().also { evicted = it } })
+        val original = byteArrayOf(1, 2, 3)
+        store.write("target", original)
+        store.write("disposable", original)
+        var guarded = false
+        val failure = runCatching {
+            store.writeWithReservedQuota("target", ByteArray(6), preflight = { assertFalse(evicted) }) {
+                assertTrue(evicted)
+                guarded = true
+                throw kotlinx.coroutines.CancellationException("Retired at the owner fence")
+            }
+        }.exceptionOrNull()
+        assertTrue(guarded)
+        assertTrue(failure is kotlinx.coroutines.CancellationException)
+        assertArrayEquals(original, store.read("target"))
+        assertEquals(listOf("target"), store.entries().map(StoredFile::relativePath))
+    }
+
+    @Test
     fun cancellationDuringFinalQuotaCleanupCannotReplaceThePreviousTarget() = runBlocking {
         var cancelWrite: (() -> Unit)? = null
         val store = QuotaFileStore(roots, StorageRoot.CACHE, "cancel-final-move", StorageQuota(6, 2),

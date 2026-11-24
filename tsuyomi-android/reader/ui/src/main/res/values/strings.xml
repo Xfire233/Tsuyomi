@@ -1,7 +1,6 @@
 <!-- SPDX-FileCopyrightText: 2026 Tsuyomi Contributors -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <resources>
-    <string name="reader_preparing_layout">正在排版</string>
     <string name="reader_add_bookmark">添加书签</string>
     <string name="reader_remove_bookmark">移除书签</string>
     <string name="reader_search">搜索</string>

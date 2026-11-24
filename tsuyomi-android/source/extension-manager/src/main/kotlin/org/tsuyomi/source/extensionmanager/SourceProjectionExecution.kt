@@ -41,6 +41,51 @@ internal class SourceProjectionExecution(
         throw SourceProjectionException(SourceFailureCodeV1.MALFORMED)
     } }
 
+    fun browserReadPreviewUrl(operation: String, cursor: String?, page: Int): String? {
+        val manifest = packageInfo.manifest
+        if (packageInfo.publisherIdentity !is HxpPublisherIdentity.Signed ||
+            packageInfo.sourcePolicy?.favorites?.writeIdentity?.mode != "credential-bound" ||
+            operation !in setOf("account.read", "favorites.read", "history.read") ||
+            operation !in policyExecution.rules || !manifest.capabilities.webLogin.enabled) return null
+        val context = policyExecution.context(operation, cursor, page)
+        return context.request.url.takeIf { url ->
+            context.request.method == NetworkMethod.GET && context.request.cache == NetworkCacheMode.NETWORK_ONLY &&
+                context.redirects.isEmpty() && manifest.capabilities.webLogin.origins.any { origin ->
+                    url.startsWith("${origin.canonical}/")
+                }
+        }
+    }
+
+    /** Browser document proof is display-only: it can never create an account or traversal lease. */
+    suspend fun browserReadPreview(lease: SourceReadLease, operation: String, pageUrl: String, html: String,
+        cursor: String?, page: Int, parse: suspend (String, JsonObject) -> JsonObject): SourceBrowserReadPreview = projection {
+        admit(lease)
+        require(browserReadPreviewUrl(operation, cursor, page) == pageUrl)
+        val id = attempt()
+        require(html.isNotBlank() && html.encodeToByteArray().size <= packageInfo.manifest.capabilities.network.maxResponseBytes)
+        SourceProjectionJsonCodec.boundedBody(html)
+        val (state, accountId, name) = SourceProjectionJsonCodec.account(
+            parse("parseAccountV1", SourceProjectionJsonCodec.request(source, id)), source, id, SourceReadTrace.current())
+        if (state != "authenticated") throw SourceProjectionException(SourceFailureCodeV1.LOGIN_REQUIRED)
+        val request = SourceProjectionJsonCodec.request(source, id, fields = mapOf("cursor" to (cursor?.let(::JsonPrimitive) ?: JsonNull)))
+        val result = when (operation) {
+            "favorites.read" -> SourceProjectionJsonCodec.favorites(parse("parseFavoritesPageV1", request), source, id,
+                accountId, cursor, origins, SourceReadTrace.current()).let {
+                require(it.accountId == accountId)
+                SourceBrowserReadPreview(name, it.items.map { entry -> entry.summary }, it.membershipComplete, accountId, it.nextCursor)
+            }
+            "history.read" -> SourceProjectionJsonCodec.history(parse("parseReadHistoryPageV1", request), source, id,
+                accountId, cursor, origins, SourceReadTrace.current()).let {
+                require(it.accountId == accountId)
+                SourceBrowserReadPreview(name, it.items.map { entry -> entry.summary }, true, accountId, it.nextCursor)
+            }
+            "account.read" -> SourceBrowserReadPreview(name, emptyList(), true, accountId, null)
+            else -> throw SourceProjectionException(SourceFailureCodeV1.UNSUPPORTED)
+        }
+        admit(lease)
+        result
+    }
+
     suspend fun account(lease: SourceReadLease, allowReadVerification: Boolean = true,
         cookieCustody: ProtectedSourceCookieCustody? = null): SourceAccountObservation =
         SourceReadTrace.read(SourceReadTrace.Operation.ACCOUNT) { projection {

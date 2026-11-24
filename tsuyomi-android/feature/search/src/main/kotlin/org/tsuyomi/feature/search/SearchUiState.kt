@@ -43,10 +43,13 @@ data class SearchSourceStatus(
     val actionPending: Boolean = false,
     // Host-mapped current attempt failure, absent while pending, recovered or retired.
     val failureReason: String? = null,
+    val cacheSaveFailed: Boolean = false,
 )
 
 @Immutable
 data class SearchHistoryEntry(val id: String, val label: String, val draft: SearchDraft)
+
+enum class SearchHistoryIssue { READ, SAVE, DELETE, CLEAR }
 
 enum class SearchPhase {
     IDLE, WORKING, PARTIAL, COMPLETE, EMPTY, FAILED, ZERO_ELIGIBLE,
@@ -54,6 +57,19 @@ enum class SearchPhase {
 }
 
 enum class SearchLoadedSort { ARRIVAL, TITLE, AUTHOR, SOURCE }
+
+enum class SearchFeedbackTarget { SUBMIT, QUERY, SCOPE_AND_CONDITIONS }
+
+enum class SearchSubmitReason(val message: String, val target: SearchFeedbackTarget) {
+    EMPTY_QUERY("请输入查询内容", SearchFeedbackTarget.SUBMIT),
+    IN_FLIGHT("相同查询正在执行", SearchFeedbackTarget.SUBMIT),
+    ALREADY_SEARCHED("当前条件已搜索；请修改条件或使用恢复操作", SearchFeedbackTarget.SUBMIT),
+    INVALID_TEXT("查询内容过长或包含无效字符", SearchFeedbackTarget.QUERY),
+    INVALID_URL("请使用不含凭据的来源规范书籍链接", SearchFeedbackTarget.QUERY),
+    INVALID_AUTHOR_BINDING("需要选择作者查询方式", SearchFeedbackTarget.SCOPE_AND_CONDITIONS),
+    SINGLE_SOURCE_REQUIRED("请选择一个来源以查找编号或链接", SearchFeedbackTarget.SCOPE_AND_CONDITIONS),
+    NO_ELIGIBLE_SOURCE("没有适用来源，请调整来源或条件", SearchFeedbackTarget.SCOPE_AND_CONDITIONS),
+}
 
 @Immutable
 data class SearchUiState(
@@ -66,12 +82,14 @@ data class SearchUiState(
     val layout: SearchLayout = SearchLayout.LIST,
     val sort: SearchLoadedSort = SearchLoadedSort.ARRIVAL,
     val submitEnabled: Boolean = false,
-    val submitDisabledReason: String? = null,
+    val submitDisabledReason: SearchSubmitReason? = null,
     val draftChanged: Boolean = false,
     val canLoadMore: Boolean = false,
     val loadingMore: Boolean = false,
     val canResearch: Boolean = false,
     val statusMessage: String? = null,
+    val historyIssue: SearchHistoryIssue? = null,
+    val resultSetId: String? = null,
 )
 
 /** Every semantic action reaches the single host owner; opening a form never starts transport. */

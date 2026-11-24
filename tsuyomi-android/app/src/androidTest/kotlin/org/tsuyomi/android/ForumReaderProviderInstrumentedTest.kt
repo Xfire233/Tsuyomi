@@ -6,9 +6,12 @@ package org.tsuyomi.android
 
 import android.graphics.Bitmap
 import android.net.Uri
-import android.webkit.WebChromeClient
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -21,6 +24,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
@@ -57,15 +62,18 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.*
 import org.json.JSONArray
 import org.json.JSONObject
+import org.json.JSONTokener
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import org.junit.Rule
@@ -97,6 +105,7 @@ import org.tsuyomi.shared.locator.DocumentIdentity
 import org.tsuyomi.shared.locator.LocatorPrecision
 import org.tsuyomi.shared.locator.ReaderLocator
 import org.tsuyomi.shared.locator.bookmarkPositionKey
+import org.tsuyomi.shared.librarydomain.ReadingProgress
 import org.tsuyomi.shared.librarydomain.UpdateCadence
 import org.tsuyomi.shared.librarydomain.UpdatePolicy
 import org.tsuyomi.shared.model.BookIdentity
@@ -323,6 +332,57 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
                         assertEquals(history, library.readerHistoryEntries())
                         rejected.release()
                     }
+                }
+
+                // A first mounted decoration observation records the visit but cannot replace the exact body.
+                retainPage(admitted)
+                val visitor = ForumReaderRouteOwner(flow, savedState).also { restoring = it }
+                visitor.bindMedia(media); visitor.start(installed)
+                assertNull(visitor.mountedFailure)
+                val visible = requireNotNull(visitor.state)
+                val visibleDocument = requireNotNull(visible.document)
+                val decoration = requireNotNull(visible.locator).copy(textAnchorDigest = null, characterOffset = null,
+                    capturedAt = saved.capturedAt.plusSeconds(1))
+                coroutineScope {
+                    visitor.dispatch(this, ForumReaderAction.ObservedLocator(visible.documentGeneration, visibleDocument,
+                        decoration, LocatorPrecision.DEGRADED))
+                }
+                assertTrue(visitor.flushMountedObservation())
+                val visitedAt = requireNotNull(library.readerHistoryEntry(book)?.readerVisitedAt)
+                assertTrue(visitedAt > requireNotNull(history.single { it.book.identity == book }.readerVisitedAt))
+                assertEquals(progress, library.progress(book))
+                assertFalse(visitor.flushMountedObservation())
+                assertEquals(visitedAt, library.readerHistoryEntry(book)?.readerVisitedAt)
+                visitor.release()
+
+                // Seed the existing legacy/portable fallback shape. Admission must not compare its
+                // absent PID/offset literally to the reconstructed, still-degraded mounted locator.
+                val progressOnly = decoration.copy(blockId = null, capturedAt = saved.capturedAt.plusSeconds(2))
+                library.saveProgress(ReadingProgress(book, progressOnly))
+                flow.prepareBook(summary)
+                val reads = requests.size
+                repeat(2) { reopen ->
+                    val degraded = ForumReaderRouteOwner(flow, savedState).also { restoring = it }
+                    degraded.bindMedia(media); degraded.start(installed, offline = true)
+                    assertNull(degraded.mountedFailure)
+                    val next = requireNotNull(degraded.state)
+                    assertEquals(owner.entryId, (next.unit as ForumReadingUnit.OwnerChapter).entryId)
+                    val mounted = requireNotNull(next.document)
+                    val session = ReaderDocumentSession(mounted, requireNotNull(next.locator), ReaderPresentation.SCROLL)
+                    assertEquals(LocatorPrecision.DEGRADED, session.position.precision)
+                    assertEquals(saved.blockId, session.position.locator.blockId)
+                    assertEquals(4, session.position.characterOffset)
+                    assertEquals(reads, requests.size)
+                    if (reopen == 0) {
+                        val recaptured = session.capture(progressOnly.capturedAt.plusSeconds(1))
+                        coroutineScope {
+                            degraded.dispatch(this, ForumReaderAction.ObservedLocator(next.documentGeneration, mounted,
+                                recaptured, LocatorPrecision.DEGRADED))
+                        }
+                        assertTrue(degraded.flushMountedObservation())
+                        assertEquals(recaptured, library.progress(book)?.locator)
+                    }
+                    degraded.release()
                 }
             } finally { restoring?.release(); seedOwner?.close(); models.clear(); flow.close() }
         }
@@ -1860,7 +1920,10 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
             val posts = page.getJSONObject("Variables").getJSONArray("postlist")
             for (index in 0 until posts.length()) {
                 val post = posts.getJSONObject(index)
-                val original = post.getString("message").replace(Regex("<img\\b[^>]*>", RegexOption.IGNORE_CASE), "")
+                // Keep this a physical-page fixture: owner catalogue discovery also reads post links.
+                val original = post.getString("message")
+                    .replace(Regex("<img\\b[^>]*>", RegexOption.IGNORE_CASE), "")
+                    .replace(Regex("</?a\\b[^>]*>", RegexOption.IGNORE_CASE), "")
                 post.put("message", "<p>Mounted ${post.getString("pid")} canonical body. " + "Measured reader prose. ".repeat(80) + "</p>" + original)
             }
             return page.toString().toByteArray(Charsets.UTF_8)
@@ -1995,18 +2058,32 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
                 assertEquals(1, (reader.state!!.unit as ForumReadingUnit.Physical).page)
                 assertEquals(beforePublications + 1, publications.get())
                 assertEquals(listOf(book), runBlocking { library.readerHistoryEntries() }.map { it.book.identity })
-                val firstGeneration = reader.state!!.documentGeneration
+                val firstState = requireNotNull(reader.state)
+                val firstProgress = requireNotNull(progress())
+                // Claim the still-pending preload through the visible Next action.
+                composeRule.onNodeWithTag("reader-bottom-action-下一章").assertIsDisplayed().assertIsEnabled().performClick()
+                composeRule.waitUntil(timeoutMillis = 10_000) { reader.state?.loading == true }
+                composeRule.onNodeWithText("Mounted 9001", substring = true).assertIsDisplayed()
+                val pending = requireNotNull(reader.state)
+                assertEquals(firstState.document, pending.document)
+                assertEquals(firstState.unit, pending.unit)
+                assertEquals(firstState.documentGeneration, reader.mountedDocumentGeneration)
+                assertEquals(firstState.locator, pending.locator)
+                assertEquals(firstProgress, progress())
+                assertEquals(beforePublications + 1, publications.get())
+
                 preloadRelease.get().complete(Unit)
-                // Foreground loading may race the completed prefetch; this assertion claims mounting, not reuse.
-                composeRule.onNodeWithTag("reader-bottom-action-下一章").performClick()
-                awaitMounted(reader, firstGeneration + 1, 2)
+                awaitMounted(reader, firstState.documentGeneration + 1, 2)
+                composeRule.onNodeWithText("Mounted 9004", substring = true).assertIsDisplayed()
                 composeRule.waitUntil { publications.get() == beforePublications + 2 }
+                assertEquals("$requestedFlow: Next reuses the in-flight page 2 acquisition", beforePreload + 1, bodyRequests("2"))
                 val previousGeneration = reader.state!!.documentGeneration
                 val previousDocument = requireNotNull(reader.state!!.document)
                 val previousLocator = requireNotNull(progress()).locator
                 main { coroutineScope { reader.retry(this, installed, offline = false) } }
                 awaitMounted(reader, previousGeneration + 1, 2)
                 composeRule.waitUntil { publications.get() == beforePublications + 3 }
+                assertEquals("$requestedFlow: retry acquires page 2 again", beforePreload + 2, bodyRequests("2"))
                 assertEquals(previousDocument, reader.state!!.document)
                 val reboundGeneration = reader.state!!.documentGeneration
                 main { coroutineScope { reader.dispatch(this, ForumReaderAction.ObservedLocator(previousGeneration,
@@ -2014,6 +2091,10 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
                 assertEquals(reboundGeneration, reader.mountedDocumentGeneration)
                 assertTrue(requests.none { query(it.url)["page"]?.toIntOrNull()?.let { page -> page > 2 } == true })
                 composeRule.onNodeWithContentDescription("返回").performClick()
+                // Keep page 2 cold for the next flow; the foreground load and retry can persist it.
+                val pageKey = ForumCacheCodec.key(firstState.lease, "page:2")
+                val cachedPage = File(context.noBackupFilesDir, "normalized-source-content/forum/$pageKey.json")
+                assertTrue(!cachedPage.exists() || cachedPage.delete())
             }
         } finally {
             boundaryRelease.complete(Unit)
@@ -4499,7 +4580,8 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
                 flow.modern.pullFavorites()
                 assertNull(flow.modern.failure)
                 assertEquals(listOf(1, 2), observedPages(start))
-                assertEquals(listOf("86429", "86432", "86433"), flow.modern.favorites.map { it.identity.remoteBookId })
+                val positiveRows = (visible.map { it.identity.remoteBookId } + listOf("86429", "86432", "86433")).toSet()
+                assertEquals(positiveRows, flow.modern.favorites.map { it.identity.remoteBookId }.toSet())
                 assertEquals("CURRENT_STATE_OBSERVED", reconciliationState(mirroredPositive))
                 assertEquals("UNRESOLVED", reconciliationState(uncertainMissing))
                 assertEquals("UNRESOLVED", reconciliationState(unrelated))
@@ -4507,7 +4589,7 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
                 assertEquals("UNRESOLVED", reconciliationState(revised))
                 assertEquals("UNRESOLVED", reconciliationState(newlyUnresolved))
                 val completeAfterOmittedRows = requireNotNull(flow.modern.libraryMirrorSnapshot(sourceId))
-                assertEquals(setOf("86429", "86432", "86433").map { BookIdentity.Remote(sourceId, it) }.toSet(),
+                assertEquals(positiveRows.map { BookIdentity.Remote(sourceId, it) }.toSet(),
                     completeAfterOmittedRows.books.map { it.book.identity }.toSet())
                 val validRows = flow.modern.favorites.toList()
                 val afterOmittedCount = requests.size
@@ -4868,7 +4950,10 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
         val refreshedCover = "https://bbs.yamibo.com/data/attachment/forum/controlled-metadata-cover.jpg"
         val knownCover = "https://bbs.yamibo.com/data/attachment/forum/known-metadata-cover.jpg"
         val canonical = "https://bbs.yamibo.com/thread-86420-1-1.html"
-        var detailCover: String? = null
+        val detailOnlyCover = "https://bbs.yamibo.com/data/attachment/forum/detail-metadata-cover.jpg"
+        val listedArtwork = "https://bbs.yamibo.com/data/attachment/forum/listed-row-cover.jpg"
+        val detailCoverTitle = "[Controlled tag] Detail artwork title"
+        var detailCover: String? = listedArtwork
         var detailTitle = refreshedTitle
         var listedTitle = "Controlled favorite revision"
         var pausedModule: String? = null
@@ -4952,6 +5037,31 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
         )
         val mounted = androidx.compose.runtime.mutableStateOf(false)
         val coverCache = SourceCoverCache(context)
+        val media = CopyOnWriteArrayList<CoverRequest>()
+        fun assertPaintedCover(color: Color) {
+            val pixels = composeRule.onNodeWithTag("library-book-${book.storageKey}").assertIsDisplayed().captureToImage().toPixelMap()
+            assertTrue("The signed mirror row must paint the admitted artwork", (0 until pixels.height).any { y ->
+                pixels[pixels.width / 2, y] == color
+            })
+        }
+        val repository = object : CoverRepository {
+            override fun cached(request: CoverRequest): CoverUiState.Ready? = null
+            override suspend fun cacheForOffline(request: CoverRequest, commit: suspend (suspend () -> Unit) -> Unit) =
+                error("Mirror cover visibility cannot download offline content")
+            override suspend fun readOffline(request: CoverRequest, admission: () -> Unit): CoverUiState.Ready? =
+                error("Mirror cover visibility cannot read chapter media")
+            override fun observe(request: CoverRequest) = kotlinx.coroutines.flow.flow {
+                media += request
+                val bitmap = Bitmap.createBitmap(32, 48, Bitmap.Config.ARGB_8888).apply {
+                    eraseColor(when (request.transportUrl) {
+                        listedArtwork -> android.graphics.Color.MAGENTA
+                        detailOnlyCover -> android.graphics.Color.GREEN
+                        else -> android.graphics.Color.BLUE
+                    })
+                }
+                emit(CoverUiState.Ready(bitmap))
+            }
+        }
         lateinit var installed: VerifiedHxpPackage
         lateinit var installer: SourceInstallController
         var flow: SourceFlowController? = null
@@ -4970,9 +5080,12 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
                 assertTrue("This regression requires the unchanged signed native-favorites producer", installed.publisherIdentity is HxpPublisherIdentity.Signed)
                 assertTrue("Legacy remoteLibrary.read does not authorize flat native favorites",
                     "remote-library:read:flat" in installed.effectiveCapabilities)
-                library.saveBook(org.tsuyomi.shared.librarydomain.LibraryBook(book, "Known favorite", coverUrl = knownCover,
+                library.saveBook(org.tsuyomi.shared.librarydomain.LibraryBook(book, "Known favorite",
                     author = refreshedAuthor, authors = linkedSetOf(refreshedAuthor, canonicalAuthor),
                     canonicalUrl = "https://bbs.yamibo.com/forum.php?mod=viewthread&tid=86420",
+                    addedAt = SOURCE_FLOW_TEST_TIME, metadataUpdatedAt = SOURCE_FLOW_TEST_TIME))
+                library.saveBook(org.tsuyomi.shared.librarydomain.LibraryBook(unselectedBook, "Unselected favorite stays unchanged",
+                    coverUrl = knownCover, canonicalUrl = "https://bbs.yamibo.com/thread-86421-1-1.html",
                     addedAt = SOURCE_FLOW_TEST_TIME, metadataUpdatedAt = SOURCE_FLOW_TEST_TIME))
                 installer = SourceInstallController(context, library)
                 // Normal route bootstrap publishes the trusted package catalog used by sourceRoutes.
@@ -5013,21 +5126,13 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
                 assertEquals(mirrorIdentities, first.modern.favorites.map { it.identity })
                 assertTrue("First listed revision establishes a baseline", first.modern.favoriteMetadataChanged.isEmpty())
                 assertTrue("A read-only pull cannot COPY to local Library", library.libraryEntries().isEmpty())
-                assertEquals("A fresh pull must immediately expose the exact book's retained artwork", knownCover, first.modern.favorites.first().coverUrl)
+                assertNull("The signed shelf row is genuinely sparse before placement", first.modern.favorites.first().coverUrl)
                 assertEquals("A supplied canonical replacement is the mounted artwork referrer", canonical, first.modern.favorites.first().canonicalUrl)
                 assertEquals(library.book(book)?.coverUrl, first.modern.favorites.first().coverUrl)
                 assertEquals("Fresh multi-author metadata must match committed Room canonicalization", canonicalAuthor, first.modern.favorites.first().author)
                 assertEquals(library.book(book)?.author, first.modern.favorites.first().author)
-                assertEquals("Retaining known artwork must not crawl Detail during a fresh pull", 0,
+                assertEquals("A fresh membership pull must not crawl Detail for sparse rows", 0,
                     requests.count { query(it.url)["module"] == "viewthread" })
-                first.modern.refreshFavoriteMetadata(setOf(book))
-                assertNull(first.modern.failure)
-                assertEquals("Explicit Detail omission must not blank known artwork before re-entry", knownCover, first.modern.favorites.first().coverUrl)
-                assertEquals(canonical, first.modern.favorites.first().canonicalUrl)
-                assertEquals(library.book(book)?.coverUrl, first.modern.favorites.first().coverUrl)
-                assertEquals("Explicit refresh must expose the committed author, not the incoming preferred author", canonicalAuthor, first.modern.favorites.first().author)
-                assertEquals(library.book(book)?.author, first.modern.favorites.first().author)
-                assertTrue(first.modern.favoriteMetadataChanged.isEmpty())
                 val favoriteReadsBeforeCopy = requests.count { query(it.url)["module"] == "myfavthread" }
                 assertEquals(1, first.modern.copyFavorites(setOf(book)))
                 assertNull(first.modern.failure)
@@ -5060,24 +5165,27 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
                     setOf(book), first.modern.favoriteMetadataChanged)
                 assertEquals("Saved restoration must not reread website favorites", 3,
                     requests.count { query(it.url)["module"] == "myfavthread" })
+                val savedRows = first.modern.favorites.toList()
+                val savedObservedAt = requireNotNull(first.modern.favoritesObservedAt)
+                val requestsBeforeReopen = requests.size
 
                 first.close()
                 val restored = newFlow().also { flow = it }
                 assertTrue(restored.open(installed) in setOf(SourceSessionOpenResult.OPENED, SourceSessionOpenResult.ALREADY_OPEN, SourceSessionOpenResult.PACKAGE_CHANGED))
                 restored.modern.restoreFavorites()
                 assertNull(restored.modern.failure)
-                assertTrue("A new controller cannot adopt the retired owner's saved membership", restored.modern.favorites.isEmpty())
-                assertTrue(restored.modern.favoriteMetadataChanged.isEmpty())
-                assertNull(restored.modern.favoritesObservedAt)
-                assertEquals("Retired-owner restoration must not reread website favorites", 3,
-                    requests.count { query(it.url)["module"] == "myfavthread" })
+                assertEquals("Same saved display custody restores the normalized rows", savedRows, restored.modern.favorites)
+                assertEquals(setOf(book), restored.modern.favoriteMetadataChanged)
+                assertEquals(savedObservedAt, restored.modern.favoritesObservedAt)
+                assertEquals("Passive restore must not dispatch account or membership HTTP", requestsBeforeReopen, requests.size)
                 assertEquals("Retiring the website mirror owner cannot remove the local COPY",
                     listOf(book), library.libraryEntries().map { it.book.identity })
 
-                // A fresh explicit complete pull establishes this new owner. The unchanged timestamp
-                // cannot create a mark from an empty baseline: it must retain the persisted prior mark.
+                // The explicit pull establishes a current native observation. Its unchanged
+                // timestamp must preserve the already restored mark.
                 restored.modern.pullFavorites()
                 assertNull(restored.modern.failure)
+                assertTrue(restored.modern.canCopyFavoriteShelf())
                 assertEquals(mirrorIdentities, restored.modern.favorites.map { it.identity })
                 assertEquals("The new complete owner must retain the persisted same-credential mark",
                     setOf(book), restored.modern.favoriteMetadataChanged)
@@ -5089,6 +5197,7 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
                     setOf(book), restored.modern.favoriteMetadataChanged)
                 assertTrue("Listed metadata changes are not signed appended-chapter updates", updates.snapshots.first().updates.isEmpty())
                 assertNull(updates.previousAnchor(book))
+                restored.configureCoverRepository(SourceCoverCacheState(repository, book.sourceId, installed.packageSha256, "signed-fixture"))
                 mounted.value = true
             }
             composeRule.setContent {
@@ -5119,7 +5228,7 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
                                 enterTransition = { androidx.compose.animation.EnterTransition.None }, exitTransition = { androidx.compose.animation.ExitTransition.None }) {
                                 sourceRoutes(navController = nav, owner = owner, libraryFlow = libraryFlow,
                                     readerPreferences = PortableReaderPreferences(), onReaderPreferencesChanged = {},
-                                    detailChrome = { detail, _, _ -> detailReference.set(detail) },
+                                    detailChrome = { detail, _, _, _, _ -> detailReference.set(detail) },
                                     onExactChapterCompleted = {}, onRequestRemoveFromLibrary = {},
                                     localBook = localBook, publicationImports = publicationImports, sourceHomeList = false)
                             }
@@ -5127,20 +5236,31 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
                     }
                 } }
             }
+            composeRule.waitUntil(10_000) {
+                media.any { it.transportUrl == listedArtwork } &&
+                    composeRule.onAllNodesWithText(listedTitle).fetchSemanticsNodes().isNotEmpty()
+            }
             composeRule.onNodeWithText("元数据有变化").assertIsDisplayed()
             composeRule.onNodeWithText("+1").assertDoesNotExist()
+            composeRule.onNodeWithText(listedTitle).assertIsDisplayed()
+            assertEquals("Sparse artwork reads one signed Detail before any navigation", 1,
+                requests.count { query(it.url)["module"] == "viewthread" })
+            assertEquals(canonical, media.single { it.transportUrl == listedArtwork }.referrerUrl)
+            assertPaintedCover(Color.Magenta)
+            assertEquals(4, requests.count { query(it.url)["module"] == "myfavthread" })
             val mirrorBeforeRefresh = requireNotNull(flow).modern.favorites.toList()
             val localBeforeRefresh = runBlocking { requireNotNull(library.libraryEntry(book)) }
             detailCover = refreshedCover
             composeRule.onNodeWithText("Controlled favorite revision").performTouchInput { longClick() }
             composeRule.onNodeWithContentDescription("更多操作").performClick()
-            composeRule.onNodeWithText("刷新所选书目信息").performClick()
+            composeRule.onNodeWithText("刷新所选书籍").performClick()
             composeRule.waitUntil(10_000) {
-                requireNotNull(flow).modern.favorites.firstOrNull()?.title == refreshedTitle && !requireNotNull(flow).modern.working
+                composeRule.onAllNodesWithText(context.getString(R.string.source_favorite_books_refreshed, 1, 0))
+                    .fetchSemanticsNodes().isNotEmpty()
             }
             composeRule.onNodeWithText(refreshedTitle).assertIsDisplayed()
             composeRule.onNodeWithText("元数据有变化").assertIsDisplayed()
-            composeRule.onNodeWithText(context.getString(R.string.modern_source_metadata_refreshed, 1, 0)).assertIsDisplayed()
+            composeRule.onNodeWithText(context.getString(R.string.source_favorite_books_refreshed, 1, 0)).assertIsDisplayed()
             main {
                 val current = requireNotNull(flow)
                 assertNull(current.modern.failure)
@@ -5174,14 +5294,17 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
                 assertNull(updates.previousAnchor(book))
             }
             composeRule.onNodeWithContentDescription("退出选择").performClick()
+            detailTitle = detailCoverTitle
+            detailCover = detailOnlyCover
             composeRule.onNodeWithText(refreshedTitle).performClick()
             composeRule.waitUntil(10_000) {
                 navReference.get().currentBackStackEntry?.destination?.route == Routes.Detail &&
                     requireNotNull(flow).modern.favoriteMetadataChanged.isEmpty() &&
                     detailReference.get()?.state is org.tsuyomi.feature.book.SourceBookState.Content &&
+                    (detailReference.get()?.state as? org.tsuyomi.feature.book.SourceBookState.Content)?.value?.summary?.coverUrl == detailOnlyCover &&
                     detailReference.get()?.directoryState is org.tsuyomi.feature.book.SourceBookState.Content
             }
-            composeRule.onNodeWithText(refreshedTitle).assertIsDisplayed()
+            composeRule.onNodeWithText(detailCoverTitle).assertIsDisplayed()
             composeRule.onNodeWithText(refreshedAuthor).assertIsDisplayed()
             main {
                 val entry = requireNotNull(navReference.get().currentBackStackEntry)
@@ -5189,15 +5312,28 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
                 assertEquals(installed.packageSha256, entry.savedStateHandle.get<String>(DetailPackageShaKey))
                 assertEquals(book, requireNotNull(flow).selectedBook?.identity)
                 assertEquals(book, (requireNotNull(detailReference.get()).state as org.tsuyomi.feature.book.SourceBookState.Content).value.summary.identity)
-                assertEquals(refreshedCover, (requireNotNull(detailReference.get()).state as org.tsuyomi.feature.book.SourceBookState.Content).value.summary.coverUrl)
+                assertEquals(detailOnlyCover, (requireNotNull(detailReference.get()).state as org.tsuyomi.feature.book.SourceBookState.Content).value.summary.coverUrl)
                 assertTrue("The real mirror-to-Detail action acknowledges the persisted mark", requireNotNull(flow).modern.favoriteMetadataChanged.isEmpty())
             }
             // Return through the actual graph, which restores from the persisted observation again.
-            composeRule.runOnIdle { assertTrue(navReference.get().popBackStack()) }
-            composeRule.onNodeWithText(refreshedTitle).assertIsDisplayed()
+            pressBack()
+            composeRule.waitUntil(10_000) { requireNotNull(flow).modern.favorites.firstOrNull()?.coverUrl == detailOnlyCover }
+            composeRule.onNodeWithText(detailCoverTitle).assertIsDisplayed()
+            composeRule.waitUntil(10_000) { media.any { it.transportUrl == detailOnlyCover } }
+            assertPaintedCover(Color.Green)
             composeRule.onNodeWithText("元数据有变化").assertDoesNotExist()
+            assertEquals("Returning from Detail must not pull website favorites", 4,
+                requests.count { query(it.url)["module"] == "myfavthread" })
+            composeRule.onNodeWithContentDescription("刷新列表").performClick()
+            composeRule.waitUntil(10_000) {
+                requests.count { query(it.url)["module"] == "myfavthread" } >= 5 && !requireNotNull(flow).modern.working
+            }
             main {
                 val current = requireNotNull(flow)
+                assertNull(current.modern.failure)
+                assertEquals("A later sparse pull must retain Detail artwork", detailOnlyCover, current.modern.favorites.first().coverUrl)
+                assertEquals(canonical, current.modern.favorites.first().canonicalUrl)
+                assertEquals("Fresh pulls keep committed canonical authors as well as artwork", library.book(book)?.author, current.modern.favorites.first().author)
                 current.modern.restoreFavorites()
                 assertNull(current.modern.failure)
                 assertEquals(mirrorIdentities, current.modern.favorites.map { it.identity })
@@ -5211,17 +5347,12 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
                 assertTrue("No metadata operation may manufacture append-only update items", updates.snapshots.first().updates.isEmpty())
                 assertNull(updates.previousAnchor(book))
                 assertEquals(listOf(book), library.libraryEntries().map { it.book.identity })
-                assertEquals("Neither saved restoration nor UI entry may reread website favorites", 4,
+                assertEquals("Only the explicit visible Refresh starts another website-favorites pull", 5,
                     requests.count { query(it.url)["module"] == "myfavthread" })
                 assertTrue("Pull, restore, selected metadata refresh, Detail acknowledgement and local COPY must never write the website",
                     requests.all { it.method == NetworkMethod.GET && query(it.url)["module"] in setOf("profile", "myfavthread", "viewthread") })
                 assertTrue(library.readerHistoryEntries().isEmpty())
                 assertNull(library.progress(book))
-                current.modern.pullFavorites()
-                assertNull(current.modern.failure)
-                assertEquals("A later fresh pull must retain replaced artwork without saved restoration", refreshedCover, current.modern.favorites.first().coverUrl)
-                assertEquals(canonical, current.modern.favorites.first().canonicalUrl)
-                assertEquals("Fresh pulls keep committed canonical authors as well as artwork", library.book(book)?.author, current.modern.favorites.first().author)
                 val visibleBeforeRetirement = current.modern.favorites.toList()
                 val storedBeforeRetirement = requireNotNull(library.book(book))
                 listedTitle = "Cancelled or rejected favorite title"
@@ -5233,7 +5364,7 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
                     coroutineScope {
                         val pending = async {
                             if (module == "myfavthread") current.modern.pullFavorites()
-                            else current.modern.refreshFavoriteMetadata(setOf(book))
+                            else current.refreshFavoriteBooks(installed, listOf(visibleBeforeRetirement.first())) { true }
                         }
                         withTimeout(10_000) { entered.await() }
                         pending.cancel()
@@ -5246,10 +5377,9 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
                     assertEquals(storedBeforeRetirement, library.book(book))
                     rejectedModule = module
                     if (module == "myfavthread") current.modern.pullFavorites()
-                    else current.modern.refreshFavoriteMetadata(setOf(book))
+                    else assertEquals(0, current.refreshFavoriteBooks(installed, listOf(visibleBeforeRetirement.first())) { true })
                     rejectedModule = null
                     if (module == "myfavthread") assertNotNull(current.modern.failure)
-                    else assertEquals(context.getString(R.string.modern_source_metadata_refreshed, 0, 1), current.modern.receipt)
                     assertEquals("Rejected $module cannot publish foreign metadata", visibleBeforeRetirement, current.modern.favorites)
                     assertEquals(storedBeforeRetirement, library.book(book))
                 }
@@ -5266,77 +5396,88 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
     fun verifiedPageCaptureDoesNotInheritPausedRequestAfterGesturelessNonredirectNavigation() {
         val requestUrl = "https://allowed.example/search?query=fixture"
         val laterPageUrl = "https://allowed.example/book/1234.htm"
+        val requestMarker = "Original paused request"
+        val laterPageMarker = "Distinct nonredirect page"
+        val pages = mapOf(requestUrl to requestMarker, laterPageUrl to laterPageMarker).mapValues { (_, marker) ->
+            """<html><body><h1 id="fixture-marker">$marker</h1></body></html>""".encodeToByteArray()
+        }
         val session = ControlledWebLoginSession(
             context, "fixture.provenance", setOf(HttpsOrigin("https://allowed.example")), SourceCredentialStore(context),
         )
         val mounted = androidx.compose.runtime.mutableStateOf(true)
         lateinit var view: WebView
+        var finishedUrl: String? = null
         fun main(block: suspend () -> Unit) = runBlocking { withContext(Dispatchers.Main.immediate) { block() } }
-        suspend fun loadSyntheticPage(url: String, marker: String) {
-            val readyMessage = "tsuyomi-provenance-ready:$url"
-            val previousClient = view.webChromeClient
-            try {
-                withTimeout(5_000) {
-                    val document = suspendCancellableCoroutine<String> { continuation ->
-                        var documentLoaded = false
-                        var probePending = false
-                        fun observeCommittedDocument() {
-                            if (!documentLoaded || probePending || !continuation.isActive) return
-                            probePending = true
-                            view.post {
-                                if (!continuation.isActive) return@post
-                                view.evaluateJavascript(
-                                    """(function(){var marker=document.getElementById('fixture-marker');return JSON.stringify({url:window.location.href,state:document.readyState,marker:marker?marker.textContent:null});})()""",
-                                ) { value ->
-                                    probePending = false
-                                    if (continuation.isActive) {
-                                        val serialized = org.json.JSONTokener(value).nextValue() as? String
-                                        val actual = serialized?.let { JSONObject(it) }
-                                        if (view.url == url && view.progress == 100 && actual?.optString("url") == url &&
-                                            actual.optString("state") == "complete" && actual.optString("marker") == marker) {
-                                            continuation.resume(value)
-                                        } else {
-                                            // Observe on the next UI turn; never reload or accept a previous document.
-                                            observeCommittedDocument()
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        view.webChromeClient = object : WebChromeClient() {
-                            override fun onProgressChanged(current: WebView?, progress: Int) {
-                                super.onProgressChanged(current, progress)
-                                observeCommittedDocument()
-                            }
-
-                            override fun onConsoleMessage(message: android.webkit.ConsoleMessage): Boolean {
-                                if (message.message() != readyMessage) return super.onConsoleMessage(message)
-                                documentLoaded = true
-                                observeCommittedDocument()
-                                return true
-                            }
-                        }
-                        val html = """<html><body><h1 id="fixture-marker">$marker</h1><script>window.addEventListener('load',function(){console.log(${JSONObject.quote(readyMessage)});});</script></body></html>"""
-                        // Set the synthetic history URL explicitly; null defaults to about:blank.
-                        view.loadDataWithBaseURL(url, html, "text/html", "utf-8", url)
+        suspend fun captureFixturePage(url: String, marker: String) = checkNotNull(withTimeoutOrNull(5_000) {
+            // WebView 74 can finish and expose the DOM before delivering its visual commit.
+            var document: JSONObject? = null
+            while (document == null) {
+                val generation = session.documentGeneration()
+                if (generation != null && finishedUrl == url && view.url == url && view.progress == 100) {
+                    val value = suspendCancellableCoroutine<String?> { continuation ->
+                        view.evaluateJavascript(
+                            """(function(){var marker=document.getElementById('fixture-marker');return JSON.stringify({url:window.location.href,state:document.readyState,marker:marker?marker.textContent:null});})()""",
+                        ) { result -> if (continuation.isActive) continuation.resume(result) }
                     }
-                    val actual = JSONObject(org.json.JSONTokener(document).nextValue() as String)
-                    assertEquals("The loaded DOM, not WebView's provisional URL, must match", url, actual.getString("url"))
-                    assertEquals("complete", actual.getString("state"))
-                    assertEquals(marker, actual.getString("marker"))
+                    val observed = value?.let { JSONTokener(it).nextValue() as? String }?.let { JSONObject(it) }
+                    if (session.documentGeneration() == generation && finishedUrl == url && view.url == url &&
+                        view.progress == 100 && observed?.optString("url") == url &&
+                        observed.optString("state") == "complete" && observed.optString("marker") == marker) {
+                        document = observed
+                    }
                 }
-            } finally {
-                view.webChromeClient = previousClient
+                if (document == null) delay(16)
             }
+            assertEquals("The loaded DOM, not WebView's provisional URL, must match", url, document.getString("url"))
+            assertEquals("complete", document.getString("state"))
+            assertEquals(marker, document.getString("marker"))
             assertEquals(url, view.url)
-            // Deliver settlement only after this synthetic document's load event and DOM identity.
-            view.webViewClient.onPageStarted(view, url, null)
-            view.webViewClient.onPageFinished(view, url)
+            session.captureCurrentPage(maxBytes = 4_096)
+        }) {
+            "Fixture document did not settle and capture: $url (finished=$finishedUrl, generation=${session.documentGeneration()})"
         }
         try {
             main {
                 view = session.open(requestUrl, bindAsVerifiedPage = true)
-                view.settings.blockNetworkLoads = true
+                // Serve the attachment-triggered load itself, without replacing or restarting it.
+                val delegate = view.webViewClient
+                view.webViewClient = object : WebViewClient() {
+                    override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse {
+                        val page = if (request.isForMainFrame && request.method == "GET") pages[request.url.toString()] else null
+                        // Never fall through to the network, including for unexpected subresources.
+                        return if (page == null) {
+                            WebResourceResponse("text/plain", "utf-8", 404, "Not Found", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+                        } else {
+                            WebResourceResponse("text/html", "utf-8", 200, "OK", mapOf("Cache-Control" to "no-store"), ByteArrayInputStream(page))
+                        }
+                    }
+
+                    override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) =
+                        delegate.shouldOverrideUrlLoading(view, request)
+
+                    override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
+                        finishedUrl = null
+                        delegate.onPageStarted(view, url, favicon)
+                    }
+
+                    override fun onPageCommitVisible(view: WebView, url: String) {
+                        delegate.onPageCommitVisible(view, url)
+                    }
+
+                    override fun onPageFinished(view: WebView, url: String) {
+                        delegate.onPageFinished(view, url)
+                        finishedUrl = url
+                    }
+
+                    override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, errorResponse: WebResourceResponse) =
+                        delegate.onReceivedHttpError(view, request, errorResponse)
+
+                    override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) =
+                        delegate.onReceivedError(view, request, error)
+
+                    override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail) =
+                        delegate.onRenderProcessGone(view, detail)
+                }
             }
             composeRule.setContent {
                 if (mounted.value) AndroidView(factory = { view }, modifier = Modifier.fillMaxSize())
@@ -5344,16 +5485,10 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
             composeRule.waitForIdle()
             main {
                 assertTrue(view.isAttachedToWindow)
-                // Attachment queues the real bound load. This later post runs only after its dispatch.
-                val initialLoadDispatched = CompletableDeferred<Unit>()
-                view.post { initialLoadDispatched.complete(Unit) }
-                withTimeout(5_000) { initialLoadDispatched.await() }
-                view.stopLoading()
-                loadSyntheticPage(requestUrl, "Original paused request")
-                val original = session.captureCurrentPage(maxBytes = 4_096)
+                val original = captureFixturePage(requestUrl, requestMarker)
                 assertEquals(requestUrl, original.requestUrl)
                 assertEquals(requestUrl, original.pageUrl)
-                assertTrue(original.html.contains("Original paused request"))
+                assertTrue(original.html.contains(requestMarker))
                 assertNotNull("The original page must have a settled production binding", session.renewalGeneration())
 
                 val navigation = object : WebResourceRequest {
@@ -5364,20 +5499,24 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
                     override fun getMethod(): String = "GET"
                     override fun getRequestHeaders(): Map<String, String> = emptyMap()
                 }
+                // Preserve the exact navigation flags; app-issued loadUrl does not call this policy callback.
                 assertFalse(view.webViewClient.shouldOverrideUrlLoading(view, navigation))
-                loadSyntheticPage(laterPageUrl, "Distinct nonredirect page")
-                val later = session.captureCurrentPage(maxBytes = 4_096)
+                view.loadUrl(laterPageUrl)
+                val later = captureFixturePage(laterPageUrl, laterPageMarker)
                 assertEquals(laterPageUrl, later.pageUrl)
-                assertTrue(later.html.contains("Distinct nonredirect page"))
-                assertFalse(later.html.contains("Original paused request"))
+                assertTrue(later.html.contains(laterPageMarker))
+                assertFalse(later.html.contains(requestMarker))
                 assertNotEquals(requestUrl, later.requestUrl)
                 assertEquals(laterPageUrl, later.requestUrl)
                 assertNull(session.renewalGeneration())
             }
         } finally {
-            composeRule.runOnIdle { mounted.value = false }
-            composeRule.waitForIdle()
-            main { session.cancel() }
+            try {
+                composeRule.runOnIdle { mounted.value = false }
+                composeRule.waitForIdle()
+            } finally {
+                main { session.cancel() }
+            }
         }
     }
 

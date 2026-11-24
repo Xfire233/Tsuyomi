@@ -21,6 +21,7 @@ import androidx.work.workDataOf
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
+import org.tsuyomi.core.network.withBackgroundSourceRequests
 import org.tsuyomi.shared.librarydomain.UpdateRunOutcome
 import org.tsuyomi.shared.librarydomain.UpdateSessionLease
 
@@ -38,10 +39,9 @@ internal class UpdateWorker(
         val application = applicationContext as? TsuyomiApplication ?: return Result.failure()
         return try {
             setProgress(workDataOf(ProgressStateKey to ProgressStarting))
-            val outcome = application.updateCoordinator.runDetailed(
-                inputData.getString(TriggerKey).takeIf { it in setOf(TriggerManual, TriggerScheduled) }
-                    ?: TriggerScheduled,
-            ) { lease ->
+            val trigger = inputData.getString(TriggerKey).takeIf { it in setOf(TriggerManual, TriggerScheduled) }
+                ?: TriggerScheduled
+            suspend fun runUpdate(): UpdateRunOutcome = application.updateCoordinator.runDetailed(trigger) { lease ->
                 val failure = promoteForeground(lease)
                 if (failure == null) {
                     true
@@ -51,6 +51,7 @@ internal class UpdateWorker(
                     false
                 }
             }
+            val outcome = if (trigger == TriggerScheduled) withBackgroundSourceRequests { runUpdate() } else runUpdate()
             foregroundFailure.get()?.let { failure ->
                 setProgress(
                     workDataOf(
@@ -77,14 +78,6 @@ internal class UpdateWorker(
         } catch (error: CancellationException) {
             // The coordinator relinquishes this lease; explicit user cancellation was already durable.
             throw error
-        } catch (unavailable: UpdateSourcePrerequisiteException) {
-            val failure = workDataOf(
-                ProgressStateKey to ProgressFailed,
-                SourceIdKey to unavailable.sourceId,
-                SourceReasonKey to unavailable.status.reason,
-            )
-            setProgress(failure)
-            Result.failure(failure)
         } catch (_: Throwable) {
             setProgress(workDataOf(ProgressStateKey to ProgressFailed))
             Result.failure()
@@ -168,8 +161,6 @@ internal class UpdateWorker(
         const val ProgressCompleted = "completed"
         const val ProgressFailed = "failed"
         const val ForegroundReasonKey = "foreground-reason"
-        const val SourceIdKey = "update-source-id"
-        const val SourceReasonKey = "update-source-reason"
         const val NotificationChannelId = "updates-running"
     }
 }

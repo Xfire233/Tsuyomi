@@ -406,7 +406,9 @@ internal class SourceSessionOwnerInstrumentedTest : SourceFlowInstrumentedTestFi
         controller { FakeSession() }.use { flow ->
             flow.open(foreground)
             val book = summary(foreground.manifest.sourceId.value, "foreground", "保留的阅读状态")
-            assertTrue(flow.requestDetail(book) is SourceBookState.Content)
+            flow.selectBook(book)
+            assertTrue(flow.detailState is SourceBookState.Content)
+            assertEquals(book.identity, flow.selectedBook?.identity)
             val session = flow.sourceMediaSession(foreground)
             val generation = flow.mediaOwnerGeneration
             val retirement = flow.mediaRetirement
@@ -414,6 +416,7 @@ internal class SourceSessionOwnerInstrumentedTest : SourceFlowInstrumentedTestFi
             flow.removeSource(other.manifest.sourceId.value)
             assertFalse(flow.commitPreparedSourceSession(prepared))
             assertEquals(book.identity, flow.selectedBook?.identity)
+            assertTrue(flow.detailState is SourceBookState.Content)
             org.junit.Assert.assertSame(session, flow.sourceMediaSession(foreground))
             assertEquals(generation, flow.mediaOwnerGeneration)
             assertEquals(retirement, flow.mediaRetirement)

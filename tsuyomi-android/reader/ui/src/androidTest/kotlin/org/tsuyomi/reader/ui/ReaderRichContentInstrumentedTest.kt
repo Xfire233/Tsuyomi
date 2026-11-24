@@ -698,15 +698,33 @@ class ReaderRichContentInstrumentedTest {
         composeRule.setContent { ReaderTestTheme {
             TestReader(forum, requestedFlow = "scroll", restoredLocator = origin, showPostHeaders = false,
                 chapterNavigationEnabled = navigationEnabled.value, onToggleBookmark = captured::set,
+                chapterContentComplete = false,
                 adjacentNavigation = ReaderAdjacentNavigation(true, true, scrollContinuationEnabled = confirmed.value) { forward, landAtEnd ->
                     assertEquals(!forward, landAtEnd)
                     if (forward) forwardCalls.incrementAndGet() else previousCalls.incrementAndGet()
                 })
         } }
         val body = composeRule.onNodeWithTag("reader-document-scroll")
+        val edgeCue = composeRule.onNodeWithTag("reader-chapter-edge-cue")
+        val contents = composeRule.onNodeWithTag("reader-bottom-action-目录")
+        val sheet = composeRule.onNodeWithTag("reader-auxiliary-sheet")
+        fun openContentsWhileHeld() {
+            // Activate the real accessible control without reusing the held touch pointer.
+            contents.performSemanticsAction(SemanticsActions.OnClick) { assertTrue(it()) }
+            sheet.assertIsDisplayed()
+        }
+        fun dismissContents() {
+            // Material exposes dismissal on the sheet's drag handle, even with no exposed scrim.
+            composeRule.onNode(
+                SemanticsMatcher.keyIsDefined(SemanticsActions.Dismiss) and
+                    hasAnyAncestor(hasTestTag("reader-auxiliary-sheet")),
+                useUnmergedTree = true,
+            ).performSemanticsAction(SemanticsActions.Dismiss) { assertTrue(it()) }
+            sheet.assertDoesNotExist()
+        }
         composeRule.onNodeWithText("Last bounded reply body 😀").assertIsDisplayed()
         composeRule.onNodeWithContentDescription("添加书签").performClick()
-        assertEquals(origin.bookmarkPositionKey(), captured.get().bookmarkPositionKey())
+        assertEquals(origin.bookmarkPositionKey(), captured.getAndSet(null)?.bookmarkPositionKey())
         body.performTouchInput { swipeUp(startY = height * 0.75f, endY = height * 0.2f) }
         composeRule.runOnIdle { assertEquals(0, forwardCalls.get()); confirmed.value = true; navigationEnabled.value = false }
         body.performTouchInput { swipeUp(startY = height * 0.75f, endY = height * 0.2f) }
@@ -719,31 +737,46 @@ class ReaderRichContentInstrumentedTest {
         composeRule.runOnIdle { assertEquals(0, forwardCalls.get()) }
         // A modal appearing after a ready drag cancels that gesture instead of publishing a tail intent.
         body.performTouchInput { down(Offset(centerX, height * 0.75f)); moveTo(Offset(centerX, height * 0.2f)) }
-        composeRule.onNodeWithText("目录").performClick()
+        edgeCue.assertIsDisplayed()
+        composeRule.runOnIdle { assertEquals(0, forwardCalls.get()) }
+        openContentsWhileHeld()
         body.performTouchInput { up() }
         composeRule.runOnIdle { assertEquals(0, forwardCalls.get()) }
-        pressBack()
+        dismissContents()
         val slider = composeRule.onNodeWithTag("reader-chapter-progress-slider")
-        slider.performTouchInput { down(Offset(width * 0.2f, centerY)); moveTo(Offset(width * 0.9f, centerY)) }
+        val openingProgress = slider.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo].current
+        slider.performTouchInput {
+            down(Offset(width * 0.2f, centerY))
+            moveTo(Offset(width * 0.55f, centerY))
+            moveTo(Offset(width * 0.9f, centerY))
+        }
+        val heldProgress = slider.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo].current
+        assertTrue("The held slider must start a seek preview", heldProgress != openingProgress)
         body.performTouchInput {
             down(pointerId = 1, position = Offset(centerX, height * 0.75f))
             moveTo(pointerId = 1, position = Offset(centerX, height * 0.2f))
             up(pointerId = 1)
         }
-        pressBack()
-        slider.performTouchInput { up() }
-        composeRule.runOnIdle { assertEquals(0, forwardCalls.get()) }
+        edgeCue.assertDoesNotExist()
+        assertEquals(heldProgress, slider.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo].current, 0f)
+        // Opening contents cancels the preview before the original slider pointer is released.
+        openContentsWhileHeld()
+        // The modal unmounts the slider. The original pointer belongs to the Reader window.
+        body.performTouchInput { up() }
+        dismissContents()
+        composeRule.runOnIdle {
+            assertEquals(0, forwardCalls.get())
+            assertEquals(0, previousCalls.get())
+        }
         composeRule.onNodeWithContentDescription("添加书签").performClick()
         assertEquals(origin.bookmarkPositionKey(), captured.get().bookmarkPositionKey())
         body.performTouchInput { swipeUp(startY = height * 0.75f, endY = height * 0.2f) }
         composeRule.runOnIdle {
             assertEquals(1, forwardCalls.get())
             assertEquals(0, previousCalls.get())
-            assertEquals(org.tsuyomi.shared.sourcecontract.ReaderDocumentKind.THREAD_PAGE, forum.kind)
-            assertEquals("forum-replies:thread", forum.identity.contentId)
-            assertEquals(2, forum.blocks.size)
+            assertEquals(forum.identity, captured.get().document)
         }
-        body.performScrollToNode(hasText("Earlier reply prose. ".repeat(180)))
+        body.performScrollToIndex(0)
         body.performTouchInput { swipeDown(startY = height * 0.2f, endY = height * 0.75f) }
         composeRule.runOnIdle { assertEquals(1, forwardCalls.get()); assertEquals(1, previousCalls.get()) }
     }

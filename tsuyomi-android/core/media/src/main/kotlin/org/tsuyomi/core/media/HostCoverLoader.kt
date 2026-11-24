@@ -35,6 +35,10 @@ import org.tsuyomi.core.files.StorageRoot
 import org.tsuyomi.core.files.StorageRoots
 import org.tsuyomi.core.media.api.CoverMediaFetcher
 import org.tsuyomi.core.media.api.MediaKind
+import org.tsuyomi.core.media.api.OFFLINE_MEDIA_ENTRY_LIMIT
+import org.tsuyomi.core.media.api.OfflineMediaFingerprint
+import org.tsuyomi.core.media.api.OfflineMediaReadback
+import org.tsuyomi.core.media.api.OfflineMediaReadbacks
 import org.tsuyomi.shared.sourcecontract.HttpsOrigin
 import org.tsuyomi.shared.sourcecontract.MediaPurpose
 
@@ -91,7 +95,8 @@ internal class HostCoverLoader(
     private val maxResponseBytes: Int = DEFAULT_MAX_RESPONSE_BYTES,
     private val mediaFetcher: CoverMediaFetcher? = null,
     private val transport: MediaTransport? = null,
-    diskQuota: StorageQuota = StorageQuota(maxBytes = 128L * 1024L * 1024L, maxEntries = 4_000),
+    diskQuota: StorageQuota = StorageQuota(maxBytes = 128L * 1024L * 1024L, maxEntries = OFFLINE_MEDIA_ENTRY_LIMIT),
+    private val onBitmapDecoded: (() -> Unit)? = null,
 ) {
     private data class LoadKey(
         val normalizedUrl: String,
@@ -177,17 +182,16 @@ internal class HostCoverLoader(
         return coalescedLoad(key, sourceFetcher).also { admit(sourceFetcher) }
     }
 
-    /** Explicit downloads do not reuse a memory-only/coalesced Ready as durable evidence. */
+    /** Explicit downloads validate encoded bytes without retaining a display bitmap. */
     suspend fun cacheForOffline(
         url: String,
         referrerUrl: String?,
         targetWidthPx: Int,
         targetHeightPx: Int,
-        mediaKind: MediaKind,
         sourceFetcher: CoverMediaFetcher? = mediaFetcher,
         purpose: MediaPurpose = MediaPurpose.SOURCE_AUTHENTICATED,
         commit: suspend (suspend () -> Unit) -> Unit,
-    ) {
+    ): OfflineMediaReadback {
         admit(sourceFetcher)
         require(targetWidthPx > 0 && targetHeightPx > 0)
         currentCoroutineContext().ensureActive()
@@ -202,32 +206,56 @@ internal class HostCoverLoader(
             throw MediaLoadException(MediaFailure.UNSUPPORTED_CONTENT)
         }
         val bytes = cached ?: requireNotNull(response).bytes
-        val bitmap = decodeValidated(bytes, targetWidthPx, targetHeightPx, response?.contentType)
-        var retained = false
-        try {
-            admit(sourceFetcher)
-            withContext(Dispatchers.IO) {
-                val job = currentCoroutineContext()
-                job.ensureActive()
-                if (closed.get()) throw CancellationException("media-loader-closed")
-                if (existing == null) disk.writeSuspending(path, bytes) { move ->
-                    admit(sourceFetcher)
-                    commit { publish(sourceFetcher, move) }
-                }
-                val persisted = disk.read(path) ?: throw java.io.IOException("offline-image-cache-miss")
-                if (!persisted.contentEquals(bytes)) throw java.io.IOException("offline-image-cache-changed")
+        decodeValidated(bytes, targetWidthPx, targetHeightPx, response?.contentType).recycle()
+        admit(sourceFetcher)
+        val digest = withContext(Dispatchers.IO) {
+            val expected = MessageDigest.getInstance("SHA-256").digest(bytes)
+            if (existing == null) disk.writeSuspending(path, bytes) { move ->
                 admit(sourceFetcher)
-                job.ensureActive()
-                commit {
-                    publish(sourceFetcher) {
-                        memoryFor(mediaKind).put(memoryKey(normalized, targetWidthPx, targetHeightPx, purpose), bitmap)
-                        retained = true
-                    }
-                }
+                commit { publish(sourceFetcher, move) }
             }
-        } finally {
-            if (!retained) bitmap.recycle()
+            expected
         }
+        admit(sourceFetcher)
+        val fingerprint = OfflineMediaFingerprint(bytes.size, digest)
+        return OfflineMediaReadback { readbacks, admission ->
+            admit(sourceFetcher)
+            admission()
+            val matches = withContext(Dispatchers.IO) { matchesDiskBytes(path, fingerprint) }
+            admission()
+            admit(sourceFetcher)
+            if (matches) readbacks?.record(this, path, fingerprint)
+            matches
+        }
+    }
+
+    /** Null means this operation has no evidence for the currently admitted path. */
+    suspend fun verifyOffline(
+        url: String, purpose: MediaPurpose, readbacks: OfflineMediaReadbacks, sourceFetcher: CoverMediaFetcher?,
+    ): Boolean? {
+        val path = diskPath(policy.requireAllowed(url, purpose), purpose)
+        val fingerprint = readbacks.find(this, path) ?: return null
+        admit(sourceFetcher)
+        val matches = withContext(Dispatchers.IO) { matchesDiskBytes(path, fingerprint) }
+        admit(sourceFetcher)
+        return matches
+    }
+
+    private suspend fun matchesDiskBytes(path: String, fingerprint: OfflineMediaFingerprint): Boolean {
+        val context = currentCoroutineContext()
+        return disk.readStream(path) { stream ->
+            val digest = MessageDigest.getInstance("SHA-256")
+            val chunk = ByteArray(minOf(fingerprint.size, 8 * 1024))
+            var remaining = fingerprint.size
+            while (remaining > 0) {
+                context.ensureActive()
+                val count = stream.read(chunk, 0, minOf(remaining, chunk.size))
+                if (count == -1) return@readStream false
+                digest.update(chunk, 0, count)
+                remaining -= count
+            }
+            stream.read() == -1 && MessageDigest.isEqual(digest.digest(), fingerprint.digest)
+        } == true
     }
 
     /** Offline reads require disk evidence, including after process restart; no transport fallback. */
@@ -340,7 +368,7 @@ internal class HostCoverLoader(
         expectedMimeType: String? = null,
     ): Bitmap = decodeValidatedBitmap(
         bytes, targetWidthPx, targetHeightPx, maxResponseBytes, expectedMimeType, staticSourceImage = true,
-    )
+    ).also { onBitmapDecoded?.invoke() }
 
     private suspend fun readDisk(path: String): ByteArray? = withContext(Dispatchers.IO) {
         try {

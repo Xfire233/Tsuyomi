@@ -17,6 +17,16 @@ data class UpdateCandidate(
     val reason: String? = null,
 )
 
+/** Mirror discovery may be unavailable without invalidating independently pinned books. */
+data class UpdateCandidateCapture(
+    val books: List<UpdateCandidate>,
+    val unavailableMirrors: Map<String, String> = emptyMap(),
+) {
+    init {
+        require(unavailableMirrors.values.all(SAFE_UPDATE_REASON::matches)) { "Invalid mirror unavailable reason" }
+    }
+}
+
 enum class UpdateCadence {
     OFF,
     HOURS_12,
@@ -52,6 +62,7 @@ data class UpdateSessionSummary(
     val failed: Int,
     val finishedAt: Long?,
     val reason: String? = null,
+    val unavailableMirrorReasons: List<String> = emptyList(),
 )
 data class UpdateSessionItemSummary(
     val identity: BookIdentity.Remote,
@@ -160,6 +171,7 @@ interface UpdateStore {
         candidates: List<UpdateCandidate>,
         now: Long,
         leaseExpiresAt: Long,
+        unavailableMirrors: Map<String, String> = emptyMap(),
     ): UpdateSessionLease?
     /** Claims only pending work from an expired/recovered session without re-enumerating candidates. */
     suspend fun claimQueuedSession(now: Long, leaseExpiresAt: Long): UpdateSessionLease?

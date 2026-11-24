@@ -6,6 +6,8 @@ package org.tsuyomi.android
 
 import android.content.Context
 import java.security.MessageDigest
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -21,6 +23,7 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.tsuyomi.core.files.QuotaFileStore
+import org.tsuyomi.core.files.StorageException
 import org.tsuyomi.core.files.StorageQuota
 import org.tsuyomi.core.files.StorageRoot
 import org.tsuyomi.core.files.StorageRoots
@@ -38,6 +41,8 @@ import org.tsuyomi.shared.sourcecontract.SourceHomeFilter
 import org.tsuyomi.shared.sourcecontract.SourceHomeFilterOption
 import org.tsuyomi.shared.sourcecontract.SourceHomePage
 import org.tsuyomi.shared.sourcecontract.SourceHomeSection
+import org.tsuyomi.source.extensionmanager.decodeUnavailableChapterRanges
+import org.tsuyomi.source.extensionmanager.putUnavailableChapterRanges
 
 
 /**
@@ -51,6 +56,16 @@ internal open class NormalizedSourceStore(context: Context) {
         namespace = "normalized-source-content",
         quota = StorageQuota(maxBytes = 256L * 1024L * 1024L, maxEntries = 20_000),
     )
+    // The evidence is disposable and cannot consume any of the saved-body quota.
+    private val chapterAcquisitions by lazy {
+        try {
+            QuotaFileStore(StorageRoots.from(context), StorageRoot.CACHE, "chapter-acquisition", StorageQuota(16 * 1024L, 512))
+        } catch (_: IllegalArgumentException) {
+            null // An unavailable cache namespace does not make a saved chapter unreadable.
+        } catch (_: java.io.IOException) {
+            null
+        }
+    }
 
     /** Only the current installed owner or an explicitly approved signer transfer may add aliases. */
     fun bindAuthority(owner: String, previous: String) {
@@ -184,10 +199,39 @@ internal open class NormalizedSourceStore(context: Context) {
         authority: String? = null,
         expectedPackageRevision: String? = null,
         requirePackageRevision: Boolean = false,
-    ): SourceBookDetail? = runCatching {
-        readOwned({ detailPath(identity, it) }, authority)?.let { bytes ->
-            SourceValueCodec.decodeDetail(bytes, expectedPackageRevision, requirePackageRevision)
+        requireExplicitCoverPurpose: Boolean = false,
+    ): SourceBookDetail? = readDetailRecord(identity, authority, expectedPackageRevision, requirePackageRevision) { value, current ->
+        if (!current) null else SourceValueCodec.decodeDetail(value).let { detail ->
+            if (!requireExplicitCoverPurpose || detail.summary.coverUrl == null ||
+                value.requiredObject("summary").nullableString("coverPurpose") != null) detail
+            else detail.copy(summary = detail.summary.copy(coverUrl = null))
         }
+    }
+
+    class DetailForRestore(val summary: SourceBookSummary, val currentDetail: SourceBookDetail?)
+
+    /** The first owned record can seed the summary even when its revision cannot supply Detail. */
+    fun readDetailForRestore(
+        identity: BookIdentity.Remote,
+        authority: String?,
+        expectedPackageRevision: String?,
+        requirePackageRevision: Boolean,
+    ): DetailForRestore? = readDetailRecord(identity, authority, expectedPackageRevision, requirePackageRevision) { value, current ->
+        val detail = SourceValueCodec.decodeDetail(value)
+        if (detail.summary.identity != identity) null
+        else DetailForRestore(detail.summary, if (current) detail else null)
+    }
+
+    private inline fun <T> readDetailRecord(
+        identity: BookIdentity.Remote,
+        authority: String?,
+        expectedPackageRevision: String?,
+        requirePackageRevision: Boolean,
+        project: (JsonObject, Boolean) -> T?,
+    ): T? = runCatching {
+        val bytes = readOwned({ detailPath(identity, it) }, authority) ?: return null
+        val value = SourceValueCodec.parseDetail(bytes)
+        project(value, SourceValueCodec.matchesDetailRevision(value, expectedPackageRevision, requirePackageRevision))
     }.getOrNull()
 
     suspend fun writeDirectory(directory: SourceDirectory, authority: String? = null, commit: suspend (() -> Unit) -> Unit = { it() }) {
@@ -198,17 +242,71 @@ internal open class NormalizedSourceStore(context: Context) {
         readOwned({ directoryPath(identity, it) }, authority)?.let(SourceValueCodec::decodeDirectory)
     }.getOrNull()
 
-    suspend fun writeDocument(identity: BookIdentity.Remote, document: ReaderDocument, authority: String? = null,
-        commit: suspend (() -> Unit) -> Unit = { it() }) {
-        require(document.identity.book == identity) {
-            "Document identity does not match storage identity"
+    data class ChapterAcquisition(val packageRevision: String, val chapter: SourceChapter) {
+        fun digestFor(path: String): MessageDigest = MessageDigest.getInstance("SHA-256").apply {
+            val (_, title, url, volume) = chapter
+            update("$path\u0000$packageRevision\u0000${title.length}:$title${url.length}:$url${volume.orEmpty().length}:${volume.orEmpty()}".encodeToByteArray())
         }
-        files.writeSuspending(documentPath(identity, document.identity.contentId, authority), SourceValueCodec.encodeDocument(document), commit)
+    }
+
+    suspend fun writeDocument(identity: BookIdentity.Remote, document: ReaderDocument, authority: String? = null,
+        commit: suspend (() -> Unit) -> Unit = { it() }) = writeDocument(identity, document, authority, null, commit)
+
+    suspend fun writeDocument(identity: BookIdentity.Remote, document: ReaderDocument, authority: String?,
+        acquisition: ChapterAcquisition?, commit: suspend (() -> Unit) -> Unit = { it() }) {
+        require(document.identity.book == identity) { "Document identity does not match storage identity" }
+        val chapterId = document.identity.contentId
+        require(acquisition == null || acquisition.chapter.chapterId == chapterId) { "Acquisition does not match chapter" }
+        val bytes = SourceValueCodec.encodeDocument(document)
+        val path = documentPath(identity, chapterId, authority)
+        files.writeSuspending(path, bytes, commit)
+        if (acquisition != null) {
+            // Optional evidence, not a second saved chapter. Preserve the original replay format;
+            // a missing/failed/stale sidecar can only make a later download acquire the body again.
+            try {
+                // The body already passed the publication fence; this evidence only matches those exact bytes.
+                chapterAcquisitions?.writeSuspending(acquisitionPath(path), acquisition.digestFor(path).digest(bytes)) { it() }
+            } catch (_: StorageException) { }
+        }
     }
 
     fun readDocument(identity: BookIdentity.Remote, contentId: String, authority: String? = null): ReaderDocument? = runCatching {
         readOwned({ documentPath(identity, contentId, it) }, authority)?.let(SourceValueCodec::decodeDocument)
             ?.takeIf { it.identity.book == identity && it.identity.contentId == contentId }
+    }.getOrNull()
+
+    class AcquiredDocument(val document: ReaderDocument, val verifyReadback: suspend () -> Boolean)
+
+    /** Replay and download reuse differ: only bytes proven under this package and exact chapter qualify. */
+    fun readAcquiredDocument(identity: BookIdentity.Remote, authority: String, acquisition: ChapterAcquisition): AcquiredDocument? = runCatching {
+        val chapterId = acquisition.chapter.chapterId
+        val path = documentPath(identity, chapterId, authority)
+        val proof = chapterAcquisitions?.read(acquisitionPath(path)) ?: return null
+        val bytes = files.read(path) ?: return null
+        if (!MessageDigest.isEqual(proof, acquisition.digestFor(path).digest(bytes))) return null
+        val document = SourceValueCodec.decodeDocument(bytes)
+        if (document.identity.book != identity || document.identity.contentId != chapterId) return null
+        val size = bytes.size
+        AcquiredDocument(document) {
+            val context = currentCoroutineContext()
+            try {
+                files.readStream(path) { stream ->
+                    val digest = acquisition.digestFor(path)
+                    val buffer = ByteArray(minOf(size, 8 * 1024))
+                    var remaining = size
+                    while (remaining > 0) {
+                        context.ensureActive()
+                        val count = stream.read(buffer, 0, minOf(remaining, buffer.size))
+                        if (count == -1) return@readStream false
+                        digest.update(buffer, 0, count)
+                        remaining -= count
+                    }
+                    stream.read() == -1 && MessageDigest.isEqual(proof, digest.digest())
+                } == true
+            } catch (_: StorageException) {
+                false
+            }
+        }
     }.getOrNull()
 
     suspend fun writeHome(
@@ -318,12 +416,14 @@ internal open class NormalizedSourceStore(context: Context) {
         chapterId: String,
         document: ReaderDocument,
         authority: String?,
+        acquisition: ChapterAcquisition? = null,
         commit: suspend (() -> Unit) -> Unit,
     ): Boolean {
         require(document.identity.contentId == chapterId) { "Document content ID does not match chapter" }
-        require(document.identity.book == identity) { "Document identity does not match storage identity" }
-        files.writeSuspending(documentPath(identity, chapterId, authority), SourceValueCodec.encodeDocument(document), commit)
-        return readDocument(identity, chapterId, authority) == document
+        writeDocument(identity, document, authority, acquisition, commit)
+        return runCatching {
+            files.read(documentPath(identity, chapterId, authority))?.let(SourceValueCodec::decodeDocument) == document
+        }.getOrDefault(false)
     }
 
     /** Reads and validates the full normalized document; callers must use a background dispatcher. */
@@ -332,21 +432,15 @@ internal open class NormalizedSourceStore(context: Context) {
             document.identity.book == identity && document.identity.contentId == chapterId
         } == true
 
-    /**
-     * Reports which of [chapterIds] already have a durable snapshot. Probing per chapter with
-     * [hasReadableDocument] canonicalises the target path on every call, which costs a filesystem
-     * syscall each; over a whole large directory that dominated detail load time even when nothing
-     * was cached. One listing answers the same question. Path membership is exact because the path
-     * is derived from the identity, the write is atomic, and [writeAndVerifyDocument] still
-     * read-verifies every document it records.
-     */
+    /** Presence narrows the candidates; callers must read the body and required media to claim completion. */
     fun cachedDocumentIds(identity: BookIdentity.Remote, chapterIds: Collection<String>, authority: String? = null): Set<String> {
         if (chapterIds.isEmpty()) return emptySet()
         val stored = files.entries()
             .asSequence()
-            .filter { entry -> entry.byteCount > 0L }
+            .filter { entry -> entry.byteCount > 0L && entry.relativePath.startsWith("document/") }
             .mapTo(hashSetOf()) { entry -> entry.relativePath }
-        return chapterIds.filterTo(linkedSetOf()) { chapterId -> authorityCandidates(authority).any { documentPath(identity, chapterId, it) in stored } }
+        val owners = authorityCandidates(authority)
+        return chapterIds.filterTo(linkedSetOf()) { chapterId -> owners.any { documentPath(identity, chapterId, it) in stored } }
     }
 
     /** Presence only narrows offline verification; corrupt or evicted pages are never a cache claim. */
@@ -364,6 +458,8 @@ internal open class NormalizedSourceStore(context: Context) {
 
     private fun documentPath(identity: BookIdentity.Remote, contentId: String, authority: String?): String =
         "document/${key(identity, contentId, authority)}.json"
+
+    private fun acquisitionPath(bodyPath: String): String = bodyPath.substringAfterLast('/').removeSuffix(".json") + ".sha256"
 
     private fun key(identity: BookIdentity.Remote, suffix: String = "", authority: String? = null): String {
         val digest = MessageDigest.getInstance("SHA-256")
@@ -390,26 +486,26 @@ internal object SourceValueCodec {
         },
     )
 
-    fun decodeDetail(
-        bytes: ByteArray,
-        expectedPackageRevision: String? = null,
-        requirePackageRevision: Boolean = false,
-    ): SourceBookDetail? {
-        val value = decode(bytes, "detail")
+    fun parseDetail(bytes: ByteArray): JsonObject = decode(bytes, "detail")
+
+    fun matchesDetailRevision(
+        value: JsonObject,
+        expectedPackageRevision: String?,
+        requirePackageRevision: Boolean,
+    ): Boolean {
         val storedRevision = value.nullableString("packageRevision")
-        if (expectedPackageRevision != null &&
-            (if (storedRevision == null) requirePackageRevision else storedRevision != expectedPackageRevision)) {
-            return null
-        }
-        return SourceBookDetail(
-            summary = decodeSummary(value.requiredObject("summary")),
-            description = value.nullableString("description"),
-            tags = value.requiredArray("tags").map { it.jsonPrimitive.content },
-            status = value.nullableString("status"),
-            lastUpdatedDate = value.nullableString("lastUpdatedDate"),
-            directoryAvailable = value["directoryAvailable"]?.jsonPrimitive?.content?.toBooleanStrict() ?: true,
-        )
+        return expectedPackageRevision == null ||
+            if (storedRevision == null) !requirePackageRevision else storedRevision == expectedPackageRevision
     }
+
+    fun decodeDetail(value: JsonObject): SourceBookDetail = SourceBookDetail(
+        summary = decodeSummary(value.requiredObject("summary")),
+        description = value.nullableString("description"),
+        tags = value.requiredArray("tags").map { it.jsonPrimitive.content },
+        status = value.nullableString("status"),
+        lastUpdatedDate = value.nullableString("lastUpdatedDate"),
+        directoryAvailable = value["directoryAvailable"]?.jsonPrimitive?.content?.toBooleanStrict() ?: true,
+    )
 
     fun encodeDirectory(value: SourceDirectory): ByteArray = encode(
         buildJsonObject {
@@ -418,6 +514,7 @@ internal object SourceValueCodec {
             put("identity", encodeIdentity(value.bookIdentity))
             put("unit", JsonPrimitive(value.unit.name))
             put("complete", JsonPrimitive(value.complete))
+            putUnavailableChapterRanges(value.unavailableChapterRanges)
             put("chapters", buildJsonArray {
                 value.chapters.forEach { chapter ->
                     add(buildJsonObject {
@@ -439,7 +536,14 @@ internal object SourceValueCodec {
             // metadata, documents and durable reading progress remain independently available.
             unit = SourceDirectoryUnit.valueOf(value.requiredString("unit")),
             chapters = value.requiredArray("chapters").map { decodeChapter(it.jsonObject) },
-            complete = value["complete"]?.jsonPrimitive?.booleanOrNull ?: true,
+            complete = value["complete"]?.let { field ->
+                when ((field as? JsonPrimitive)?.takeUnless { it.isString }?.content) {
+                    "true" -> true
+                    "false" -> false
+                    else -> error("Expected JSON boolean for directory completeness")
+                }
+            } ?: true,
+            unavailableChapterRanges = value.decodeUnavailableChapterRanges(),
         )
     }
 

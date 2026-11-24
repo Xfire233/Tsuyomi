@@ -42,6 +42,7 @@ internal interface SourceFlowSession : Closeable {
     val credentialStorageRevision: String? get() = null
     /** Saved-content ownership only; never interchangeable with ownerGeneration or request admission. */
     val durableOwner: String? get() = null
+    suspend fun closeAndAwait() = close()
     suspend fun searchDescriptor(): org.tsuyomi.shared.sourcecontract.SourceSearchDescriptor? = null
     suspend fun home(
         selectedFilters: Map<String, String>,
@@ -108,17 +109,17 @@ internal class ExtensionSourceFlowSession(
         cursor: String?,
         snapshot: CapturedVerifiedPage,
         admission: (suspend () -> Unit)?,
-    ): SourceHomePage = verifiedPageClient(snapshot).use { client ->
+    ): SourceHomePage = verifiedPageClient(snapshot).useAndAwait { client ->
         client.home(selectedFilters, cursor, offlineOnly = false, admission = admission)
     }
     override suspend fun detail(remoteBookId: String, offlineOnly: Boolean, admission: (suspend () -> Unit)?) = nativeProjection { delegate.detail(remoteBookId, offlineOnly, admission) }
     override suspend fun detailRequestUrl(remoteBookId: String) = delegate.detailRequestUrl(remoteBookId)
     override suspend fun detailVerifiedPage(remoteBookId: String, snapshot: CapturedVerifiedPage, admission: (suspend () -> Unit)?) =
-        verifiedPageClient(snapshot).use { client -> client.detail(remoteBookId, offlineOnly = false, admission = admission) }
+        verifiedPageClient(snapshot).useAndAwait { client -> client.detail(remoteBookId, offlineOnly = false, admission = admission) }
     override suspend fun directory(remoteBookId: String, offlineOnly: Boolean, admission: (suspend () -> Unit)?) = nativeProjection { delegate.directory(remoteBookId, offlineOnly, admission) }
     override suspend fun directoryRequestUrl(remoteBookId: String) = delegate.directoryRequestUrl(remoteBookId)
     override suspend fun directoryVerifiedPage(remoteBookId: String, snapshot: CapturedVerifiedPage, admission: (suspend () -> Unit)?) =
-        verifiedPageClient(snapshot).use { client -> client.directory(remoteBookId, offlineOnly = false, admission = admission) }
+        verifiedPageClient(snapshot).useAndAwait { client -> client.directory(remoteBookId, offlineOnly = false, admission = admission) }
     override suspend fun chapterRequestUrl(chapter: SourceChapter, remoteBookId: String) =
         delegate.chapterRequestUrl(chapter, remoteBookId)
     override suspend fun chapterVerifiedPage(
@@ -126,7 +127,7 @@ internal class ExtensionSourceFlowSession(
         remoteBookId: String,
         snapshot: CapturedVerifiedPage,
         admission: (suspend () -> Unit)?,
-    ) = verifiedPageClient(snapshot).use { client ->
+    ) = verifiedPageClient(snapshot).useAndAwait { client ->
         client.chapter(chapter, remoteBookId, offlineOnly = false, admission = admission)
     }
     override suspend fun chapter(chapter: SourceChapter, remoteBookId: String, offlineOnly: Boolean, admission: (suspend () -> Unit)?) =
@@ -143,6 +144,8 @@ internal class ExtensionSourceFlowSession(
         delegate.close()
     }
 
+    override suspend fun closeAndAwait() = delegate.closeAndAwait()
+
 }
 
 internal suspend fun <T> nativeProjection(block: suspend () -> T): T = try {
@@ -152,6 +155,7 @@ internal suspend fun <T> nativeProjection(block: suspend () -> T): T = try {
         org.tsuyomi.source.extensionmanager.SourceFailureCodeV1.LOGIN_REQUIRED,
         org.tsuyomi.source.extensionmanager.SourceFailureCodeV1.SESSION_EXPIRED -> SourceErrorCode.SESSION_REQUIRED
         org.tsuyomi.source.extensionmanager.SourceFailureCodeV1.VERIFICATION_REQUIRED -> SourceErrorCode.VERIFICATION_REQUIRED
+        org.tsuyomi.source.extensionmanager.SourceFailureCodeV1.ACCESS_DENIED -> SourceErrorCode.ACCESS_DENIED
         org.tsuyomi.source.extensionmanager.SourceFailureCodeV1.CANCELLED -> SourceErrorCode.EXTENSION_CANCELLED
         org.tsuyomi.source.extensionmanager.SourceFailureCodeV1.RATE_LIMITED -> SourceErrorCode.RATE_LIMITED
         org.tsuyomi.source.extensionmanager.SourceFailureCodeV1.EMPTY_CONTENT -> SourceErrorCode.EMPTY_SOURCE_RESPONSE
@@ -312,6 +316,7 @@ internal class SourceSessionOwner(
                     }
 
                     val outcome = try {
+                        currentCoroutineContext().ensureActive()
                         synchronized(lock) {
                             when {
                                 closed -> PendingOpenOutcome.UNAVAILABLE
@@ -331,14 +336,18 @@ internal class SourceSessionOwner(
                                 }
                             }
                         }
+                    } catch (cancelled: CancellationException) {
+                        openedClient.closeAndAwait()
+                        failPendingOpen(request.pending, cancelled, cancelled = true)
+                        throw cancelled
                     } catch (error: Throwable) {
-                        openedClient.close()
+                        openedClient.closeAndAwait()
                         if (failPendingOpen(request.pending, error, cancelled = false)) throw error
                         return SourceSessionOpenResult.SUPERSEDED
                     }
 
                     if (outcome != PendingOpenOutcome.READY) {
-                        openedClient.close()
+                        openedClient.closeAndAwait()
                         request.pending.completion.complete(outcome)
                         val result = awaitOpen(packageInfo, request.pending)
                         if (result != null) return result
@@ -417,7 +426,7 @@ internal class SourceSessionOwner(
             try {
                 currentCoroutineContext().ensureActive()
             } catch (cancelled: CancellationException) {
-                preparedClient.close()
+                preparedClient.closeAndAwait()
                 throw cancelled
             }
             val prepared = PreparedSourceSession(
@@ -432,7 +441,7 @@ internal class SourceSessionOwner(
                     activePackage?.packageSha256 != expectedPackageSha256 || !isPackageTrusted(packageInfo)) false
                 else { preparedSessions.add(prepared); true }
             }
-            if (!registered) { preparedClient.close(); return null }
+            if (!registered) { preparedClient.closeAndAwait(); return null }
             return prepared
         } finally {
             synchronized(lock) { preparingSources.remove(preparation) }
@@ -684,7 +693,7 @@ internal class SourceSessionOwner(
                 throw org.tsuyomi.source.extensionmanager.SourceProjectionException(org.tsuyomi.source.extensionmanager.SourceFailureCodeV1.UNSUPPORTED)
             },
         ): suspend (VerifiedHxpPackage) -> SourceFlowSession = { packageInfo ->
-            var cleanupOwner: Closeable? = null
+            var cleanupOwner: SourceFlowSession? = null
             try {
                 withContext(Dispatchers.IO) {
                     val credentialAuthority = if (packageInfo.sourcePolicy == null) "legacy" else SourceGatewayFactory.searchCredentialAuthority(context, packageInfo)
@@ -720,7 +729,7 @@ internal class SourceSessionOwner(
                 }
             } catch (failure: Throwable) {
                 // Cancellation may discard the IO result before the session owner receives it.
-                cleanupOwner?.close()
+                cleanupOwner?.closeAndAwait()
                 throw failure
             }
         }

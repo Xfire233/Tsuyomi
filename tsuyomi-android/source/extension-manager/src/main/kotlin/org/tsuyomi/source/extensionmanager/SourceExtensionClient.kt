@@ -86,6 +86,7 @@ import org.tsuyomi.shared.sourcecontract.SourceSearchKind
 import org.tsuyomi.source.extensionmanager.SourceSearchJsonCodec.exact
 import org.tsuyomi.source.extensionmanager.SourceSearchJsonCodec.boolean
 import org.tsuyomi.source.extensionmanager.SourceSearchJsonCodec.string
+import org.tsuyomi.source.quickjsruntime.QuickJsArgumentLimitException
 import org.tsuyomi.source.quickjsruntime.QuickJsRuntimeError
 import org.tsuyomi.source.quickjsruntime.QuickJsRuntimeException
 import org.tsuyomi.source.quickjsruntime.QuickJsRuntimeLane
@@ -178,6 +179,16 @@ class SourceExtensionClient private constructor(
         packageInfo, gateway, grant, policyExecution, lease, { admitReadLease(lease) },
         { bookId -> synchronized(searchStateLock) { directoryEvidence[bookId] } },
     )
+
+    fun browserReadPreviewUrl(operation: String, cursor: String? = null, page: Int = 1): String? = projections.browserReadPreviewUrl(operation, cursor, page)
+
+    suspend fun browserReadPreview(lease: SourceReadLease, operation: String, pageUrl: String, html: String,
+        cursor: String?, page: Int): SourceBrowserReadPreview {
+        requirePolicyExports()
+        return projections.browserReadPreview(lease, operation, pageUrl, html, cursor, page) { function, request ->
+            call(function, arrayOf(html, pageUrl, request), "source-projection").jsonObject
+        }
+    }
 
     /** Explicit account status always reads; other operations may re-admit a real current observation. */
     suspend fun accountStatusV1(lease: SourceReadLease, allowReadVerification: Boolean = true,
@@ -332,9 +343,7 @@ class SourceExtensionClient private constructor(
             when (error.error) {
                 QuickJsRuntimeError.MISSING_FUNCTION -> throw SourceProjectionException(SourceFailureCodeV1.UNSUPPORTED)
                 QuickJsRuntimeError.CLOSED -> throw SourceProjectionException(SourceFailureCodeV1.CANCELLED)
-                QuickJsRuntimeError.CANCELLED -> throw CancellationException("Source operation cancelled")
-                else -> fail(if (error.error == QuickJsRuntimeError.EXECUTION_LIMIT) SourceErrorCode.EXTENSION_TIMEOUT else SourceErrorCode.EXTENSION_RUNTIME_FAILURE,
-                    "source-policy-exports", error.error.name.lowercase())
+                else -> failRuntime(error, "source-policy-exports")
             }
         }
     }
@@ -346,11 +355,6 @@ class SourceExtensionClient private constructor(
             throw SourceProjectionException(SourceFailureCodeV1.INCOMPLETE)
         }
         if (response != null) trace?.begin(org.tsuyomi.core.network.SourceReadTrace.Stage.PARSER)
-        try { runtime.requireFunctions(setOf(function)) }
-        catch (error: QuickJsRuntimeException) {
-            if (error.error == QuickJsRuntimeError.MISSING_FUNCTION) throw SourceProjectionException(SourceFailureCodeV1.UNSUPPORTED)
-            throw error
-        }
         val arguments: Array<Any?> = when {
             response == null -> arrayOf(request)
             response.observedRedirect != null -> arrayOf(response.text.orEmpty(), response.finalUrl, request, response.observedRedirect)
@@ -417,7 +421,10 @@ class SourceExtensionClient private constructor(
         val version = if (modern == null) 1 else 2
         val root = modern ?: callOptional("getSearchDescriptorV1", emptyArray(), "search-descriptor", allowMissing = true)
         descriptor = root?.let { malformedResponse("search-descriptor", "invalid-search-descriptor") {
-            if (version == 2) runtime.requireFunctions(setOf("buildSearchRequestV2", "parseSearchStepV2", "parseDetailV2"))
+            if (version == 2) requireProtocolExports(
+                setOf("buildSearchRequestV2", "parseSearchStepV2", "parseDetailV2"),
+                "search-descriptor", "invalid-search-descriptor",
+            )
             SourceSearchJsonCodec.descriptor(it.jsonObject, manifest.sourceId.value, version)
         } }
         requireSearchOpen()
@@ -512,6 +519,67 @@ class SourceExtensionClient private constructor(
         paused?.takeIf { !closed && it.request.requestId == requestId }
     }
 
+    /** Pure foreground evidence: no transport, publication, retry-budget use or handle consumption. */
+    suspend fun canUsePausedSearchPage(paused: PausedSourceSearch, requestUrl: String, pageUrl: String, text: String): Boolean =
+        inspectPausedSearchPage(paused, requestUrl, pageUrl, text) != null
+
+    /** Retain only validated DTOs. The route claims this handle within its final publication gate. */
+    suspend fun preparePausedSearchPage(paused: PausedSourceSearch, requestUrl: String, pageUrl: String, text: String): PreparedPausedSearchPage? {
+        val page = inspectPausedSearchPage(paused, requestUrl, pageUrl, text) ?: return null
+        return PreparedPausedSearchPage(page) {
+            synchronized(searchStateLock) {
+                if (closed || this.paused !== paused) return@synchronized false
+                this.paused = null
+                true
+            }
+        }
+    }
+
+    private suspend fun inspectPausedSearchPage(paused: PausedSourceSearch, requestUrl: String, pageUrl: String, text: String): SourceSearchPage? =
+        try {
+            searchLock.withLock { validatePausedSearchPage(paused, requestUrl, pageUrl, text) }
+        } catch (cancelled: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            null
+        } catch (_: SourceException) {
+            null
+        }
+
+    private fun requireCurrentPausedSearch(handle: PausedSourceSearch) {
+        if (!handle.foregroundPageEligible || pausedSearch(handle.request.requestId) !== handle) {
+            fail(SourceErrorCode.SEARCH_RECOVERY_EXPIRED, "search-v1-resume", "search-recovery-expired")
+        }
+    }
+
+    private suspend fun validatePausedSearchPage(paused: PausedSourceSearch, requestUrl: String, pageUrl: String, text: String): SourceSearchPage {
+        requireCurrentPausedSearch(paused)
+        val request = paused.request
+        val declared = requireNotNull(descriptor)
+        searchAdmission(request)
+        requireCurrentPausedSearch(paused)
+        val page = malformedResponse("search-v1-resume", "invalid-foreground-search-result") {
+            require(requestUrl == paused.networkRequest.url && pageUrl == requestUrl)
+            withContext(Dispatchers.Default) {
+                require(text.isNotBlank() && text.length <= grant.maxResponseBytes && text.encodeToByteArray().size <= grant.maxResponseBytes)
+                SourceSearchJsonCodec.admitUrl(pageUrl, grant.origins)
+            }
+            // A probe must not give extension code a chance to change the live continuation's JS state.
+            val scratch = createRuntime(manifest)
+            try {
+                scratch.evaluateModule(packageInfo.readVerifiedEntryModule(), manifest.entry)
+                require(searchClassification(text, pageUrl, scratch) == "ok")
+                val root = parseSearchStep(text, pageUrl, request, paused.step, declared.schemaVersion, scratch)
+                withContext(Dispatchers.Default) { SourceSearchJsonCodec.terminalPage(root, request, grant.origins, declared) }
+            } finally {
+                scratch.closeAndAwait()
+            }
+        }
+        searchAdmission(request)
+        currentCoroutineContext().ensureActive()
+        requireCurrentPausedSearch(paused)
+        return page
+    }
+
     /** Consumes the exact handle once. Only the paused step uses the snapshot bridge. */
     suspend fun resumeSearchPage(paused: PausedSourceSearch, snapshotGateway: HostNetworkGateway): SourceSearchPage = searchLock.withLock {
         if (!paused.automaticResumeAllowed) fail(SourceErrorCode.SEARCH_RECOVERY_EXPIRED, "search-v1-resume", "post-requires-explicit-retry")
@@ -575,11 +643,8 @@ class SourceExtensionClient private constructor(
             searchAdmission(request)
             traversal?.let { policyExecution.admitSearch(it, it.lease) }
             detailLease?.let { admitReadLease(it) }
-            if (response.status == 429) fail(SourceErrorCode.RATE_LIMITED, "search-v1-classify", "rate-limited")
-            val classification = malformedResponse("search-v1-classify", "invalid-page-classification") {
-                val value = call("classifyPage", arrayOf<Any?>(response.text.orEmpty(), response.finalUrl, "search-v1", null, null), "search-v1-classify").jsonPrimitive
-                require(value.isString)
-                value.content
+            val classification = classifyReadResponse(response) { text ->
+                if (response.status == 429) "rate-limited" else searchClassification(text, response.finalUrl)
             }
             when (classification) {
                 "ok" -> Unit
@@ -596,15 +661,16 @@ class SourceExtensionClient private constructor(
                 "expired-cursor", "cursor-expired" -> fail(SourceErrorCode.SEARCH_CURSOR_EXPIRED, "search-v1-classify", "cursor-expired")
                 "rate-limited" -> fail(SourceErrorCode.RATE_LIMITED, "search-v1-classify", "rate-limited")
                 "invalid-input" -> fail(SourceErrorCode.INVALID_SEARCH_INPUT, "search-v1-classify", "invalid-input")
-                "access-denied", "method-rejected", "server-unavailable", "maintenance" -> throw SourceProjectionException(
+                "access-denied" -> fail(SourceErrorCode.ACCESS_DENIED, "search-v1-classify", classification)
+                "empty-content" -> fail(SourceErrorCode.EMPTY_SOURCE_RESPONSE, "search-v1-classify", classification)
+                "method-rejected", "server-unavailable", "maintenance" -> throw SourceProjectionException(
                     SourceFailureCodeV1.entries.single { it.wireValue == classification })
                 "malformed", "parse-error" -> fail(SourceErrorCode.MALFORMED_SOURCE_RESPONSE, "search-v1-classify", "wrong-page")
                 else -> fail(SourceErrorCode.MALFORMED_SOURCE_RESPONSE, "search-v1-classify", "invalid-page-classification")
             }
-            if (response.status == 429) fail(SourceErrorCode.RATE_LIMITED, "search-v1-classify", "rate-limited")
-            val version = requireNotNull(descriptor).schemaVersion
-            val root = call("parseSearchStepV$version", arrayOf<Any?>(response.text.orEmpty(), response.finalUrl,
-                SourceSearchJsonCodec.request(request, version), step), "search-v$version-parse").jsonObject
+            val declared = requireNotNull(descriptor)
+            val version = declared.schemaVersion
+            val root = parseSearchStep(response.text.orEmpty(), response.finalUrl, request, step, version)
             if (detailLease == null) searchFailure(root)
             else withReadVerification(protectedContext, detailLease, { admitReadLease(detailLease) }, remoteBookId = lookupBookId) {
                 try { searchFailure(root) }
@@ -616,13 +682,9 @@ class SourceExtensionClient private constructor(
             return@withSourceReadRetryBudget malformedResponse("search-v1-parse", "invalid-search-step") {
                 when (root.string("kind")) {
                     "page" -> {
-                        root.exact("kind", "page")
                         withContext(Dispatchers.Default) {
-                            SourceSearchJsonCodec.page(root.requiredObject("page"), request, grant.origins, version)
+                            SourceSearchJsonCodec.terminalPage(root, request, grant.origins, declared)
                         }.also {
-                            require(descriptor?.authorRequiresId != true || it.items.all { item ->
-                                item.authorReference?.let { reference -> reference.id != null } != false
-                            }) { "Missing source author ID" }
                             if (lookupBookId != null) {
                                 require(it.nextCursor == null && it.items.size <= 1)
                                 it.items.forEach { item ->
@@ -664,12 +726,24 @@ class SourceExtensionClient private constructor(
                 synchronized(searchStateLock) {
                     // An inner second-step failure owns recovery; never replace it with step zero.
                     if (!closed && paused == null) paused = PausedSourceSearch(request, networkRequest, step, UUID.randomUUID().toString(),
-                        activeBudget, automaticRecovery)
+                        failure.code == SourceErrorCode.VERIFICATION_REQUIRED, activeBudget, automaticRecovery)
                 }
             }
             throw failure
         }
     }
+
+    private suspend fun searchClassification(text: String, finalUrl: String, lane: QuickJsRuntimeLane = runtime): String =
+        malformedResponse("search-v1-classify", "invalid-page-classification") {
+            val value = call("classifyPage", arrayOf<Any?>(text, finalUrl, "search-v1", null, null), "search-v1-classify", lane).jsonPrimitive
+            require(value.isString)
+            value.content
+        }
+
+    private suspend fun parseSearchStep(text: String, finalUrl: String, request: SourceSearchRequest, step: Int, version: Int,
+        lane: QuickJsRuntimeLane = runtime): JsonObject =
+        call("parseSearchStepV$version", arrayOf<Any?>(text, finalUrl, SourceSearchJsonCodec.request(request, version), step),
+            "search-v$version-parse", lane).jsonObject
 
     private fun requireSearchOpen() {
         synchronized(searchStateLock) {
@@ -708,12 +782,14 @@ class SourceExtensionClient private constructor(
 
     suspend fun directoryRequestUrl(remoteBookId: String): String =
         requestUrl("buildDirectoryRequest", arrayOf<Any?>(remoteBookId), "directory-network")
-    suspend fun chapterRequestUrl(chapter: SourceChapter, remoteBookId: String): String =
-        requestUrl(
+    suspend fun chapterRequestUrl(chapter: SourceChapter, remoteBookId: String): String {
+        chapterParser()
+        return requestUrl(
             "buildChapterRequest",
             arrayOf<Any?>(chapter.url, remoteBookId, chapter.chapterId),
             "chapter-network",
         )
+    }
 
 
     suspend fun search(query: String, page: Int = 1, offlineOnly: Boolean = false, admission: (suspend () -> Unit)? = null): List<SourceBookSummary> {
@@ -885,7 +961,7 @@ class SourceExtensionClient private constructor(
                 val root = call("parseDirectory", arrayOf<Any?>(response.text.orEmpty(), remoteBookId), "directory-parse").jsonObject
                 var directory = withContext(Dispatchers.Default) {
                     val identity = BookIdentity.Remote(root.requiredString("sourceId"), root.requiredString("remoteBookId"))
-                    val complete = root["complete"]?.jsonPrimitive?.booleanOrNull ?: true
+                    val complete = root.directoryComplete()
                     val chapters = root.requiredArray("chapters").map { chapter ->
                         val value = chapter.jsonObject
                         SourceChapter(
@@ -902,7 +978,8 @@ class SourceExtensionClient private constructor(
                     }
                     SourceDirectory(identity, chapters,
                         if (sourcePolicy?.forum != null) SourceDirectoryUnit.PAGE else SourceDirectoryUnit.CHAPTER,
-                        complete = complete)
+                        complete = complete,
+                        unavailableChapterRanges = root.decodeUnavailableChapterRanges())
                 }
                 if (nativeLease != null) {
                     admitAttemptLease(nativeLease)
@@ -986,6 +1063,7 @@ class SourceExtensionClient private constructor(
         if (forum.pageComplete) observation(forum)
         if (!forum.candidatesComplete || forum.candidates.isEmpty()) return physical
         val root = call("parseDirectory", arrayOf<Any?>(response.text.orEmpty(), remoteBookId, "forumCatalogue"), "directory-parse").jsonObject
+        val complete = root.directoryComplete()
         val chapters = withContext(Dispatchers.Default) {
             require(root.requiredString("sourceId") == manifest.sourceId.value && root.requiredString("remoteBookId") == remoteBookId)
             val projected = root.requiredArray("chapters")
@@ -1004,7 +1082,7 @@ class SourceExtensionClient private constructor(
             }
         } ?: return physical
         admission(lease)
-        return SourceDirectory(physical.bookIdentity, chapters, SourceDirectoryUnit.CHAPTER)
+        return SourceDirectory(physical.bookIdentity, chapters, SourceDirectoryUnit.CHAPTER, complete = complete)
     }
 
     suspend fun checkUpdates(remoteBookId: String, previousAnchor: String?, admission: (suspend () -> Unit)? = null): SourceUpdateProbeResult {
@@ -1131,6 +1209,7 @@ class SourceExtensionClient private constructor(
         offlineOnly: Boolean = false,
         admission: (suspend () -> Unit)? = null,
     ): ReaderDocument {
+        val parser = chapterParser()
         val nativeLease = captureNativeRead(SourcePolicyNativeReadOperation.CHAPTER, remoteBookId, chapter)
         val evidence = if (nativeLease != null && policyExecution.requiresDirectoryChapter(chapter)) {
             if (offlineOnly) fail(SourceErrorCode.NETWORK_OFFLINE, "chapter-network", "native-read-network-only")
@@ -1158,7 +1237,7 @@ class SourceExtensionClient private constructor(
             admission = admission,
         )
         return malformedResponse("chapter-parse", "invalid-document") {
-            val root = call(if (searchDescriptor()?.schemaVersion == 2) "parseChapterV2" else "parseChapter",
+            val root = call(parser,
                 arrayOf<Any?>(response.text.orEmpty(), remoteBookId, chapter.chapterId, chapter.title, chapter.url),
                 "chapter-parse").jsonObject
             withContext(Dispatchers.Default) {
@@ -1171,6 +1250,12 @@ class SourceExtensionClient private constructor(
                 }
             }
         }.also { if (!offlineOnly) admission?.invoke() }
+    }
+
+    private suspend fun chapterParser(): String {
+        if (searchDescriptor()?.schemaVersion != 2) return "parseChapter"
+        requireProtocolExports(setOf("parseChapterV2"), "chapter-parse", "invalid-document")
+        return "parseChapterV2"
     }
 
     suspend fun listRemoteLibrary(cursor: String?, admission: (suspend () -> Unit)? = null): RemoteLibraryPage {
@@ -1207,7 +1292,7 @@ class SourceExtensionClient private constructor(
             offlineOnly = false,
             operationContext = remoteLibraryAddContext(policy.toNetworkPolicy(), remoteBookId, directActionToken),
         )
-        classify(response, "remote-library-add-classify")
+        classifyPageText(response.text.orEmpty(), response.finalUrl, "remote-library-add-classify", "generic")
         return malformedResponse("remote-library-add-parse", "invalid-result") {
             val root = call(
                 "parseRemoteLibraryAdd",
@@ -1237,7 +1322,7 @@ class SourceExtensionClient private constructor(
             offlineOnly = false,
             operationContext = remoteLibraryRemoveContext(policy.toNetworkPolicy(), remoteBookId, directActionToken),
         )
-        classify(response, "remote-library-remove-classify")
+        classifyPageText(response.text.orEmpty(), response.finalUrl, "remote-library-remove-classify", "generic")
         return malformedResponse("remote-library-remove-parse", "invalid-result") {
             val root = call("parseRemoteLibraryRemove", arrayOf<Any?>(response.text.orEmpty(), remoteBookId), "remote-library-remove-parse").jsonObject
             val identity = BookIdentity.Remote(root.requiredString("sourceId"), root.requiredString("remoteBookId"))
@@ -1263,7 +1348,7 @@ class SourceExtensionClient private constructor(
             offlineOnly = false,
             operationContext = remoteLibraryMoveContext(policy.toNetworkPolicy(), remoteBookId, targetId, directActionToken),
         )
-        classify(response, "remote-library-move-classify")
+        classifyPageText(response.text.orEmpty(), response.finalUrl, "remote-library-move-classify", "generic")
         return malformedResponse("remote-library-move-parse", "invalid-result") {
             val root = call("parseRemoteLibraryMove", arrayOf<Any?>(response.text.orEmpty(), remoteBookId, targetId), "remote-library-move-parse").jsonObject
             val identity = BookIdentity.Remote(root.requiredString("sourceId"), root.requiredString("remoteBookId"))
@@ -1419,18 +1504,19 @@ class SourceExtensionClient private constructor(
                     null
                 }
                 cached ?: verifiedRequest()
-            } else
-            transientRead(request, enabled = nativeLease != null, admission = {
-                if (!offlineOnly) admission?.invoke()
-                nativeLease?.let { requirePolicyExports(); admitReadLease(it) }
-                if (directoryProof != null) policyExecution.admitDirectoryChapter(directoryProof, requireNotNull(nativeLease))
-            }) {
-                gateway.request(readGrant(nativeContext), nativeContext?.request ?: request, operationContext, protectedContext = nativeContext,
-                    cookieCustody = cookieCustody, responseSlot = responseSlot, admission = {
-                        if (!offlineOnly) admission?.invoke()
-                        nativeLease?.let { requirePolicyExports(); admitReadLease(it) }
-                        if (directoryProof != null) policyExecution.admitDirectoryChapter(directoryProof, requireNotNull(nativeLease))
-                    })
+            } else {
+                transientRead(request, enabled = nativeLease != null, admission = {
+                    if (!offlineOnly) admission?.invoke()
+                    nativeLease?.let { requirePolicyExports(); admitReadLease(it) }
+                    if (directoryProof != null) policyExecution.admitDirectoryChapter(directoryProof, requireNotNull(nativeLease))
+                }) {
+                    gateway.request(readGrant(nativeContext), nativeContext?.request ?: request, operationContext, protectedContext = nativeContext,
+                        cookieCustody = cookieCustody, responseSlot = responseSlot, admission = {
+                            if (!offlineOnly) admission?.invoke()
+                            nativeLease?.let { requirePolicyExports(); admitReadLease(it) }
+                            if (directoryProof != null) policyExecution.admitDirectoryChapter(directoryProof, requireNotNull(nativeLease))
+                        })
+                }
             }
         } catch (_: org.tsuyomi.core.network.HostNativeTransportUnavailableException) {
             throw SourceProjectionException(SourceFailureCodeV1.UNSUPPORTED)
@@ -1463,6 +1549,10 @@ class SourceExtensionClient private constructor(
             }
             if (directoryProof != null) malformedResponse(networkStage, "invalid-external-chapter-response") {
                 policyExecution.admitDirectoryChapterContent(directoryProof, requireNotNull(nativeLease), requireNotNull(nativeContext), response)
+            }
+            if (nativeOperation == SourcePolicyNativeReadOperation.DIRECTORY) {
+                // Classification may explain remediation, but cannot admit a failed HTTP response as a directory.
+                SourceProjectionJsonCodec.httpFailure(response.status)?.let { throw SourceProjectionException(it) }
             }
             if (!offlineOnly) admission?.invoke()
             if (!offlineOnly && nativeLease == null) gateway.rememberLastGood(grant, request, publicResponse)
@@ -1528,6 +1618,12 @@ class SourceExtensionClient private constructor(
                 gateway.forgetLastGood(grant, request)
                 throw error
             }
+        } catch (error: SourceProjectionException) {
+            if (manifest.sourceId.value == WENKU8_SOURCE_ID && nativeLease == null) {
+                if (!offlineOnly) admission?.invoke()
+                gateway.forgetLastGood(grant, request)
+            }
+            throw error
         }
     }
 
@@ -1586,6 +1682,30 @@ class SourceExtensionClient private constructor(
         fail(SourceErrorCode.MALFORMED_SOURCE_RESPONSE, stage, safeCode)
     }
 
+    private suspend fun requireProtocolExports(names: Set<String>, stage: String, malformedCode: String) {
+        try {
+            runtime.requireFunctions(names)
+        } catch (error: QuickJsRuntimeException) {
+            when (error.error) {
+                QuickJsRuntimeError.MISSING_FUNCTION, QuickJsRuntimeError.INVALID_FUNCTION_DECLARATION ->
+                    fail(SourceErrorCode.MALFORMED_SOURCE_RESPONSE, stage, malformedCode)
+                else -> failRuntime(error, stage)
+            }
+        }
+    }
+
+    private fun failRuntime(error: QuickJsRuntimeException, stage: String): Nothing {
+        if (error.error == QuickJsRuntimeError.CANCELLED) {
+            throw CancellationException("Source operation cancelled").apply { initCause(error) }
+        }
+        val code = when (error.error) {
+            QuickJsRuntimeError.EXECUTION_LIMIT -> SourceErrorCode.EXTENSION_TIMEOUT
+            QuickJsRuntimeError.CLOSED -> SourceErrorCode.EXTENSION_CANCELLED
+            else -> SourceErrorCode.EXTENSION_RUNTIME_FAILURE
+        }
+        fail(code, stage, error.error.name.lowercase())
+    }
+
     /** In-memory browser evidence only. The capability admits the exact request and originating operation. */
     suspend fun classifyReadVerification(capability: SourceReadVerification, text: String, pageUrl: String): Boolean {
         return capability.classifyPage(manifest.sourceId.value, packageSha256, effectiveGrantFingerprint, pageUrl,
@@ -1600,53 +1720,79 @@ class SourceExtensionClient private constructor(
         operation: String = "generic",
         remoteBookId: String? = null,
         chapterId: String? = null,
-    ) = classifyPageText(response.text.orEmpty(), response.finalUrl, stage, operation, remoteBookId, chapterId)
+    ) = admitPageClassification(classifyReadResponse(response) { text ->
+        pageClassification(text, response.finalUrl, stage, operation, remoteBookId, chapterId)
+    }, stage)
 
     private suspend fun classifyPageText(text: String, pageUrl: String, stage: String, operation: String,
-        remoteBookId: String? = null, chapterId: String? = null) {
+        remoteBookId: String? = null, chapterId: String? = null) =
+        admitPageClassification(pageClassification(text, pageUrl, stage, operation, remoteBookId, chapterId), stage)
+
+    private suspend inline fun classifyReadResponse(response: SourceNetworkResponse, classifyText: (String) -> String): String {
+        val text = response.text.orEmpty()
+        if (manifest.sourceId.value != WENKU8_SOURCE_ID) return classifyText(text)
+        if (response.isChallengePage) return "verification-required"
+
+        val httpFailure = when (response.status) {
+            404, 410 -> SourceFailureCodeV1.EMPTY_CONTENT
+            else -> SourceProjectionJsonCodec.httpFailure(response.status)
+        }
+        if (httpFailure != null && httpFailure != SourceFailureCodeV1.ACCESS_DENIED) return httpFailure.wireValue
+        if (text.isBlank()) return httpFailure?.wireValue ?: SourceFailureCodeV1.EMPTY_CONTENT.wireValue
+        val page = classifyText(text)
+        // Wenku8 also returns login/challenge HTML with 403. The status alone proves neither.
+        return if (httpFailure == null) page else when (page) {
+            "verification-required", "session-required", "login-required", "session-expired" -> page
+            else -> httpFailure.wireValue
+        }
+    }
+
+    private suspend fun pageClassification(text: String, pageUrl: String, stage: String, operation: String,
+        remoteBookId: String?, chapterId: String?): String {
         val arguments = listOf<Any?>(text, pageUrl, operation, remoteBookId, chapterId).toTypedArray()
-        val classification = malformedResponse(stage, "invalid-page-classification") {
+        return malformedResponse(stage, "invalid-page-classification") {
             call("classifyPage", arguments, stage).jsonPrimitive.content
         }
+    }
+
+    private fun admitPageClassification(classification: String, stage: String) {
         when (classification) {
             "ok" -> Unit
             "session-required", "login-required", "session-expired" -> fail(SourceErrorCode.SESSION_REQUIRED, stage, classification)
             "verification-required" -> fail(SourceErrorCode.VERIFICATION_REQUIRED, stage, "verification-required")
             "rate-limited" -> fail(SourceErrorCode.RATE_LIMITED, stage, classification)
             "expired-cursor", "cursor-expired" -> fail(SourceErrorCode.SEARCH_CURSOR_EXPIRED, stage, classification)
-            "access-denied", "method-rejected", "server-unavailable", "maintenance" -> throw SourceProjectionException(
+            "access-denied" -> fail(SourceErrorCode.ACCESS_DENIED, stage, classification)
+            "empty-content" -> fail(SourceErrorCode.EMPTY_SOURCE_RESPONSE, stage, classification)
+            "unsupported", "method-rejected", "server-unavailable", "maintenance" -> throw SourceProjectionException(
                 SourceFailureCodeV1.entries.single { it.wireValue == classification })
             "malformed" -> fail(SourceErrorCode.MALFORMED_SOURCE_RESPONSE, stage, "wrong-page")
             else -> fail(SourceErrorCode.MALFORMED_SOURCE_RESPONSE, stage, "invalid-page-classification")
         }
     }
 
-    private suspend fun call(function: String, arguments: Array<out Any?>, stage: String): JsonElement =
-        requireNotNull(callOptional(function, arguments, stage))
+    private suspend fun call(function: String, arguments: Array<out Any?>, stage: String, lane: QuickJsRuntimeLane = runtime): JsonElement =
+        requireNotNull(callOptional(function, arguments, stage, lane = lane))
 
-    private suspend fun callOptional(function: String, arguments: Array<out Any?>, stage: String, allowMissing: Boolean = false): JsonElement? {
-        val encoded = withContext(Dispatchers.Default) {
-            JsonArray(arguments.map(::jsonValue)).toString().also {
-                if (function in MODERN_EXPORTS && it.encodeToByteArray().size > 8 * 1024 * 1024) {
-                    throw SourceProjectionException(SourceFailureCodeV1.CAPPED)
-                }
-            }
+    private suspend fun callOptional(function: String, arguments: Array<out Any?>, stage: String, allowMissing: Boolean = false,
+        lane: QuickJsRuntimeLane = runtime): JsonElement? {
+        val argumentsJson = withContext(Dispatchers.Default) {
+            JsonArray(arguments.map(::jsonValue)).toString()
         }
         val result = try {
-            runtime.callJson(function, encoded)
+            lane.callJson(
+                function, argumentsJson,
+                requireOwnFunction = allowMissing || function in V2_EXPORTS || function in MODERN_EXPORTS,
+            )
+        } catch (error: QuickJsArgumentLimitException) {
+            if (function in MODERN_EXPORTS) throw SourceProjectionException(SourceFailureCodeV1.CAPPED)
+            throw error
         } catch (error: QuickJsRuntimeException) {
             if (allowMissing && error.error == QuickJsRuntimeError.MISSING_FUNCTION) return null
             if (function in MODERN_EXPORTS && error.error == QuickJsRuntimeError.MISSING_FUNCTION) {
                 throw SourceProjectionException(SourceFailureCodeV1.UNSUPPORTED)
             }
-            if (error.error == QuickJsRuntimeError.CANCELLED) {
-                throw CancellationException("Source operation cancelled").apply { initCause(error) }
-            }
-            val code = when (error.error) {
-                QuickJsRuntimeError.EXECUTION_LIMIT -> SourceErrorCode.EXTENSION_TIMEOUT
-                else -> SourceErrorCode.EXTENSION_RUNTIME_FAILURE
-            }
-            fail(code, stage, error.error.name.lowercase())
+            failRuntime(error, stage)
         }
         return withContext(Dispatchers.Default) {
             malformedResponse(stage, "invalid-json-result") {
@@ -1665,6 +1811,7 @@ class SourceExtensionClient private constructor(
         }
     }
 
+    /** Retire synchronously; QuickJS destruction does not block this caller. */
     override fun close() {
         synchronized(searchStateLock) {
             if (closed) return
@@ -1673,19 +1820,39 @@ class SourceExtensionClient private constructor(
             directoryEvidence.clear()
             directoryAttempts.clear()
             searchTraversal = null
+            verifiedGetStickyUntilRealtimeMs = 0L
+            runtime.close()
         }
-        verifiedGetStickyUntilRealtimeMs = 0L
-        try { verifiedGet?.close() } finally { runtime.close() }
+        verifiedGet?.close()
     }
+
+    /** Retire and suspend until QuickJS destruction, even during cancellation cleanup. */
+    suspend fun closeAndAwait() {
+        try { close() } finally { runtime.closeAndAwait() }
+    }
+
+    /** Scope a temporary client whose native runtime must be destroyed before returning. */
+    suspend inline fun <T> useAndAwait(block: (SourceExtensionClient) -> T): T =
+        try { use(block) } finally { closeAndAwait() }
 
     companion object {
 
         private val JSON = Json { ignoreUnknownKeys = false; isLenient = false }
         private val MODERN_EXPORTS = setOf("buildHomeRequestV2", "parseHomeV2", "parseAccountV1", "parseReadHistoryPageV1", "parseFavoritesPageV1", "parseFavoriteStateV1", "buildForumPageRequestV1", "parseForumPostResolutionV1", "parseForumPageV1", "parseForumPageV2", "parseForumPageV3", "buildForumBoundaryRequestV1", "parseForumBoundaryV1")
+        private val V2_EXPORTS = setOf("buildSearchRequestV2", "parseSearchStepV2", "parseDetailV2", "parseChapterV2",
+            "parseHomeMediaV2", "parseRemoteLibraryV2")
         private val NATIVE_READ_BUILD_EXPORTS = setOf("buildDetailRequest", "buildDirectoryRequest", "buildChapterRequest", "buildUpdateCheckV2Request", "parseUpdateCheckV2")
         // Only bounded host tokens enter the durable report; never exception messages or source payloads.
         private val UPDATE_DIAGNOSTIC_STAGE = Regex("^[a-z][a-z0-9_-]{0,31}$")
         private val UPDATE_DIAGNOSTIC_CODE = Regex("^[a-z][a-z0-9_-]{0,47}$")
+
+        private fun createRuntime(manifest: HxpManifest) = QuickJsRuntimeLane(
+            label = "${manifest.sourceId.value}-${manifest.version.original}",
+            limits = QuickJsRuntimeLimits(
+                maxMemoryBytes = manifest.resourceLimits.maxMemoryBytes.toLong(),
+                maxExecutionWallTimeMs = manifest.resourceLimits.maxExecutionWallTimeMs,
+            ),
+        )
 
         /**
          * favoriteWriteAdmission is a trusted native gate, not an extension or UI flag. Its owner
@@ -1705,24 +1872,24 @@ class SourceExtensionClient private constructor(
             favoriteWriteAdmission: (suspend (SourceFavoriteWriteLease) -> Unit)? = null,
         ): SourceExtensionClient {
             val manifest = packageInfo.manifest
-            val runtime = QuickJsRuntimeLane(
-                label = "${manifest.sourceId.value}-${manifest.version.original}",
-                limits = QuickJsRuntimeLimits(
-                    maxMemoryBytes = manifest.resourceLimits.maxMemoryBytes.toLong(),
-                    maxExecutionWallTimeMs = manifest.resourceLimits.maxExecutionWallTimeMs,
-                ),
-            )
+            val runtime = createRuntime(manifest)
             return try {
                 runtime.evaluateModule(packageInfo.readVerifiedEntryModule(), manifest.entry)
                 SourceExtensionClient(packageInfo, gateway, runtime, verifiedGet, searchAdmission, nativeReadLease, favoriteWriteAdmission)
                     .also { it.requirePolicyExports() }
             } catch (failure: Throwable) {
-                runtime.close()
+                try {
+                    try { verifiedGet?.close() } finally { runtime.closeAndAwait() }
+                } catch (cleanup: Throwable) {
+                    if (cleanup !== failure) failure.addSuppressed(cleanup)
+                }
                 throw failure
             }
         }
     }
 }
+
+const val WENKU8_SOURCE_ID = "org.tsuyomi.wenku8"
 
 
 internal fun parseRequest(value: JsonObject): SourceNetworkRequest {
@@ -1796,6 +1963,8 @@ private fun parseDetail(value: JsonObject, mediaVersion: Int = 1, origins: Set<o
         requireNotNull(it.booleanOrNull)
     } ?: true,
 )
+
+private fun JsonObject.directoryComplete(): Boolean = if ("complete" in this) boolean("complete") else true
 
 private const val MAX_UPDATE_CHECK_CHAPTERS = 20_000
 private val OPAQUE_UPDATE_ANCHOR = Regex("^[A-Za-z0-9._:-]{1,128}$")

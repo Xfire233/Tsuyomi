@@ -17,6 +17,7 @@ import java.util.UUID
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -101,19 +102,23 @@ class RoomRemoteLibraryInstrumentedTest {
         fun book(id: String) = LibraryBook(BookIdentity.Remote(sourceId, id), id, Instant.EPOCH, Instant.EPOCH)
         val retained = book("retained")
         val observed = book("observed")
-        val initial = RemoteMirrorReplaceRequest(sourceId, "Source", listOf(RemoteMirrorBookSnapshot(retained, null)),
-            emptyList(), Instant.EPOCH, durableOwner = owner)
+        val folder = RemoteMirrorTargetSnapshot(sourceId, "existing-target", "Account A folder", null, "folder", false, 0)
+        val initial = RemoteMirrorReplaceRequest(sourceId, "Source", listOf(RemoteMirrorBookSnapshot(retained, folder.targetId)),
+            listOf(folder), Instant.EPOCH, durableOwner = owner)
         repository.saveRemoteMirrorSnapshot(initial)
-        val partial = initial.copy(books = listOf(RemoteMirrorBookSnapshot(observed, "new-target")), membershipComplete = false)
+        val partial = initial.copy(books = listOf(RemoteMirrorBookSnapshot(observed, "new-target")), targets = emptyList(), membershipComplete = false)
         repository.saveRemoteMirrorSnapshot(partial)
         val merged = requireNotNull(repository.remoteMirrorSnapshot(sourceId, expectedDurableOwner = owner))
         assertEquals(setOf(retained.identity, observed.identity), merged.books.map { it.book.identity }.toSet())
         assertEquals("new-target", merged.books.single { it.book.identity == observed.identity }.targetId)
+        assertEquals(listOf(folder), merged.targets)
         repository.saveRemoteMirrorSnapshot(partial.copy(membershipComplete = true))
         assertEquals(listOf(observed.identity), repository.remoteMirrorSnapshot(sourceId, expectedDurableOwner = owner)?.books?.map { it.book.identity })
-        repository.saveRemoteMirrorSnapshot(initial.copy(durableOwner = "private:owner-b", membershipComplete = false))
+        repository.saveRemoteMirrorSnapshot(initial.copy(books = listOf(RemoteMirrorBookSnapshot(retained, null)),
+            targets = emptyList(), durableOwner = "private:owner-b", membershipComplete = false))
         assertNull(repository.remoteMirrorSnapshot(sourceId, expectedDurableOwner = owner))
         assertEquals(listOf(retained.identity), repository.remoteMirrorSnapshot(sourceId, expectedDurableOwner = "private:owner-b")?.books?.map { it.book.identity })
+        assertTrue(requireNotNull(repository.remoteMirrorSnapshot(sourceId, expectedDurableOwner = "private:owner-b")).targets.isEmpty())
     }
 
     @Test
@@ -355,6 +360,15 @@ class RoomRemoteLibraryInstrumentedTest {
         val policy = SourceRemotePolicy("fixture.options", "publisher", "grant", "https://example.invalid")
         val book = LibraryBook(BookIdentity.Remote(policy.sourceId, "retained"), "Retained", Instant.EPOCH, Instant.EPOCH)
         val reading = progress(book.identity, "chapter-1", 7, 0.5, Instant.ofEpochSecond(10))
+        val display = ProtectedSourceAuthority(policy.sourceId, "a".repeat(64), "grant", "b".repeat(64), "saved-custody", 1)
+        val native = display.copy(credentialAuthorityHmac = "c".repeat(64))
+        val rotatedNative = display.copy(credentialAuthorityHmac = "e".repeat(64), ownerGeneration = 2)
+        val browser = display.copy(credentialAuthorityHmac = "d".repeat(64))
+        val actor = "private:fixture-retained"
+        val observed = book.copy(identity = BookIdentity.Remote(policy.sourceId, "browser-positive"), title = "Browser observation")
+        val nativePositive = book.copy(identity = BookIdentity.Remote(policy.sourceId, "native-positive"), title = "Native observation")
+        val nativeSnapshot = RemoteMirrorReplaceRequest(policy.sourceId, "Retained source",
+            listOf(RemoteMirrorBookSnapshot(book, null)), emptyList(), Instant.ofEpochSecond(20))
         var opened: TsuyomiDatabase? = null
         try {
             val initial = Room.databaseBuilder(context, TsuyomiDatabase::class.java, databaseName).build()
@@ -365,8 +379,17 @@ class RoomRemoteLibraryInstrumentedTest {
                 setSourceAvailability(policy.sourceId, "1", true, 4)
                 addToLibrary(book)
                 saveProgress(reading)
-                saveRemoteMirrorSnapshot(RemoteMirrorReplaceRequest(policy.sourceId, "Retained source",
-                    listOf(RemoteMirrorBookSnapshot(book, null)), emptyList(), Instant.ofEpochSecond(20)))
+                publishProtectedMirror(nativeSnapshot, native, durableOwner = actor, displayAuthority = display) {}
+                val partialNative = nativeSnapshot.copy(books = listOf(RemoteMirrorBookSnapshot(nativePositive, null)),
+                    updatedAt = Instant.ofEpochSecond(25), membershipComplete = false)
+                assertFalse(publishProtectedMirror(partialNative, rotatedNative, durableOwner = actor, displayAuthority = display) {})
+                assertEquals(setOf(book.identity, nativePositive.identity),
+                    requireNotNull(displayedProtectedFavoritesSnapshot(display, actor) {}).second.books.map { it.book.identity }.toSet())
+                assertNull(protectedFavoritesSnapshot(native) {})
+                assertFalse(protectedFavoritesCopyAvailable(rotatedNative) {})
+                publishProtectedMirror(nativeSnapshot.copy(books = listOf(RemoteMirrorBookSnapshot(observed, null)),
+                    updatedAt = Instant.ofEpochSecond(30), membershipComplete = false), browser,
+                    durableOwner = actor, displayAuthority = display, browserObservation = true) {}
                 setSourceEnabled(policy.sourceId, false)
                 setFavoritesPullEnabled(policy.sourceId, false)
             }
@@ -382,7 +405,18 @@ class RoomRemoteLibraryInstrumentedTest {
             assertEquals(4L, restored.sourceAvailability(policy.sourceId)?.generation)
             assertTrue(requireNotNull(restored.libraryEntry(book.identity)).localMembership)
             assertEquals(reading, restored.progress(book.identity))
-            assertEquals(listOf(book.identity), restored.remoteMirrorSnapshot(policy.sourceId)?.books?.map { it.book.identity })
+            val reopened = requireNotNull(restored.displayedProtectedFavoritesSnapshot(display.copy(ownerGeneration = 99), actor) {})
+            assertEquals(setOf(book.identity, nativePositive.identity, observed.identity), reopened.second.books.map { it.book.identity }.toSet())
+            assertNull(restored.displayedProtectedFavoritesSnapshot(display.copy(credentialRevision = "other-actor"), actor) {})
+            assertNull(restored.displayedProtectedFavoritesSnapshot(display, "private:other") {})
+            assertNull(restored.protectedFavoritesSnapshot(native) {})
+            assertNull(restored.remoteMirrorSnapshot(policy.sourceId))
+            assertEquals(false, restored.protectedFavoritesMembershipComplete(browser) {})
+            assertFalse(restored.protectedFavoritesCopyAvailable(browser) {})
+            assertTrue(runCatching { restored.copyProtectedMirror(browser, setOf(observed.identity as BookIdentity.Remote)) {} }.isFailure)
+            assertEquals(true, restored.knownFavoriteMembership(observed.identity as BookIdentity.Remote, actor, displayAuthority = display) {})
+            assertNull(restored.knownFavoriteMembership(observed.identity as BookIdentity.Remote, actor) {})
+            assertNull(restored.libraryEntry(observed.identity))
         } finally {
             opened?.close()
             context.deleteDatabase(databaseName)
@@ -470,6 +504,7 @@ class RoomRemoteLibraryInstrumentedTest {
             repository.transitionRemoteAdd(id, RemoteReconciliationState.UNRESOLVED, RemoteReconciliationState.CANCELLED, Instant.EPOCH.plusSeconds(3))
         }
         assertTrue(illegalCancellation.isFailure)
+        assertEquals(RemoteReconciliationState.UNRESOLVED, repository.bookReconciliation(identity.sourceId, identity.remoteBookId)?.state)
     }
 
     @Test
@@ -532,8 +567,9 @@ class RoomRemoteLibraryInstrumentedTest {
     }
 
     @Test
-    fun acknowledgementCancelsEveryUnresolvedRetryOfOneOperation() = runBlocking {
+    fun completeReadbackClosesCapturedUnresolvedAttemptsWithoutClaimingTheirOutcome() = runBlocking {
         val identity = BookIdentity.Remote("org.tsuyomi.wenku8", "ack-move-42")
+        val owner = "publisher/private-actor"
         fun request(startedAt: Instant) = RemoteMutationRequest(
             book = LibraryBook(identity, "解除移动锁", Instant.EPOCH, Instant.EPOCH),
             operation = "move",
@@ -544,6 +580,7 @@ class RoomRemoteLibraryInstrumentedTest {
             capabilitySetFingerprint = "capability",
             registryGeneration = 2,
             startedAt = startedAt,
+            durableOwner = owner,
         )
         val first = repository.beginRemoteMutation(request(Instant.EPOCH))
         assertTrue(repository.transitionRemoteMutation(first, RemoteReconciliationState.PENDING_USER_ACTION, RemoteReconciliationState.IN_FLIGHT, Instant.EPOCH.plusSeconds(1)))
@@ -552,10 +589,14 @@ class RoomRemoteLibraryInstrumentedTest {
         assertTrue(repository.transitionRemoteMutation(second, RemoteReconciliationState.PENDING_USER_ACTION, RemoteReconciliationState.IN_FLIGHT, Instant.EPOCH.plusSeconds(4)))
         assertTrue(repository.transitionRemoteMutation(second, RemoteReconciliationState.IN_FLIGHT, RemoteReconciliationState.UNRESOLVED, Instant.EPOCH.plusSeconds(5)))
 
-        assertTrue(repository.cancelUnresolvedMutations(identity, "move", Instant.EPOCH.plusSeconds(6)))
+        val captured = repository.unresolvedReconciliationsForSource(identity.sourceId, owner)
+        assertEquals(setOf(first, second), captured.map { it.id }.toSet())
+        assertTrue(captured.all { repository.observeRemoteMutation(it, Instant.EPOCH.plusSeconds(6)) })
 
-        assertTrue(repository.unresolvedReconciliationsForSource(identity.sourceId).isEmpty())
-        assertEquals(RemoteReconciliationState.CANCELLED, repository.bookReconciliation(identity.sourceId, identity.remoteBookId)?.state)
+        assertTrue(repository.unresolvedReconciliationsForSource(identity.sourceId, owner).isEmpty())
+        val observed = requireNotNull(repository.bookReconciliation(identity.sourceId, identity.remoteBookId, owner))
+        assertEquals(RemoteReconciliationState.CURRENT_STATE_OBSERVED, observed.state)
+        assertEquals("prior-outcome-unknown", observed.diagnosticId)
     }
 
     @Test

@@ -66,7 +66,7 @@ fun RemoteMirrorBookSurface(
     onOpenBook: (SourceBookSummary) -> Unit,
     onLongPressBook: (SourceBookSummary) -> Unit,
     onToggleBookSelection: (SourceBookSummary) -> Unit,
-    onCopyToLocal: (SourceBookSummary) -> Unit,
+    onCopyToLocal: ((SourceBookSummary) -> Unit)?,
     onMoveToTarget: (SourceBookSummary, RemoteTarget) -> Unit,
     onRemoveFromWebsite: (SourceBookSummary) -> Unit,
     coverState: @Composable (SourceBookSummary) -> CoverUiState,
@@ -116,7 +116,7 @@ fun RemoteMirrorBookSurface(
                 is LibraryDropDestination.RemoteMirror -> targets
                     .firstOrNull { it.targetId == destination.targetId }
                     ?.let { onMoveToTarget(dragged, it) }
-                LibraryDropDestination.LocalCopy -> onCopyToLocal(dragged)
+                LibraryDropDestination.LocalCopy -> onCopyToLocal?.invoke(dragged)
                 LibraryDropDestination.RemoteRemove,
                 LibraryDropDestination.Remove,
                 -> if (websiteRemovalAvailable) onRemoveFromWebsite(dragged)
@@ -192,6 +192,7 @@ fun RemoteMirrorBookSurface(
                         coordinator = coordinator,
                         onOpenTarget = onOpenTarget,
                         websiteRemovalAvailable = websiteRemovalAvailable,
+                        copyAvailable = onCopyToLocal != null,
                     )
                 },
                 viewportScopeKey = viewportScopeKey,
@@ -260,9 +261,10 @@ private fun RemoteMirrorDestinationHeader(
     coordinator: LibraryDragCoordinator,
     onOpenTarget: (RemoteTarget) -> Unit,
     websiteRemovalAvailable: Boolean,
+    copyAvailable: Boolean,
 ) {
     val draggingBooks = coordinator.activeBookIds.isNotEmpty()
-    if (!groupingEnabled && !draggingBooks) return
+    if (!groupingEnabled && (!draggingBooks || !copyAvailable && !websiteRemovalAvailable)) return
     Column(
         Modifier.fillMaxWidth().libraryShelfDropTarget(coordinator).padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -274,9 +276,9 @@ private fun RemoteMirrorDestinationHeader(
                 style = MaterialTheme.typography.labelMedium,
             )
         }
-        if (draggingBooks) {
+        if (draggingBooks && (copyAvailable || websiteRemovalAvailable)) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                RemoteDropAction(
+                if (copyAvailable) RemoteDropAction(
                     label = "复制到本地书架",
                     supporting = "网站收藏保持不变",
                     icon = TsuyomiIcons.Copy,

@@ -66,8 +66,39 @@ internal class NormalizedSourceReplayInstrumentedTest : SourceFlowInstrumentedTe
         store.writeDirectory(directory)
         assertEquals(directory, NormalizedSourceStore(context).readDirectory(book.identity))
         val encoded = Json.parseToJsonElement(SourceValueCodec.encodeDirectory(directory).decodeToString()).jsonObject
-        val legacy = kotlinx.serialization.json.JsonObject(encoded - "complete").toString().encodeToByteArray()
-        assertTrue(SourceValueCodec.decodeDirectory(legacy).complete)
+        val record = legacyNormalizedFile(book.identity, "directory")
+        assertTrue(record.isFile)
+        record.writeText(kotlinx.serialization.json.JsonObject(encoded - "complete").toString())
+        assertEquals(directory.copy(complete = true), store.readDirectory(book.identity))
+        for (literal in listOf("true", "false", "null", "\"true\"", "\"false\"", "0", "{}", "[]")) {
+            val field = Json.parseToJsonElement(literal)
+            record.writeText(kotlinx.serialization.json.JsonObject(encoded + ("complete" to field)).toString())
+            val expected = when (literal) {
+                "true" -> directory.copy(complete = true)
+                "false" -> directory
+                else -> null
+            }
+            assertEquals(literal, expected, store.readDirectory(book.identity))
+        }
+    }
+
+    @Test
+    fun normalized_directory_preserves_range_only_and_tolerates_bad_optional_hints() = runBlocking {
+        val book = summary(SOURCE_FLOW_TEST_SOURCE_ID, "unavailable-directory", "Unavailable chapters")
+        val store = NormalizedSourceStore(context)
+        val onlyUnavailable = SourceDirectory(book.identity, emptyList(), unavailableChapterRanges = listOf(1..238))
+        store.writeDirectory(onlyUnavailable)
+        assertEquals(onlyUnavailable, NormalizedSourceStore(context).readDirectory(book.identity))
+
+        val chapter = SourceChapter("native", "Readable chapter", "https://www.wenku8.net/book/unavailable-directory/native")
+        val readable = SourceDirectory(book.identity, listOf(chapter))
+        val encoded = Json.parseToJsonElement(SourceValueCodec.encodeDirectory(readable).decodeToString()).jsonObject
+        val record = legacyNormalizedFile(book.identity, "directory")
+        record.writeText(encoded.toString())
+        assertEquals(readable, store.readDirectory(book.identity))
+        val mixed = Json.parseToJsonElement("""[null,{"start":1,"end":"238"},{"start":1,"end":238},{"start":9,"end":2}]""")
+        record.writeText(kotlinx.serialization.json.JsonObject(encoded + ("unavailableChapterRanges" to mixed)).toString())
+        assertEquals(readable.copy(unavailableChapterRanges = listOf(1..238)), store.readDirectory(book.identity))
     }
 
     @Test
@@ -120,6 +151,7 @@ internal class NormalizedSourceReplayInstrumentedTest : SourceFlowInstrumentedTe
                 volumeTitle = "第一卷",
             ),
         )
+        val unavailableRanges = listOf(2..238, 240..240)
         val document = ReaderDocument(
             identity = DocumentIdentity(identity, "10001"),
             title = "第一章",
@@ -128,7 +160,7 @@ internal class NormalizedSourceReplayInstrumentedTest : SourceFlowInstrumentedTe
         val online = controller {
             FakeSession(
                 detail = { summary -> SourceBookDetail(summary.copy(title = "规范详情"), "规范简介", listOf("测试"), "连载", lastUpdatedDate = "2026-02-03") },
-                directoryResult = { SourceDirectory(identity, chapters) },
+                directoryResult = { SourceDirectory(identity, chapters, unavailableChapterRanges = unavailableRanges) },
                 chapterResult = { _, _ -> document },
             )
         }
@@ -153,6 +185,7 @@ internal class NormalizedSourceReplayInstrumentedTest : SourceFlowInstrumentedTe
         assertEquals("2026-02-03", detail.lastUpdatedDate)
         assertEquals("10001", directory.chapters.single().chapterId)
         assertEquals("第一卷", directory.chapters.single().volumeTitle)
+        assertEquals(unavailableRanges, directory.unavailableChapterRanges)
         assertEquals(document, offlineReader.document)
         assertNull(offlineReader.failure)
         offline.close()
@@ -757,7 +790,7 @@ internal class NormalizedSourceReplayInstrumentedTest : SourceFlowInstrumentedTe
         }
         reject { commit -> store.writeDetail(detail.copy(summary = book.copy(title = "Rejected")), authority, commit) }
         reject { commit -> store.writeDirectory(directory.copy(chapters = listOf(chapter.copy(title = "Rejected"))), authority, commit) }
-        reject { commit -> store.writeDocument(book.identity, document.copy(title = "Rejected"), authority, commit) }
+        reject { commit -> store.writeDocument(book.identity, document.copy(title = "Rejected"), authority, commit = commit) }
         reject { commit -> store.writeHome(book.identity.sourceId, "package", "credentials", emptyMap(), null,
             home.copy(title = "Rejected"), commit = commit) }
         assertEquals(detail, store.readDetail(book.identity, authority))

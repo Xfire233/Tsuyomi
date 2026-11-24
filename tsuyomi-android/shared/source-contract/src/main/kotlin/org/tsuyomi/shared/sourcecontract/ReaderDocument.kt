@@ -19,7 +19,8 @@ enum class MediaPurpose(val wireValue: String) {
     PUBLIC("public"), SOURCE_AUTHENTICATED("source-authenticated");
 
     companion object {
-        fun fromWire(value: String): MediaPurpose = entries.single { it.wireValue == value }
+        fun fromWire(value: String): MediaPurpose =
+            requireNotNull(entries.firstOrNull { it.wireValue == value }) { "Invalid media purpose" }
     }
 }
 

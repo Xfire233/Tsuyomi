@@ -136,14 +136,16 @@ class RoomLibraryRepository(private val database: TsuyomiDatabase) {
         identity: BookIdentity.Remote,
         resolvesPriorUnresolved: Boolean,
         now: Instant,
-    ): Boolean = remote.confirmRemoteAdd(id, identity, resolvesPriorUnresolved, now)
+        addMirrorTargetId: String? = null,
+    ): Boolean = remote.confirmRemoteAdd(id, identity, resolvesPriorUnresolved, now, addMirrorTargetId)
     suspend fun confirmRemoteMutation(
         id: String,
         identity: BookIdentity.Remote,
         operation: String,
         resolvesPriorUnresolved: Boolean,
         now: Instant,
-    ): Boolean = remote.confirmRemoteMutation(id, identity, operation, resolvesPriorUnresolved, now)
+        moveMirrorBook: LibraryBook? = null,
+    ): Boolean = remote.confirmRemoteMutation(id, identity, operation, resolvesPriorUnresolved, now, moveMirrorBook = moveMirrorBook)
 
     /** Native result confirmation rolls back if its captured owner retires before commit. */
     suspend fun confirmNativeFavoriteMutation(
@@ -185,8 +187,6 @@ class RoomLibraryRepository(private val database: TsuyomiDatabase) {
         changed
     }
 
-    suspend fun cancelUnresolvedMutations(identity: BookIdentity.Remote, operation: String, now: Instant, owner: String? = null): Boolean =
-        remote.cancelUnresolvedMutations(identity, operation, now, owner)
     suspend fun transitionRemoteMutation(
         id: String,
         expected: RemoteReconciliationState,
@@ -201,7 +201,7 @@ class RoomLibraryRepository(private val database: TsuyomiDatabase) {
     suspend fun observeRemoteMutation(record: RemoteReconciliationRecord, now: Instant): Boolean = remote.observeRemoteMutation(record, now)
     suspend fun ensureRemoteMirrorBinding(sourceId: String, sourceName: String, now: Instant = Instant.now()) =
         remote.ensureRemoteMirrorBinding(sourceId, sourceName, now)
-    suspend fun saveRemoteMirrorSnapshot(request: RemoteMirrorReplaceRequest) = remote.saveRemoteMirrorSnapshot(request)
+    suspend fun saveRemoteMirrorSnapshot(request: RemoteMirrorReplaceRequest) { remote.saveRemoteMirrorSnapshot(request) }
     suspend fun saveRemoteMirrorSnapshotIfSourceCurrent(
         request: RemoteMirrorReplaceRequest,
         expectedVersion: String,
@@ -227,12 +227,16 @@ class RoomLibraryRepository(private val database: TsuyomiDatabase) {
         expectedFavoritesPullRevision: Long? = null,
         durableOwner: String? = null,
         membershipComplete: Boolean = request.membershipComplete,
+        displayAuthority: ProtectedSourceAuthority? = null,
+        browserObservation: Boolean = false,
         admission: suspend () -> Unit,
     ) = database.withTransaction {
         require(request.sourceId == authority.sourceId && request.targets.isEmpty())
         require(request.books.all { it.targetId == null })
         require(observation == null || observation.observedAtEpochMilli == request.updatedAt.toEpochMilli())
         require(observation == null || observation.normalizedJson.toByteArray(Charsets.UTF_8).size <= 4 * 1024 * 1024)
+        require(displayAuthority == null || displayAuthority.sourceId == authority.sourceId)
+        require(!browserObservation || (displayAuthority != null && !membershipComplete))
         admission()
         if (expectedSourceEnabledRevision != null || expectedFavoritesPullRevision != null) {
             val policy = checkNotNull(remote.sourceRemotePolicy(authority.sourceId))
@@ -241,12 +245,33 @@ class RoomLibraryRepository(private val database: TsuyomiDatabase) {
             check(expectedFavoritesPullRevision == null ||
                 (policy.favoritesPullEnabled && policy.favoritesPullRevision == expectedFavoritesPullRevision))
         }
-        remote.saveRemoteMirrorSnapshot(request.copy(durableOwner = durableOwner, membershipComplete = membershipComplete))
+        val prior = dao.protectedObservation(authority.sourceId, "favorites")
+        val priorDisplay = dao.protectedObservation(authority.sourceId, "favorites-display")
+        val sameNativeCredential = prior?.sameCredential(authority) == true
+        val sameDisplayCredential = displayAuthority != null && priorDisplay?.sameCredentialCustody(displayAuthority) == true
+        val canMerge = displayAuthority == null || sameNativeCredential || sameDisplayCredential ||
+            (prior?.accountId != null && prior.accountId == authority.accountId &&
+                prior.packageSha256 == authority.packageSha256 && prior.effectiveGrant == authority.effectiveGrantFingerprint)
+        val retainedUnobserved = remote.saveRemoteMirrorSnapshot(request.copy(durableOwner = durableOwner, membershipComplete = membershipComplete),
+            allowRetainingUnobserved = canMerge)
+        // Retained display rows do not inherit a new native COPY lineage (including browser positives).
+        val copyAvailable = !browserObservation && (!retainedUnobserved ||
+            (sameNativeCredential && priorDisplay?.normalizedJson != "display-only" && priorDisplay?.normalizedJson != "browser"))
         dao.upsertProtectedObservation(authority.observation("favorites", observation?.normalizedJson.orEmpty(), request.updatedAt.toEpochMilli()))
+        if (displayAuthority != null) {
+            dao.upsertProtectedObservation(displayAuthority.observation("favorites-display",
+                when {
+                    browserObservation -> "browser"
+                    copyAvailable -> "native"
+                    else -> "display-only"
+                }, request.updatedAt.toEpochMilli()))
+        } else {
+            dao.deleteProtectedObservationPrefix(authority.sourceId, "favorites-display")
+        }
         if (durableOwner != null) {
             if (membershipComplete) {
                 dao.deleteProtectedObservationPrefix(authority.sourceId, "favorite-target:$durableOwner:")
-            } else {
+            } else if (!browserObservation) {
                 request.books.forEach { item ->
                     val identity = item.book.identity as BookIdentity.Remote
                     dao.upsertProtectedObservation(authority.observation(
@@ -259,6 +284,7 @@ class RoomLibraryRepository(private val database: TsuyomiDatabase) {
             dao.deleteProtectedObservationPrefix(authority.sourceId, "favorites-actor")
         }
         admission()
+        copyAvailable
     }
 
     suspend fun protectedMirrorSnapshot(authority: ProtectedSourceAuthority, admission: suspend () -> Unit): RemoteMirrorSnapshot? =
@@ -292,6 +318,21 @@ class RoomLibraryRepository(private val database: TsuyomiDatabase) {
             complete
         }
 
+    suspend fun protectedFavoritesCopyAvailable(authority: ProtectedSourceAuthority, admission: suspend () -> Unit): Boolean =
+        database.withTransaction {
+            admission()
+            val available = dao.protectedObservation(authority.sourceId, "favorites")?.ownedBy(authority) == true &&
+                allowsProtectedFavoritesCopy(authority.sourceId)
+            admission()
+            available
+        }
+
+    private suspend fun allowsProtectedFavoritesCopy(sourceId: String): Boolean =
+        when (dao.protectedObservation(sourceId, "favorites-display")?.normalizedJson) {
+            null, "native" -> true
+            else -> false
+        }
+
     /** Revision baseline of the last complete mirror published under the same site credential. */
     suspend fun protectedFavoritesBaseline(authority: ProtectedSourceAuthority, admission: suspend () -> Unit): String? =
         database.withTransaction {
@@ -308,6 +349,7 @@ class RoomLibraryRepository(private val database: TsuyomiDatabase) {
     ): Triple<ProtectedSourceAuthority, RemoteMirrorSnapshot, ProtectedSourceObservation>? = database.withTransaction {
         require(expected.accountId == null)
         admission()
+        if (dao.protectedObservation(expected.sourceId, "favorites-display") != null) return@withTransaction null
         val row = dao.protectedObservation(expected.sourceId, "favorites")?.takeIf { it.sameCredentialCustody(expected) }
         val storedAuthority = row?.let { expected.copy(ownerGeneration = it.ownerGeneration, accountId = it.accountId) }
         val snapshot = storedAuthority?.let { remote.remoteMirrorSnapshot(expected.sourceId, it) }
@@ -316,11 +358,30 @@ class RoomLibraryRepository(private val database: TsuyomiDatabase) {
         else Triple(storedAuthority, snapshot, ProtectedSourceObservation(row.normalizedJson, row.observedAtEpochMilli))
     }
 
+    /** Offline display only: the browser credential record is not an account, COPY or mutation lease. */
+    suspend fun displayedProtectedFavoritesSnapshot(
+        expected: ProtectedSourceAuthority,
+        durableOwner: String,
+        admission: suspend () -> Unit,
+    ): Triple<ProtectedSourceAuthority, RemoteMirrorSnapshot, ProtectedSourceObservation>? = database.withTransaction {
+        admission()
+        val display = dao.protectedObservation(expected.sourceId, "favorites-display")
+            ?.takeIf { it.sameCredentialCustody(expected) } ?: return@withTransaction null
+        val row = dao.protectedObservation(expected.sourceId, "favorites") ?: return@withTransaction null
+        if (display.observedAtEpochMilli != row.observedAtEpochMilli) return@withTransaction null
+        val authority = expected.copy(credentialAuthorityHmac = row.credentialHmac,
+            ownerGeneration = row.ownerGeneration, accountId = row.accountId)
+        val snapshot = remote.remoteMirrorSnapshot(expected.sourceId, authority, durableOwner) ?: return@withTransaction null
+        admission()
+        Triple(authority, snapshot, ProtectedSourceObservation(row.normalizedJson, row.observedAtEpochMilli))
+    }
+
     /** Display knowledge only: a later complete snapshot atomically supersedes older target pointers. */
     suspend fun knownFavoriteMembership(
         identity: BookIdentity.Remote,
         durableOwner: String,
         baselineAuthority: ProtectedSourceAuthority? = null,
+        displayAuthority: ProtectedSourceAuthority? = null,
         admission: suspend () -> Unit,
     ): Boolean? = database.withTransaction {
         admission()
@@ -337,12 +398,21 @@ class RoomLibraryRepository(private val database: TsuyomiDatabase) {
             else -> {
                 val actor = dao.protectedObservation(identity.sourceId, "favorites-actor")
                 val snapshot = dao.protectedObservation(identity.sourceId, "favorites")
+                if (snapshot == null) {
+                    val legacyOwner = dao.protectedObservation(identity.sourceId, "legacy-mirror-owner")?.normalizedJson
+                    return@withTransaction if (legacyOwner == durableOwner) {
+                        val listed = dao.remoteMirrorContains(identity.sourceId, identity.remoteBookId)
+                        admission()
+                        listed
+                    } else null
+                }
                 val actorJson = actor?.normalizedJson?.takeIf { it.startsWith("{") }?.let { runCatching { JSONObject(it) }.getOrNull() }
                 val actorOwner = actorJson?.optString("durableOwner") ?: actor?.normalizedJson
                 val membershipComplete = actorJson?.optBoolean("membershipComplete", true) ?: true
-                val owned = actorOwner == durableOwner || actor == null && baselineAuthority != null &&
-                    snapshot?.ownedBy(baselineAuthority) == true
-                if (!owned || snapshot == null) null
+                val display = dao.protectedObservation(identity.sourceId, "favorites-display")
+                val matchingDisplay = displayAuthority != null && display?.sameCredentialCustody(displayAuthority) == true
+                val owned = actorOwner == durableOwner || actor == null && baselineAuthority != null && snapshot.ownedBy(baselineAuthority)
+                if (!owned || display?.normalizedJson == "browser" && !matchingDisplay) null
                 else {
                     val listed = dao.remoteMirrorContains(identity.sourceId, identity.remoteBookId)
                     val legacy = if (actor == null) dao.latestConfirmedFavorite(identity.sourceId, identity.remoteBookId, durableOwner) else null
@@ -456,6 +526,7 @@ class RoomLibraryRepository(private val database: TsuyomiDatabase) {
         admission: suspend () -> Unit,
     ): Int = database.withTransaction {
         admission()
+        check(allowsProtectedFavoritesCopy(authority.sourceId)) { "Protected mirror is display-only" }
         val snapshot = remote.remoteMirrorSnapshot(authority.sourceId, authority)
             ?: error("Protected mirror owner retired")
         var added = 0

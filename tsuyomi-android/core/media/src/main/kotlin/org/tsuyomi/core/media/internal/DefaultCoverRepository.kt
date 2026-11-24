@@ -15,6 +15,8 @@ import org.tsuyomi.core.media.api.CoverMediaFetcher
 import org.tsuyomi.core.media.api.CoverRepository
 import org.tsuyomi.core.media.api.CoverRequest
 import org.tsuyomi.core.media.api.CoverUiState
+import org.tsuyomi.core.media.api.OfflineMediaReadback
+import org.tsuyomi.core.media.api.OfflineMediaReadbacks
 import org.tsuyomi.shared.sourcecontract.HttpsOrigin
 
 internal class DefaultCoverRepository(
@@ -59,29 +61,48 @@ internal class DefaultCoverRepository(
             request.credentialRevision != credentialRevision) throw CancellationException("media-cache-partition-retired")
     }
 
-    override suspend fun cacheForOffline(request: CoverRequest, commit: suspend (suspend () -> Unit) -> Unit) {
+    override suspend fun cacheForOffline(request: CoverRequest, commit: suspend (suspend () -> Unit) -> Unit): OfflineMediaReadback {
         requirePartition(request)
         val fetcher = mediaFetcher?.prepare(request)
         fetcher?.admit()
-        loader.cacheForOffline(request.transportUrl, request.referrerUrl, request.targetWidthPx, request.targetHeightPx,
-            request.mediaKind, sourceFetcher = fetcher, purpose = request.purpose) { action ->
+        val readback = loader.cacheForOffline(request.transportUrl, request.referrerUrl, request.targetWidthPx, request.targetHeightPx,
+            sourceFetcher = fetcher, purpose = request.purpose) { action ->
             requirePartition(request)
             commit { requirePartition(request); action() }
         }
         requirePartition(request)
         fetcher?.admit()
+        return OfflineMediaReadback { readbacks, admission ->
+            readback.verify(readbacks) {
+                requirePartition(request)
+                admission()
+            }
+        }
     }
 
-    override suspend fun readOffline(request: CoverRequest, admission: () -> Unit): CoverUiState.Ready? {
+    override suspend fun readOffline(request: CoverRequest, admission: () -> Unit): CoverUiState.Ready? =
+        withOfflineAdmission(request, admission) { fetcher ->
+            loader.readOffline(request.transportUrl, request.targetWidthPx, request.targetHeightPx, request.mediaKind, fetcher, request.purpose)
+                ?.let(CoverUiState::Ready)
+        }
+
+    override suspend fun verifyOffline(request: CoverRequest, readbacks: OfflineMediaReadbacks?, admission: () -> Unit): Boolean =
+        withOfflineAdmission(request, admission) { fetcher ->
+            val proof = readbacks?.let { loader.verifyOffline(request.transportUrl, request.purpose, it, fetcher) }
+            proof ?: (loader.readOffline(request.transportUrl, request.targetWidthPx, request.targetHeightPx, request.mediaKind, fetcher, request.purpose) != null)
+        }
+
+    private suspend inline fun <T> withOfflineAdmission(request: CoverRequest, admission: () -> Unit,
+        read: (CoverMediaFetcher?) -> T): T {
         requirePartition(request)
         val fetcher = mediaFetcher?.prepare(request)
         fetcher?.admit()
         admission()
-        val bitmap = loader.readOffline(request.transportUrl, request.targetWidthPx, request.targetHeightPx, request.mediaKind, fetcher, request.purpose)
+        val result = read(fetcher)
         requirePartition(request)
         admission()
         fetcher?.admit()
-        return bitmap?.let(CoverUiState::Ready)
+        return result
     }
 
     private fun reportCoverFailure(stage: String, url: String, reason: String) {

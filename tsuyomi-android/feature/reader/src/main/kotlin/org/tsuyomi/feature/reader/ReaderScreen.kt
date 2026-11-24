@@ -284,10 +284,11 @@ private fun readerFailureMessage(code: SourceErrorCode): Int = when (code) {
     SourceErrorCode.NETWORK_RESPONSE_TOO_LARGE,
     SourceErrorCode.RATE_LIMITED -> R.string.reader_failure_network
     SourceErrorCode.ORIGIN_NOT_GRANTED -> R.string.reader_failure_permission
-    SourceErrorCode.SESSION_REQUIRED,
+    SourceErrorCode.ACCESS_DENIED -> R.string.reader_failure_access_denied
+    SourceErrorCode.SESSION_REQUIRED -> R.string.reader_failure_login
     SourceErrorCode.VERIFICATION_REQUIRED -> R.string.reader_failure_verification
+    SourceErrorCode.EMPTY_SOURCE_RESPONSE -> R.string.reader_failure_content_missing
     SourceErrorCode.MALFORMED_SOURCE_RESPONSE,
-    SourceErrorCode.EMPTY_SOURCE_RESPONSE,
     SourceErrorCode.INVALID_SEARCH_INPUT,
     SourceErrorCode.SEARCH_CURSOR_EXPIRED,
     SourceErrorCode.SEARCH_UPGRADE_REQUIRED,

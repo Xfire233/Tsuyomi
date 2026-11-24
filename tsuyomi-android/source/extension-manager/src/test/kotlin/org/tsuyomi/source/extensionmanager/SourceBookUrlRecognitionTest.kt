@@ -4,7 +4,6 @@
  */
 package org.tsuyomi.source.extensionmanager
 
-import java.io.File
 import java.net.URI
 import kotlinx.serialization.json.*
 import org.junit.Assert.*
@@ -79,26 +78,36 @@ class SourceBookUrlRecognitionTest {
         assertEquals(SourcePolicyReadExecution(without).grantedRules.size, SourcePolicyReadExecution(withRecognition).grantedRules.size)
     }
 
-    private fun maintainedPublicForumPolicy(): JsonObject {
-        val relative = "tsuyomi-protocol/fixtures/source/policy-cases.json"
-        val file = generateSequence(File(System.getProperty("user.dir"))) { it.parentFile }
-            .map { File(it, relative) }.first { it.isFile }
-        return Json.parseToJsonElement(file.readText()).jsonObject.getValue("cases").jsonArray
-            .first { it.jsonObject.getValue("name").jsonPrimitive.content == "public-forum-recognition-with-native-findpost" }
-            .jsonObject.getValue("value").jsonObject
+    private fun publicForumPolicy(): JsonObject {
+        val host = origin.canonical
+        val nativeReads = Json.parseToJsonElement("""{"version":1,"routes":[
+            {"operation":"forum.resolve","filters":[],"read":{
+                "origin":"$host","path":[{"kind":"literal","value":"forum.php"}],"query":[
+                    {"name":"mod","presence":"required","value":{"kind":"literal","value":"redirect"}},
+                    {"name":"goto","presence":"required","value":{"kind":"literal","value":"findpost"}},
+                    {"name":"ptid","presence":"required","value":{"kind":"binding","name":"threadId","type":"id"}},
+                    {"name":"pid","presence":"required","value":{"kind":"binding","name":"pid","type":"id"}}
+                ],"queryEncoding":"utf-8","method":"GET","body":null,"headers":[],
+                "accept":"text/html,application/xhtml+xml","decode":"auto","cache":"network-only",
+                "referrer":{"origin":"$host","path":[],"query":[],"queryEncoding":"utf-8"},"redirects":[]}}
+        ]}""")
+        val recognized = Json.parseToJsonElement("""{"version":1,"routes":[
+            {"origin":"$host","path":[{"kind":"bookId","prefix":"thread-","suffix":"-1-1.html"}],"query":[]},
+            {"origin":"$host","path":[{"kind":"literal","value":"forum.php"}],"query":[
+                {"name":"mod","value":{"kind":"literal","value":"viewthread"}},
+                {"name":"tid","value":{"kind":"bookId"}}]},
+            {"origin":"$host","path":[{"kind":"literal","value":"forum.php"}],"query":[
+                {"name":"mod","value":{"kind":"literal","value":"viewthread"}},
+                {"name":"tid","value":{"kind":"bookId"}},
+                {"name":"mobile","value":{"kind":"literal","value":"2"}}]}
+        ]}""")
+        return JsonObject(projectionPolicy("synthetic-full-policy") + mapOf("nativeReads" to nativeReads, "recognizedBookUrls" to recognized))
     }
 
-    private fun verifiedPolicy(value: JsonObject): SourcePolicyV1 {
-        val archive = signedFixture(sourceId = projectionSource, networkOrigin = origin.canonical,
-            home = JsonObject(mapOf("enabled" to JsonPrimitive(true))), hostApiMinInclusive = "1.4.0",
-            indexedAssets = mapOf(SourcePolicyV1.ASSET_PATH to value.toString().encodeToByteArray()))
-        return requireNotNull(HxpArchiveVerifier(InMemoryPublisherKeyStore(listOf(archive.publisher)), SemanticVersion.parse("1.4.0"))
-            .verify(archive.bytes).sourcePolicy)
-    }
+    private fun verifiedPolicy(value: JsonObject): SourcePolicyV1 = requireNotNull(projectionPackage(value).sourcePolicy)
 
     @Test fun signedPublicForumAliasesCoexistWithFindpostWithoutAnyRecognitionReadGrant() {
-        // Exact maintained Yamibo declarations, with source/origin replaced by reserved fixture identities only.
-        val declaration = maintainedPublicForumPolicy()
+        val declaration = publicForumPolicy()
         val admitted = verifiedPolicy(declaration)
         val without = verifiedPolicy(JsonObject(declaration - "recognizedBookUrls"))
         val execution = SourcePolicyReadExecution(admitted)
@@ -130,14 +139,62 @@ class SourceBookUrlRecognitionTest {
         assertFalse(execution.surfaces.any { it.matches(URI(search.url)) })
     }
 
+    @Test fun signedDecoratedDetailCoexistsWithBookBoundFavoritePreflightWithoutRecognizingIt() {
+        val base = projectionPolicy("synthetic-full-policy")
+        val favorites = base.getValue("favorites").jsonObject
+        val detail = Json.parseToJsonElement("""{
+            "origin":"${origin.canonical}","path":[{"kind":"literal","value":"detail"},
+                {"kind":"template","parts":[{"kind":"binding","name":"bookId","type":"id"},
+                    {"kind":"literal","value":".html"}]}],"query":[],"queryEncoding":"utf-8",
+            "method":"GET","body":null,"headers":[],"decode":"auto","cache":"network-only",
+            "referrer":null,"redirects":[]
+        }""").jsonObject
+        val preflightPath = Json.parseToJsonElement("""[{"kind":"literal","value":"detail"},
+            {"kind":"binding","name":"bookId","type":"id"}]""")
+        val favoriteSequences = listOf("add", "remove").associateWith { action ->
+            val sequence = favorites.getValue(action).jsonObject
+            val preflight = sequence.getValue("preflight").jsonObject
+            val request = JsonObject(preflight.getValue("request").jsonObject + ("path" to preflightPath))
+            JsonObject(sequence + ("preflight" to JsonObject(preflight + ("request" to request))))
+        }
+        val recognition = Json.parseToJsonElement("""{"version":1,"routes":[{
+            "origin":"${origin.canonical}","path":[{"kind":"literal","value":"detail"},
+                {"kind":"bookId","prefix":"","suffix":".html"}],"query":[]
+        }]}""").jsonObject
+        val declaration = JsonObject(base + mapOf(
+            "favorites" to JsonObject(favorites + favoriteSequences),
+            "nativeReads" to buildJsonObject {
+                put("version", 1)
+                putJsonArray("routes") {
+                    add(buildJsonObject { put("operation", "detail.read"); putJsonArray("filters") {}; put("read", detail) })
+                }
+            },
+            "recognizedBookUrls" to recognition,
+        ))
+        val admitted = verifiedPolicy(declaration)
+        val detailUrl = "${origin.canonical}/detail/123.html"
+        val preflightUrl = "${origin.canonical}/detail/123"
+        assertEquals("123", SourceBookUrlRecognition.recognize(admitted, detailUrl)?.remoteBookId)
+        assertNull(SourceBookUrlRecognition.recognize(admitted, preflightUrl))
+        assertTrue(SourcePolicyReadExecution(admitted).surfaces.any { it.matches(URI(preflightUrl)) })
+        assertTrue(SourceFavoriteNativePolicy(admitted).grantedRules.any {
+            it.method == NetworkMethod.POST && it.initial.matches(URI(preflightUrl))
+        })
+
+        // A recognition declaration alone cannot relabel a protected preflight path as public.
+        assertEquals(HxpVerificationError.CAPABILITY_POLICY_VIOLATION,
+            assertThrows(HxpVerificationException::class.java) { verifiedPolicy(JsonObject(declaration - "nativeReads")) }.error)
+    }
+
     @Test fun signedRecognitionCannotBorrowTheCredentialFamilyEvenWithAFixedPublicLookingQuery() {
-        val declaration = maintainedPublicForumPolicy()
+        val declaration = publicForumPolicy()
         val credential = declaration.getValue("account").jsonObject.getValue("read").jsonObject
         val route = JsonObject(mapOf("origin" to credential.getValue("origin"), "path" to credential.getValue("path"),
             "query" to JsonArray(listOf(JsonObject(mapOf("name" to JsonPrimitive("book"),
                 "value" to JsonObject(mapOf("kind" to JsonPrimitive("bookId")))))))))
         val hostile = JsonObject(declaration + ("recognizedBookUrls" to JsonObject(mapOf("version" to JsonPrimitive(1),
             "routes" to JsonArray(listOf(route))))))
-        assertThrows(HxpVerificationException::class.java) { verifiedPolicy(hostile) }
+        assertEquals(HxpVerificationError.CAPABILITY_POLICY_VIOLATION,
+            assertThrows(HxpVerificationException::class.java) { verifiedPolicy(hostile) }.error)
     }
 }

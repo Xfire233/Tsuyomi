@@ -71,6 +71,7 @@ Contributors can navigate this registry using the checkout alone. Optional assis
 | `tsuyomi-android/docs/phases/PHASE_4.md` | Current Phase 4 partitions, scope, authorization conditions and acceptance | Any P4A/P4B/P4C implementation, scope expansion or closeout | Read affected partition/decision and separate scope from gate outcome | Phase scope; product behavior remains in contracts, authorization in gate/user outcome | Current partition, non-goals, prerequisites and authorization boundary are known | Active Phase |
 | `tsuyomi-android/docs/phases/VERSION_0_5_0_PLAN.md` | 0.5.0 范围、依赖顺序、已选决策、实施检查点与完成标准 | 0.5.0 范围评审、实现／验收审查或后续授权 | 阅读当前检查点和受影响阶段出口，按各 owning contract 区分实现、证据与剩余授权 | 版本计划与检查点记录；不自行激活 EINK 或授予设备／发布权限，不取代 UI／ADR／gate | 范围、已选决策、依赖、证据 owner 与剩余验收／授权边界明确 | Active version plan and checkpoint record |
 | `tsuyomi-android/docs/phases/AGGREGATE_SEARCH_PLAN.md` | 宿主统一跨来源搜索的完整实施范围、来源能力映射、依赖和验收 | 聚合搜索／ESJZone／Yamibo 搜索契约、宿主调度或来源适配工作 | 先读已选决策、当前生产缺口与 S0–S4 出口，再进入对应 UI／source／protocol owner | 新搜索工作包；不替代 UI Constitution／SOURCES，也不重开 0.5.0 gate 或授予运行／发布权限 | 所有来源搜索能力归入同一宿主路径，契约／生产者／消费者／验证逐项闭合 | Active implementation plan; implementation pending |
+| `tsuyomi-android/docs/phases/NETWORK_READING_PERFORMANCE_PLAN.md` | 阅读网络与缓存优化：现状、候选契约、实施进展和分阶段验收 | 快速打开、连续切章、缓存利用或传输栈取舍 | 从 checkpoint 与受控基线开始，按 N0–N6 对照评估 | 局部存储实测不等于阅读器端到端性能或设备授权 | 每个候选按用户可读时刻、成本和回退边界取舍 | Active implementation plan; scoped N0/N1a results |
 
 ## Android architecture and ADR documents
 

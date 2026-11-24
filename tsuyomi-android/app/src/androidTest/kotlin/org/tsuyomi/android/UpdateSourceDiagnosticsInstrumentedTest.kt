@@ -22,6 +22,7 @@ import org.tsuyomi.core.library.UpdateCoordinator
 import org.tsuyomi.feature.browse.BrowseUiState
 import org.tsuyomi.shared.librarydomain.LibraryBook
 import org.tsuyomi.shared.librarydomain.UpdateCandidate
+import org.tsuyomi.shared.librarydomain.UpdateCandidateCapture
 import org.tsuyomi.shared.librarydomain.UpdateSessionStates
 import org.tsuyomi.shared.model.BookIdentity
 import kotlinx.coroutines.runBlocking
@@ -90,6 +91,7 @@ internal class UpdateSourceDiagnosticsInstrumentedTest : SourceFlowInstrumentedT
         try {
             val install = SourceInstallController(context, library)
             install.prepare(Uri.fromFile(archive), context.contentResolver)
+            check(install.state is BrowseUiState.Approval) { "Expected missing-export fixture approval: ${install.state}" }
             val approval = install.state as BrowseUiState.Approval
             install.approve(false, allowUnsignedRisk = true, expectedPackageSha256 = approval.packageSha256)
             val active = requireNotNull(install.activePackage)
@@ -99,7 +101,7 @@ internal class UpdateSourceDiagnosticsInstrumentedTest : SourceFlowInstrumentedT
             val store = RoomUpdateStore(database)
             val probe = UpdateSourceProbe(context, UpdateSourceRuntime(context, library))
             Phase2SourceGateway.resetOperationCounts()
-            withTimeout(10_000) { UpdateCoordinator(store, probe, { listOf(candidate) }).run() }
+            withTimeout(10_000) { UpdateCoordinator(store, probe, { UpdateCandidateCapture(listOf(candidate)) }).run() }
             val snapshot = store.snapshots.first()
             assertEquals(UpdateSessionStates.PARTIAL, snapshot.session?.state)
             assertEquals("UNAVAILABLE", snapshot.sessionItems.single().state)
@@ -124,7 +126,7 @@ internal class UpdateSourceDiagnosticsInstrumentedTest : SourceFlowInstrumentedT
         val entry = manifest.getString("entry")
         contents[entry] = requireNotNull(contents[entry]) + "\nglobalThis.tsuyomiExtension = {};\n".encodeToByteArray()
         val policy = JSONObject("""{
-            "schemaVersion":1,"sourceId":"$sourceId","home":null,"history":null,"favorites":null,"forum":null,
+            "schemaVersion":1,"revision":2,"sourceId":"$sourceId","home":null,"history":null,"favorites":null,"forum":null,
             "account":{"version":1,"read":{"origin":"https://www.wenku8.net",
                 "path":[{"kind":"literal","value":"fixture-native-account"}],"query":[],"queryEncoding":"utf-8",
                 "method":"GET","body":null,"headers":[],"cache":"network-only","decode":"utf-8","referrer":null,"redirects":[]}}

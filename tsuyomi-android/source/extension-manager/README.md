@@ -27,11 +27,13 @@ suspend fun SourceExtensionClient.Companion.open(
 ): SourceExtensionClient
 ```
 
-Only native `MISSING_FUNCTION` gives a null descriptor. Malformed/failed exports remain visible failures; a v1 search attempted on a legacy-only package raises `SEARCH_UPGRADE_REQUIRED`. Legacy public search/author-search signatures remain for immutable consumers and historical tests, not a second maintained production route.
+Only native `MISSING_FUNCTION` permits trying the V1 search descriptor after V2, or reporting a legacy-only package when both are absent. The descriptors and V2 exports must be own callable data properties; an accessor, inherited declaration, non-function, proxy or JavaScript failure does not permit fallback. V2 chapter reading checks `parseChapterV2` before issuing a chapter request. Legacy public search/author-search signatures remain for immutable consumers and historical tests, not a second maintained production route.
 
 V1 enforces GET, network-only transport and no raw cache/last-good/fallback path. Descriptor/build/step results use the existing strict JSON preflight with a smaller search envelope; page admission validates exact request/source identity, normalized URL grants, qualified authors and bounded continuation. `INVALID_SEARCH_INPUT`, `SEARCH_CURSOR_EXPIRED` and `RATE_LIMITED` preserve admitted closed failure arms and search classifications. Unexpected JavaScript throws remain `EXTENSION_RUNTIME_FAILURE`; malformed arms remain `MALFORMED_SOURCE_RESPONSE`.
 
 `searchAdmission` is supplied by the host's exact source/package/trust/credential/query lease. It runs before construction, after response/parse suspensions, and through the gateway after acquiring the process-shared source lane. The host must retire/close this dedicated client when that lease is no longer current; it must never borrow or close a foreground Reader/Home client for aggregate search.
+
+`close()` retires the client immediately and queues QuickJS destruction without blocking the caller. Suspend with `closeAndAwait()` (or scope a temporary client with `useAndAwait`) when the caller must wait for QuickJS destruction, including cancellation cleanup.
 
 Ordinary read methods accept an optional suspending `admission` callback for the host's captured logical operation. The application supplies its original source-option revision before queueing and retains it across dependent reads; an off/on cycle cannot renew that operation. SDK and gateway checks cover shared-lane entry, physical hops, response handling, raw-cache insertion and parsed-result delivery. Local/offline cache ownership remains separate from permission to fetch new bytes. Accepted legacy mutation execution does not borrow this read callback or lose its required settlement path.
 
@@ -157,6 +159,22 @@ From `tsuyomi-android`, after all implementation slices settle:
 ```
 
 Instrumentation uses synthetic verified-package inputs and actual QuickJS/gateway consumers; it contacts no website and uses no account. Device selection and all execution belong to the parent integration owner. Authenticated real-site verification is separate evidence, not established by these fixtures. No checks were run while implementing this slice.
+
+The signed policy vector test supplies an explicit compatible test host when a vector declares a later minimum than the shipping host. It does not raise the production Host API version or replace the separate incompatible-host checks.
+
+Repository preparation rejects a change from the active publisher or retained source identity unless the official catalog authorizes a legacy migration from the exact active archive digest and publisher fingerprint. Migration still requires separate confirmation; exact local import approval does not authorize a repository transition.
+
+The QuickJS lane applies the 8 MiB argument cap to the same UTF-8 byte array it passes to JNI. The SDK maps that host cap to typed `capped` for its modern projection exports, not for native argument-shape errors. Classify-before-parse paths and the projection codec's protocol-required iterative depth guard are unchanged. The focused device selector is `QuickJsRuntimeLaneInstrumentedTest#argumentByteCapAdmitsExactUtf8LimitAndRejectsOneExtraByte` in `:source:quickjs-runtime:connectedDebugAndroidTest`.
+
+### Required release-pair fixture
+
+From the host root, run `python tools/run_extension_pair.py --host-revision <host-commit> --bundle-sha256 <release-input-sha256> --fixtures <absolute-fixture-directory> --output .local/extension-pair-result.json`. Use the exact staged directory containing `pair.json`, the three test-signed packages and synthetic responses from the independent extension producer. No sibling checkout is a Gradle dependency. The runner passes the files only as Android-test assets, compares producer and host schema bytes, tests through an isolated API 29 emulator, and requires a fresh report with exactly `SourcePolicyClientCustodyInstrumentedTest#requiredExactReleasePairInstallsOpensAndReadsAllSources` passed and zero skips. The test restores real archive/module/policy bytes and exercises Wenku8 and ESJZone chapter reading and Yamibo Forum V3 after QuickJS opens each package. It does not cover accounts, live sites or production signing.
+
+The default local `--mode high` and GitHub Actions `--mode ci` use the same fixture and result wiring. Both pass the SHA-256 of the exact staged `pair.json` independently as `releasePairSha256`; the test compares it with the packaged asset before trusting its archive and response digests. Ordinary instrumentation does not supply these inputs.
+
+Use `--fixture-only` in place of the revision and bundle options for a local diagnostic with the matching developer fixture. That output certifies neither commit nor release provenance. The other custody selectors below retain their explicit external-input opt-in; they are not the release gate.
+
+### Additional external custody fixtures
 
 `SourcePolicyClientCustodyInstrumentedTest` (declared in the existing search instrumentation file) additionally requires a device-readable frozen producer fixture root via `sourcePolicyFixtureRoot`, and the signing fixture's raw Ed25519 public key via `sourcePolicyPublisherKeyId` and `sourcePolicyPublisherPublicKeyBase64` instrumentation arguments. It verifies actual archives, grants exact local unsigned consent, activates/restores, then uses their original modules and policy assets in QuickJS. Ordinary runs with no `sourcePolicy` input retain the external-fixture opt-in assumption; supplying any such input requires all fixture/key inputs and fails closed if one is missing. A configured custody run must report zero skips and never substitutes a synthetic `VerifiedHxpPackage`.
 

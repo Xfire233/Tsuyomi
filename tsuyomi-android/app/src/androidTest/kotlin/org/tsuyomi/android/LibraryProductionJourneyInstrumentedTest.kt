@@ -55,6 +55,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.room.withTransaction
 import org.tsuyomi.core.preferences.LibraryPreferencesRepository
 import org.tsuyomi.core.preferences.LibraryRootNodePreference
 import org.tsuyomi.core.preferences.LibraryTabPresentationPreferences
@@ -519,9 +520,7 @@ class LibraryProductionJourneyInstrumentedTest {
             composeRule.onNodeWithContentDescription("搜索").performClick()
             waitForText("搜索书架")
             composeRule.onNode(hasSetTextAction()).performTextReplacement("深层规则-$id")
-            waitForText("深层规则-$id")
-            composeRule.onNode(hasText("深层规则-$id") and hasClickAction() and !hasSetTextAction())
-                .performClick()
+            openLibraryCollectionSearchResult("深层规则-$id")
             composeRule.onNodeWithContentDescription("更多操作").performClick()
             composeRule.onNodeWithText("编辑规则").performClick()
             waitForText("编辑智能收藏夹")
@@ -623,8 +622,7 @@ class LibraryProductionJourneyInstrumentedTest {
             composeRule.onNodeWithContentDescription("搜索").performClick()
             waitForText("搜索书架")
             composeRule.onNode(hasSetTextAction()).performTextReplacement(originalTitle)
-            waitForText(originalTitle)
-            composeRule.onNode(hasText(originalTitle) and hasClickAction() and !hasSetTextAction()).performClick()
+            openLibraryCollectionSearchResult(originalTitle)
             composeRule.onNodeWithContentDescription("更多操作").performClick()
             composeRule.onNodeWithText("编辑规则").performClick()
             composeRule.waitUntil(30_000) {
@@ -854,8 +852,7 @@ class LibraryProductionJourneyInstrumentedTest {
             composeRule.onNodeWithContentDescription("搜索").performClick()
             waitForText("搜索书架")
             composeRule.onNode(hasSetTextAction()).performTextReplacement(title)
-            waitForText(title)
-            composeRule.onNode(hasText(title) and hasClickAction() and !hasSetTextAction()).performClick()
+            openLibraryCollectionSearchResult(title)
             composeRule.onNodeWithContentDescription("更多操作").performClick()
             composeRule.onNodeWithText("编辑规则").performClick()
             composeRule.waitUntil(10_000) {
@@ -877,8 +874,7 @@ class LibraryProductionJourneyInstrumentedTest {
             composeRule.onNodeWithContentDescription("搜索").performClick()
             waitForText("搜索书架")
             composeRule.onNode(hasSetTextAction()).performTextReplacement(title)
-            waitForText(title)
-            composeRule.onNode(hasText(title) and hasClickAction() and !hasSetTextAction()).performClick()
+            openLibraryCollectionSearchResult(title)
             composeRule.onNodeWithContentDescription("更多操作").performClick()
             composeRule.onNodeWithText("编辑规则").performClick()
             composeRule.waitUntil(10_000) {
@@ -977,7 +973,7 @@ class LibraryProductionJourneyInstrumentedTest {
             waitForText("搜索书架")
             composeRule.onNode(hasSetTextAction()).performTextReplacement(title)
             waitForText("智能收藏夹")
-            composeRule.onNode(hasText(title) and hasClickAction() and !hasSetTextAction()).performClick()
+            openLibraryCollectionSearchResult(title)
             composeRule.waitUntil(10_000) {
                 composeRule.onAllNodesWithContentDescription("更多操作").fetchSemanticsNodes().isNotEmpty()
             }
@@ -1575,10 +1571,12 @@ class LibraryProductionJourneyInstrumentedTest {
 
     @Test
     fun mirror_roots_are_default_visible_while_remote_folders_stay_nested() = runBlocking {
-        val repository = (composeRule.activity.application as TsuyomiApplication).libraryRepository
+        val application = composeRule.activity.application as TsuyomiApplication
+        val repository = application.libraryRepository
         val original = libraryPreferences.preferences.first()
         val sourceId = "fixture.mirror.typed-root"
         val now = Instant.parse("2091-01-01T00:00:00Z")
+        check(repository.remoteMirrorBindings().none { it.sourceId == sourceId })
         try {
             libraryPreferences.updateRootNodes(emptyList())
             libraryPreferences.clearWebsiteGroupingOverride(sourceId)
@@ -1627,6 +1625,11 @@ class LibraryProductionJourneyInstrumentedTest {
             assertTrue(controller.isWebsiteGroupingEnabled(sourceId))
             assertEquals(1, controller.state.rootNodePlacements.count { it.id == rootId })
         } finally {
+            application.databaseForTesting.withTransaction {
+                val database = application.databaseForTesting.openHelper.writableDatabase
+                database.execSQL("DELETE FROM remote_mirror_targets WHERE source_id = ?", arrayOf(sourceId))
+                database.execSQL("DELETE FROM remote_mirror_bindings WHERE source_id = ?", arrayOf(sourceId))
+            }
             libraryPreferences.updateRootNodes(original.rootNodes)
             original.websiteGroupingBySource[sourceId]?.let { enabled ->
                 libraryPreferences.updateWebsiteGrouping(sourceId, enabled)
@@ -2207,6 +2210,15 @@ class LibraryProductionJourneyInstrumentedTest {
         val action = if (composeRule.onAllNodesWithText("创建智能收藏夹").fetchSemanticsNodes().isNotEmpty())
             "创建智能收藏夹" else "保存智能收藏夹"
         composeRule.onNodeWithText(action).performScrollTo().performClick()
+    }
+
+    private fun openLibraryCollectionSearchResult(title: String) {
+        // The draft field already exposes the title before debounced results are displayed.
+        val result = composeRule.onNode(hasText(title) and hasClickAction() and !hasSetTextAction())
+        composeRule.waitUntil(conditionDescription = "Visible Library collection result for $title", timeoutMillis = 10_000) {
+            result.isDisplayed()
+        }
+        result.performClick()
     }
 
     private fun waitForText(text: String) {

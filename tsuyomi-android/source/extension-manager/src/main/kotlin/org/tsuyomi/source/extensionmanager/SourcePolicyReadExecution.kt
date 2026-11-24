@@ -55,9 +55,7 @@ internal class SourcePolicyReadExecution(policy: SourcePolicyV1?) {
         }
     }
     val surfaces: List<ProtectedSourceSurface> = buildList {
-        fun reserve(read: SourcePolicyRequest) {
-            add(read.destination.surface()); read.referrer?.let { add(it.surface()) }; read.redirects.forEach { add(it.surface()) }
-        }
+        fun reserve(read: SourcePolicyRequest) = read.forEachUri { add(it.surface()) }
         reads.values.forEach(::reserve); native.filter { it.first.operation != SourcePolicyNativeReadOperation.CHAPTER }.forEach { reserve(it.first.read) }
         listOfNotNull(policy?.favorites?.add, policy?.favorites?.remove).forEach { sequence ->
             reserve(sequence.stateRead); reserve(sequence.verifyRead); sequence.preflight?.let { reserve(it.request) }
@@ -188,7 +186,7 @@ internal class SourcePolicyReadExecution(policy: SourcePolicyV1?) {
         traversal.admission(traversal.lease); traversal.admission(lease)
     }
 
-    /** The trusted parser owns site syntax; retain only complete normalized same-book membership. */
+    /** Retain exact admitted same-book members for reading and the parser's completeness for History. */
     suspend fun admitDirectory(bookId: String, directory: SourceDirectory, context: ProtectedSourceRequestContext,
         response: SourceNetworkResponse, lease: SourceReadLease,
         admission: suspend (SourceReadLease) -> Unit): SourcePolicyDirectoryEvidence {
@@ -206,13 +204,13 @@ internal class SourcePolicyReadExecution(policy: SourcePolicyV1?) {
         }
         require(chapters.size == directory.chapters.size)
         admission(lease)
-        return SourcePolicyDirectoryEvidence(this, bookId, java.util.Collections.unmodifiableMap(chapters), lease, admission)
+        return SourcePolicyDirectoryEvidence(this, bookId, java.util.Collections.unmodifiableMap(chapters), directory.complete, lease, admission)
     }
 
     /** History identifies content; only the retained original-book member supplies its transport URL. */
     suspend fun matchesDirectoryHistoryChapter(bookId: String, history: SourceHistoryChapterV1, chapter: SourceChapter,
         evidence: SourcePolicyDirectoryEvidence, lease: SourceReadLease): Boolean {
-        admitDirectoryChapter(evidence, lease)
+        admitHistoryDirectory(evidence, lease)
         if (history.chapterId != chapter.chapterId || evidence.bookId != bookId || evidence.chapters[chapter.chapterId] != chapter.url) return false
         val matches = history.canonicalUrl == chapter.url
         admitDirectoryChapter(evidence, lease)
@@ -222,7 +220,8 @@ internal class SourcePolicyReadExecution(policy: SourcePolicyV1?) {
     /** Absence is evidence only in this owner's independently admitted complete original-book directory. */
     suspend fun admitHistoryChapterAbsence(bookId: String, history: SourceHistoryChapterV1, directory: SourceDirectory,
         evidence: SourcePolicyDirectoryEvidence, lease: SourceReadLease) {
-        admitDirectoryChapter(evidence, lease)
+        admitHistoryDirectory(evidence, lease)
+        if (!directory.complete) throw SourceProjectionException(SourceFailureCodeV1.INCOMPLETE)
         if (evidence.bookId != bookId || lease.sourceId != sourceId ||
             directory.bookIdentity.sourceId != sourceId || directory.bookIdentity.remoteBookId != bookId ||
             directory.chapters.size != evidence.chapters.size || evidence.chapters.containsKey(history.chapterId))
@@ -234,6 +233,12 @@ internal class SourcePolicyReadExecution(policy: SourcePolicyV1?) {
                 throw SourceProjectionException(SourceFailureCodeV1.MALFORMED)
         }
         admitDirectoryChapter(evidence, lease)
+    }
+
+    private suspend fun admitHistoryDirectory(evidence: SourcePolicyDirectoryEvidence, lease: SourceReadLease) {
+        admitDirectoryChapter(evidence, lease)
+        // A range-only directory is presentable, but does not prove exact-ID absence for import.
+        if (!evidence.complete || evidence.chapters.isEmpty()) throw SourceProjectionException(SourceFailureCodeV1.INCOMPLETE)
     }
 
     /** Exact captured chapter membership plus the same live package/grant/credential/owner authority. */
@@ -312,7 +317,13 @@ private fun SourcePolicyRequest.rule(operation: String, observeRedirect: Boolean
     require(headers.isEmpty())
     return ProtectedSourceReadRule(operation, destination.surface(), redirects.map { it.surface() }, referrer?.surface(), accept, observeRedirect, method)
 }
-private fun SourcePolicyRequest.uris(): List<SourcePolicyUri> = listOf(destination) + listOfNotNull(referrer) + redirects
+internal inline fun SourcePolicyRequest.forEachUri(action: (SourcePolicyUri) -> Unit) {
+    action(destination)
+    referrer?.let(action)
+    redirects.forEach(action)
+}
+
+private fun SourcePolicyRequest.uris(): List<SourcePolicyUri> = buildList { forEachUri { add(it) } }
 private fun SourcePolicyUri.values(): List<SourcePolicyValue> = path.flatMap {
     if (it is SourcePolicyValue.Template) it.parts else listOf(it)
 } + query.map { it.value }
@@ -380,6 +391,7 @@ internal class SourcePolicyDirectoryEvidence internal constructor(
     internal val owner: SourcePolicyReadExecution,
     internal val bookId: String,
     internal val chapters: Map<String, String>,
+    internal val complete: Boolean,
     internal val lease: SourceReadLease,
     internal val admission: suspend (SourceReadLease) -> Unit,
     internal val contexts: MutableMap<String, ProtectedSourceRequestContext> = mutableMapOf(),

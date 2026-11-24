@@ -98,13 +98,48 @@ sealed interface CoverUiState {
     data class Fallback(val spec: FallbackSpec) : CoverUiState
 }
 
+/** Exact bytes prepared under the original download owner, verified against current disk. */
+class OfflineMediaReadback internal constructor(
+    private val read: suspend (OfflineMediaReadbacks?, () -> Unit) -> Boolean,
+) {
+    /** Reads disk without fetching or decoding. A successful read can supply proof to the same batch. */
+    suspend fun verify(readbacks: OfflineMediaReadbacks? = null, admission: () -> Unit): Boolean = read(readbacks, admission)
+}
+
+internal const val OFFLINE_MEDIA_ENTRY_LIMIT = 4_000
+internal data class OfflineMediaFingerprint(val size: Int, val digest: ByteArray)
+
+/** Short-lived evidence for one download batch, retaining no source references, payloads or bitmaps. */
+class OfflineMediaReadbacks {
+    private var owner: Any? = null
+    private val byPath = LinkedHashMap<String, OfflineMediaFingerprint>()
+
+    internal fun record(owner: Any, path: String, fingerprint: OfflineMediaFingerprint) {
+        if (this.owner !== owner) {
+            this.owner = owner
+            byPath.clear()
+        }
+        byPath.remove(path)
+        byPath[path] = fingerprint
+        if (byPath.size > OFFLINE_MEDIA_ENTRY_LIMIT) {
+            byPath.keys.iterator().apply { next(); remove() }
+        }
+    }
+
+    internal fun find(owner: Any, path: String): OfflineMediaFingerprint? =
+        if (this.owner === owner) byPath[path] else null
+}
+
 interface CoverRepository {
     fun cached(request: CoverRequest): CoverUiState.Ready?
     fun observe(request: CoverRequest): Flow<CoverUiState>
-    /** Success requires actual validated private disk bytes, guarded at the atomic replacement. */
-    suspend fun cacheForOffline(request: CoverRequest, commit: suspend (suspend () -> Unit) -> Unit)
+    /** Validate and cache one resource; callers must verify every returned readback after all batch writes. */
+    suspend fun cacheForOffline(request: CoverRequest, commit: suspend (suspend () -> Unit) -> Unit): OfflineMediaReadback
     /** Read actual admitted disk bytes only; never fetch missing offline resources or trust memory alone. */
     suspend fun readOffline(request: CoverRequest, admission: () -> Unit): CoverUiState.Ready?
+    /** Independently admits an offline status check, using only this batch's matching byte evidence. */
+    suspend fun verifyOffline(request: CoverRequest, readbacks: OfflineMediaReadbacks?, admission: () -> Unit): Boolean =
+        readOffline(request, admission) != null
     fun close() = Unit
 }
 

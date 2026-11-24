@@ -20,10 +20,11 @@ class SourcePolicyExternalChapterTest {
         }
         val chapter = SourceChapter("opaque", "Chapter", "https://source.example/unrelated/tree/content?id=42")
         val request = SourceNetworkRequest(chapter.url, NetworkMethod.GET, decode = DecodeMode.UTF8, cache = NetworkCacheMode.NETWORK_ONLY)
-        suspend fun evidence(): SourcePolicyDirectoryEvidence {
+        fun directory(complete: Boolean) = SourceDirectory(BookIdentity.Remote(projectionSource, "book"), listOf(chapter), complete = complete)
+        suspend fun evidence(observed: SourceDirectory = directory(complete = true)): SourcePolicyDirectoryEvidence {
             val built = SourceNetworkRequest("https://source.example/history", NetworkMethod.GET, decode = DecodeMode.UTF8, cache = NetworkCacheMode.NETWORK_ONLY)
             val context = requireNotNull(execution.builtContext(SourcePolicyNativeReadOperation.DIRECTORY, built, mapOf(SourcePolicyBindingName.BOOK_ID to "book")))
-            return execution.admitDirectory("book", SourceDirectory(BookIdentity.Remote(projectionSource, "book"), listOf(chapter)),
+            return execution.admitDirectory("book", observed,
                 context, projectionResponse(built.url).copy(text = "No native directory HTML grammar"), lease) { it.admission() }
         }
     }
@@ -33,6 +34,46 @@ class SourcePolicyExternalChapterTest {
         assertEquals(h.request, context.request)
         assertEquals("chapter.read", context.rule.operation)
     }
+
+    @Test fun partialProofAdmitsKnownReadingButNeitherHistoryMatchNorAbsence() = runBlocking {
+        val h = Harness()
+        val directory = h.directory(complete = false)
+        val evidence = h.evidence(directory)
+        val known = SourceHistoryChapterV1(h.chapter.chapterId, h.chapter.title, h.chapter.url)
+        val absent = SourceHistoryChapterV1("unseen", "Unseen chapter", h.chapter.url + "&other=1")
+        val context = h.execution.directoryChapterContext("book", h.chapter, h.request, evidence, h.lease)
+        assertEquals(h.request, context.request)
+        suspend fun incomplete(action: suspend () -> Unit) {
+            try {
+                action()
+                throw AssertionError("Partial directory admitted as History evidence")
+            } catch (failure: SourceProjectionException) {
+                assertEquals(SourceFailureCodeV1.INCOMPLETE, failure.code)
+            }
+        }
+        incomplete { h.execution.matchesDirectoryHistoryChapter("book", known, h.chapter, evidence, h.lease) }
+        incomplete { h.execution.admitHistoryChapterAbsence("book", absent, directory, evidence, h.lease) }
+        incomplete {
+            h.execution.admitHistoryChapterAbsence("book", absent, directory.copy(complete = true), evidence, h.lease)
+        }
+        val complete = directory.copy(complete = true)
+        val completeEvidence = h.evidence(complete)
+        assertTrue(h.execution.matchesDirectoryHistoryChapter("book", known, h.chapter, completeEvidence, h.lease))
+        h.execution.admitHistoryChapterAbsence("book", absent, complete, completeEvidence, h.lease)
+        incomplete { h.execution.admitHistoryChapterAbsence("book", absent, directory, completeEvidence, h.lease) }
+    }
+
+    @Test fun rangeOnlyDirectoryCannotProveExactHistoryAbsence() = runBlocking {
+        val h = Harness()
+        val directory = h.directory(complete = true).copy(chapters = emptyList(), unavailableChapterRanges = listOf(1..238))
+        val evidence = h.evidence(directory)
+        val prior = SourceHistoryChapterV1(h.chapter.chapterId, h.chapter.title, h.chapter.url)
+        val failure = assertThrows(SourceProjectionException::class.java) {
+            runBlocking { h.execution.admitHistoryChapterAbsence("book", prior, directory, evidence, h.lease) }
+        }
+        assertEquals(SourceFailureCodeV1.INCOMPLETE, failure.code)
+    }
+
     @Test fun unlistedChapterOrBorrowedBookCannotAcquireExactReadContext() = runBlocking {
         val h = Harness(); val evidence = h.evidence()
         for ((book, chapter) in listOf("other" to h.chapter, "book" to h.chapter.copy(chapterId = "unlisted"),

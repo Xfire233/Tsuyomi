@@ -15,11 +15,13 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.tsuyomi.core.database.RoomLibraryRepository
 import org.tsuyomi.core.network.DirectActionTokenRegistry
+import org.tsuyomi.core.security.CredentialStorageException
 import org.tsuyomi.core.webview.CapturedVerifiedPage
 import org.tsuyomi.shared.sourcecontract.SourceSearchDescriptor
 import org.tsuyomi.shared.sourcecontract.SourceSearchRequest
 import org.tsuyomi.shared.sourcecontract.SourceSearchPage
 import org.tsuyomi.source.extensionmanager.PausedSourceSearch
+import org.tsuyomi.source.extensionmanager.PreparedPausedSearchPage
 import org.tsuyomi.source.extensionmanager.SourceExtensionClient
 import org.tsuyomi.source.extensionmanager.SourceFailureCodeV1
 import org.tsuyomi.source.extensionmanager.SourcePolicyNativeReadOperation
@@ -34,9 +36,15 @@ internal interface SourceSearchSessionProvider {
     suspend fun retainedEvidence(sourceId: String): UpdateSource? = evidence(sourceId)
     suspend fun sourceEnabled(sourceId: String): Boolean = true
     suspend fun unavailableReason(sourceId: String): String? = if (evidence(sourceId) == null) "来源不可用或未受信任" else null
+    /** Final authority for in-memory admission, independent of any disk write. */
+    suspend fun publishPage(source: UpdateSource, publish: () -> Unit) {
+        if (!isCurrent(source)) throw CancellationException("Search page source retired")
+        currentCoroutineContext().ensureActive()
+        publish()
+    }
     /** Advisory IO preflight only; never authorizes durable publication. */
-    fun cacheAuthorityMatches(source: UpdateSource): Boolean
-    /** Guards the actual non-suspending replacement after staging with the captured authority. */
+    suspend fun cacheAuthorityMatches(source: UpdateSource): Boolean = isCurrent(source)
+    /** Guards the actual replacement after the search store has reserved quota on IO. */
     suspend fun publishCache(source: UpdateSource, commit: () -> Unit)
     suspend fun open(source: UpdateSource, admission: suspend (SourceSearchRequest) -> Unit): SourceSearchSession
     suspend fun covers(source: UpdateSource): Pair<SourceCoverCache, SourceCoverCacheState>?
@@ -48,7 +56,10 @@ internal interface SourceSearchSession : Closeable {
     suspend fun descriptor(): SourceSearchDescriptor?
     suspend fun page(request: SourceSearchRequest): SourceSearchPage
     fun paused(requestId: String): PausedSourceSearch?
+    suspend fun canUseForegroundPage(paused: PausedSourceSearch, snapshot: CapturedVerifiedPage): Boolean
+    suspend fun prepareForegroundPage(paused: PausedSourceSearch, snapshot: CapturedVerifiedPage): PreparedPausedSearchPage?
     suspend fun resume(paused: PausedSourceSearch, snapshot: CapturedVerifiedPage): SourceSearchPage
+    suspend fun closeAndAwait() = close()
 }
 
 internal class InstalledSourceSearchSessionProvider(
@@ -59,7 +70,7 @@ internal class InstalledSourceSearchSessionProvider(
     private val context = context.applicationContext
     private val runtime by lazy { UpdateSourceRuntime(this.context, library, SourceGatewayFactory::searchCredentialAuthority) }
     private val sessionGeneration = AtomicLong()
-    private val normalizedStore by lazy { NormalizedSourceStore(this.context) }
+    private val normalizedStore by lazy { openSearchStorage { NormalizedSourceStore(this.context) } }
 
     override suspend fun installed(): List<VerifiedHxpPackage> = installer.trustedInstalledSources()
     override fun decorateSummaries(
@@ -67,8 +78,12 @@ internal class InstalledSourceSearchSessionProvider(
         items: List<org.tsuyomi.shared.sourcecontract.SourceBookSummary>,
     ): List<org.tsuyomi.shared.sourcecontract.SourceBookSummary> {
         if (items.isEmpty()) return items
-        val owner = SourceGatewayFactory.durableOwner(context, source.packageInfo)
-        return items.map { normalizedStore.bookWithPersistedCover(it, owner) }
+        return searchStorageOrNull {
+            val owner = try { SourceGatewayFactory.durableOwner(context, source.packageInfo) }
+            catch (_: CredentialStorageException) { return items }
+            val store = normalizedStore
+            decodeStoredValue { items.map { store.bookWithPersistedCover(it, owner) } }
+        } ?: items
     }
     override suspend fun evidence(sourceId: String): UpdateSource? = withContext(Dispatchers.IO) { runtime.currentSource(sourceId) }
     override suspend fun sourceEnabled(sourceId: String): Boolean = withContext(Dispatchers.IO) {
@@ -89,22 +104,38 @@ internal class InstalledSourceSearchSessionProvider(
         return current.lease == source.lease && current.packageInfo.packageSha256 == source.packageInfo.packageSha256 &&
             current.packageInfo.effectiveGrantFingerprint == source.packageInfo.effectiveGrantFingerprint
     }
-    override fun cacheAuthorityMatches(source: UpdateSource): Boolean = kotlinx.coroutines.runBlocking {
-        isCurrent(source)
-    }
-    override suspend fun publishCache(source: UpdateSource, commit: () -> Unit) {
+    private suspend fun withCurrentSource(source: UpdateSource, publish: suspend () -> Unit) {
         SourceGatewayFactory.withSourcePublication(context) {
-            if (!isCurrent(source)) throw CancellationException("Search cache source retired")
-            library.withSourceEnabledRevision(source.lease.sourceId, source.lease.sourceEnabledRevision) {
-                withContext(Dispatchers.Main.immediate) {
-                    SourceGatewayFactory.withSourceCredentialPublication(context) {
-                        if (SourceGatewayFactory.searchCredentialAuthority(context, source.packageInfo) != source.lease.credentialRevision ||
-                            SourceGatewayFactory.credentialStorageRevision(context, source.packageInfo) != source.lease.credentialStorageRevision)
-                            throw CancellationException("Search cache credentials retired")
-                        commit()
-                    }
-                }
+            if (!isCurrent(source)) throw CancellationException("Search source retired")
+            library.withSourceEnabledRevision(source.lease.sourceId, source.lease.sourceEnabledRevision, publish)
+        }
+    }
+
+    private fun requireCurrentCredentials(source: UpdateSource) {
+        val current = try {
+            SourceGatewayFactory.credentialStorageRevision(context, source.packageInfo) == source.lease.credentialStorageRevision &&
+                SourceGatewayFactory.searchCredentialAuthority(context, source.packageInfo) == source.lease.credentialRevision
+        } catch (_: CredentialStorageException) { false }
+        if (!current) throw CancellationException("Search credentials retired")
+    }
+
+    override suspend fun publishPage(source: UpdateSource, publish: () -> Unit) = withCurrentSource(source) {
+        withContext(Dispatchers.Main.immediate) {
+            val operation = currentCoroutineContext()
+            SourceGatewayFactory.withSourceCredentialPublication(context) {
+                requireCurrentCredentials(source)
+                operation.ensureActive()
+                publish()
             }
+        }
+    }
+
+    override suspend fun publishCache(source: UpdateSource, commit: () -> Unit) = withCurrentSource(source) {
+        // Use the same custody as browser replacement without dispatching the atomic move to Main.
+        (context as TsuyomiApplication).sourceCredentials.withPublication {
+            requireCurrentCredentials(source)
+            currentCoroutineContext().ensureActive()
+            commit()
         }
     }
     override suspend fun covers(source: UpdateSource): Pair<SourceCoverCache, SourceCoverCacheState>? = withContext(Dispatchers.IO) {
@@ -196,6 +227,10 @@ internal class InstalledSourceSearchSessionProvider(
                         return decorated
                     }
                     override fun paused(requestId: String): PausedSourceSearch? = if (closed.get()) null else client.pausedSearch(requestId)
+                    override suspend fun canUseForegroundPage(paused: PausedSourceSearch, snapshot: CapturedVerifiedPage): Boolean =
+                        client.canUsePausedSearchPage(paused, snapshot.requestUrl, snapshot.pageUrl, snapshot.html)
+                    override suspend fun prepareForegroundPage(paused: PausedSourceSearch, snapshot: CapturedVerifiedPage): PreparedPausedSearchPage? =
+                        client.preparePausedSearchPage(paused, snapshot.requestUrl, snapshot.pageUrl, snapshot.html)
                     override suspend fun resume(paused: PausedSourceSearch, snapshot: CapturedVerifiedPage): SourceSearchPage {
                         admitAuthority()
                         val gateway = SourceGatewayFactory.createVerifiedPage(context, source.packageInfo, snapshot, tokens)
@@ -209,6 +244,10 @@ internal class InstalledSourceSearchSessionProvider(
                             client.close()
                         }
                     }
+                    override suspend fun closeAndAwait() {
+                        closed.set(true)
+                        client.closeAndAwait()
+                    }
                 }.also {
                     opened = it
                     admitAuthority()
@@ -216,7 +255,9 @@ internal class InstalledSourceSearchSessionProvider(
             }
         } catch (failure: Throwable) {
             // Includes cancellation while dispatching the newly opened IO client back to its caller.
-            opened?.close()
+            try { opened?.closeAndAwait() } catch (cleanup: Throwable) {
+                if (cleanup !== failure) failure.addSuppressed(cleanup)
+            }
             throw failure
         }
     }

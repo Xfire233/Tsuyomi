@@ -8,12 +8,14 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -37,13 +39,36 @@ class QuickJsRuntimeLaneInstrumentedTest {
     }
 
     @Test
+    fun argumentByteCapAdmitsExactUtf8LimitAndRejectsOneExtraByte() = runBlocking {
+        QuickJsRuntimeLane("argument-byte-limit", QuickJsRuntimeLimits(4L * 1024 * 1024, 5_000)).use { lane ->
+            lane.evaluateModule("globalThis.tsuyomiExtension = {echo: value => value};".encodeToByteArray(), "echo.mjs")
+            val value = "界😀"
+            val prefix = "[\"$value\"]"
+            val padding = 8 * 1024 * 1024 - prefix.encodeToByteArray().size
+            val atLimit = prefix.padEnd(prefix.length + padding)
+            assertEquals("\"$value\"", lane.callJson("echo", atLimit))
+
+            try {
+                lane.callJson("echo", "$atLimit ")
+                throw AssertionError("Expected host argument byte cap")
+            } catch (_: QuickJsArgumentLimitException) {
+                // The serialized UTF-8 bytes, not the UTF-16 code units, determine admission.
+            }
+        }
+    }
+
+    @Test
     fun inspectsOwnCallableExportsWithoutInvokingFunctionsGettersOrProxyTraps() = runBlocking {
-        for (definition in listOf(
-            "{ parser: () => { calls++; return null; } }",
-            "{ get parser() { calls++; return () => null; } }",
-            "Object.create({parser: () => null})",
-            "{ parser: 42 }",
-            "new Proxy({parser: () => null}, {getOwnPropertyDescriptor() { calls++; return undefined; }})",
+        val invalid = QuickJsRuntimeError.INVALID_FUNCTION_DECLARATION
+        for ((definition, expected) in listOf(
+            "{ parser: () => { calls++; return null; } }" to null,
+            "Object.create(null)" to QuickJsRuntimeError.MISSING_FUNCTION,
+            "{ get parser() { calls++; throw new Error('not a parser call'); } }" to invalid,
+            "Object.create({parser: () => null})" to invalid,
+            "{ parser: 42 }" to invalid,
+            "{ parser: undefined }" to invalid,
+            "{ parser: new Proxy(() => null, {apply() { calls++; return null; }}) }" to invalid,
+            "new Proxy({parser: () => null}, {getOwnPropertyDescriptor() { calls++; return undefined; }})" to invalid,
         )) {
             QuickJsRuntimeLane("export-inspection", QuickJsRuntimeLimits(4L * 1024 * 1024, 1_000)).use { lane ->
                 lane.evaluateModule("""
@@ -51,10 +76,14 @@ class QuickJsRuntimeLaneInstrumentedTest {
                     globalThis.tsuyomiExtension = $definition;
                     Object.defineProperty(globalThis.tsuyomiExtension, 'count', {value: () => calls});
                 """.trimIndent().encodeToByteArray(), "exports.mjs")
-                val accepted = try { lane.requireFunctions(setOf("parser")); true }
-                catch (error: QuickJsRuntimeException) { assertEquals(QuickJsRuntimeError.MISSING_FUNCTION, error.error); false }
-                assertEquals(definition.startsWith("{ parser: ()"), accepted)
+                if (expected == null) {
+                    lane.requireFunctions(setOf("parser"))
+                } else {
+                    expect(expected) { lane.requireFunctions(setOf("parser")) }
+                    expect(expected) { lane.callJson("parser", "[]", requireOwnFunction = true) }
+                }
                 assertEquals("0", lane.callJson("count", "[]"))
+                if (expected == null) assertEquals("null", lane.callJson("parser", "[]", requireOwnFunction = true))
             }
         }
     }
@@ -65,11 +94,13 @@ class QuickJsRuntimeLaneInstrumentedTest {
             lane.evaluateModule("""
                 Object.defineProperty(globalThis, 'tsuyomiExtension', {get() { throw new Error('must not execute'); }});
             """.trimIndent().encodeToByteArray(), "accessor.mjs")
-            try { lane.requireFunctions(setOf("parser")); throw AssertionError("Expected missing own data export") }
-            catch (error: QuickJsRuntimeException) { assertEquals(QuickJsRuntimeError.MISSING_FUNCTION, error.error) }
+            expect(QuickJsRuntimeError.INVALID_FUNCTION_DECLARATION) { lane.requireFunctions(setOf("parser")) }
+            expect(QuickJsRuntimeError.INVALID_FUNCTION_DECLARATION) { lane.callJson("parser", "[]", requireOwnFunction = true) }
+            expect(QuickJsRuntimeError.JS_EXCEPTION) { lane.callJson("parser", "[]") }
         }
         QuickJsRuntimeLane("legacy-inspection", QuickJsRuntimeLimits(4L * 1024 * 1024, 1_000)).use { lane ->
-            lane.evaluateModule("globalThis.tsuyomiExtension = {sum: (a,b) => a+b};".encodeToByteArray(), "legacy.mjs")
+            lane.evaluateModule("globalThis.tsuyomiExtension = Object.create({get sum() { return (a,b) => a+b; }});"
+                .encodeToByteArray(), "legacy.mjs")
             assertEquals("5", lane.callJson("sum", "[2,3]"))
         }
     }
@@ -90,8 +121,7 @@ class QuickJsRuntimeLaneInstrumentedTest {
                     get() { throw new Error('private response getter must never execute'); }
                 });
             """.trimIndent().encodeToByteArray(), "replace-export.mjs")
-            try { lane.requireFunctions(names); throw AssertionError("Expected missing own data export") }
-            catch (error: QuickJsRuntimeException) { assertEquals(QuickJsRuntimeError.MISSING_FUNCTION, error.error) }
+            expect(QuickJsRuntimeError.INVALID_FUNCTION_DECLARATION) { lane.requireFunctions(names) }
         }
     }
 
@@ -254,6 +284,93 @@ class QuickJsRuntimeLaneInstrumentedTest {
         }
     }
 
+    @Test
+    fun cancellationSurvivesReplacementCreationReplayAndFinalPreparation() = runBlocking {
+        for (boundary in listOf("created", "replay-armed", "call-armed")) {
+            val lane = QuickJsRuntimeLane(boundary, QuickJsRuntimeLimits(4L * 1024 * 1024, 5_000))
+            val reached = CompletableDeferred<Unit>()
+            val release = CountDownLatch(1)
+            val pause = {
+                reached.complete(Unit)
+                check(release.await(5, TimeUnit.SECONDS)) { "Timed out holding $boundary" }
+            }
+            try {
+                lane.evaluateModule(resetFixtureModule(), "handoff.mjs")
+                expect(QuickJsRuntimeError.JS_EXCEPTION) { lane.callJson("fail", "[]") }
+                when (boundary) {
+                    "created" -> lane.onNextHandleCreatedForTest(pause)
+                    "replay-armed" -> lane.onNextOperationArmedForTest(pause)
+                    else -> lane.onNextOperationArmedForTest { lane.onNextOperationArmedForTest(pause) }
+                }
+                val cancelled = async { lane.callJson("state", "[]") }
+                withTimeout(5_000) { reached.await() }
+                cancelled.cancelAndJoin()
+                val fresh = CompletableDeferred<Unit>()
+                lane.onNextHandleCreatedForTest { fresh.complete(Unit) }
+                release.countDown()
+                assertEquals("\"clean\"", withTimeout(5_000) { lane.callJson("state", "[]") })
+                assertTrue("Cancelled $boundary runtime was reused", fresh.isCompleted)
+            } finally {
+                release.countDown()
+                lane.closeAndAwait()
+            }
+        }
+    }
+
+    @Test
+    fun closeReturnsWhileArmedReplayIsHeldAndExplicitWaitersJoinNativeDestruction() = runBlocking {
+        val lane = QuickJsRuntimeLane("retire-replay", QuickJsRuntimeLimits(4L * 1024 * 1024, 5_000))
+        val reached = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        try {
+            lane.evaluateModule(resetFixtureModule(), "retire.mjs")
+            expect(QuickJsRuntimeError.JS_EXCEPTION) { lane.callJson("fail", "[]") }
+            lane.onNextOperationArmedForTest {
+                reached.complete(Unit)
+                check(release.await(5, TimeUnit.SECONDS)) { "Timed out holding replay" }
+            }
+            val active = async {
+                try {
+                    lane.callJson("state", "[]")
+                    throw AssertionError("Expected cancelled replay")
+                } catch (failure: QuickJsRuntimeException) {
+                    failure
+                }
+            }
+            withTimeout(5_000) { reached.await() }
+            lane.close()
+            expect(QuickJsRuntimeError.CLOSED) { lane.requireFunctions(setOf("state")) }
+            val firstWaiter = async(start = CoroutineStart.UNDISPATCHED) { lane.closeAndAwait() }
+            val secondWaiter = async(start = CoroutineStart.UNDISPATCHED) { lane.closeAndAwait() }
+            assertFalse("Close must not complete the held operation", active.isCompleted)
+            assertFalse("First waiter returned before lane could destroy its handle", firstWaiter.isCompleted)
+            assertFalse("Repeated wait did not join the same retirement", secondWaiter.isCompleted)
+            secondWaiter.cancel()
+            assertFalse("Cancelled waiter must still await destruction", secondWaiter.isCompleted)
+            release.countDown()
+            withTimeout(5_000) {
+                val failure = active.await()
+                assertEquals(QuickJsRuntimeError.CANCELLED, failure.error)
+                assertEquals("Cancellation must reach JNI replay before the next preparation",
+                    "CANCELLED", (failure.cause as? QuickJsNativeException)?.message)
+                firstWaiter.await()
+                secondWaiter.join()
+            }
+        } finally {
+            release.countDown()
+            lane.closeAndAwait()
+        }
+    }
+
+    private suspend fun expect(expected: QuickJsRuntimeError, action: suspend () -> Any?) {
+        try {
+            action()
+            throw AssertionError("Expected $expected")
+        } catch (error: QuickJsRuntimeException) {
+            assertEquals(expected, error.error)
+        }
+    }
+
     private fun resetFixtureModule(): ByteArray = """
         globalThis.extensionState = "clean";
         globalThis.tsuyomiExtension = {
@@ -261,6 +378,7 @@ class QuickJsRuntimeLaneInstrumentedTest {
                 globalThis.extensionState = "poisoned";
                 while (true) {}
             },
+            fail: () => { throw new Error('force context rebuild'); },
             state: () => globalThis.extensionState,
         };
     """.trimIndent().encodeToByteArray()

@@ -39,6 +39,7 @@ import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
+import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.espresso.Espresso.pressBack
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicInteger
@@ -56,6 +57,7 @@ import org.tsuyomi.core.preferences.DisplayPreference
 import org.tsuyomi.core.preferences.DisplayPreferences
 import org.tsuyomi.core.ui.theme.TsuyomiTheme
 import org.tsuyomi.shared.locator.DocumentIdentity
+import org.tsuyomi.shared.locator.LocatorPrecision
 import org.tsuyomi.shared.locator.ReaderLocator
 import org.tsuyomi.shared.locator.bookmarkPositionKey
 import org.tsuyomi.shared.sourcecontract.ReaderNavigationTarget
@@ -86,7 +88,7 @@ class ReaderBookmarkInstrumentedTest {
             chapterProgress = 0.8,
         )
         val legacy = ReaderLocator(
-            document = firstIdentity.copy(contentId = "chapter-2"),
+            document = DocumentIdentity(firstIdentity.book, "chapter-2"),
             chapterProgress = 0.0,
             capturedAt = Instant.EPOCH,
         )
@@ -119,17 +121,40 @@ class ReaderBookmarkInstrumentedTest {
         composeRule.onNodeWithTag("reader-bookmark-list").assertIsDisplayed()
         composeRule.onNodeWithText("paragraph-7 · 第 9 字").assertIsDisplayed()
         composeRule.onNodeWithText("paragraph-7 · 第 43 字").assertIsDisplayed()
-        composeRule.onNodeWithText("旧版章节起点（降级定位）").assertIsDisplayed()
+        val list = composeRule.onNodeWithTag("reader-bookmark-list")
+        val legacyRowTag = "reader-bookmark-row-${legacy.bookmarkPositionKey()}"
+        val legacyLabel = InstrumentationRegistry.getInstrumentation().targetContext
+            .getString(R.string.reader_bookmark_legacy_chapter_start)
+        list.performScrollToNode(hasTestTag(legacyRowTag))
+        composeRule.onNode(hasText(legacyLabel) and hasTestTag(legacyRowTag)).assertIsDisplayed().performClick()
+        composeRule.runOnIdle {
+            assertEquals(legacy, selected.value)
+            assertEquals(LocatorPrecision.DEGRADED, selected.value?.precision)
+        }
 
-        composeRule.onNodeWithTag("reader-bookmark-row-${second.bookmarkPositionKey()}").performClick()
+        val firstRowTag = "reader-bookmark-row-${first.bookmarkPositionKey()}"
+        val secondRowTag = "reader-bookmark-row-${second.bookmarkPositionKey()}"
+        list.performScrollToNode(hasTestTag(firstRowTag))
+        composeRule.onNodeWithTag(firstRowTag).performClick()
+        composeRule.runOnIdle { assertEquals(first, selected.value) }
+        list.performScrollToNode(hasTestTag(secondRowTag))
+        composeRule.onNodeWithTag(secondRowTag).performClick()
         composeRule.runOnIdle {
             assertEquals(second, selected.value)
             assertEquals(firstIdentity, selected.value?.document)
         }
 
+        list.performScrollToNode(hasTestTag(firstRowTag))
         composeRule.onNodeWithTag("reader-bookmark-remove-${first.bookmarkPositionKey()}").performClick()
-        composeRule.onNodeWithTag("reader-bookmark-row-${first.bookmarkPositionKey()}").assertDoesNotExist()
-        composeRule.onNodeWithTag("reader-bookmark-row-${second.bookmarkPositionKey()}").assertExists()
+        composeRule.onNodeWithTag(firstRowTag).assertDoesNotExist()
+        list.performScrollToNode(hasTestTag(secondRowTag))
+        composeRule.onNodeWithTag(secondRowTag).assertIsDisplayed()
+        list.performScrollToNode(hasTestTag(legacyRowTag))
+        composeRule.onNodeWithTag(legacyRowTag).assertIsDisplayed()
+        composeRule.runOnIdle {
+            assertEquals(listOf(second, legacy), bookmarks.value)
+            assertEquals(second, selected.value)
+        }
     }
 
     @Test

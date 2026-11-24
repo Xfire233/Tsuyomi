@@ -12,11 +12,13 @@ import javax.crypto.KeyGenerator
 import javax.crypto.Mac
 import javax.crypto.SecretKey
 import java.net.URI
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import java.security.MessageDigest
 import org.tsuyomi.core.files.QuotaFileStore
@@ -46,6 +48,7 @@ import org.tsuyomi.shared.sourcecontract.SourceCookieMode
 import org.tsuyomi.core.security.SourceCredentialPartition
 import org.tsuyomi.core.security.VerifiedBrowserSessionStore
 import org.tsuyomi.source.extensionmanager.VerifiedHxpPackage
+import org.tsuyomi.source.extensionmanager.WENKU8_SOURCE_ID
 import org.tsuyomi.source.extensionmanager.HxpRemoteOperationPolicy
 import org.tsuyomi.source.extensionmanager.HxpRemoteParameter
 import org.tsuyomi.source.extensionmanager.HxpUpdateCheckPolicy
@@ -59,6 +62,21 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 internal object SourceGatewayFactory {
+    private val rawCaches = ConcurrentHashMap<File, FileHostNetworkCache>()
+
+    private fun rawCache(context: Context, partition: String): HostNetworkCache {
+        return rawCaches.computeIfAbsent(context.cacheDir.canonicalFile) {
+            FileHostNetworkCache(
+                QuotaFileStore(
+                    roots = StorageRoots.from(context),
+                    root = StorageRoot.CACHE,
+                    namespace = "source-network-cache",
+                    quota = StorageQuota(maxBytes = 64L * 1024 * 1024, maxEntries = 512),
+                ),
+            )
+        }.forPartition(partition)
+    }
+
     private class PublicationScope(val application: TsuyomiApplication, val owner: Job) :
         AbstractCoroutineContextElement(Key) {
         companion object Key : CoroutineContext.Key<PublicationScope>
@@ -152,15 +170,7 @@ internal object SourceGatewayFactory {
         }
         val gateway = HostNetworkGateway(
             transport = sessionTransport,
-            cache = cache ?: FileHostNetworkCache(
-                files = QuotaFileStore(
-                    roots = StorageRoots.from(context),
-                    root = StorageRoot.CACHE,
-                    namespace = "source-network-cache",
-                    quota = StorageQuota(maxBytes = 64L * 1024 * 1024, maxEntries = 512),
-                ),
-                partition = cachePartition,
-            ),
+            cache = cache ?: rawCache(context, cachePartition),
             directActionTokens = directActionTokens,
             nativeSingleHandoff = singleHandoff,
             nativeCookieAuthorityKey = if (packageInfo.sourcePolicy?.favorites?.writeIdentity != null) searchAuthorityKey else null,
@@ -176,6 +186,9 @@ internal object SourceGatewayFactory {
         }
         return gateway
     }
+
+    fun automaticVerifiedGetAllowed(packageInfo: VerifiedHxpPackage): Boolean =
+        packageInfo.manifest.sourceId.value != WENKU8_SOURCE_ID
 
     fun createSessionGateways(
         context: Context,
@@ -257,8 +270,11 @@ internal object SourceGatewayFactory {
         context.getSharedPreferences("source-session-owners", Context.MODE_PRIVATE).getString(sourceId, null)
 
     fun restoreSessionOwnerSnapshot(context: Context, sourceId: String, value: String?) {
-        val edit = context.getSharedPreferences("source-session-owners", Context.MODE_PRIVATE).edit()
-        check((if (value == null) edit.remove(sourceId) else edit.putString(sourceId, value)).commit())
+        // Null removes the key. Use the platform editor because KTX drops the commit result.
+        val preferences = context.getSharedPreferences("source-session-owners", Context.MODE_PRIVATE)
+        val editor = preferences.edit()
+        val committed = editor.putString(sourceId, value).commit()
+        check(committed) { "Could not persist the source session owner" }
     }
 
     fun retainedSessionOrigins(context: Context, sourceId: String): Set<HttpsOrigin> = sessionOwnerSnapshot(context, sourceId)?.let { raw ->

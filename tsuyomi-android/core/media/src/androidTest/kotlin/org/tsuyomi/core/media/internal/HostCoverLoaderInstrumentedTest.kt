@@ -24,17 +24,23 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.tsuyomi.core.files.QuotaFileStore
+import org.tsuyomi.core.files.StorageQuota
+import org.tsuyomi.core.files.StorageRoot
+import org.tsuyomi.core.files.StorageRoots
 import org.tsuyomi.core.media.api.CoverMediaFetcher
 import org.tsuyomi.core.media.api.CoverMediaPayload
 import org.tsuyomi.core.media.api.CoverRequest
 import org.tsuyomi.core.media.api.CoverUiState
 import org.tsuyomi.core.media.api.FallbackSpec
 import org.tsuyomi.core.media.api.MediaKind
+import org.tsuyomi.core.media.api.OfflineMediaReadbacks
 import org.tsuyomi.shared.sourcecontract.HttpsOrigin
 import org.tsuyomi.shared.sourcecontract.MediaPurpose
 
@@ -59,11 +65,12 @@ class HostCoverLoaderInstrumentedTest {
         val policy = MediaOriginPolicy(setOf(HttpsOrigin("https://image.example")))
         val first = HostCoverLoader(context, policy, namespace, mediaFetcher = fetcher)
         try {
-            first.cacheForOffline(url, null, 4, 6, MediaKind.COVER, purpose = MediaPurpose.SOURCE_AUTHENTICATED) { it() }
+            assertTrue(first.cacheForOffline(url, null, 4, 6) { it() }.verify {})
             assertNull(first.cached(url, 4, 6, purpose = MediaPurpose.PUBLIC))
             assertNull(first.readOffline(url, 4, 6, MediaKind.COVER, purpose = MediaPurpose.PUBLIC))
-            first.cacheForOffline(url, null, 4, 6, MediaKind.COVER, purpose = MediaPurpose.PUBLIC) { it() }
+            assertTrue(first.cacheForOffline(url, null, 4, 6, purpose = MediaPurpose.PUBLIC) { it() }.verify {})
             assertEquals(2, requests)
+            for (purpose in MediaPurpose.entries) assertTrue(first.readOffline(url, 4, 6, MediaKind.COVER, purpose = purpose) != null)
             assertTrue(first.cached(url, 4, 6, purpose = MediaPurpose.PUBLIC) !== first.cached(url, 4, 6))
         } finally { first.close() }
         val restored = HostCoverLoader(context, policy, namespace,
@@ -88,7 +95,7 @@ class HostCoverLoaderInstrumentedTest {
         try {
             assertNull(loader.readOffline(url, 4, 6, MediaKind.COVER, purpose = MediaPurpose.PUBLIC))
             assertTrue(loader.readOffline(url, 4, 6, MediaKind.COVER) != null)
-            loader.cacheForOffline(url, null, 4, 6, MediaKind.COVER) { it() }
+            assertTrue(loader.cacheForOffline(url, null, 4, 6) { it() }.verify {})
             assertEquals(2, disk.entries().size)
             assertNull(loader.readOffline(url, 4, 6, MediaKind.COVER, purpose = MediaPurpose.PUBLIC))
         } finally { loader.close() }
@@ -114,9 +121,11 @@ class HostCoverLoaderInstrumentedTest {
         }
         try {
             val old = factory.create(context, origins, 1_048_576, sourceId, "old-package", "old-credential", network)
-            try {
-                old.cacheForOffline(request) { it() }
+            val originalReadback = try {
+                val readback = old.cacheForOffline(request) { it() }
+                assertTrue(readback.verify {})
                 assertRetained(old.readOffline(request) {}?.bitmap)
+                readback
             } finally { old.close() }
             factory.migrateOwnedBytes(context, sourceId, "old-package", "old-credential", "publisher-a/account-42")
             val same = factory.create(context, origins, 1_048_576, sourceId, "new-package", "evolved-cookie", offline, "publisher-a/account-42")
@@ -126,6 +135,7 @@ class HostCoverLoaderInstrumentedTest {
             val stranger = factory.create(context, origins, 1_048_576, sourceId, "new-package", "evolved-cookie", offline, "publisher-a/account-99")
             try {
                 assertNull(stranger.readOffline(request.copy(packageRevision = "new-package", credentialRevision = "evolved-cookie")) {})
+                assertTrue(runCatching { originalReadback.verify {} }.exceptionOrNull() is CancellationException)
             } finally { stranger.close() }
             factory.migrateOwnedBytes(context, sourceId, "", "", "publisher-b/account-42", previousOwner = "publisher-a/account-42")
             val transferred = factory.create(context, origins, 1_048_576, sourceId, "transferred-package", "same-partition", offline, "publisher-b/account-42")
@@ -218,7 +228,7 @@ class HostCoverLoaderInstrumentedTest {
             "cover-media-test-forum-retired", transport = transport)
         try {
             val error = runCatching {
-                loader.cacheForOffline("https://image.example/retired.png", null, 4, 6, MediaKind.READER_ILLUSTRATION) { move ->
+                loader.cacheForOffline("https://image.example/retired.png", null, 4, 6) { move ->
                     if (!current) throw CancellationException("Forum document retired")
                     move()
                 }
@@ -246,7 +256,7 @@ class HostCoverLoaderInstrumentedTest {
         }
         val loader = HostCoverLoader(context, policy, "cover-media-test-forum-durable", transport = transport)
         try {
-            loader.cacheForOffline("https://image.example/durable.png", null, 4, 6, MediaKind.READER_ILLUSTRATION) { it() }
+            assertTrue(loader.cacheForOffline("https://image.example/durable.png", null, 4, 6) { it() }.verify {})
         } finally { loader.close() }
         val restored = HostCoverLoader(context, policy, "cover-media-test-forum-durable", transport = transport)
         try {
@@ -259,10 +269,92 @@ class HostCoverLoaderInstrumentedTest {
             diskQuota = org.tsuyomi.core.files.StorageQuota(maxBytes = 1, maxEntries = 1))
         try {
             assertTrue(runCatching {
-                quota.cacheForOffline("https://image.example/quota.png", null, 4, 6, MediaKind.READER_ILLUSTRATION) { it() }
+                quota.cacheForOffline("https://image.example/quota.png", null, 4, 6) { it() }
             }.exceptionOrNull() is org.tsuyomi.core.files.StorageException)
             assertNull(quota.readOffline("https://image.example/quota.png", 4, 6, MediaKind.READER_ILLUSTRATION))
         } finally { quota.close() }
+    }
+
+    @Test
+    fun downloadReadbackDoesNotDecodeAgainOrWarmTheReaderBitmapCache() = runBlocking {
+        val encoded = encodedBitmap(400, 600, Bitmap.CompressFormat.PNG)
+        val url = "https://image.example/counted.png"
+        val kind = MediaKind.READER_ILLUSTRATION
+        var fetches = 0
+        var decodes = 0
+        val loader = HostCoverLoader(context, MediaOriginPolicy(setOf(HttpsOrigin("https://image.example"))),
+            "cover-media-test-counted", mediaFetcher = CoverMediaFetcher { _, _ ->
+                fetches++
+                CoverMediaPayload(encoded, "image/png")
+            }, onBitmapDecoded = { decodes++ })
+        try {
+            val readback = loader.cacheForOffline(url, null, 4, 6) { it() }
+            assertEquals(1, decodes)
+            val batch = OfflineMediaReadbacks()
+            assertTrue(readback.verify(batch) {})
+            assertEquals(true, loader.verifyOffline(url, MediaPurpose.SOURCE_AUTHENTICATED, batch, null))
+            assertEquals("Neither immediate nor final readback calls the decoder", 1, decodes)
+            assertNull(loader.cached(url, 4, 6, kind))
+
+            val rendered = requireNotNull(loader.readOffline(url, 4, 6, kind))
+            assertEquals(4, rendered.width)
+            assertEquals(6, rendered.height)
+            assertSame(rendered, loader.cached(url, 4, 6, kind))
+            assertEquals("A real offline image read still decodes", 2, decodes)
+            assertEquals(1, fetches)
+        } finally { loader.close() }
+    }
+
+    @Test
+    fun downloadReadbackChecksTheExactEncodedBytesIncludingSizeAndEof() = runBlocking {
+        val encoded = encodedBitmap(4, 6, Bitmap.CompressFormat.PNG)
+        val url = "https://image.example/corrupted.png"
+        val namespace = "cover-media-test-corrupted-readback"
+        val quota = StorageQuota(1_048_576, 10)
+        val disk = QuotaFileStore(StorageRoots.from(context), StorageRoot.CACHE, namespace, quota)
+        val loader = HostCoverLoader(context, MediaOriginPolicy(setOf(HttpsOrigin("https://image.example"))),
+            namespace, mediaFetcher = CoverMediaFetcher { _, _ -> CoverMediaPayload(encoded, "image/png") }, diskQuota = quota)
+        try {
+            val readback = loader.cacheForOffline(url, null, 4, 6) { it() }
+            val batch = OfflineMediaReadbacks()
+            assertTrue(readback.verify(batch) {})
+            val path = disk.entries().single().relativePath
+            val sameSize = encoded.copyOf().apply { this[lastIndex] = (last().toInt() xor 1).toByte() }
+            for (changed in listOf(sameSize, encoded.copyOf(encoded.size - 1), encoded + 0.toByte())) {
+                disk.write(path, changed)
+                assertFalse(readback.verify {})
+                assertEquals(false, loader.verifyOffline(url, MediaPurpose.SOURCE_AUTHENTICATED, batch, null))
+            }
+            disk.write(path, encoded)
+            assertTrue(readback.verify {})
+
+            disk.write(path, encoded.copyOf(8)) // PNG signature alone is not a decodable image.
+            val rejected = runCatching { loader.cacheForOffline(url, null, 4, 6) { it() } }.exceptionOrNull()
+            assertTrue(rejected is MediaLoadException)
+        } finally { loader.close() }
+    }
+
+    @Test
+    fun downloadReadbackRejectsImagesEvictedByALaterWriteEvenWithWarmMemory() = runBlocking {
+        val encoded = encodedBitmap(4, 6, Bitmap.CompressFormat.PNG)
+        val firstUrl = "https://image.example/first.png"
+        val kind = MediaKind.READER_ILLUSTRATION
+        var requests = 0
+        val loader = HostCoverLoader(context, MediaOriginPolicy(setOf(HttpsOrigin("https://image.example"))),
+            "cover-media-test-evicted-readback", mediaFetcher = CoverMediaFetcher { _, _ ->
+                requests++
+                CoverMediaPayload(encoded, "image/png")
+            }, diskQuota = StorageQuota(1_048_576, 1))
+        try {
+            val first = loader.cacheForOffline(firstUrl, null, 4, 6) { it() }
+            val rendered = requireNotNull(loader.readOffline(firstUrl, 4, 6, kind))
+            assertTrue(first.verify {})
+            val second = loader.cacheForOffline("https://image.example/second.png", null, 4, 6) { it() }
+            assertSame(rendered, loader.cached(firstUrl, 4, 6, kind))
+            assertFalse(first.verify {})
+            assertTrue(second.verify {})
+            assertEquals(2, requests)
+        } finally { loader.close() }
     }
 
     @Test

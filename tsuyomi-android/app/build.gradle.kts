@@ -57,6 +57,7 @@ android {
         buildConfig = true
     }
     sourceSets.getByName("debug").assets.directories += "../source/extension-testkit/fixtures/wenku8"
+    sourceSets.getByName("androidTest").assets.directories += "../core/database/schemas"
     testOptions {
         managedDevices {
             localDevices {
@@ -116,6 +117,7 @@ dependencies {
     debugImplementation(libs.androidx.compose.ui.tooling)
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
+    androidTestImplementation(libs.androidx.room.testing)
     androidTestImplementation(libs.bouncycastle.provider)
     androidTestImplementation(libs.json.canonicalization)
     debugImplementation(libs.androidx.compose.ui.test.manifest)

@@ -200,11 +200,12 @@ class AndroidCiPlanTest(unittest.TestCase):
         self.assertIn(":reader:ui:connectedDebugAndroidTest", plan.instrumentation_tasks)
         self.assertIn(":app:connectedDebugAndroidTest", plan.instrumentation_tasks)
 
-    def test_planner_change_forces_conservative_full_gate(self) -> None:
-        plan = planner.plan_for_paths(REPO_ROOT, ["tools/android_ci_plan.py"])
-
-        self.assertEqual(planner.FULL_BUILD_TASKS, plan.build_tasks)
-        self.assertEqual(planner.FULL_INSTRUMENTATION_TASKS, plan.instrumentation_tasks)
+    def test_shared_ci_changes_force_conservative_full_gate(self) -> None:
+        for path in ("tools/android_ci_plan.py", "tools/ci-android.sh"):
+            with self.subTest(path=path):
+                plan = planner.plan_for_paths(REPO_ROOT, [path])
+                self.assertEqual(planner.FULL_BUILD_TASKS, plan.build_tasks)
+                self.assertEqual(planner.FULL_INSTRUMENTATION_TASKS, plan.instrumentation_tasks)
 
     def test_invalid_git_base_forces_full_gate(self) -> None:
         paths, force_full = planner.git_paths(REPO_ROOT, "not-a-real-commit", "HEAD")

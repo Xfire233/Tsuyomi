@@ -20,7 +20,9 @@ import org.tsuyomi.core.files.StorageRoot
 import org.tsuyomi.core.files.StorageRoots
 import org.tsuyomi.core.library.UpdateCoordinator
 import org.tsuyomi.core.network.DirectActionTokenRegistry
+import org.tsuyomi.core.security.CredentialStorageException
 import org.tsuyomi.shared.librarydomain.UpdateCandidate
+import org.tsuyomi.shared.librarydomain.UpdateCandidateCapture
 import org.tsuyomi.shared.librarydomain.UpdateProbe
 import org.tsuyomi.shared.librarydomain.UpdatePublicationLease
 import org.tsuyomi.shared.librarydomain.UpdateProbeResult
@@ -77,34 +79,45 @@ internal class UpdateSourceRuntime(
     private val credentialRevisions = mutableMapOf<String, Pair<String, Long>>()
 
     /** Protected mirrors require a live native proof that this background owner never borrows. */
-    suspend fun candidates(): List<UpdateCandidate> {
+    suspend fun candidates(): UpdateCandidateCapture {
         val scoped = LinkedHashMap<BookIdentity.Remote, String>()
         libraryRepository.libraryEntries().forEach { entry ->
             (entry.book.identity as? BookIdentity.Remote)?.let { scoped.putIfAbsent(it, entry.book.title) }
         }
+        val sourceStatuses = mutableMapOf<String, UpdateSourceStatus>()
+        val unavailableMirrors = mutableMapOf<String, String>()
         for (binding in libraryRepository.remoteMirrorBindings()) {
-            if (binding.frozen) continue
-            if (libraryRepository.sourceRemotePolicy(binding.sourceId)?.sourceEnabled == false) continue
-            val packageInfo = readVerifiedPackage(binding.sourceId)
-                ?: throw UpdateSourcePrerequisiteException(binding.sourceId, UpdateSourceStatus.Unavailable("source-not-installed"))
-            if (packageInfo.sourcePolicy != null) {
-                throw UpdateSourcePrerequisiteException(binding.sourceId, UpdateSourceStatus.Unavailable("protected-mirror-proof-unavailable"))
+            if (binding.frozen || libraryRepository.sourceRemotePolicy(binding.sourceId)?.sourceEnabled == false) continue
+            val packageInfo = when (val status = sourceStatuses.getOrPut(binding.sourceId) { sourceStatus(binding.sourceId) }) {
+                is UpdateSourceStatus.Ready -> status.source.packageInfo
+                is UpdateSourceStatus.Unavailable -> {
+                    if (status.reason != "source-disabled") unavailableMirrors[binding.sourceId] = status.reason
+                    continue
+                }
             }
-            val owner = SourceGatewayFactory.durableOwner(applicationContext, packageInfo)
-            val snapshot = libraryRepository.remoteMirrorSnapshot(binding.sourceId, expectedDurableOwner = owner)
-                .takeIf { SourceGatewayFactory.durableOwner(applicationContext, packageInfo) == owner }
-                ?: throw UpdateSourcePrerequisiteException(binding.sourceId, UpdateSourceStatus.Unavailable("mirror-snapshot-unavailable"))
+            if (packageInfo.sourcePolicy != null) {
+                unavailableMirrors[binding.sourceId] = "protected-mirror-proof-unavailable"
+                continue
+            }
+            val snapshot = try {
+                val owner = SourceGatewayFactory.durableOwner(applicationContext, packageInfo)
+                libraryRepository.remoteMirrorSnapshot(binding.sourceId, expectedDurableOwner = owner)
+                    ?.takeIf { SourceGatewayFactory.durableOwner(applicationContext, packageInfo) == owner }
+            } catch (_: CredentialStorageException) {
+                unavailableMirrors[binding.sourceId] = "source-credentials-unavailable"
+                continue
+            }
+            if (snapshot?.binding?.frozen == true) continue
+            if (snapshot == null) {
+                unavailableMirrors[binding.sourceId] = "mirror-snapshot-unavailable"
+                continue
+            }
             snapshot.books.forEach { mirrorBook ->
                 (mirrorBook.book.identity as? BookIdentity.Remote)?.let { scoped.putIfAbsent(it, mirrorBook.book.title) }
             }
         }
-
-        val sourceStatuses = LinkedHashMap<String, UpdateSourceStatus>()
-        for (sourceId in scoped.keys.asSequence().map(BookIdentity.Remote::sourceId).distinct()) {
-            sourceStatuses[sourceId] = sourceStatus(sourceId)
-        }
-        return scoped.map { (identity, title) ->
-            when (val status = requireNotNull(sourceStatuses[identity.sourceId])) {
+        val books = scoped.map { (identity, title) ->
+            when (val status = sourceStatuses.getOrPut(identity.sourceId) { sourceStatus(identity.sourceId) }) {
                 is UpdateSourceStatus.Ready -> UpdateCandidate(identity, title)
                 is UpdateSourceStatus.Unavailable -> UpdateCandidate(
                     identity = identity,
@@ -114,6 +127,7 @@ internal class UpdateSourceRuntime(
                 )
             }
         }
+        return UpdateCandidateCapture(books, unavailableMirrors)
     }
 
     suspend fun currentSource(sourceId: String, requireEnabled: Boolean = true): UpdateSource? = when (val status = sourceStatus(sourceId, requireEnabled)) {
@@ -208,11 +222,6 @@ internal sealed interface UpdateSourceStatus {
     data class Ready(val source: UpdateSource) : UpdateSourceStatus
     data class Unavailable(val reason: String) : UpdateSourceStatus
 }
-/** A source-only capture prerequisite cannot be represented as a fabricated book candidate. */
-internal class UpdateSourcePrerequisiteException(
-    val sourceId: String,
-    val status: UpdateSourceStatus.Unavailable,
-) : Exception(status.reason)
 
 
 /** Turns one signed source adapter check into storage-admissible update evidence. */
@@ -253,7 +262,7 @@ internal class UpdateSourceProbe(
                 SourceReadLease(source.lease.sourceId, source.lease.packageSha256,
                     requireNotNull(source.lease.effectiveGrantFingerprint), source.lease.nativeCredentialRevision,
                     source.lease.sourceGeneration, source.lease.credentialRevision, ::admitAuthority)
-            }).use { client ->
+            }).useAndAwait { client ->
                 if (!client.supportsUpdateChecks) {
                     unavailable(candidate, previousAnchor, source.lease, "updates-not-supported")
                 } else {

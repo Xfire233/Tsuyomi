@@ -55,6 +55,8 @@ Do not run a Journey, screenshot, hierarchy dump and manual replay to prove the 
 
 Reuse existing test output and necessary endpoint images in the concise path/result summary selected by [G0/G5](../process/QUALITY_GATES.md#g0-plan-and-execution-authorization). Prove the actual changed endpoint: a reading failure reaches body and relevant images, not just HTTP200 or Detail. Distinct consumers need their own affected endpoint coverage; one E2E is neither a universal cap nor a reason to require unrelated evidence. G5 owns the exceptions for affected-data/global integrity investigation and targeted debugging; routine per-key/focus receipt files, whole-database hashes and default debugger/JDI attachment are not UI evidence obligations.
 
+In the Library smart-rule Journeys, reopen the saved collection only when its clickable row is visible in Library Search; the matching text in the editable draft is not evidence that the row is ready.
+
 ## Shared online candidate
 
 When production-device evidence is required and authorized, use one explicitly designated dedicated-test-account, online debug-signed candidate under [G5's execution and lifecycle boundary](../process/QUALITY_GATES.md#assistant-local-execution-authorization). Automation owns it first; hand off exact source/build and installed APK identity, then freeze it for changed qualitative human items. Human review stays `PENDING` until explicitly completed. CI fixture, migration, security and screenshot evidence stays on disposable CI devices, not a second fixture walkthrough or visual round. Never clear credentials or wipe the shared candidate; overlapping iteration does not authorize another AVD or repurposing a canonical device.

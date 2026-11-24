@@ -8,6 +8,8 @@
     <string name="search_loading_title">正在搜索</string>
     <string name="search_empty_message">没有匹配结果，可调整查询。</string>
     <string name="search_topbar_title">聚合搜索</string>
+    <string name="search_loaded_count">已加载 %1$d 项</string>
+    <string name="search_cycle_layout">切换结果布局</string>
     <string name="search_layout_list">当前布局：列表，点按切换布局</string>
     <string name="search_layout_compact">当前布局：紧凑列表，点按切换布局</string>
     <string name="search_layout_grid">当前布局：网格，点按切换布局</string>
@@ -17,10 +19,12 @@
     <string name="search_open_verification">手动登录或验证</string>
     <string name="search_retry_action">重试此来源</string>
     <string name="search_offline_action">使用对应离线结果</string>
+    <string name="search_cache_save_failed">未能保存最新离线结果；已加载结果仍可查看。</string>
     <string name="search_sources">来源</string>
     <string name="search_sources_count">来源（%1$d）</string>
     <string name="search_no_sources">暂无可搜索来源，请安装或升级扩展。</string>
     <string name="search_conditions">条件</string>
+    <string name="search_conditions_summary">%1$s：%2$s</string>
     <string name="search_kind">查询方式</string>
     <string name="search_kind_keyword">关键词</string>
     <string name="search_kind_title">书名</string>
@@ -40,6 +44,10 @@
     <string name="search_draft_changed">条件已修改，搜索后应用；现有结果不变。</string>
     <string name="search_history">搜索历史</string>
     <string name="search_history_empty">暂无搜索历史</string>
+    <string name="search_history_read_failed">暂时无法读取搜索历史。</string>
+    <string name="search_history_save_failed">本次查询未能存入搜索历史。</string>
+    <string name="search_history_delete_failed">未能删除这条搜索历史。</string>
+    <string name="search_history_clear_failed">未能清空搜索历史。</string>
     <string name="search_history_delete">删除历史：%1$s</string>
     <string name="search_history_clear">清空搜索历史</string>
     <string name="search_done">完成</string>
@@ -56,12 +64,7 @@
     <string name="search_offline_results">当前为对应离线结果</string>
     <string name="search_expired">续页已失效，重新搜索可更新结果</string>
     <string name="search_capped">已达到结果上限，请缩小查询范围</string>
-    <string name="search_layout_options">结果布局</string>
-    <string name="search_loaded_presentation">已加载结果：布局与排序</string>
     <string name="search_loaded_sort">已加载结果排序</string>
-    <string name="search_list">列表</string>
-    <string name="search_compact">紧凑列表</string>
-    <string name="search_grid">网格</string>
     <string name="search_sort_arrival">加载顺序</string>
     <string name="search_sort_title">书名</string>
     <string name="search_sort_author">作者</string>
@@ -71,5 +74,5 @@
     <string name="search_section_collapsed">已收起</string>
     <string name="search_sources_default">全部可用来源（%1$d）</string>
     <string name="search_retry_source_action">重试%1$s</string>
-    <string name="search_verify_source_action">登录验证%1$s</string>
+    <string name="search_verify_source_action">打开%1$s网页</string>
 </resources>

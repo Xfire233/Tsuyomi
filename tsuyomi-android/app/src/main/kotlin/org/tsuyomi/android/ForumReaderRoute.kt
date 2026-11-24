@@ -9,6 +9,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.stringResource
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavHostController
@@ -107,6 +108,11 @@ internal fun ForumReaderRoute(
     val imageGeneration = reader.imageGeneration
     val adjacentPreloadEnabled = org.tsuyomi.core.display.LocalDisplayEnvironment.current.effectiveProfile !=
         org.tsuyomi.core.display.DisplayProfile.EINK
+    val routeLifecycle by entry.lifecycle.currentStateFlow.collectAsState()
+    fun activeReader() = entry.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && navController.currentBackStackEntry === entry
+    LaunchedEffect(reader, routeLifecycle) {
+        if (!activeReader()) reader.cancelPreload()
+    }
     val admittedCover = state?.cover as? org.tsuyomi.shared.sourcecontract.ForumCoverEvidence.Present
     LaunchedEffect(reader, documentGeneration, reader.mountedDocumentGeneration, reader.initialLoading, state?.loading,
         state?.failure, reader.mountedFailure, bookmarks != null, requestedFlow != null, adjacentPreloadEnabled,
@@ -117,7 +123,8 @@ internal fun ForumReaderRoute(
             owner.flow.modern.adoptCover(summary.copy(coverUrl = admittedCover.url, coverPurpose = admittedCover.purpose))
         }
         if (settled && reader.flushMountedObservation()) owner.notifyLibraryChanged()
-        reader.preloadAdjacent(scope, enabled = settled && adjacentPreloadEnabled, cache = cache)
+        reader.preloadAdjacent(scope, enabled = settled && adjacentPreloadEnabled && !renewalPending,
+            cache = cache, isActive = ::activeReader)
     }
     ReaderScreen(
         bookIdentity = summary.identity,

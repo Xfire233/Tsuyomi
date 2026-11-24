@@ -70,6 +70,7 @@ jbyteArray toByteArray(JNIEnv* env, const char* value, size_t size) {
 
 void beginOperation(RuntimeHandle* handle, int wallTimeMillis) {
     // Publication requests are serialized, but may enter JNI from different worker threads.
+    // The source lane serializes this reset with arming and signalling cancellation.
     JS_UpdateStackTop(handle->runtime);
     handle->cancelled.store(false, std::memory_order_relaxed);
     const auto duration = static_cast<int64_t>(wallTimeMillis) * 1'000'000LL;
@@ -77,13 +78,36 @@ void beginOperation(RuntimeHandle* handle, int wallTimeMillis) {
     JS_ResetUncatchableError(handle->context);
 }
 
+bool checkCancelled(JNIEnv* env, RuntimeHandle* handle) {
+    if (!handle->cancelled.load(std::memory_order_relaxed)) return false;
+    throwStable(env, "CANCELLED");
+    return true;
+}
+
+void freeDescriptor(JSContext* context, JSPropertyDescriptor& descriptor) {
+    JS_FreeValue(context, descriptor.value);
+    JS_FreeValue(context, descriptor.getter);
+    JS_FreeValue(context, descriptor.setter);
+}
+
 void throwJsFailure(JNIEnv* env, RuntimeHandle* handle) {
     const bool cancelled = handle->cancelled.load(std::memory_order_relaxed);
     const bool timedOut = monotonicNanos() >= handle->deadlineNanos.load(std::memory_order_relaxed);
     JSValue exception = JS_GetException(handle->context);
-    JSValue messageValue = JS_GetPropertyStr(handle->context, exception, "message");
+    // Failure reporting must not execute accessors, proxy traps or user coercions.
+    auto* context = handle->context;
+    JSPropertyDescriptor descriptor{};
+    int found = 0;
+    if (!cancelled && !timedOut && JS_IsObject(exception) && !JS_IsProxy(exception)) {
+        JSAtom atom = JS_NewAtom(context, "message");
+        if (atom != JS_ATOM_NULL) {
+            found = JS_GetOwnProperty(context, &descriptor, exception, atom);
+            JS_FreeAtom(context, atom);
+        }
+    }
     size_t messageLength = 0;
-    const char* message = JS_ToCStringLen(handle->context, &messageLength, messageValue);
+    const char* message = found == 1 && JS_IsString(descriptor.value)
+        ? JS_ToCStringLen(context, &messageLength, descriptor.value) : nullptr;
     const std::string failure = message == nullptr ? "" : std::string(message, messageLength);
     const bool outOfMemory = failure.find("out of memory") != std::string::npos;
     const std::string prefix = "TSUYOMI_PUB_ERROR:";
@@ -101,7 +125,8 @@ void throwJsFailure(JNIEnv* env, RuntimeHandle* handle) {
         publicationCode == "MALFORMED_XML" || publicationCode == "MALFORMED_TOC" ||
         publicationCode == "FIXED_LAYOUT";
     if (message != nullptr) JS_FreeCString(handle->context, message);
-    JS_FreeValue(handle->context, messageValue);
+    if (found == 1) freeDescriptor(context, descriptor);
+    if (JS_HasException(context)) JS_FreeValue(context, JS_GetException(context));
     JS_FreeValue(handle->context, exception);
     if (cancelled) throwStable(env, "CANCELLED");
     else if (timedOut) throwStable(env, "EXECUTION_LIMIT");
@@ -110,8 +135,86 @@ void throwJsFailure(JNIEnv* env, RuntimeHandle* handle) {
     else throwStable(env, "JS_EXCEPTION");
 }
 
+enum class Declaration { Found, Missing, Invalid, Exception };
+
+// Strict negotiated exports must be own data properties on a non-proxy object. Inherited
+// properties are invalid, not missing; inspect the chain without executing extension code.
+Declaration readOwnDeclaration(RuntimeHandle* handle, JSValueConst object, JSAtom atom, JSValue* value) {
+    auto* context = handle->context;
+    if (JS_IsProxy(object)) return Declaration::Invalid;
+    JSPropertyDescriptor descriptor{};
+    const int own = JS_GetOwnProperty(context, &descriptor, object, atom);
+    if (own < 0) return Declaration::Exception;
+    if (own == 1) {
+        const bool accessor = (descriptor.flags & JS_PROP_GETSET) != 0;
+        if (!accessor) {
+            *value = descriptor.value;
+            descriptor.value = JS_UNDEFINED;
+        }
+        freeDescriptor(context, descriptor);
+        return accessor ? Declaration::Invalid : Declaration::Found;
+    }
+    JSValue prototype = JS_GetPrototype(context, object);
+    while (JS_IsObject(prototype)) {
+        if (interruptHandler(nullptr, handle)) {
+            JS_FreeValue(context, prototype);
+            return Declaration::Exception;
+        }
+        const int inherited = JS_IsProxy(prototype) ? 1 : JS_GetOwnProperty(context, nullptr, prototype, atom);
+        JSValue next = inherited == 0 ? JS_GetPrototype(context, prototype) : JS_NULL;
+        JS_FreeValue(context, prototype);
+        if (inherited != 0) return inherited < 0 ? Declaration::Exception : Declaration::Invalid;
+        prototype = next;
+    }
+    const bool exception = JS_IsException(prototype);
+    JS_FreeValue(context, prototype);
+    return exception ? Declaration::Exception : Declaration::Missing;
+}
+
+Declaration readDeclaration(RuntimeHandle* handle, JSValueConst object, const char* name, bool strict, JSValue* value) {
+    auto* context = handle->context;
+    if (!JS_IsObject(object)) return Declaration::Invalid;
+    JSAtom atom = JS_NewAtom(context, name);
+    if (atom == JS_ATOM_NULL) return Declaration::Exception;
+    Declaration status;
+    if (strict) {
+        status = readOwnDeclaration(handle, object, atom, value);
+    } else {
+        *value = JS_GetProperty(context, object, atom);
+        if (JS_IsException(*value)) {
+            status = Declaration::Exception;
+        } else if (JS_IsUndefined(*value)) {
+            const int present = JS_HasProperty(context, object, atom);
+            status = present < 0 ? Declaration::Exception : present == 0 ? Declaration::Missing : Declaration::Invalid;
+        } else {
+            status = Declaration::Found;
+        }
+    }
+    JS_FreeAtom(context, atom);
+    return status;
+}
+
+Declaration readFunction(RuntimeHandle* handle, JSValueConst extension, const char* name, bool strict, JSValue* function) {
+    auto status = readDeclaration(handle, extension, name, strict, function);
+    if (status == Declaration::Found &&
+        (!JS_IsFunction(handle->context, *function) || (strict && JS_IsProxy(*function)))) {
+        status = Declaration::Invalid;
+    }
+    return status;
+}
+
+void throwDeclarationFailure(JNIEnv* env, RuntimeHandle* handle, Declaration status) {
+    if (status == Declaration::Found) return;
+    if (status == Declaration::Exception) throwJsFailure(env, handle);
+    else throwStable(env, status == Declaration::Missing ? "MISSING_FUNCTION" : "INVALID_FUNCTION_DECLARATION");
+}
+
 bool runPendingJobs(JNIEnv* env, RuntimeHandle* handle) {
     while (JS_IsJobPending(handle->runtime)) {
+        if (interruptHandler(nullptr, handle)) {
+            throwJsFailure(env, handle);
+            return false;
+        }
         JSContext* jobContext = nullptr;
         if (JS_ExecutePendingJob(handle->runtime, &jobContext) < 0) {
             throwJsFailure(env, handle);
@@ -458,6 +561,7 @@ Java_org_tsuyomi_source_quickjsruntime_QuickJsNative_evaluateModule(
     auto filename = byteArray(env, filenameValue);
     source.push_back(0);
     filename.push_back(0);
+    if (env->ExceptionCheck() || checkCancelled(env, handle.get())) return;
     JSValue result = JS_Eval(
         handle->context,
         reinterpret_cast<const char*>(source.data()),
@@ -470,8 +574,8 @@ Java_org_tsuyomi_source_quickjsruntime_QuickJsNative_evaluateModule(
         throwJsFailure(env, handle.get());
         return;
     }
+    if (runPendingJobs(env, handle.get())) checkCancelled(env, handle.get());
     JS_FreeValue(handle->context, result);
-    runPendingJobs(env, handle.get());
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -484,45 +588,31 @@ Java_org_tsuyomi_source_quickjsruntime_QuickJsNative_requireFunctions(
     if (names == nullptr || env->GetArrayLength(names) < 1 || env->GetArrayLength(names) > 23) {
         throwStable(env, "INVALID_ARGUMENTS"); return;
     }
+    if (checkCancelled(env, handle.get())) return;
     auto* context = handle->context;
     JSValue global = JS_GetGlobalObject(context);
-    JSAtom extensionAtom = JS_NewAtom(context, "tsuyomiExtension");
-    JSPropertyDescriptor extensionDescriptor{};
-    const int found = JS_GetOwnProperty(context, &extensionDescriptor, global, extensionAtom);
-    JS_FreeAtom(context, extensionAtom);
+    JSValue extension = JS_UNDEFINED;
+    auto status = readDeclaration(handle.get(), global, "tsuyomiExtension", true, &extension);
     JS_FreeValue(context, global);
-    bool valid = found == 1 && JS_IsUndefined(extensionDescriptor.getter) &&
-        JS_IsUndefined(extensionDescriptor.setter) && JS_IsObject(extensionDescriptor.value) &&
-        !JS_IsProxy(extensionDescriptor.value);
-    if (valid) {
-        const jsize count = env->GetArrayLength(names);
-        for (jsize index = 0; index < count && valid; ++index) {
-            auto name = static_cast<jstring>(env->GetObjectArrayElement(names, index));
-            if (name == nullptr) { valid = false; break; }
-            const char* chars = env->GetStringUTFChars(name, nullptr);
-            if (chars == nullptr) { env->DeleteLocalRef(name); valid = false; break; }
-            JSAtom atom = JS_NewAtom(context, chars);
-            env->ReleaseStringUTFChars(name, chars);
-            env->DeleteLocalRef(name);
-            JSPropertyDescriptor descriptor{};
-            const int own = JS_GetOwnProperty(context, &descriptor, extensionDescriptor.value, atom);
-            JS_FreeAtom(context, atom);
-            valid = own == 1 && JS_IsUndefined(descriptor.getter) && JS_IsUndefined(descriptor.setter) &&
-                JS_IsFunction(context, descriptor.value) && !JS_IsProxy(descriptor.value);
-            if (own == 1) {
-                JS_FreeValue(context, descriptor.value);
-                JS_FreeValue(context, descriptor.getter);
-                JS_FreeValue(context, descriptor.setter);
-            }
+    const jsize count = env->GetArrayLength(names);
+    for (jsize index = 0; index < count && status == Declaration::Found; ++index) {
+        auto name = static_cast<jstring>(env->GetObjectArrayElement(names, index));
+        if (name == nullptr) {
+            if (!env->ExceptionCheck()) throwStable(env, "INVALID_ARGUMENTS");
+            break;
         }
+        const char* chars = env->GetStringUTFChars(name, nullptr);
+        if (chars != nullptr) {
+            JSValue function = JS_UNDEFINED;
+            status = readFunction(handle.get(), extension, chars, true, &function);
+            JS_FreeValue(context, function);
+            env->ReleaseStringUTFChars(name, chars);
+        }
+        env->DeleteLocalRef(name);
+        if (env->ExceptionCheck()) break;
     }
-    if (found == 1) {
-        JS_FreeValue(context, extensionDescriptor.value);
-        JS_FreeValue(context, extensionDescriptor.getter);
-        JS_FreeValue(context, extensionDescriptor.setter);
-    }
-    if (JS_HasException(context)) { throwJsFailure(env, handle.get()); return; }
-    if (!valid && !env->ExceptionCheck()) throwStable(env, "MISSING_FUNCTION");
+    JS_FreeValue(context, extension);
+    if (!env->ExceptionCheck()) throwDeclarationFailure(env, handle.get(), status);
 }
 
 extern "C" JNIEXPORT jbyteArray JNICALL
@@ -531,7 +621,8 @@ Java_org_tsuyomi_source_quickjsruntime_QuickJsNative_callJson(
     jclass,
     jlong nativeHandle,
     jbyteArray functionNameValue,
-    jbyteArray argumentsJsonValue
+    jbyteArray argumentsJsonValue,
+    jboolean requireOwnFunction
 ) {
     auto handle = fromHandle(nativeHandle);
     if (handle == nullptr || handle->context == nullptr) {
@@ -543,18 +634,19 @@ Java_org_tsuyomi_source_quickjsruntime_QuickJsNative_callJson(
     functionName.push_back(0);
     argumentsJson.push_back(0);
 
+    if (env->ExceptionCheck() || checkCancelled(env, handle.get())) return nullptr;
     JSValue global = JS_GetGlobalObject(handle->context);
-    JSValue extension = JS_GetPropertyStr(handle->context, global, "tsuyomiExtension");
-    JSValue function = JS_GetPropertyStr(
-        handle->context,
-        extension,
-        reinterpret_cast<const char*>(functionName.data())
-    );
-    if (!JS_IsFunction(handle->context, function)) {
+    JSValue extension = JS_UNDEFINED;
+    JSValue function = JS_UNDEFINED;
+    auto status = readDeclaration(handle.get(), global, "tsuyomiExtension", requireOwnFunction, &extension);
+    JS_FreeValue(handle->context, global);
+    if (status == Declaration::Found) {
+        status = readFunction(handle.get(), extension, reinterpret_cast<const char*>(functionName.data()), requireOwnFunction, &function);
+    }
+    if (status != Declaration::Found) {
         JS_FreeValue(handle->context, function);
         JS_FreeValue(handle->context, extension);
-        JS_FreeValue(handle->context, global);
-        throwStable(env, "MISSING_FUNCTION");
+        throwDeclarationFailure(env, handle.get(), status);
         return nullptr;
     }
 
@@ -568,7 +660,6 @@ Java_org_tsuyomi_source_quickjsruntime_QuickJsNative_callJson(
         JS_FreeValue(handle->context, arguments);
         JS_FreeValue(handle->context, function);
         JS_FreeValue(handle->context, extension);
-        JS_FreeValue(handle->context, global);
         if (JS_HasException(handle->context)) JS_FreeValue(handle->context, JS_GetException(handle->context));
         throwStable(env, "INVALID_ARGUMENTS");
         return nullptr;
@@ -582,7 +673,6 @@ Java_org_tsuyomi_source_quickjsruntime_QuickJsNative_callJson(
         JS_FreeValue(handle->context, arguments);
         JS_FreeValue(handle->context, function);
         JS_FreeValue(handle->context, extension);
-        JS_FreeValue(handle->context, global);
         throwStable(env, "INVALID_ARGUMENTS");
         return nullptr;
     }
@@ -602,7 +692,6 @@ Java_org_tsuyomi_source_quickjsruntime_QuickJsNative_callJson(
     JS_FreeValue(handle->context, arguments);
     JS_FreeValue(handle->context, function);
     JS_FreeValue(handle->context, extension);
-    JS_FreeValue(handle->context, global);
     if (JS_IsException(result)) {
         JS_FreeValue(handle->context, result);
         throwJsFailure(env, handle.get());

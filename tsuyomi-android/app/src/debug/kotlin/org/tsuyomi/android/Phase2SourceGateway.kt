@@ -9,6 +9,7 @@ import android.provider.Settings
 import android.webkit.WebSettings
 import java.net.URI
 import java.nio.charset.Charset
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -35,7 +36,7 @@ internal object Phase2SourceGateway {
     private val homeRequests = AtomicInteger()
     private val detailRequests = AtomicInteger()
     private val directoryRequests = AtomicInteger()
-    private val chapterRequests = AtomicInteger()
+    private val chapterRequestsById = ConcurrentHashMap<String, AtomicInteger>()
     private val liveTransportRequests = AtomicInteger()
     private val remoteLibraryReads = AtomicInteger()
     private val requireNextHomeVerification = AtomicBoolean()
@@ -71,7 +72,7 @@ internal object Phase2SourceGateway {
         homeRequests.set(0)
         detailRequests.set(0)
         directoryRequests.set(0)
-        chapterRequests.set(0)
+        chapterRequestsById.clear()
         liveTransportRequests.set(0)
         remoteLibraryReads.set(0)
         requireNextHomeVerification.set(false)
@@ -91,7 +92,8 @@ internal object Phase2SourceGateway {
     fun homeRequestCount(): Int = homeRequests.get()
     fun detailRequestCount(): Int = detailRequests.get()
     fun directoryRequestCount(): Int = directoryRequests.get()
-    fun chapterRequestCount(): Int = chapterRequests.get()
+    fun chapterRequestCount(): Int = chapterRequestsById.values.sumOf { it.get() }
+    fun chapterRequestCount(chapterId: String): Int = chapterRequestsById[chapterId]?.get() ?: 0
     fun liveTransportRequestCount(): Int = liveTransportRequests.get()
     fun websiteMutationCount(): Int = websiteMutations.get()
     /** Test-only mode remains active through Detail and Reader until reset in the fixture teardown. */
@@ -158,9 +160,11 @@ internal object Phase2SourceGateway {
             ) {
                 directoryRequests.incrementAndGet()
             }
-            val chapterRequest = request.url.path == "/modules/article/reader.php" &&
-                request.url.rawQuery.orEmpty().split('&').any { it.startsWith("cid=") }
-            if (chapterRequest) chapterRequests.incrementAndGet()
+            val chapterId = if (request.url.path == "/modules/article/reader.php") {
+                request.url.rawQuery.orEmpty().split('&').firstOrNull { it.startsWith("cid=") }?.removePrefix("cid=")
+            } else null
+            val chapterRequest = chapterId != null
+            if (chapterId != null) chapterRequestsById.computeIfAbsent(chapterId) { AtomicInteger() }.incrementAndGet()
             val priorFailedSearch = priorFailedSearchMarker(context).takeIf { it.isFile }
             if (priorFailedSearch != null) {
                 if (request.method != NetworkMethod.GET || priorFailedSearch.readText() != request.url.toString()) {

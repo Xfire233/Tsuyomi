@@ -159,14 +159,7 @@ fun StateView(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
-        StateKaomoji(kind = kind, title = title, message = message)
-        Text(
-            text = title,
-            modifier = Modifier.padding(top = TsuyomiSpacing.Lg),
-            style = MaterialTheme.typography.titleLarge,
-            color = MaterialTheme.colorScheme.onSurface,
-            textAlign = TextAlign.Center,
-        )
+        StateViewHeading(kind, title, message = message)
         if (message != null) {
             Text(
                 text = message,
@@ -196,6 +189,21 @@ fun StateView(
                 style = TsuyomiButtonStyle.SECONDARY,
             )
         }
+    }
+}
+
+/** State heading for a parent-owned scrolling list or measured page; never nests a viewport. */
+@Composable
+fun StateViewHeading(kind: TsuyomiStateKind, title: String, modifier: Modifier = Modifier, message: String? = null) {
+    Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
+        StateKaomoji(kind = kind, title = title, message = message)
+        Text(
+            text = title,
+            modifier = Modifier.padding(top = TsuyomiSpacing.Lg),
+            style = MaterialTheme.typography.titleLarge,
+            color = MaterialTheme.colorScheme.onSurface,
+            textAlign = TextAlign.Center,
+        )
     }
 }
 

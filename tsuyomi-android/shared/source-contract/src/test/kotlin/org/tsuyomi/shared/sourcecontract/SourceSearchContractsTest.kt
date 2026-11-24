@@ -34,7 +34,7 @@ class SourceSearchContractsTest {
     }
 
     @Test fun descriptorsRejectDuplicateOrUnownedSemantics() {
-        rejected { descriptor.copy(schemaVersion = 2) }
+        rejected { descriptor.copy(schemaVersion = 3) }
         rejected { descriptor.copy(queryKinds = emptyList()) }
         rejected { descriptor.copy(queryKinds = listOf(SourceSearchKind.AUTHOR, SourceSearchKind.AUTHOR)) }
         rejected { descriptor.copy(queryKinds = listOf(SourceSearchKind.KEYWORD)) }

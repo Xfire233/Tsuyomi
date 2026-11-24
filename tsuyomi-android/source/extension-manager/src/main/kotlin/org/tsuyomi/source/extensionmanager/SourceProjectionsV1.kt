@@ -79,6 +79,23 @@ class SourceMediaOwner internal constructor(
     }
 }
 
+/** Display-only normalized data, without a cookie/account proof or any publication API. */
+class SourceBrowserReadPreview internal constructor(
+    val accountName: String?,
+    val books: List<org.tsuyomi.shared.sourcecontract.SourceBookSummary>,
+    val membershipComplete: Boolean,
+    private val accountId: String?,
+    val nextCursor: String?,
+) {
+    /** Only compares signed observations inside the same visible-browsing preview. */
+    fun hasSameDisplayActor(other: SourceBrowserReadPreview): Boolean =
+        accountId == other.accountId && (accountId != null || accountName == other.accountName)
+
+    /** An absent identifier cannot authenticate a saved account; a contradictory one vetoes the display association. */
+    fun doesNotContradictAccount(savedAccountId: String?): Boolean =
+        savedAccountId == null || accountId == null || accountId == savedAccountId
+}
+
 /** Identity handle created only by a fresh account GET on this client and lease. */
 class SourceAccountObservation internal constructor(
     val sourceId: String, val requestId: String, val state: String,

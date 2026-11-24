@@ -371,6 +371,7 @@ internal abstract class SourceFlowInstrumentedTestFixture {
         File(context.cacheDir, "hxp-staging").deleteRecursively()
         File(context.cacheDir, "source-network-cache").deleteRecursively()
         File(context.noBackupFilesDir, "normalized-source-content").deleteRecursively()
+        File(context.cacheDir, "chapter-acquisition").deleteRecursively()
         File(context.cacheDir, "normalized-aggregate-search").deleteRecursively()
         File(context.noBackupFilesDir, "aggregate-search-history").deleteRecursively()
         val application = context.applicationContext as TsuyomiApplication

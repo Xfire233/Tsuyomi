@@ -23,13 +23,14 @@ concurrency:
   group: android-quality-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
-defaults:
-  run:
-    working-directory: tsuyomi-android
+env:
+  CI_BASE: ${{ github.event.pull_request.base.sha }}
+  CI_HEAD: ${{ github.sha }}
+  ANDROID_CI_JAVA: '17.0.19+10'
 
 jobs:
   android-build-test-lint-goldens:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 18
     steps:
       - name: Checkout
@@ -38,31 +39,19 @@ jobs:
           fetch-depth: 0
       - name: Plan affected Android verification
         id: plan
-        shell: bash
-        run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            base="${{ github.event.pull_request.base.sha }}"
-          else
-            base=""
-          fi
-          python "$GITHUB_WORKSPACE/tools/android_ci_plan.py" \
-            --repo-root "$GITHUB_WORKSPACE" \
-            --base "$base" \
-            --head "$GITHUB_SHA" \
-            --github-output "$GITHUB_OUTPUT"
-      - name: Tool versions
-        if: steps.plan.outputs.changed == 'true'
-        run: |
-          java -version
-          python --version
+        run: bash tools/ci-android.sh plan "$CI_BASE" "$CI_HEAD"
+      - name: Set up Temurin JDK
+        if: steps.plan.outputs.build_tasks != ''
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: ${{ env.ANDROID_CI_JAVA }}
       - name: Set up Gradle cache
         if: steps.plan.outputs.changed == 'true'
         uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a
       - name: Build, test, lint, and validate affected goldens
         if: steps.plan.outputs.build_tasks != ''
-        run: >-
-          ./gradlew --no-daemon --console=plain --dependency-verification strict
-          ${{ steps.plan.outputs.build_tasks }}
+        run: bash tools/ci-android.sh build "$CI_BASE" "$CI_HEAD"
       - name: Preserve screenshot validation reports
         if: always() && steps.plan.outputs.build_tasks != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -76,7 +65,7 @@ jobs:
           if-no-files-found: warn
 
   android-api29-instrumentation:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # Cold precompile plus the full serialized device matrix exceeded the former 18-minute limit.
     timeout-minutes: 35
     steps:
@@ -86,39 +75,22 @@ jobs:
           fetch-depth: 0
       - name: Plan affected Android verification
         id: plan
-        shell: bash
-        run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            base="${{ github.event.pull_request.base.sha }}"
-          else
-            base=""
-          fi
-          python "$GITHUB_WORKSPACE/tools/android_ci_plan.py" \
-            --repo-root "$GITHUB_WORKSPACE" \
-            --base "$base" \
-            --head "$GITHUB_SHA" \
-            --github-output "$GITHUB_OUTPUT"
+        run: bash tools/ci-android.sh plan "$CI_BASE" "$CI_HEAD"
+      - name: Set up Temurin JDK
+        if: steps.plan.outputs.device_needed == 'true'
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: ${{ env.ANDROID_CI_JAVA }}
       - name: Set up Gradle cache
         if: steps.plan.outputs.device_needed == 'true'
         uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a
-      - name: Install API 29 emulator image
-        if: steps.plan.outputs.device_needed == 'true'
-        run: |
-          image=$(python -c 'import json; print(json.load(open("../tools/android_api29_profile.json"))["system_image"])')
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platform-tools" "emulator" "$image"
       - name: Enable KVM
         if: steps.plan.outputs.device_needed == 'true'
-        run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
+        run: sudo chmod a+rw /dev/kvm
       - name: Run shared API 29 verification
         if: steps.plan.outputs.device_needed == 'true'
-        env:
-          CI_BASE: ${{ github.event.pull_request.base.sha }}
-        run: |
-          python ../tools/android_api29.py --repo-root "$GITHUB_WORKSPACE" \
-            --mode ci --base "$CI_BASE" --head "$GITHUB_SHA"
+        run: bash tools/ci-android.sh device "$CI_BASE" "$CI_HEAD"
       - name: Preserve API 29 diagnostics
         if: always() && steps.plan.outputs.device_needed == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -133,16 +105,19 @@ jobs:
 
   android-api29-managed-device-pilot:
     if: github.event_name == 'workflow_dispatch' && inputs.managed_device_pilot
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Set up Temurin JDK
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+        with:
+          distribution: temurin
+          java-version: ${{ env.ANDROID_CI_JAVA }}
       - name: Set up Gradle cache
         uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a
+      - name: Enable KVM
+        run: sudo chmod a+rw /dev/kvm
       - name: Run Pixel 6 API 29 managed-device pilot
-        run: >-
-          ./gradlew --no-daemon --console=plain --dependency-verification strict
-          --max-workers=1
-          :app:tsuyomiPixel6Api29DebugAndroidTest
-          -Pandroid.testInstrumentationRunnerArguments.class=org.tsuyomi.android.SourceRemoteLibraryPullInstrumentedTest
+        run: bash tools/ci-android.sh pilot

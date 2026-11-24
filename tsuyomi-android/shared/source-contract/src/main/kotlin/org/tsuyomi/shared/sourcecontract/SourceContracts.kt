@@ -109,6 +109,8 @@ data class SourceNetworkResponse(
     val diagnosticId: String,
     /** Absolute same-origin Location of an observed, unfollowed redirect; never a fetched URL. */
     val observedRedirect: String? = null,
+    /** Host-only response disposition; never included in the extension response headers or cache. */
+    val isChallengePage: Boolean = false,
 ) {
     init {
         require(status in 100..599) { "Invalid HTTP status" }
@@ -124,6 +126,7 @@ enum class SourceErrorCode {
     NETWORK_REDIRECT_DISALLOWED,
     NETWORK_RESPONSE_TOO_LARGE,
     ORIGIN_NOT_GRANTED,
+    ACCESS_DENIED,
     SESSION_REQUIRED,
     VERIFICATION_REQUIRED,
     MALFORMED_SOURCE_RESPONSE,
@@ -355,10 +358,13 @@ data class SourceDirectory(
     val bookIdentity: BookIdentity.Remote,
     val chapters: List<SourceChapter>,
     val unit: SourceDirectoryUnit = SourceDirectoryUnit.CHAPTER,
+    /** False exposes known members for reading, not a complete observation for History reconciliation. */
     val complete: Boolean = true,
+    /** Source-listed unavailable chapter numbers, not chapter identities or reading targets. */
+    val unavailableChapterRanges: List<IntRange> = emptyList(),
 ) {
     init {
-        require(chapters.isNotEmpty()) { "Directory cannot be empty" }
+        require(chapters.isNotEmpty() || unavailableChapterRanges.isNotEmpty()) { "Directory cannot be empty" }
         require(chapters.map { it.chapterId }.distinct().size == chapters.size) { "Duplicate chapter identity" }
     }
 }

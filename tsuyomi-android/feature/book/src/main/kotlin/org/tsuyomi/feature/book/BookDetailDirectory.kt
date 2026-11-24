@@ -4,6 +4,7 @@
  */
 package org.tsuyomi.feature.book
 
+import android.content.res.Resources
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -23,6 +24,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
@@ -30,6 +36,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -48,6 +55,7 @@ import org.tsuyomi.core.ui.components.TsuyomiButton
 import org.tsuyomi.core.ui.components.TsuyomiButtonStyle
 import org.tsuyomi.core.ui.components.TsuyomiCheckboxRow
 import org.tsuyomi.core.ui.components.TsuyomiTriStateCheckboxRow
+import org.tsuyomi.core.ui.components.TsuyomiDialog
 import org.tsuyomi.shared.sourcecontract.ReaderNavigationTarget
 import org.tsuyomi.shared.sourcecontract.SourceDirectoryUnit
 
@@ -148,10 +156,54 @@ internal fun DetailDirectoryHeader(
                     if (descending) R.string.book_order_descending else R.string.book_order_ascending,
                 ),
                 onClick = onToggleOrder,
+                enabled = totalChapters > 0,
                 modifier = Modifier.size(48.dp),
             )
         }
     }
+}
+
+@Composable
+fun unavailableChaptersNotice(ranges: List<IntRange>): String {
+    val first = LocalResources.current.chapterRangeLabel(ranges.first())
+    return if (ranges.size > 1) {
+        stringResource(R.string.book_unavailable_chapter_ranges_notice, first, ranges.size)
+    } else {
+        stringResource(R.string.book_unavailable_chapters_notice, first)
+    }
+}
+
+@Composable
+internal fun DetailUnavailableChapters(directory: BookDirectory) {
+    val ranges = directory.unavailableChapterRanges
+    if (ranges.isEmpty()) return
+    var detailsOpen by rememberSaveable(directory.identity.storageKey) { mutableStateOf(false) }
+    val detailsFocus = remember { FocusRequester() }
+    TsuyomiButton(
+        text = stringResource(R.string.book_unavailable_chapters_details),
+        onClick = { detailsOpen = true },
+        style = TsuyomiButtonStyle.TEXT,
+        modifier = Modifier.padding(horizontal = TsuyomiSpacing.Md).focusRequester(detailsFocus),
+    )
+    if (detailsOpen) {
+        val resources = LocalResources.current
+        val advice = stringResource(R.string.book_unavailable_chapters_advice)
+        val details = remember(resources, ranges, advice) {
+            ranges.joinToString(separator = "\n", postfix = "\n\n$advice") { resources.chapterRangeLabel(it) }
+        }
+        TsuyomiDialog(
+            onDismissRequest = { detailsOpen = false },
+            title = stringResource(R.string.book_unavailable_chapters_title),
+            text = details,
+            restoreFocusTo = detailsFocus,
+        )
+    }
+}
+
+private fun Resources.chapterRangeLabel(range: IntRange): String = if (range.first == range.last) {
+    getString(R.string.book_unavailable_chapter_number, range.first)
+} else {
+    getString(R.string.book_unavailable_chapter_range, range.first, range.last)
 }
 
 @Composable
@@ -246,9 +298,12 @@ internal fun DetailCacheSelectionToolbar(
     selectableChapterIds: Set<String>,
     onCacheAction: (DetailCacheAction) -> Unit,
     focusRequester: FocusRequester,
+    hasReadableChapters: Boolean,
 ) {
     val selectedInScope = cacheState.selectedChapterIds.count { it in selectableChapterIds }
-    val selectedCount = cacheState.selectedChapterIds.count { cacheState.chapters[it] != DetailChapterCachePhase.CACHED }
+    val selectedCount = if (hasReadableChapters) {
+        cacheState.selectedChapterIds.count { cacheState.chapters[it] != DetailChapterCachePhase.CACHED }
+    } else 0
     val selectionState = when {
         selectedInScope == 0 -> ToggleableState.Off
         selectedInScope == selectableChapterIds.size -> ToggleableState.On

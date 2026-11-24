@@ -6,6 +6,7 @@
 package org.tsuyomi.android
 
 import android.net.Uri
+import android.os.Bundle
 import androidx.compose.foundation.background
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
@@ -115,13 +116,20 @@ internal const val BookCallerEntryKey = "book.caller.entry"
 internal const val BookCallerRouteKey = "book.caller.route"
 
 /** Keep the caller entry's own bounded query, ordering and position state on its back stack. */
-internal fun NavHostController.navigateToBookRoute(route: String) {
+internal fun NavHostController.navigateToBookRoute(route: String, arguments: Bundle? = null) {
     require(route == Routes.Detail || route == Routes.Reader)
     val caller = currentBackStackEntry
     val callerRoute = caller?.destination?.route
     val originRoot = caller?.savedStateHandle?.get<String>(BookCallerRootKey)
         ?: callerRoute?.let(::rootRouteFor)
         ?: Routes.Library
+    if (arguments != null) {
+        arguments.putString(BookCallerRootKey, originRoot)
+        caller?.id?.let { arguments.putString(BookCallerEntryKey, it) }
+        callerRoute?.let { arguments.putString(BookCallerRouteKey, it) }
+        navigate(requireNotNull(graph.findNode(route)).id, arguments)
+        return
+    }
     navigate(route)
     currentBackStackEntry?.savedStateHandle?.apply {
         set(BookCallerRootKey, originRoot)

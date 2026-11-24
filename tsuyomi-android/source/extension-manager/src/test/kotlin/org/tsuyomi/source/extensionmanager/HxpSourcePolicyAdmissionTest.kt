@@ -51,13 +51,21 @@ class HxpSourcePolicyAdmissionTest {
             val context = vector["context"]?.jsonObject
             if (context?.get("signed") == JsonPrimitive(false)) continue
             val policy = materialize(vector)
+            val minimum = context?.get("hostMinimum")?.jsonPrimitive?.content ?: "1.4.0"
+            // These vectors test policy admission, including compatible packages that require a later host.
+            val hostVersion = maxOf(HxpArchiveVerifier.SUPPORTED_HOST_API_VERSION, SemanticVersion.parse(minimum))
             val archive = signedFixture(sourceId = projectionSource, networkOrigin = "https://source.example",
-                hostApiMinInclusive = context?.get("hostMinimum")?.jsonPrimitive?.content ?: "1.4.0",
+                hostApiMinInclusive = minimum,
                 home = buildJsonObject { put("enabled", context?.get("homeEnabled") != JsonPrimitive(false)) },
                 remoteLibrary = buildJsonObject { put("read", context?.get("legacyRead") == JsonPrimitive(true)); put("writeOperations", JsonArray(emptyList())) },
                 indexedAssets = mapOf(SourcePolicyV1.ASSET_PATH to policy.toString().encodeToByteArray()))
-            if (vector["expect"] == JsonPrimitive("valid")) assertNotNull(vector["name"].toString(), verifier(archive, HxpArchiveVerifier.SUPPORTED_HOST_API_VERSION).verify(archive.bytes).sourcePolicy)
-            else assertThrows(vector["name"].toString(), HxpVerificationException::class.java) { verifier(archive, HxpArchiveVerifier.SUPPORTED_HOST_API_VERSION).verify(archive.bytes) }
+            val archiveVerifier = verifier(archive, hostVersion)
+            val name = vector.getValue("name").jsonPrimitive.content
+            if (vector["expect"] == JsonPrimitive("valid")) {
+                assertNotNull(name, archiveVerifier.verify(archive.bytes).sourcePolicy)
+            } else {
+                assertThrows(name, HxpVerificationException::class.java) { archiveVerifier.verify(archive.bytes) }
+            }
         }
     }
     @Test fun largeV2CatalogueRequiresNewHostMinimumAndKeepsV1Ceiling() {

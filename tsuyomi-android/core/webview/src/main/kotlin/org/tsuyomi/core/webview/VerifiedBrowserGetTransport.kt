@@ -79,6 +79,7 @@ class VerifiedBrowserGetTransport(
     context: Context,
     private val sourceId: String,
     private val allowedOrigins: Set<HttpsOrigin>,
+    private val idleBrowser: IdleBrowserSlot,
 ) : HostHttpTransport, java.io.Closeable {
     private val appContext = context.applicationContext
     private val credentials = SourceCredentialStore(appContext)
@@ -92,9 +93,9 @@ class VerifiedBrowserGetTransport(
 
     override fun close() {
         closed = true
-        BROWSER_SCOPE.launch {
+        idleBrowser.scope.launch {
             ControlledWebLoginSession.withBrowserCleanup {
-                if (warmBrowser?.owner === this@VerifiedBrowserGetTransport) evictWarmBrowser()
+                if (idleBrowser.current?.owner === this@VerifiedBrowserGetTransport) idleBrowser.evict()
             }
         }
     }
@@ -125,14 +126,13 @@ class VerifiedBrowserGetTransport(
             val key = credentialSnapshotKey()
             val sessions = restoreSessions(origin)
             if (credentialSnapshotKey() != key) throw HostNetworkException(HostNetworkError.TRANSPORT)
-            val previous = warmBrowser
+            val previous = idleBrowser.current
             val view = if (previous != null && previous.owner === this && previous.sourceId == sourceId &&
                 previous.origins == allowedOrigins && previous.credentialSnapshotKey == key) {
-                warmBrowser = null
-                idleEviction?.cancel()
+                idleBrowser.take()
                 previous.view.also { activeWebView = it }.apply { settings.javaScriptEnabled = true; onResume() }
             } else {
-                evictWarmBrowser()
+                idleBrowser.evict()
                 restoreCookies(sessions)
                 WebView(appContext).also { activeWebView = it }.apply {
                     settings.apply {
@@ -213,26 +213,21 @@ class VerifiedBrowserGetTransport(
             view.webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = true
                 override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
-                    val idle = warmBrowser
-                    if (idle?.view === view) {
-                        warmBrowser = null
-                        idleEviction?.cancel()
+                    if (idleBrowser.current?.view === view) {
+                        idleBrowser.take()
                         view.destroy()
-                        BROWSER_SCOPE.launch { ControlledWebLoginSession.withBrowserCleanup {
-                            if (warmBrowser == null) clearBrowserCookies()
-                        } }
+                        idleBrowser.scope.launch {
+                            ControlledWebLoginSession.withBrowserCleanup {
+                                if (idleBrowser.current == null) clearBrowserCookies()
+                            }
+                        }
                     }
                     return true
                 }
             }
             view.settings.javaScriptEnabled = false
             view.onPause()
-            val idle = WarmBrowser(this, sourceId, allowedOrigins.toSet(), renewedKey, view)
-            warmBrowser = idle
-            idleEviction = BROWSER_SCOPE.launch {
-                delay(IDLE_TIMEOUT_MS)
-                ControlledWebLoginSession.withIdleBrowser { if (warmBrowser === idle) evictWarmBrowser() }
-            }
+            idleBrowser.retain(WarmBrowser(this, sourceId, allowedOrigins.toSet(), renewedKey, view))
             activeWebView = null
             return HostHttpResponse(
                 status = 200,
@@ -246,7 +241,7 @@ class VerifiedBrowserGetTransport(
         } finally {
             if (failure != null) try {
                 withContext(NonCancellable + Dispatchers.Main.immediate) {
-                    try { evictWarmBrowser() } finally {
+                    try { idleBrowser.evict() } finally {
                         val view = activeWebView
                         activeWebView = null
                         try { view?.let(::releaseView) } finally { clearBrowserCookies() }
@@ -458,33 +453,47 @@ class VerifiedBrowserGetTransport(
         }.getOrNull()
     }
 
+    /** The application owns one idle slot. Browser operations use it under the shared session lock on Main. */
+    class IdleBrowserSlot {
+        internal val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+        internal var current: WarmBrowser? = null
+            private set
+        private var idleEviction: Job? = null
+
+        internal fun take(): WarmBrowser? {
+            val idle = current
+            current = null
+            idleEviction?.cancel()
+            idleEviction = null
+            return idle
+        }
+
+        internal fun retain(idle: WarmBrowser) {
+            current = idle
+            idleEviction = scope.launch {
+                delay(IDLE_TIMEOUT_MS)
+                ControlledWebLoginSession.withIdleBrowser { if (current === idle) evict() }
+            }
+        }
+
+        internal suspend fun evict() = withContext(NonCancellable + Dispatchers.Main.immediate) {
+            val idle = take() ?: return@withContext
+            try { idle.owner.releaseView(idle.view) } finally { clearBrowserCookies() }
+        }
+    }
+
+    internal class WarmBrowser(
+        val owner: VerifiedBrowserGetTransport,
+        val sourceId: String,
+        val origins: Set<HttpsOrigin>,
+        val credentialSnapshotKey: List<String?>,
+        val view: WebView,
+    )
+
     private companion object {
         const val IDLE_TIMEOUT_MS = 90_000L
         const val CHALLENGE_POLL_MS = 350L
         const val CHALLENGE_SCRIPT = """(function(){var c=document.getElementById('challenge-running')||document.getElementById('challenge-form')||document.getElementById('cf-challenge-running');var s=document.querySelector('script[src*="/cdn-cgi/challenge-platform/"]');return Boolean(c||document.querySelector('meta[http-equiv="refresh" i]')||(s&&((document.body?(document.body.innerText||document.body.textContent||''):'').length<256)));})()"""
-        val BROWSER_SCOPE = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-        var warmBrowser: WarmBrowser? = null
-        var idleEviction: Job? = null
-
-        init {
-            ControlledWebLoginSession.idleBrowserEvictor = { evictWarmBrowser() }
-        }
-
-        suspend fun evictWarmBrowser() = withContext(NonCancellable + Dispatchers.Main.immediate) {
-            val idle = warmBrowser ?: return@withContext
-            warmBrowser = null
-            idleEviction?.cancel()
-            idleEviction = null
-            try { idle.owner.releaseView(idle.view) } finally { clearBrowserCookies() }
-        }
-
-        class WarmBrowser(
-            val owner: VerifiedBrowserGetTransport,
-            val sourceId: String,
-            val origins: Set<HttpsOrigin>,
-            val credentialSnapshotKey: List<String?>,
-            val view: WebView,
-        )
         /** Bounded settle after onPageFinished so late DOM mutations are still captured. */
         const val SETTLE_MS = 250L
 

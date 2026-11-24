@@ -180,9 +180,6 @@ internal interface LibraryDao {
     @Query("UPDATE remote_library_reconciliation SET state = 'CURRENT_STATE_OBSERVED', revision = revision + 1, updated_at_epoch_second = :updatedAt, diagnostic_id = 'prior-outcome-unknown' WHERE source_id = :sourceId AND remote_book_id = :remoteBookId AND durable_owner IS :owner AND UPPER(operation) = UPPER(:operation) AND state = 'UNRESOLVED'")
     suspend fun confirmUnresolvedMutations(sourceId: String, remoteBookId: String, operation: String, updatedAt: Long, owner: String?): Int
 
-    @Query("UPDATE remote_library_reconciliation SET state = 'CURRENT_STATE_OBSERVED', revision = revision + 1, updated_at_epoch_second = :updatedAt, diagnostic_id = 'prior-outcome-unknown' WHERE source_id = :sourceId AND remote_book_id = :remoteBookId AND durable_owner IS :owner AND UPPER(operation) = UPPER(:operation) AND state = 'UNRESOLVED'")
-    suspend fun cancelUnresolvedMutations(sourceId: String, remoteBookId: String, operation: String, updatedAt: Long, owner: String?): Int
-
     @Query("SELECT * FROM remote_library_reconciliation WHERE id = :id")
     suspend fun reconciliation(id: String): RemoteLibraryReconciliationEntity?
 

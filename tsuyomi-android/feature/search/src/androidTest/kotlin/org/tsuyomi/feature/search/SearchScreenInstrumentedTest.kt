@@ -5,6 +5,7 @@
 package org.tsuyomi.feature.search
 
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.State
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.input.InputModeManager
@@ -34,7 +35,9 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.assertIsNotDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.isDisplayed
 import androidx.compose.ui.semantics.SemanticsActions
@@ -52,12 +55,14 @@ import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performScrollToKey
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
@@ -94,6 +99,7 @@ class SearchScreenInstrumentedTest {
             coverUrl = null,
             canonicalUrl = "https://example.test/book",
         )
+        val sourceName = "示例来源"
         var selected: BookIdentity? = null
         val environment = DisplayEnvironment(
             preferences = DisplayPreferences(displayPreference = DisplayPreference.STANDARD),
@@ -112,7 +118,10 @@ class SearchScreenInstrumentedTest {
                     DisplayEnvironmentProvider(environment) {
                         TsuyomiTheme(environment) {
                             SearchScreen(
-                                state = SearchUiState(draft = SearchDraft(query = "book"), items = listOf(book), phase = SearchPhase.COMPLETE),
+                                state = SearchUiState(
+                                    draft = SearchDraft(query = "book"), items = listOf(book), phase = SearchPhase.COMPLETE,
+                                    sources = listOf(SearchSourceOption(book.identity.sourceId, sourceName)),
+                                ),
                                 onAction = { if (it is SearchAction.OpenBook) selected = it.book.identity },
                             )
                         }
@@ -123,21 +132,23 @@ class SearchScreenInstrumentedTest {
         fun assertTextBounds() {
             val cover = composeRule.onNodeWithTag("search-list-cover-source.test:long-title", useUnmergedTree = true)
                 .fetchSemanticsNode().boundsInRoot
-            val title = composeRule.onNodeWithText(book.title, useUnmergedTree = true)
-            val layout = mutableListOf<TextLayoutResult>()
-            title.performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layout) }
-            assertTrue(layout.single().lineCount <= 2)
-            val titleBounds = title.fetchSemanticsNode().boundsInRoot
-            val sourceBounds = composeRule.onNodeWithText("source.test", substring = true, useUnmergedTree = true)
-                .fetchSemanticsNode().boundsInRoot
-            assertTrue("Title crosses cover top: $titleBounds versus $cover", titleBounds.top >= cover.top - 1f)
-            assertTrue("Source crosses cover bottom: $sourceBounds versus $cover", sourceBounds.bottom <= cover.bottom + 1f)
+            for ((label, maxLines) in listOf(book.title to 2, requireNotNull(book.author) to 1, sourceName to 1)) {
+                val text = composeRule.onNodeWithText(label, useUnmergedTree = true).assertIsDisplayed()
+                val layouts = mutableListOf<TextLayoutResult>()
+                text.performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+                val layout = layouts.single()
+                assertTrue("$label exceeded its line budget", layout.lineCount in 1..maxLines)
+                assertTrue("$label was vertically clipped", layout.getLineBottom(layout.lineCount - 1) <= layout.size.height + 1f)
+                val bounds = text.fetchSemanticsNode().boundsInRoot
+                assertTrue("$label crosses cover top: $bounds versus $cover", bounds.top >= cover.top - 1f)
+                assertTrue("$label crosses cover bottom: $bounds versus $cover", bounds.bottom <= cover.bottom + 1f)
+            }
             assertEquals(5f / 7f, cover.width / cover.height, 0.01f)
         }
         assertTextBounds()
         composeRule.runOnIdle { fontScale.value = 1f }
         assertTextBounds()
-        composeRule.onNodeWithText(book.title).performClick()
+        composeRule.onNodeWithText(book.title).performTouchInput { click() }
         composeRule.runOnIdle { assertEquals(book.identity, selected) }
     }
 
@@ -271,7 +282,7 @@ class SearchScreenInstrumentedTest {
                     .fetchSemanticsNode().boundsInRoot
                 val cover = composeRule.onNodeWithTag("search-list-cover-source.test:book-$index", useUnmergedTree = true)
                     .assertIsDisplayed().fetchSemanticsNode().boundsInRoot
-                composeRule.onNodeWithText("作者：Author $index", useUnmergedTree = true).assertIsDisplayed()
+                composeRule.onNodeWithText("Author $index", useUnmergedTree = true).assertIsDisplayed()
                 assertTrue(bounds.left >= viewport.left - 1f)
                 assertTrue(bounds.right <= viewport.right + 1f)
                 assertTrue(bounds.top >= cover.top - 1f)
@@ -639,14 +650,66 @@ class SearchScreenInstrumentedTest {
             }
         }
         composeRule.onNodeWithText("搜索历史").performClick()
-        composeRule.onNodeWithText(entry.label).performClick()
+        composeRule.onNode(hasText(entry.label) and hasAnyAncestor(hasTestTag("search-sheet-scroll"))).performClick()
         composeRule.onNodeWithTag("search-query").assert(SemanticsMatcher.expectValue(SemanticsProperties.EditableText, androidx.compose.ui.text.AnnotatedString(draft.query)))
         composeRule.runOnIdle { assertEquals(draft, ui.value.draft); assertEquals(listOf(SearchAction.RestoreHistory(entry.id)), actions) }
         composeRule.onNodeWithText("搜索历史").performClick()
-        composeRule.onNodeWithText("删除历史：${entry.label}").performClick()
+        composeRule.onNode(androidx.compose.ui.test.hasContentDescription("删除历史：${entry.label}") and
+            hasAnyAncestor(hasTestTag("search-sheet-scroll"))).performClick()
         composeRule.onNodeWithText("暂无搜索历史").assertIsDisplayed()
         composeRule.onNodeWithText("清空搜索历史").assertDoesNotExist()
         composeRule.runOnIdle { assertEquals(SearchAction.DeleteHistory(entry.id), actions.last()) }
+    }
+
+    @Test
+    fun localPersistenceFeedbackDoesNotOfferWebsiteRetryOrHideHistory() {
+        val book = aggregateBook()
+        val history = SearchHistoryEntry("retained", "保留的查询", SearchDraft(query = "retained"))
+        val ui = mutableStateOf(SearchUiState(items = listOf(book), phase = SearchPhase.COMPLETE,
+            statusMessage = "聚合状态", history = listOf(history), historyIssue = SearchHistoryIssue.DELETE,
+            statuses = listOf(SearchSourceStatus(book.identity.sourceId, "可用来源", itemCount = 1,
+                message = "已完成", cacheSaveFailed = true))))
+        val actions = mutableListOf<SearchAction>()
+        renderAggregate(ui) { actions += it }
+        composeRule.onNodeWithText("聚合状态").performClick()
+        composeRule.onNodeWithText("未能保存最新离线结果；已加载结果仍可查看。").assertIsDisplayed()
+        composeRule.onNodeWithText("重试此来源").assertDoesNotExist()
+        composeRule.onNodeWithText("完成").performClick()
+        composeRule.onNodeWithText(book.title).performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("search-results-scroll").performScrollToNode(hasText("搜索历史"))
+        composeRule.onNodeWithText("搜索历史").performClick()
+        composeRule.onNodeWithText("未能删除这条搜索历史。").assertIsDisplayed()
+        composeRule.onNodeWithText(history.label).assertIsDisplayed()
+        composeRule.runOnIdle { assertTrue(actions.isEmpty()) }
+    }
+
+    @Test
+    fun standardSearchRestoresTheExactBookAfterAnEmptyThenShorterProjection() {
+        val restoration = StateRestorationTester(composeRule)
+        val books = List(30) { index ->
+            val sample = aggregateBook()
+            sample.copy(identity = BookIdentity.Remote("source.test", "book-$index"), title = "Book $index")
+        }
+        val full = SearchUiState(resultSetId = "invocation", items = books, phase = SearchPhase.COMPLETE)
+        val delivered = mutableStateOf<SearchUiState?>(null)
+        var mount = full
+        val environment = aggregateEnvironment()
+        restoration.setContent {
+            val initial = remember { mount }
+            DisplayEnvironmentProvider(environment) {
+                TsuyomiTheme(environment) { SearchScreen(delivered.value ?: initial, onAction = {}) }
+            }
+        }
+        val anchor = books[16]
+        composeRule.onNodeWithTag("search-results-scroll").performScrollToKey(bookKey(anchor))
+        composeRule.onNodeWithText(anchor.title).assertIsDisplayed()
+        composeRule.runOnIdle { mount = SearchUiState(resultSetId = full.resultSetId) }
+        restoration.emulateSavedInstanceStateRestore()
+        composeRule.onNodeWithText(anchor.title).assertDoesNotExist()
+        composeRule.runOnIdle { delivered.value = full.copy(items = books.drop(10), phase = SearchPhase.EXPIRED) }
+        composeRule.onNodeWithText(anchor.title).assertIsDisplayed()
+        composeRule.runOnIdle { delivered.value = full.copy(resultSetId = "different invocation") }
+        composeRule.onNodeWithText(anchor.title).assertIsNotDisplayed()
     }
 
     @Test
@@ -708,7 +771,7 @@ class SearchScreenInstrumentedTest {
         val ui = mutableStateOf(SearchUiState(draft = SearchDraft(query = "edited author", kind = SourceSearchKind.AUTHOR,
             authorReference = author, authorBindingInvalid = true), items = listOf(aggregateBook()),
             sources = listOf(SearchSourceOption("source.test", "测试来源", aggregateDescriptor())),
-            phase = SearchPhase.COMPLETE, submitDisabledReason = "需要选择作者查询方式"))
+            phase = SearchPhase.COMPLETE, submitDisabledReason = SearchSubmitReason.INVALID_AUTHOR_BINDING))
         val actions = mutableListOf<SearchAction>()
         renderAggregate(ui) { actions += it }
         composeRule.onNodeWithContentDescription("提交搜索").assertIsNotEnabled()
@@ -718,7 +781,7 @@ class SearchScreenInstrumentedTest {
         composeRule.runOnIdle { assertEquals(listOf(SearchAction.AuthorNameMode), actions) }
         composeRule.onNodeWithText("完成").performClick()
         composeRule.runOnIdle { ui.value = ui.value.copy(draft = SearchDraft(query = "123", kind = SourceSearchKind.BOOK_ID),
-            submitDisabledReason = "请选择一个来源以查找编号或链接") }
+            submitDisabledReason = SearchSubmitReason.SINGLE_SOURCE_REQUIRED) }
         composeRule.onNodeWithText("请选择一个来源以查找编号或链接").assertIsDisplayed()
         composeRule.onNodeWithContentDescription("提交搜索").assertIsNotEnabled()
         composeRule.onNodeWithText(aggregateBook().title).performScrollTo().assertIsDisplayed()
@@ -788,31 +851,33 @@ class SearchScreenInstrumentedTest {
             composeRule.onNodeWithTag("search-results-scroll").performScrollToNode(hasText(text))
             return composeRule.onNodeWithText(text)
         }
+        fun openPage(source: String) = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation()
+            .targetContext.getString(R.string.search_verify_source_action, source)
         scrollToContent("重试第一来源").assertIsDisplayed().assertIsEnabled()
-        scrollToContent("登录验证第一来源").assertIsDisplayed().assertHeightIsAtLeast(48.dp)
-        scrollToContent("登录验证第二来源").assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+        scrollToContent(openPage("第一来源")).assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+        scrollToContent(openPage("第二来源")).assertIsDisplayed().assertHeightIsAtLeast(48.dp)
         scrollToContent("重试受限来源").assertIsDisplayed()
-        composeRule.onNodeWithText("登录验证受限来源").assertDoesNotExist()
+        composeRule.onNodeWithText(openPage("受限来源")).assertDoesNotExist()
         composeRule.onNodeWithTag("search-sheet-scroll").assertDoesNotExist()
         composeRule.runOnIdle { assertTrue(actions.isEmpty()) }
         composeRule.onNodeWithTag("search-query").performTextReplacement("unsubmitted draft")
-        scrollToContent("登录验证第一来源").performClick()
+        scrollToContent(openPage("第一来源")).performClick()
         composeRule.runOnIdle {
             assertEquals(listOf(SearchAction.EditQuery("unsubmitted draft"), SearchAction.Verify("first")), actions)
             ui.value = ui.value.copy(statuses = listOf(first.copy(actionPending = true), second, limited))
         }
-        scrollToContent("登录验证第一来源").assertIsDisplayed().assertIsNotEnabled().performClick()
+        scrollToContent(openPage("第一来源")).assertIsDisplayed().assertIsNotEnabled().performClick()
         scrollToContent("重试第一来源").assertIsNotEnabled().performClick()
-        scrollToContent("登录验证第二来源").assertIsDisplayed().performClick()
+        scrollToContent(openPage("第二来源")).assertIsDisplayed().performClick()
         composeRule.runOnIdle {
             assertEquals(listOf(SearchAction.EditQuery("unsubmitted draft"), SearchAction.Verify("first"), SearchAction.Verify("second")), actions)
             ui.value = ui.value.copy(statuses = listOf(
                 first.copy(verificationAvailable = false), second.copy(verificationAvailable = false, retryAvailable = true), limited))
         }
         scrollToContent("重试第一来源").assertIsDisplayed()
-        composeRule.onNodeWithText("登录验证第一来源").assertDoesNotExist()
+        composeRule.onNodeWithText(openPage("第一来源")).assertDoesNotExist()
         scrollToContent("重试第二来源").assertIsDisplayed()
-        composeRule.onNodeWithText("登录验证第二来源").assertDoesNotExist()
+        composeRule.onNodeWithText(openPage("第二来源")).assertDoesNotExist()
         scrollToContent(sibling.title).assertIsDisplayed()
         composeRule.runOnIdle {
             assertEquals(listOf(sibling), ui.value.items)

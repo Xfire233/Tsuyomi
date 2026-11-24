@@ -56,6 +56,9 @@ class TsuyomiApplication : Application() {
     internal val sourceCredentials by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         org.tsuyomi.core.security.SourceCredentialStore(this)
     }
+    internal val verifiedBrowserIdleSlot by lazy {
+        org.tsuyomi.core.webview.VerifiedBrowserGetTransport.IdleBrowserSlot()
+    }
     @set:VisibleForTesting(otherwise = VisibleForTesting.NONE)
     internal var sourceSearchProviderFactory: ((SourceInstallController) -> SourceSearchSessionProvider)? = null
     internal val officialRepository by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {

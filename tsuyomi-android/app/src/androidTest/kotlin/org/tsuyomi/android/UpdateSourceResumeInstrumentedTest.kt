@@ -40,7 +40,7 @@ internal class UpdateSourceResumeInstrumentedTest : SourceFlowInstrumentedTestFi
         )
 
         val captureRuntime = UpdateSourceRuntime(context, library)
-        val candidate = captureRuntime.candidates().single { it.identity == identity }
+        val candidate = captureRuntime.candidates().books.single { it.identity == identity }
         assertTrue(candidate.eligible)
         val availability = requireNotNull(library.sourceAvailability(sourceId))
         assertTrue(availability.available)

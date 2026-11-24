@@ -33,6 +33,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -331,7 +332,7 @@ private fun BrowseScreenContent(
     var detailsSourceId by rememberSaveable { mutableStateOf<String?>(null) }
     // Confirmation authority is ephemeral: recreation must request a new target/revision.
     var uninstallSourceId by remember { mutableStateOf<String?>(null) }
-    var uninstallRevision by remember { mutableStateOf(0L) }
+    var uninstallRevision by remember { mutableLongStateOf(0L) }
     var repositoryManagerVisible by rememberSaveable { mutableStateOf(false) }
     var pendingRemovalRepositoryId by rememberSaveable { mutableStateOf<String?>(null) }
     val repositoryManagerFocusRequester = remember { FocusRequester() }
@@ -793,7 +794,7 @@ private fun sourceCapabilityLabel(value: String): String = when (value) {
     "source-home:read", "home.read" -> stringResource(R.string.browse_capability_home_read)
     "source-account:read", "account.read" -> stringResource(R.string.browse_capability_account_read)
     "source-history:read", "history.read" -> stringResource(R.string.browse_capability_history_read)
-    "remote-library:read:flat", "favorites.read" -> stringResource(R.string.browse_capability_favorites_read)
+    "remote-library:read", "remote-library:read:flat", "favorites.read" -> stringResource(R.string.browse_capability_favorites_read)
     "source-forum:read", "forum.page", "forum.resolve" -> stringResource(R.string.browse_capability_forum_read)
     "source-content:read", "detail.read", "directory.read", "chapter.read" -> stringResource(R.string.browse_capability_content_read)
     else -> value

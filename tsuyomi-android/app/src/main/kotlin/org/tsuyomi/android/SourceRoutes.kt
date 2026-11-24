@@ -22,7 +22,10 @@ import org.tsuyomi.core.ui.components.TsuyomiButtonStyle
 import org.tsuyomi.core.ui.components.TsuyomiMeasuredPager
 import org.tsuyomi.core.display.DisplayProfile
 import org.tsuyomi.core.display.LocalDisplayEnvironment
+import org.tsuyomi.core.ui.components.TsuyomiSnackbarHost
+import org.tsuyomi.core.ui.components.rememberTsuyomiSnackbarState
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
@@ -41,6 +44,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.navigation.NavGraphBuilder
 import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavHostController
+import androidx.navigation.compose.currentBackStackEntryAsState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
@@ -59,11 +63,14 @@ import org.tsuyomi.feature.book.BookDetailScreen
 import org.tsuyomi.feature.book.BookDestinationMenu
 import org.tsuyomi.feature.book.bookDestinationMenuItemCount
 import org.tsuyomi.feature.book.bookDestinationMenuItemKey
+import org.tsuyomi.feature.book.DetailMutationReason
+import org.tsuyomi.feature.book.detailMutationReasonResource
 import org.tsuyomi.feature.book.DetailCollectionDestination
 import org.tsuyomi.feature.book.SourceBookState
 import org.tsuyomi.feature.book.BookDetailContent
 import org.tsuyomi.feature.book.BookDirectory
 import org.tsuyomi.feature.book.BookScreenState
+import org.tsuyomi.feature.book.unavailableChaptersNotice
 import org.tsuyomi.shared.sourcecontract.ReaderNavigationTarget
 import org.tsuyomi.shared.sourcecontract.SourceAuthorReference
 import org.tsuyomi.shared.sourcecontract.SourceBookDetail
@@ -87,13 +94,18 @@ import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.locator.ReaderLocator
 import org.tsuyomi.shared.backup.PortableReaderPreferences
 
+private sealed interface DestinationFeedback {
+    data class Text(val value: String) : DestinationFeedback
+    data class Resource(@androidx.annotation.StringRes val id: Int) : DestinationFeedback
+}
+
 internal fun NavGraphBuilder.sourceRoutes(
     navController: NavHostController,
     owner: SourceRouteOwner,
     libraryFlow: LibraryFlowController,
     readerPreferences: PortableReaderPreferences,
     onReaderPreferencesChanged: (PortableReaderPreferences) -> Unit,
-    detailChrome: @Composable (SourceDetailRouteOwner, VerifiedHxpPackage?, NavBackStackEntry) -> Unit,
+    detailChrome: @Composable (SourceDetailRouteOwner, VerifiedHxpPackage?, NavBackStackEntry, Boolean?, org.tsuyomi.core.ui.components.TsuyomiOverflowAction?) -> Unit,
     onExactChapterCompleted: suspend (BookIdentity.Remote) -> Unit,
     onRequestRemoveFromLibrary: () -> Unit,
     localBook: LocalBookFlow,
@@ -372,42 +384,45 @@ private fun NavGraphBuilder.remoteLibraryRoute(
         val scope = rememberCoroutineScope()
         val mirrorBindingId = entry.arguments?.getString("bindingId")
         val mirrorTargetId = entry.arguments?.getString("targetId")
-        val modernPackage = owner.installer.trustedInstalledPackages.firstOrNull {
-            it.manifest.sourceId.value == (mirrorBindingId ?: owner.installer.activePackage?.manifest?.sourceId?.value)
-        }
-        if (modernPackage?.sourcePolicy?.favorites != null) {
-            ModernSourceMirror(owner, navController, modernPackage, entry)
+        fun currentMirrorPackage() = if (mirrorBindingId == null) owner.installer.activePackage
+            else owner.installer.trustedInstalledPackages.firstOrNull { it.manifest.sourceId.value == mirrorBindingId }
+        val mirrorPackage = currentMirrorPackage()
+        if (mirrorPackage?.sourcePolicy?.favorites != null) {
+            ModernSourceMirror(owner, navController, mirrorPackage, entry)
             return@appDestination
         }
         val remote = rememberSourceRemoteLibraryRouteOwner(
             entry = entry,
             flow = owner.flow,
-            packageProvider = {
-                owner.installer.activePackage
-                    ?.takeIf { mirrorBindingId == null || it.manifest.sourceId.value == mirrorBindingId }
-            },
+            source = mirrorPackage,
+            credentialGeneration = owner.credentialGeneration,
+            packageProvider = ::currentMirrorPackage,
         )
-        val groupingEnabled = mirrorBindingId?.let(libraryFlow::isWebsiteGroupingEnabled) == true
-        val visibleTargetId = mirrorTargetId.takeIf { groupingEnabled }
-        val activePackage = owner.installer.activePackage
-        LaunchedEffect(remote, mirrorBindingId, visibleTargetId, activePackage) {
-            activePackage
-                ?.takeIf { mirrorBindingId == null || it.manifest.sourceId.value == mirrorBindingId }
-                ?.let { owner.flow.open(it) }
-            mirrorBindingId?.let {
-                remote.restore(it)
+        val visibleTargetId = mirrorTargetId
+        val groupingEnabled = visibleTargetId != null || mirrorBindingId?.let(libraryFlow::isWebsiteGroupingEnabled) == true
+        val legacyPullDisabled = mirrorDisabledReason(owner, mirrorBindingId ?: mirrorPackage?.manifest?.sourceId?.value)
+        val currentMirrorEntry by navController.currentBackStackEntryAsState()
+        LaunchedEffect(remote, visibleTargetId, mirrorPackage, currentMirrorEntry === entry) {
+            if (currentMirrorEntry !== entry) return@LaunchedEffect
+            mirrorPackage?.let {
+                owner.flow.open(it)
+                remote.restore(it.manifest.sourceId.value)
                 remote.selectTarget(visibleTargetId)
             }
         }
-        val visibleBooks = if (visibleTargetId == null) remote.books else remote.visibleBooks
+        val mountedBooks = remote.books
+        val mountedCredential = owner.credentialGeneration
+        fun mounted() = remote.books === mountedBooks && owner.credentialGeneration == mountedCredential && currentMirrorPackage() == mirrorPackage
+        val visibleBooks = if (visibleTargetId == null) mountedBooks else mountedBooks.filter { it.remoteTargetId == visibleTargetId }
+        val refreshUnavailable = legacyPullDisabled != null || mirrorPackage?.hasWebsiteFavorites != true
         val viewState = when (remote.status) {
             RemoteLibraryRouteStatus.Idle -> RemoteLibraryViewState.IDLE
             RemoteLibraryRouteStatus.Loading -> if (visibleBooks.isEmpty()) RemoteLibraryViewState.LOADING else RemoteLibraryViewState.CONTENT
             RemoteLibraryRouteStatus.Content -> RemoteLibraryViewState.CONTENT
-            RemoteLibraryRouteStatus.Empty -> RemoteLibraryViewState.EMPTY
-            RemoteLibraryRouteStatus.LoginRequired -> RemoteLibraryViewState.LOGIN_REQUIRED
-            RemoteLibraryRouteStatus.VerificationRequired -> RemoteLibraryViewState.VERIFICATION_REQUIRED
-            RemoteLibraryRouteStatus.Cancelled -> RemoteLibraryViewState.CANCELLED
+            RemoteLibraryRouteStatus.Empty -> if (remote.targets.isNotEmpty() && groupingEnabled) RemoteLibraryViewState.CONTENT else RemoteLibraryViewState.EMPTY
+            RemoteLibraryRouteStatus.LoginRequired -> if (visibleBooks.isEmpty()) RemoteLibraryViewState.LOGIN_REQUIRED else RemoteLibraryViewState.CONTENT
+            RemoteLibraryRouteStatus.VerificationRequired -> if (visibleBooks.isEmpty()) RemoteLibraryViewState.VERIFICATION_REQUIRED else RemoteLibraryViewState.CONTENT
+            RemoteLibraryRouteStatus.Cancelled -> if (visibleBooks.isEmpty()) RemoteLibraryViewState.CANCELLED else RemoteLibraryViewState.CONTENT
             is RemoteLibraryRouteStatus.Failure -> if (visibleBooks.isEmpty()) RemoteLibraryViewState.ERROR else RemoteLibraryViewState.CONTENT
             is RemoteLibraryRouteStatus.Copied -> RemoteLibraryViewState.COPIED
             is RemoteLibraryRouteStatus.Mutation ->
@@ -420,11 +435,17 @@ private fun NavGraphBuilder.remoteLibraryRoute(
                     "favorites-pull-disabled" -> R.string.source_favorites_pull_disabled_reason
                     "offline", "offline_miss", "network-offline" -> R.string.remote_mirror_network_cause
                     "timeout", "network-timeout" -> R.string.remote_mirror_timeout_cause
+                    "access-denied" -> R.string.remote_mirror_access_denied
+                    "empty-content" -> R.string.remote_mirror_content_missing
                     "source-not-open", "source-changed", "source-unavailable", "remote-read-not-granted" ->
                         R.string.remote_mirror_source_cause
                     else -> R.string.remote_mirror_read_cause
                 },
             )
+            RemoteLibraryRouteStatus.LoginRequired -> if (visibleBooks.isEmpty()) null else
+                stringResource(org.tsuyomi.feature.library.R.string.remote_library_login_message)
+            RemoteLibraryRouteStatus.VerificationRequired -> if (visibleBooks.isEmpty()) null else
+                stringResource(org.tsuyomi.feature.library.R.string.remote_library_verification_message)
             is RemoteLibraryRouteStatus.Copied -> stringResource(
                 R.string.remote_library_copy_result,
                 status.total,
@@ -444,21 +465,28 @@ private fun NavGraphBuilder.remoteLibraryRoute(
             else -> null
         }
         val pinFailureMessage = stringResource(R.string.library_read_failure_safe)
+        val artwork = remember(mirrorPackage, owner.credentialGeneration, owner.flow.mediaRetirement) { FavoriteMirrorArtwork() }
+        var refreshingBooks by remember(mirrorPackage, owner.credentialGeneration) { mutableStateOf(false) }
+        var bookRefreshMessage by remember(mirrorPackage, owner.credentialGeneration) { mutableStateOf<String?>(null) }
+        val canRefreshBooks = mirrorPackage?.manifest?.sourceId?.value?.let(owner.installer::isSourceEnabled) == true
+        val resources = LocalResources.current
         RemoteLibraryScreen(
-            sourceId = mirrorBindingId ?: owner.installer.activePackage?.manifest?.sourceId?.value.orEmpty(),
-            sourceName = owner.installer.activePackage?.manifest?.displayName.orEmpty(),
+            sourceId = mirrorBindingId ?: mirrorPackage?.manifest?.sourceId?.value.orEmpty(),
+            sourceName = mirrorPackage?.manifest?.displayName.orEmpty(),
             books = visibleBooks,
             selectedIds = remote.selectedIds,
             state = viewState,
-            message = mirrorDisabledReason(owner, mirrorBindingId ?: activePackage?.manifest?.sourceId?.value)?.let { modernFailureMessage(it) } ?: message,
+            message = if (refreshingBooks) stringResource(R.string.modern_source_loading)
+                else bookRefreshMessage ?: legacyPullDisabled?.let { modernFailureMessage(it) } ?: message,
             refreshFailure = remote.status is RemoteLibraryRouteStatus.Failure && visibleBooks.isNotEmpty(),
             onNavigateUp = { navController.navigateUp() },
-            onRefresh = {
-                scope.launch {
-                    remote.refresh()
-                    libraryFlow.reload(pinFailureMessage)
-                }
-            },
+            onRefresh = if (refreshUnavailable || remote.loading) null else ({ scope.launch(Dispatchers.Main.immediate) {
+                val expected = mirrorPackage ?: return@launch
+                if (navController.currentBackStackEntry !== entry || !owner.flow.controlledBrowserOwner(expected)()) return@launch
+                bookRefreshMessage = null
+                remote.refresh()
+                libraryFlow.reload(pinFailureMessage)
+            } }),
             onToggleSelection = remote::toggleSelection,
             onClearSelection = remote::clearSelection,
             onRequestCopy = {
@@ -469,8 +497,9 @@ private fun NavGraphBuilder.remoteLibraryRoute(
             onOpenVerification = owner::navigateToVerification,
             onOpenBook = { book ->
                 scope.launch(Dispatchers.Main.immediate) {
-                    owner.flow.prepareBook(book)
-                    navController.navigateToBookRoute(Routes.Detail)
+                    val expected = mirrorPackage ?: return@launch
+                    if (!mounted()) return@launch
+                    owner.openFavoriteDetail(expected, book, entry)
                 }
             },
             onOpenTarget = { targetId ->
@@ -481,12 +510,12 @@ private fun NavGraphBuilder.remoteLibraryRoute(
                 mirrorBindingId?.let { sourceId ->
                     scope.launch {
                         libraryFlow.setWebsiteGroupingEnabled(sourceId, enabled, pinFailureMessage)
-                        if (!enabled) remote.selectTarget(null)
+                        if (!enabled && visibleTargetId != null && navController.currentBackStackEntry === entry) navController.navigateUp()
                     }
                 }
             },
             targets = remote.targets,
-            selectedTargetId = remote.selectedTargetId,
+            selectedTargetId = visibleTargetId,
             onSelectTarget = remote::selectTarget,
             unresolvedBookOperations = remote.unresolvedBookOperations,
             removeConfirmationBook = remote.removeConfirmationBook,
@@ -509,8 +538,27 @@ private fun NavGraphBuilder.remoteLibraryRoute(
                     owner.notifyLibraryChanged()
                 }
             },
-            coverState = { book -> owner.flow.coverState(book) },
-            onCoverVisibility = owner.flow::setCoverVisible,
+            onRefreshSelectedBooks = if (!canRefreshBooks || refreshingBooks || remote.loading) null else ({ books ->
+                scope.launch(Dispatchers.Main.immediate) {
+                    val expected = mirrorPackage ?: return@launch
+                    val captured = owner.flow.controlledBrowserOwner(expected)
+                    fun current() = navController.currentBackStackEntry === entry && captured()
+                    if (refreshingBooks || !current() || !mounted()) return@launch
+                    refreshingBooks = true
+                    bookRefreshMessage = null
+                    try {
+                        val count = owner.flow.refreshFavoriteBooks(expected, books) { current() && mounted() }
+                        if (!current()) return@launch
+                        remote.restore(expected.manifest.sourceId.value)
+                        if (!current()) return@launch
+                        owner.notifyLibraryChanged()
+                        bookRefreshMessage = resources.getString(R.string.source_favorite_books_refreshed, count, books.size - count)
+                    } finally { refreshingBooks = false }
+                }
+            }),
+            coverState = { book -> artwork.coverState(owner.flow, book, mirrorPackage, navController, entry,
+                foreground = currentMirrorEntry === entry, resolveMissing = canRefreshBooks && !refreshingBooks && !remote.loading,
+                mounted = ::mounted) },
         )
         }
     }
@@ -551,7 +599,7 @@ internal fun NavGraphBuilder.detailRoute(
     navController: NavHostController,
     owner: SourceRouteOwner,
     libraryFlow: LibraryFlowController,
-    detailChrome: @Composable (SourceDetailRouteOwner, VerifiedHxpPackage?, NavBackStackEntry) -> Unit,
+    detailChrome: @Composable (SourceDetailRouteOwner, VerifiedHxpPackage?, NavBackStackEntry, Boolean?, org.tsuyomi.core.ui.components.TsuyomiOverflowAction?) -> Unit,
     onRequestRemoveFromLibrary: () -> Unit,
     localBook: LocalBookFlow,
     publicationImports: PublicationImportCoordinator,
@@ -592,20 +640,47 @@ internal fun NavGraphBuilder.detailRoute(
         val requestedPackage = requestedPackageState.value
         val packageInfo = requestedPackage.second
         val modern = owner.flow.modern
+        val favoriteSourcePolicy = packageInfo?.manifest?.sourceId?.value?.let(owner.installer.sourcePolicies::get)
         ModernReadRecoveryLifetime(owner, entry)
         DisposableEffect(detail, entry) {
             onDispose {
                 if (!owner.hasCurrentNativeReadRecoveryFrom(entry.id, owner.flow.operationPackage)) detail.clearFavoriteReadRecovery()
             }
         }
+        var legacyFavoriteFeedback by remember(packageInfo, detail.selectedBook?.identity, owner.credentialGeneration) {
+            mutableStateOf<RemoteLibrarySnapshotRefreshResult?>(null)
+        }
+        var legacyMembership by remember(packageInfo, detail.selectedBook?.identity, owner.credentialGeneration) { mutableStateOf<Boolean?>(null) }
+        var legacyFavoriteWorking by remember { mutableStateOf(false) }
         suspend fun refreshDetailFavorites() {
             val book = (detail.state as? SourceBookState.Content)?.value?.summary ?: return
             val expectedPackage = packageInfo ?: return
+            if (mirrorDisabledReason(owner, expectedPackage.manifest.sourceId.value) != null) return
             if (navController.currentBackStackEntry !== entry || modern.working || detail.selectedBook?.identity != book.identity ||
                 book.identity.sourceId != expectedPackage.manifest.sourceId.value) return
-            owner.beginExplicitNativeRead()
-            detail.clearReadVerification()
-            detail.refreshFavoriteMembership(expectedPackage, entry.id)
+            if (expectedPackage.sourcePolicy != null) {
+                owner.beginExplicitNativeRead()
+                detail.clearReadVerification()
+                detail.refreshFavoriteMembership(expectedPackage, entry.id)
+            } else {
+                if (legacyFavoriteWorking) return
+                val current = owner.flow.controlledBrowserOwner(expectedPackage)
+                if (!current()) return
+                legacyFavoriteWorking = true
+                legacyFavoriteFeedback = null
+                try {
+                    val feedback = detail.refreshLegacyFavorites(expectedPackage)
+                    val result = feedback is RemoteLibrarySnapshotRefreshResult.Success
+                    val membership = if (result) owner.flow.remoteLibrary.knownFavoriteMembership(expectedPackage, book.identity) else null
+                    if (current() && navController.currentBackStackEntry === entry && detail.selectedBook?.identity == book.identity) {
+                        if (result) {
+                            legacyMembership = membership
+                            entry.savedStateHandle[RemoteBookMembershipKey] = membership
+                        }
+                        legacyFavoriteFeedback = feedback
+                    }
+                } finally { legacyFavoriteWorking = false }
+            }
         }
         val favoriteReadVerification = modern.readVerification("favorites", entry.id)
         LaunchedEffect(packageInfo, favoriteReadVerification) {
@@ -632,9 +707,10 @@ internal fun NavGraphBuilder.detailRoute(
                 detail.refreshFavoriteMembership(expectedPackage, entry.id, renewedRead = admitted, renewedEntryToken = detailEntryToken)
             } else admitted()
         }) {
-            owner.beginExplicitNativeRead()
-            if (detail.favoriteReadRecoveryMatches(packageInfo, entry.id)) modern.pullFavorites(recoveryOwnerId = entry.id)
-            else packageInfo?.let { detail.restore(it) } ?: detail.sourceUnavailable()
+            if (!detail.favoriteReadRecoveryMatches(packageInfo, entry.id)) {
+                owner.beginExplicitNativeRead()
+                packageInfo?.let { detail.restore(it) } ?: detail.sourceUnavailable()
+            }
         }
         LaunchedEffect(detail, owner.flow.mediaOwnerGeneration, owner.flow.mediaRetirement,
             detail.detailReadVerification, detail.directoryReadVerification) { detail.revalidateReadVerification() }
@@ -659,8 +735,7 @@ internal fun NavGraphBuilder.detailRoute(
             if (favoriteReadPending) return@LaunchedEffect
             if (verifiedDetailSequence > 0L) {
                 owner.flow.retryFailedVisibleCovers()
-                detail.acceptVerifiedDetailResult()
-                detail.resumeDirectoryAfterVerifiedDetail()
+                detail.acceptVerifiedDetailResult(packageInfo, detailEntryToken)
                 entry.savedStateHandle[VerifiedDetailResultSequenceKey] = 0L
             }
             if (verifiedDirectorySequence > 0L) {
@@ -669,7 +744,10 @@ internal fun NavGraphBuilder.detailRoute(
                 entry.savedStateHandle[VerifiedDirectoryResultSequenceKey] = 0L
             }
             if (verifiedDetailSequence == 0L && verifiedDirectorySequence == 0L) {
-                detail.loadOnEntry(packageInfo, detailEntryToken)
+                val favoriteBookKey = entry.savedStateHandle.remove<String>(DetailFavoriteBookOpenKey)
+                val favoriteOpen = favoriteBookKey != null && owner.consumeFavoriteOpen(entry, favoriteBookKey)
+                detail.loadOnEntry(packageInfo, detailEntryToken, offlineOnly = favoriteBookKey != null && !favoriteOpen,
+                    favoriteOpen = favoriteOpen)
             }
         }
         LaunchedEffect(detail, commandSequence) {
@@ -692,12 +770,11 @@ internal fun NavGraphBuilder.detailRoute(
         }.collectAsStateWithLifecycle()
         val summary = (detail.state as? SourceBookState.Content)?.value?.summary ?: detail.selectedBook
         val modernFavorites = packageInfo?.sourcePolicy?.favorites != null
-        val savedRemoteMembership by remember(entry) {
-            entry.savedStateHandle.getStateFlow<Boolean?>(RemoteBookMembershipKey, null)
-        }.collectAsStateWithLifecycle()
-        val remoteMembership = if (modernFavorites) {
-            if (packageInfo != null && summary != null) detail.favoritePresence(packageInfo, summary.identity) else null
-        } else savedRemoteMembership
+        // Only live favorite presence is an input here. Legacy membership is published to
+        // the destination's top bar; reading it back as an effect key restarts its own lookup.
+        val remoteMembership = if (modernFavorites && packageInfo != null && summary != null) {
+            detail.favoritePresence(packageInfo, summary.identity)
+        } else null
         val modernAddUnavailable = packageInfo?.takeIf { modernFavorites }?.let { modern.favoriteWriteUnavailableReason(it, true) }
         val modernAddUnavailableText = modernAddUnavailable?.let { favoriteWriteUnavailableMessage(it) }
         var modernActionLease by remember(summary?.identity, packageInfo?.packageSha256, owner.credentialGeneration, modern.authorityGeneration) {
@@ -765,10 +842,16 @@ internal fun NavGraphBuilder.detailRoute(
         var remoteRemoveConfirmationVisible by remember(summary?.identity, packageInfo?.packageSha256, owner.credentialGeneration, modern.authorityGeneration) { mutableStateOf(false) }
         var remoteMoveTargetSelectionVisible by remember(summary?.identity, packageInfo?.packageSha256, owner.credentialGeneration, modern.authorityGeneration) { mutableStateOf(false) }
         var selectedWebsiteTargetId by remember(summary?.identity, packageInfo?.packageSha256, owner.credentialGeneration, modern.authorityGeneration) { mutableStateOf<String?>(null) }
-        val destinationContext = LocalContext.current
-        fun destinationFailure(code: String): String = destinationContext.getString(org.tsuyomi.feature.book.detailMutationReasonResource(
-            org.tsuyomi.feature.book.DetailMutationReason.fromSafeCode(code) ?: org.tsuyomi.feature.book.DetailMutationReason.FAILED))
-        var destinationMessage by remember(summary?.identity, packageInfo?.packageSha256, owner.credentialGeneration, modern.authorityGeneration) { mutableStateOf<String?>(null) }
+        var destinationFeedback by remember(summary?.identity, packageInfo?.packageSha256, owner.credentialGeneration, modern.authorityGeneration) {
+            mutableStateOf<DestinationFeedback?>(null)
+        }
+        fun showDestinationFailure(code: String) {
+            val reason = DetailMutationReason.fromSafeCode(code) ?: DetailMutationReason.FAILED
+            destinationFeedback = DestinationFeedback.Resource(detailMutationReasonResource(reason))
+        }
+        fun showDestinationMessage(text: String) {
+            destinationFeedback = DestinationFeedback.Text(text)
+        }
         var partialMoveTargetName by remember(summary?.identity, packageInfo?.packageSha256, owner.credentialGeneration, modern.authorityGeneration) { mutableStateOf<String?>(null) }
         LaunchedEffect(summary?.identity, packageInfo?.packageSha256, packageInfo?.effectiveGrantFingerprint, owner.credentialGeneration, modern.authorityGeneration, modern.favoritesObservedAt, remoteMembership) {
             val identity = summary?.identity
@@ -777,11 +860,12 @@ internal fun NavGraphBuilder.detailRoute(
             val requestedPackage = packageInfo?.takeIf { it.manifest.sourceId.value == identity.sourceId }
             if (owner.requiresExplicitNativeRead(requestedPackage)) return@LaunchedEffect
             val membership = if (requestedPackage?.sourcePolicy != null) {
-                // Retained mirror content and saved UI bits do not establish live website membership.
-                detail.favoritePresence(requestedPackage, identity) ?: return@LaunchedEffect
-            } else {
-                val snapshot = requestedPackage?.let { owner.flow.remoteMirrorSnapshot(it) }
-                snapshot?.books?.any { it.book.identity == identity } == true
+                detail.favoritePresence(requestedPackage, identity)
+            } else requestedPackage?.let { expected ->
+                val known = owner.flow.remoteLibrary.knownFavoriteMembership(expected, identity)
+                if (detail.selectedBook?.identity != identity) return@LaunchedEffect
+                legacyMembership = known
+                known
             }
             entry.savedStateHandle[RemoteBookMembershipKey] = membership
             val record = owner.flow.remoteReconciliation(identity) ?: return@LaunchedEffect
@@ -796,11 +880,11 @@ internal fun NavGraphBuilder.detailRoute(
             }
             if (continuationPending) {
                 partialMoveTargetName = pendingTarget
-                destinationMessage = if (record.state == RemoteReconciliationState.UNRESOLVED) {
+                showDestinationMessage(if (record.state == RemoteReconciliationState.UNRESOLVED) {
                     "移动结果待确认，可安全重试目标移动"
                 } else {
                     "已加入默认书架，目标移动尚未完成"
-                }
+                })
             }
         }
         LaunchedEffect(remoteRemoveRequest) {
@@ -814,12 +898,12 @@ internal fun NavGraphBuilder.detailRoute(
             val expectedPackage = packageInfo
                 ?.takeIf { it.manifest.sourceId.value == expectedSourceId }
             if (expectedPackage == null) {
-                destinationMessage = destinationFailure("source-changed")
+                showDestinationFailure("source-changed")
                 return false
             }
             val current = owner.flow.controlledBrowserOwner(expectedPackage)
             if (!current()) {
-                destinationMessage = destinationFailure("source-changed")
+                showDestinationFailure("source-changed")
                 return false
             }
             if (expectedPackage.sourcePolicy != null) {
@@ -828,13 +912,13 @@ internal fun NavGraphBuilder.detailRoute(
             }
             val result = owner.flow.listRemoteTargets()
             if (!current()) {
-                destinationMessage = destinationFailure("source-changed")
+                showDestinationFailure("source-changed")
                 return false
             }
             when (result) {
                 is RemoteTargetReadResult.Success -> {
                     if (result.sourceId != expectedSourceId) {
-                        destinationMessage = destinationFailure("source-identity-mismatch")
+                        showDestinationFailure("source-identity-mismatch")
                         return false
                     }
                     destinationTargets = result.targets
@@ -844,10 +928,10 @@ internal fun NavGraphBuilder.detailRoute(
                     destinationTargets = emptyList()
                     return true
                 }
-                RemoteTargetReadResult.LoginRequired -> destinationMessage = "需要登录"
-                RemoteTargetReadResult.VerificationRequired -> destinationMessage = "需要完成验证"
-                RemoteTargetReadResult.Cancelled -> destinationMessage = "操作已取消"
-                is RemoteTargetReadResult.Failure -> destinationMessage = destinationFailure(result.safeCode)
+                RemoteTargetReadResult.LoginRequired -> showDestinationMessage("需要登录")
+                RemoteTargetReadResult.VerificationRequired -> showDestinationMessage("需要完成验证")
+                RemoteTargetReadResult.Cancelled -> showDestinationMessage("操作已取消")
+                is RemoteTargetReadResult.Failure -> showDestinationFailure(result.safeCode)
             }
             return false
         }
@@ -855,10 +939,10 @@ internal fun NavGraphBuilder.detailRoute(
             if (remoteMoveRequest <= 0L) return@LaunchedEffect
             val sourceId = summary?.identity?.sourceId
             if (sourceId == null) {
-                destinationMessage = destinationFailure("source-not-open")
+                showDestinationFailure("source-not-open")
             } else if (loadRemoteDestinationTargets(sourceId)) {
                 if (destinationTargets.isEmpty()) {
-                    destinationMessage = "网站目标不可用"
+                    showDestinationMessage("网站目标不可用")
                 } else {
                     remoteMoveTargetSelectionVisible = true
                 }
@@ -884,7 +968,8 @@ internal fun NavGraphBuilder.detailRoute(
                 collectionIds,
                 localDestinationFailure,
             )
-            destinationMessage = if (applied) "本地位置已更新" else localDestinationFailure
+            if (applied) showDestinationMessage("本地位置已更新")
+            else destinationFeedback = DestinationFeedback.Resource(R.string.library_read_failure_safe)
         }
         fun selectedWebsiteTarget(targetId: String?): org.tsuyomi.shared.sourcecontract.RemoteTarget? =
             if (websiteGroupingEnabled) {
@@ -900,7 +985,7 @@ internal fun NavGraphBuilder.detailRoute(
             val target = selectedWebsiteTarget(targetId)
             val defaultTarget = defaultRemoteTarget(destinationTargets)
             if (target == null || defaultTarget == null) {
-                destinationMessage = "网站目标不可用"
+                showDestinationMessage("网站目标不可用")
                 return
             }
             when (val result = owner.flow.addBookToWebsiteTarget(
@@ -910,18 +995,20 @@ internal fun NavGraphBuilder.detailRoute(
                 defaultTarget.targetId,
             )) {
                 RemoteTargetedAddResult.Confirmed -> {
-                    destinationMessage = if (websiteGroupingEnabled) "已加入${target.displayName}" else "已加入网站收藏"
+                    showDestinationMessage(if (websiteGroupingEnabled) "已加入${target.displayName}" else "已加入网站收藏")
                     partialMoveTargetName = null
+                    legacyMembership = true
                     entry.savedStateHandle[RemoteBookMembershipKey] = true
                 }
                 is RemoteTargetedAddResult.Partial -> {
-                    destinationMessage = "已加入默认书架，移动尚未完成"
+                    showDestinationMessage("已加入默认书架，移动尚未完成")
                     partialMoveTargetName = result.requestedTargetName
+                    legacyMembership = true
                     entry.savedStateHandle[RemoteBookMembershipKey] = true
                 }
-                RemoteTargetedAddResult.Unresolved -> destinationMessage = "网站结果待确认"
-                RemoteTargetedAddResult.Cancelled -> destinationMessage = "操作已取消"
-                is RemoteTargetedAddResult.Failure -> destinationMessage = destinationFailure(result.safeCode)
+                RemoteTargetedAddResult.Unresolved -> showDestinationMessage("网站结果待确认")
+                RemoteTargetedAddResult.Cancelled -> showDestinationMessage("操作已取消")
+                is RemoteTargetedAddResult.Failure -> showDestinationFailure(result.safeCode)
             }
             owner.notifyLibraryChanged()
         }
@@ -962,7 +1049,7 @@ internal fun NavGraphBuilder.detailRoute(
             val requestedTargetId = entry.savedStateHandle.remove<String>(RemoteDestinationTargetIdKey)
             try {
                 if (identity == null) {
-                    destinationMessage = destinationFailure("source-not-open")
+                    showDestinationFailure("source-not-open")
                 } else {
                     val selectedCollections = selectedManualDestinations(identity)
                     if (loadRemoteDestinationTargets(identity.sourceId) && summary?.identity == identity) {
@@ -994,37 +1081,59 @@ internal fun NavGraphBuilder.detailRoute(
                 .map { DetailCollectionDestination(it.collectionId, it.title, it.collectionId in selectedDestinationCollections) }
         }
         Column(Modifier.fillMaxSize()) {
-            detailChrome(detail, packageInfo, entry)
-            if (modernFavorites && remoteMembership == null && detail.state is SourceBookState.Content) {
-                val sourceId = packageInfo?.manifest?.sourceId?.value
-                val disabledReason = mirrorDisabledReason(owner, sourceId)
-                val readFailure = modern.failure?.takeIf { modern.ownsReadFailure("favorites", entry.id) }
-                val metadataReady = (detail.state as? SourceBookState.Content)?.value?.directoryAvailable == false ||
-                    detail.directoryState != SourceBookState.Loading
-                val recoveryReady = metadataReady && !modern.working &&
-                    detail.mutation?.phase != org.tsuyomi.feature.book.DetailMutationPhase.WORKING && disabledReason == null
+            val disabledReason = mirrorDisabledReason(owner, packageInfo?.manifest?.sourceId?.value)
+            val metadataReady = (detail.state as? SourceBookState.Content)?.value?.directoryAvailable == false ||
+                detail.directoryState != SourceBookState.Loading
+            val canRefresh = metadataReady && !modern.working && !legacyFavoriteWorking &&
+                detail.mutation?.phase != org.tsuyomi.feature.book.DetailMutationPhase.WORKING
+            val refreshAction = packageInfo?.takeIf { it.hasWebsiteFavorites && detail.state is SourceBookState.Content && disabledReason == null }
+                ?.let { org.tsuyomi.core.ui.components.TsuyomiOverflowAction(
+                    label = stringResource(R.string.detail_website_favorites_refresh),
+                    onClick = { scope.launch(Dispatchers.Main.immediate) { refreshDetailFavorites() } }, enabled = canRefresh,
+                ) }
+            detailChrome(detail, packageInfo, entry, if (modernFavorites) remoteMembership else legacyMembership, refreshAction)
+            val readFailure = modern.failure?.takeIf { modern.ownsReadFailure("favorites", entry.id) }
+            val preview = owner.cookieReadPreviewDisplay(entry.id)
+            legacyFavoriteFeedback?.let { feedback ->
+                val failure = when (feedback) {
+                    is RemoteLibrarySnapshotRefreshResult.Success -> null
+                    RemoteLibrarySnapshotRefreshResult.LoginRequired -> "login-required"
+                    RemoteLibrarySnapshotRefreshResult.VerificationRequired -> "verification-required"
+                    RemoteLibrarySnapshotRefreshResult.Cancelled -> "cancelled"
+                    is RemoteLibrarySnapshotRefreshResult.Failure -> feedback.safeCode
+                }
+                val needsLogin = disabledReason == null && failure in setOf("login-required", "verification-required")
+                org.tsuyomi.core.ui.components.InfoBanner(
+                    title = if (failure == null) stringResource(R.string.legacy_detail_favorites_refreshed)
+                        else stringResource(R.string.remote_mirror_read_cause),
+                    message = failure?.let { modernFailureMessage(it) },
+                    primaryActionLabel = if (needsLogin) stringResource(R.string.title_verification) else null,
+                    onPrimaryAction = if (needsLogin) owner::navigateToVerification else null,
+                )
+            }
+            if (modernFavorites && detail.state is SourceBookState.Content && disabledReason == null &&
+                (readFailure != null || favoriteReadPending || preview != null)) {
+                val recoveryReady = canRefresh
                 val verificationNeeded = readFailure in setOf("login-required", "session-expired", "verification-required")
                 val metadataNeeded = modern.cookieMetadataRequiredPackage != null
+                val listed = preview?.books?.any { it.identity == detail.selectedBook?.identity } == true
                 val recoveryLabel = when {
                     !recoveryReady -> null
-                    metadataNeeded -> stringResource(R.string.cookie_metadata_complete)
+                    metadataNeeded -> stringResource(cookieRecoveryLabel(owner))
                     verificationNeeded && !modern.verificationNavigationBlocked -> stringResource(R.string.title_verification)
-                    else -> stringResource(R.string.modern_source_detail_favorites_refresh)
+                    else -> null
                 }
                 org.tsuyomi.core.ui.components.InfoBanner(
-                    title = stringResource(R.string.modern_source_detail_favorites_unknown),
+                    title = stringResource(if (listed) R.string.cookie_read_preview_favorite_seen else R.string.detail_website_favorites_status),
                     message = when {
-                        disabledReason != null -> modernFailureMessage(disabledReason)
                         modern.working -> stringResource(R.string.modern_source_loading)
+                        listed -> stringResource(R.string.cookie_read_preview_only)
+                        preview != null -> stringResource(R.string.cookie_read_preview_favorite_not_seen)
                         readFailure != null -> modernFailureMessage(readFailure)
-                        else -> stringResource(R.string.modern_source_detail_favorites_unknown_note)
+                        else -> null
                     },
                     primaryActionLabel = recoveryLabel,
-                    onPrimaryAction = recoveryLabel?.let { {
-                        if (metadataNeeded || verificationNeeded && !modern.verificationNavigationBlocked)
-                            owner.navigateToModernReadVerification("favorites")
-                        else scope.launch { refreshDetailFavorites() }
-                    } },
+                    onPrimaryAction = recoveryLabel?.let { { owner.navigateToModernReadVerification("favorites") } },
                 )
             }
         val directoryRefreshState: SourceBookState<SourceDirectory>? = detail.directoryRefreshFailure
@@ -1050,7 +1159,7 @@ internal fun NavGraphBuilder.detailRoute(
         val projectDirectory: (SourceDirectory) -> BookDirectory = remember {
             { source -> BookDirectory(source.bookIdentity, source.chapters.map {
                 ReaderNavigationTarget(it.chapterId, it.title, sectionTitle = it.volumeTitle)
-            }, unit = source.unit, complete = source.complete) }
+            }, unit = source.unit, complete = source.complete, unavailableChapterRanges = source.unavailableChapterRanges) }
         }
         val detailScreenState = detail.state.toBookScreenState(
             readVerificationAvailable = packageInfo?.sourcePolicy == null || detail.detailReadVerification != null,
@@ -1058,6 +1167,8 @@ internal fun NavGraphBuilder.detailRoute(
         val directoryScreenState = detail.directoryState.toBookScreenState(
             readVerificationAvailable = packageInfo?.sourcePolicy == null || detail.directoryReadVerification != null,
             transform = projectDirectory)
+        val loadedDirectory = (directoryScreenState as? BookScreenState.Content)?.value
+        val currentDirectory = loadedDirectory?.takeIf { it.identity == detail.selectedBook?.identity }
         val directoryRefreshScreenState = directoryRefreshState?.toBookScreenState(
             readVerificationAvailable = packageInfo?.sourcePolicy == null || detail.directoryReadVerification != null,
             transform = projectDirectory)
@@ -1066,7 +1177,7 @@ internal fun NavGraphBuilder.detailRoute(
             selectedSummary = detail.selectedBook,
             directoryRefreshFailure = directoryRefreshScreenState as? BookScreenState.Failure,
             state = detailScreenState,
-            directoryState = directoryScreenState,
+            directoryState = if (loadedDirectory != null && currentDirectory == null) BookScreenState.Loading else directoryScreenState,
             localState = detail.localState.copy(updatedChapterIds = updatedChapterIds),
             mutation = detail.mutation,
             coverState = coverState,
@@ -1109,7 +1220,7 @@ internal fun NavGraphBuilder.detailRoute(
                 scope.launch {
                     try {
                         if (identity == null) {
-                            destinationMessage = destinationFailure("source-not-open")
+                            showDestinationFailure("source-not-open")
                         } else {
                             val selectedCollections = selectedManualDestinations(identity)
                             if (loadRemoteDestinationTargets(identity.sourceId) && summary?.identity == identity) {
@@ -1166,10 +1277,14 @@ internal fun NavGraphBuilder.detailRoute(
                     flatWebsiteUnavailableReason = modernAddUnavailableText,
                 )
             },
-            destinationMessage = destinationMessage,
+            destinationMessage = when (val feedback = destinationFeedback) {
+                is DestinationFeedback.Text -> feedback.value
+                is DestinationFeedback.Resource -> stringResource(feedback.id)
+                null -> null
+            },
             partialMoveTargetName = partialMoveTargetName.takeIf { websiteGroupingEnabled },
             onKeepDefaultLibrary = {
-                destinationMessage = null
+                destinationFeedback = null
                 partialMoveTargetName = null
             },
             onRetryMoveOnly = {
@@ -1177,16 +1292,16 @@ internal fun NavGraphBuilder.detailRoute(
                     scope.launch {
                         when (owner.flow.retryRemoteMutation(book, expectedOperation = RemoteOperation.MOVE, options = null)) {
                             RemoteMutationUiResult.Confirmed -> {
-                                destinationMessage = "已完成移动"
+                                showDestinationMessage("已完成移动")
                                 partialMoveTargetName = null
                             }
                             RemoteMutationUiResult.CurrentStateObserved -> {
-                                destinationMessage = "已刷新当前状态；可重新选择目标分类"
+                                showDestinationMessage("已刷新当前状态；可重新选择目标分类")
                                 partialMoveTargetName = null
                             }
-                            RemoteMutationUiResult.Unresolved -> destinationMessage = "移动结果仍待确认"
-                            RemoteMutationUiResult.Cancelled -> destinationMessage = "移动已取消；请先核对网站当前状态"
-                            is RemoteMutationUiResult.Failure -> destinationMessage = "移动重试失败"
+                            RemoteMutationUiResult.Unresolved -> showDestinationMessage("移动结果仍待确认")
+                            RemoteMutationUiResult.Cancelled -> showDestinationMessage("移动已取消；请先核对网站当前状态")
+                            is RemoteMutationUiResult.Failure -> showDestinationMessage("移动重试失败")
                         }
                     }
                 }
@@ -1198,19 +1313,30 @@ internal fun NavGraphBuilder.detailRoute(
             onUseOfflineCache = { scope.launch { detail.loadAll(offlineOnly = true) } },
             onOpenVerification = { openDetailVerification(detailFailed = detail.state is SourceBookState.Failure) },
 
-            resyncMessage = if (modernFavorites && resyncResult != null) modern.receipt ?: modern.failure?.let { modernFailureMessage(it) }
+            remoteResyncEnabled = disabledReason == null && canRefresh,
+            resyncMessage = if (disabledReason != null) modernFailureMessage(disabledReason)
+                else if (modernFavorites && resyncResult != null) modern.receipt ?: modern.failure?.let { modernFailureMessage(it) }
                 ?: stringResource(R.string.modern_source_favorite_unresolved) else when (resyncResult) {
                 true -> stringResource(org.tsuyomi.feature.book.R.string.book_reconciliation_resync_success)
                 false -> stringResource(org.tsuyomi.feature.book.R.string.book_reconciliation_resync_failure)
                 null -> null
             },
-            onResyncRemoteLibrary = {
-                val capturedPackage = packageInfo
-                val options = capturedPackage?.let { owner.installer.sourcePolicies[it.manifest.sourceId.value] }
-                scope.launch {
-                    resyncResult = capturedPackage?.let { detail.resyncRemoteLibrary(it, options) } ?: false
+            onResyncRemoteLibrary = { scope.launch {
+                val expectedPackage = packageInfo ?: return@launch
+                if (mirrorDisabledReason(owner, expectedPackage.manifest.sourceId.value) != null) return@launch
+                val current = owner.flow.controlledBrowserOwner(expectedPackage)
+                val result = detail.resyncRemoteLibrary(expectedPackage, favoriteSourcePolicy)
+                if (current() && navController.currentBackStackEntry === entry && detail.selectedBook?.identity == summary?.identity) {
+                    if (result && !modernFavorites && summary != null) {
+                        val known = owner.flow.remoteLibrary.knownFavoriteMembership(expectedPackage, summary.identity)
+                        if (current() && navController.currentBackStackEntry === entry && detail.selectedBook?.identity == summary.identity) {
+                            legacyMembership = known
+                            entry.savedStateHandle[RemoteBookMembershipKey] = known
+                        }
+                    }
+                    resyncResult = result
                 }
-            },
+            } },
             onRetryRemoteReconciliation = {
                 val options = summary?.let { owner.installer.sourcePolicies[it.identity.sourceId] }
                 resyncResult = null
@@ -1220,6 +1346,12 @@ internal fun NavGraphBuilder.detailRoute(
                 }
             },
         )
+        val noticeDirectory = currentDirectory?.takeIf {
+            summary != null && it.identity == summary.identity && requestedSourceId == summary.identity.sourceId &&
+                packageInfo?.manifest?.sourceId?.value == requestedSourceId &&
+                (detailScreenState as? BookScreenState.Content)?.value?.directoryAvailable != false
+        }
+        if (noticeDirectory != null) DirectoryUnavailableNotice(entry, navController, noticeDirectory)
         }
         if (remoteMoveTargetSelectionVisible && summary != null) {
             TsuyomiDialog(
@@ -1278,12 +1410,35 @@ internal fun NavGraphBuilder.detailRoute(
                             detail.removeSelectedBookFromWebsite()
                             owner.notifyLibraryChanged()
                             if (detail.mutation?.phase == org.tsuyomi.feature.book.DetailMutationPhase.SUCCESS) {
+                                legacyMembership = false
                                 entry.savedStateHandle[RemoteBookMembershipKey] = false
                             }
                         }
                 },
             )
         }
+    }
+}
+
+@Composable
+private fun DirectoryUnavailableNotice(entry: NavBackStackEntry, navController: NavHostController, directory: BookDirectory) {
+    if (directory.unavailableChapterRanges.isEmpty()) return
+    val routeLifecycle by entry.lifecycle.currentStateFlow.collectAsState()
+    if (routeLifecycle != Lifecycle.State.RESUMED || navController.currentBackStackEntry !== entry) return
+
+    key(directory.identity.storageKey, directory.unavailableChapterRanges) {
+        val snackbar = rememberTsuyomiSnackbarState()
+        val message = unavailableChaptersNotice(directory.unavailableChapterRanges)
+        LaunchedEffect(entry, message) {
+            val identity = directory.identity.storageKey
+            val seenKey = "detail.unavailable-chapters-notice-book"
+            if (entry.lifecycle.currentState != Lifecycle.State.RESUMED || navController.currentBackStackEntry !== entry ||
+                entry.savedStateHandle.get<String>(seenKey) == identity) return@LaunchedEffect
+            // Mark before display suspends so leaving for Reader cannot replay the same notice.
+            entry.savedStateHandle[seenKey] = identity
+            snackbar.showMessage(message)
+        }
+        TsuyomiSnackbarHost(snackbar)
     }
 }
 
@@ -1399,6 +1554,9 @@ private fun NavGraphBuilder.readerRoute(
             }
         }
         val document = reader.document.takeIf { reader.sourceReady && requestedPackage.first && packageInfo != null }
+        LaunchedEffect(reader, reader.sourceReady, packageInfo?.packageSha256) {
+            if (document != null) reader.hydratePreparedDirectory()
+        }
         val documentGeneration = reader.documentGeneration
         val imageGeneration = reader.imageGeneration
         val identity = document?.identity?.book ?: owner.flow.selectedBook?.identity
@@ -1511,28 +1669,28 @@ private fun NavGraphBuilder.readerRoute(
                 } else navController.navigate(Routes.VerifiedChapterPage)
             },
         )
+        val settledDocument = document?.takeIf { bookmarks != null && requestedFlow != null && !reader.loading && reader.failure == null }
+        LaunchedEffect(reader, settledDocument, documentGeneration) {
+            if (settledDocument != null && reader.recordMountedDocument(settledDocument, documentGeneration)) {
+                owner.notifyLibraryChanged()
+            }
+        }
+        val preloadDocument = settledDocument.takeIf { adjacentPreloadEnabled && reader.pendingChapter == null }
         LaunchedEffect(
             reader,
-            document,
+            preloadDocument,
             documentGeneration,
-            bookmarks != null,
-            requestedFlow != null,
-            reader.loading,
-            reader.failure,
-            adjacentPreloadEnabled,
+            if (preloadDocument != null) reader.adjacentPreloadChapter else null,
             coverCache.packageRevision,
             coverCache.credentialRevision,
         ) {
-            if (document != null && bookmarks != null && requestedFlow != null && !reader.loading && reader.failure == null) {
-                if (reader.recordMountedDocument(document, documentGeneration)) owner.notifyLibraryChanged()
-                reader.preloadAdjacent(
-                    scope = scope,
-                    enabled = adjacentPreloadEnabled,
-                    repository = coverCache.repository,
-                    packageRevision = coverCache.packageRevision,
-                    credentialRevision = coverCache.credentialRevision,
-                )
-            }
+            reader.preloadAdjacent(
+                scope = scope,
+                enabled = preloadDocument != null,
+                repository = coverCache.repository,
+                packageRevision = coverCache.packageRevision,
+                credentialRevision = coverCache.credentialRevision,
+            )
         }
         externalLinkFailure?.let { message -> TsuyomiDialog(
             title = stringResource(R.string.publication_external_link_title), text = message,
@@ -1568,9 +1726,15 @@ private fun NavGraphBuilder.verificationRoute(
     appDestination(route) { entry ->
         val nativeRequest = entry.savedStateHandle.get<Boolean>(NativeReadVerificationKey) == true
         val requireCookieMetadata = entry.savedStateHandle.get<Boolean>(CookieMetadataVerificationKey) == true
+        val cookieReadPreview = entry.savedStateHandle.get<Boolean>(CookieReadPreviewKey) == true
+        val previewUrl = if (cookieReadPreview) owner.cookieReadPreviewUrl(entry.id) else null
+        val searchBinding = owner.verificationSearchBinding.takeIf { operation == VerifiedPageOperation.SEARCH }
         val metadataCurrent = !requireCookieMetadata || owner.cookieMetadataVerificationIsCurrent(entry.id)
-        DisposableEffect(entry, requireCookieMetadata) {
-            onDispose { if (requireCookieMetadata) owner.clearCookieMetadataVerification(entry.id) }
+        DisposableEffect(entry, requireCookieMetadata, cookieReadPreview) {
+            onDispose {
+                if (requireCookieMetadata) owner.clearCookieMetadataVerification(entry.id)
+                if (cookieReadPreview) owner.clearCookieReadPreviewBinding(entry.id)
+            }
         }
         val nativeBinding = owner.nativeReadVerification(entry.id)
         val nativeCurrent = nativeBinding != null && owner.nativeReadVerificationIsCurrent(entry.id)
@@ -1591,7 +1755,7 @@ private fun NavGraphBuilder.verificationRoute(
                 owner.installer.trustedInstalledPackages.any { it.manifest.sourceId == captured.manifest.sourceId &&
                     it.packageSha256 == captured.packageSha256 && it.effectiveGrantFingerprint == captured.effectiveGrantFingerprint }
             }
-            else if (operation == VerifiedPageOperation.SEARCH) owner.verificationSearchBinding?.packageInfo
+            else if (operation == VerifiedPageOperation.SEARCH) searchBinding?.packageInfo
             else if (operation in setOf(VerifiedPageOperation.DETAIL, VerifiedPageOperation.DIRECTORY, VerifiedPageOperation.CHAPTER))
                 owner.installer.trustedInstalledPackages.firstOrNull { it.manifest.sourceId.value == owner.flow.selectedBook?.identity?.sourceId }
             else if (operation == VerifiedPageOperation.NONE && entry.savedStateHandle.get<String>(VerificationSourceIdKey) != null)
@@ -1604,7 +1768,7 @@ private fun NavGraphBuilder.verificationRoute(
                 SourceDisabledState(navController)
                 return@let
             }
-            if (!metadataCurrent) {
+            if (!metadataCurrent || cookieReadPreview && previewUrl == null) {
                 org.tsuyomi.core.ui.components.StateView(
                     kind = org.tsuyomi.core.ui.components.TsuyomiStateKind.ERROR,
                     title = stringResource(R.string.verification_snapshot_unbound),
@@ -1626,8 +1790,8 @@ private fun NavGraphBuilder.verificationRoute(
                 ),
                 operation,
                 nativeRequest, nativeBinding,
-                owner.verificationSearchBinding?.requestId,
-                owner.verificationSearchBinding?.paused?.handleId,
+                searchBinding?.requestId,
+                searchBinding?.paused?.handleId,
                 owner.flow.selectedBook?.identity?.remoteBookId,
                 owner.flow.home.selectedFilters,
                 packageInfo.packageSha256,
@@ -1639,7 +1803,7 @@ private fun NavGraphBuilder.verificationRoute(
                     url = if (nativeRequest) owner.nativeReadVerificationUrl(entry.id) else when (operation) {
                         VerifiedPageOperation.NONE -> null
                         VerifiedPageOperation.HOME -> owner.homeVerifiedPageRequestUrl()
-                        VerifiedPageOperation.SEARCH -> owner.verificationSearchBinding?.requestUrl
+                        VerifiedPageOperation.SEARCH -> searchBinding?.requestUrl
                         VerifiedPageOperation.DETAIL -> owner.detailVerifiedPageRequestUrl()
                         VerifiedPageOperation.DIRECTORY -> owner.directoryVerifiedPageRequestUrl()
                         VerifiedPageOperation.CHAPTER -> owner.chapterVerifiedPageRequestUrl(chapterVerificationTarget)
@@ -1667,10 +1831,10 @@ private fun NavGraphBuilder.verificationRoute(
             }
             ManualVerificationRoute(
                 packageInfo = packageInfo,
-                onRecognizeBookUrl = if (requireCookieMetadata || nativeRequest || packageInfo.sourcePolicy?.recognizedBookUrls == null) null else { url ->
+                onRecognizeBookUrl = if (requireCookieMetadata || cookieReadPreview || nativeRequest || packageInfo.sourcePolicy?.recognizedBookUrls == null) null else { url ->
                     owner.flow.recognizeControlledBrowserBook(packageInfo, url) { browserRouteOwner() && browserSourceOwner() }
                 },
-                onOpenNativeBook = if (requireCookieMetadata || nativeRequest || packageInfo.sourcePolicy?.recognizedBookUrls == null) null else { url, browserCurrent, saveSession ->
+                onOpenNativeBook = if (requireCookieMetadata || cookieReadPreview || nativeRequest || packageInfo.sourcePolicy?.recognizedBookUrls == null) null else { url, browserCurrent, saveSession ->
                     if (!browserSourceOwner()) false else owner.openControlledBrowserBook(
                         packageInfo, url, { browserRouteOwner() && browserCurrent() }, saveSession,
                     )
@@ -1680,32 +1844,59 @@ private fun NavGraphBuilder.verificationRoute(
                     // to the entry and is still cancelled if that entry is actually destroyed.
                     entry.lifecycleScope.async(Dispatchers.Main.immediate) {
                         owner.completeVerification(entry.id,
-                            current = { browserRouteOwner() && (operation == VerifiedPageOperation.SEARCH || browserSourceOwner()) },
+                            current = { browserRouteOwner() && (operation == VerifiedPageOperation.SEARCH || browserSourceOwner()) &&
+                                (!cookieReadPreview || owner.cookieReadPreviewUrl(entry.id) != null) },
                             saveSession = saveSession)
                     }.await()
                 },
-                onVerifiedPageCompleted = { owner.completeVerifiedPage() },
+                onVerifiedPageCompleted = { sessionSaved ->
+                    if (cookieReadPreview) {
+                        if (browserRouteOwner()) owner.completeCookieReadPreview(entry.id)
+                    } else if (navController.currentBackStackEntry?.id == entry.id && (sessionSaved || browserRouteOwner())) {
+                        owner.completeVerifiedPage(sessionSaved)
+                    }
+                },
                 onCancel = {
                     owner.clearNativeReadVerification(entry.id)
                     if (navController.currentBackStackEntry?.id == entry.id) navController.navigateUp()
                 },
-                verifiedPageRequestUrl = pageRequest.url,
-                verifiedPageRequestResolved = pageRequest.resolved,
-                requireExactRequest = nativeRequest,
+                verifiedPageRequestUrl = if (cookieReadPreview) previewUrl else pageRequest.url,
+                verifiedPageRequestResolved = cookieReadPreview || pageRequest.resolved,
+                requireExactRequest = nativeRequest || cookieReadPreview,
                 requireCookieMetadata = requireCookieMetadata,
+                readPreview = cookieReadPreview,
+                onSaveFavoritePreview = if (cookieReadPreview && owner.isFavoriteCookiePreview(entry.id)) ({ revision, current ->
+                    owner.saveFavoriteCookiePreview(entry.id, revision) { browserRouteOwner() && current() }
+                }) else null,
                 cookieMetadataOwnerCurrent = { owner.cookieMetadataVerificationIsCurrent(entry.id) },
                 automaticRenewal = !requireCookieMetadata && nativeBinding?.automaticRenewal == true,
                 onAutomaticRenewalAborted = { owner.abortAutomaticNativeReadRenewal(entry.id) },
                 classifyRenewalPage = if (nativeRequest) ({ snapshot -> owner.classifyNativeReadRenewal(entry.id, snapshot) }) else null,
-                admitRequestedPage = if (nativeRequest) ({ owner.nativeReadVerificationUrl(entry.id) }) else null,
-                onUseVerifiedPage = if (nativeRequest || packageInfo.sourcePolicy != null && operation != VerifiedPageOperation.SEARCH) null else when (operation) {
+                classifyForegroundPage = searchBinding?.takeIf {
+                    !nativeRequest && !requireCookieMetadata && it.foregroundPageEligible
+                }?.let { binding -> { snapshot ->
+                    browserRouteOwner() && owner.verificationSearchBinding === binding &&
+                        binding.owner.canAutoUseForegroundPage(binding, snapshot) &&
+                        browserRouteOwner() && owner.verificationSearchBinding === binding
+                } },
+                admitRequestedPage = when {
+                    cookieReadPreview -> ({ owner.admitCookieReadPreviewUrl(entry.id) })
+                    nativeRequest -> ({ owner.nativeReadVerificationUrl(entry.id) })
+                    else -> null
+                },
+                previewRequestCurrent = if (cookieReadPreview) ({ url -> browserRouteOwner() && owner.cookieReadPreviewUrl(entry.id) == url }) else null,
+                onUseVerifiedPage = if (cookieReadPreview) ({ snapshot, current ->
+                    owner.useCookieReadPreview(entry.id, snapshot) { browserRouteOwner() && current?.invoke() == true }
+                }) else if (nativeRequest || packageInfo.sourcePolicy != null && operation != VerifiedPageOperation.SEARCH) null else when (operation) {
                     VerifiedPageOperation.NONE -> null
-                    VerifiedPageOperation.SEARCH -> owner.verificationSearchBinding?.paused
-                        ?.takeIf { it.automaticResumeAllowed }?.let { owner::useSearchVerifiedPage }
-                    VerifiedPageOperation.HOME -> owner::useHomeVerifiedPage
-                    VerifiedPageOperation.DETAIL -> owner::useDetailVerifiedPage
-                    VerifiedPageOperation.DIRECTORY -> owner::useDirectoryVerifiedPage
-                    VerifiedPageOperation.CHAPTER -> { snapshot -> owner.useChapterVerifiedPage(snapshot, chapterVerificationTarget) }
+                    VerifiedPageOperation.SEARCH -> searchBinding?.takeIf { it.paused?.automaticResumeAllowed == true }
+                        ?.let { binding -> { snapshot, foregroundCurrent ->
+                            owner.useSearchVerifiedPage(binding, snapshot, foregroundCurrent, browserRouteOwner)
+                        } }
+                    VerifiedPageOperation.HOME -> { snapshot, _ -> owner.useHomeVerifiedPage(snapshot) }
+                    VerifiedPageOperation.DETAIL -> { snapshot, _ -> owner.useDetailVerifiedPage(snapshot) }
+                    VerifiedPageOperation.DIRECTORY -> { snapshot, _ -> owner.useDirectoryVerifiedPage(snapshot) }
+                    VerifiedPageOperation.CHAPTER -> { snapshot, _ -> owner.useChapterVerifiedPage(snapshot, chapterVerificationTarget) }
                 },
                 verifiedPageOpenLabel = openLabel,
                 verifiedPageUnboundMessage = unboundMessage,
@@ -1742,7 +1933,9 @@ internal fun <T, R> SourceBookState<T>.toBookScreenState(readVerificationAvailab
             SourceErrorCode.NETWORK_RESPONSE_TOO_LARGE -> R.string.source_book_response_invalid
             SourceErrorCode.SESSION_REQUIRED -> R.string.source_book_session_required
             SourceErrorCode.VERIFICATION_REQUIRED -> R.string.source_book_verification_required
-            SourceErrorCode.MALFORMED_SOURCE_RESPONSE, SourceErrorCode.EMPTY_SOURCE_RESPONSE -> R.string.source_book_parse_failed
+            SourceErrorCode.ACCESS_DENIED -> R.string.source_book_access_denied
+            SourceErrorCode.EMPTY_SOURCE_RESPONSE -> R.string.source_book_content_missing
+            SourceErrorCode.MALFORMED_SOURCE_RESPONSE -> R.string.source_book_parse_failed
             SourceErrorCode.EXTENSION_CANCELLED -> R.string.source_book_cancelled
             SourceErrorCode.RATE_LIMITED -> R.string.source_book_rate_limited
             SourceErrorCode.SEARCH_UPGRADE_REQUIRED, SourceErrorCode.SEARCH_RECOVERY_EXPIRED -> R.string.source_book_unavailable

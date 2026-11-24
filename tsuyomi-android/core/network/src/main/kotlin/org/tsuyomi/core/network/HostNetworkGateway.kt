@@ -16,8 +16,6 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.CancellationException
 import java.util.concurrent.ConcurrentHashMap
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.ensureActive
 import org.tsuyomi.shared.sourcecontract.DecodeMode
 import org.tsuyomi.shared.sourcecontract.HttpsOrigin
@@ -264,6 +262,7 @@ class HostNetworkGateway(
     private val nativeCookieAuthorityKey: javax.crypto.SecretKey? = null,
     private val publicResourceTransport: HostPublicResourceTransport? = transport as? HostPublicResourceTransport,
 ) : java.io.Closeable {
+
     private val cookieJar = SourceCookieJar()
     val hasNativeSingleHandoffTransport: Boolean get() = nativeSingleHandoff != null
     val hasNativeCookieCustodySupport: Boolean get() = nativeSingleHandoff != null && nativeCookieAuthorityKey != null
@@ -452,7 +451,7 @@ class HostNetworkGateway(
     /** Holds the same lane as ordinary requests throughout decision, native mutation and readback. */
     suspend fun <T> protectedTransaction(grant: SourceNetworkGrant, admission: suspend () -> Unit,
         cookieCustody: ProtectedSourceCookieCustody? = null,
-        block: suspend (ProtectedSourceTransaction) -> T): T = sourceLanes.computeIfAbsent(grant.sourceId) { Mutex() }.withLock {
+        block: suspend (ProtectedSourceTransaction) -> T): T = SourceRequestLanes.run(grant.sourceId) {
         val nativeTransport = nativeSingleHandoff ?: throw HostNativeTransportUnavailableException()
         cookieCustody?.requireOwner(this, grant)
         cookieCustody?.admit()
@@ -621,14 +620,14 @@ class HostNetworkGateway(
             denyProtectedSurface(grant, parseAllowedUri(cached.finalUrl, grant))
             return cached.copy(cacheState = NetworkCacheState.STALE_OFFLINE)
         }
-        val cached = cacheKey?.let(cache::get)
-        if (request.cache == NetworkCacheMode.DEFAULT && cached != null) {
+        val replayKey = cacheKey.takeIf { request.cache == NetworkCacheMode.DEFAULT }
+        val cached = replayKey?.let(cache::get)
+        if (cached != null) {
             denyProtectedSurface(grant, parseAllowedUri(cached.finalUrl, grant))
             return cached.copy(cacheState = NetworkCacheState.FRESH)
         }
-        val lock = sourceLanes.computeIfAbsent(grant.sourceId) { Mutex() }
         trace?.begin(SourceReadTrace.Stage.LANE_WAIT)
-        return try { lock.withLock {
+        return try { SourceRequestLanes.run(grant.sourceId) {
             trace?.pass(SourceReadTrace.Stage.LANE_WAIT)
             trace?.begin(SourceReadTrace.Stage.LANE_ADMISSION)
             admission()
@@ -643,14 +642,14 @@ class HostNetworkGateway(
                 reusable.take(this, grant.sourceId, request, requireNotNull(cookieRevision?.value))?.let { accepted ->
                     admission()
                     kotlinx.coroutines.currentCoroutineContext().ensureActive()
-                    if (cookieRevision?.value == cookieJar.revision(grant)) return@withLock accepted
+                    if (cookieRevision?.value == cookieJar.revision(grant)) return@run accepted
                     reusable.clear()
                 }
             } else responseSlot?.clear()
-            val current = cacheKey?.let(cache::get)
-            if (request.cache == NetworkCacheMode.DEFAULT && current != null) {
+            val current = replayKey?.let(cache::get)
+            if (current != null) {
                 denyProtectedSurface(grant, parseAllowedUri(current.finalUrl, grant))
-                return@withLock current.copy(cacheState = NetworkCacheState.FRESH)
+                return@run current.copy(cacheState = NetworkCacheState.FRESH)
             }
             val response = executeFollowingRedirects(
                 grant = grant,
@@ -687,15 +686,16 @@ class HostNetworkGateway(
                 observedRedirect = if (protectedContext?.rule?.observeRedirect == true && response.status in REDIRECT_STATUSES) {
                     response.headers.first("location")?.let { finalUrl.resolve(it).toString() }
                 } else null,
+                isChallengePage = response.headers.first("cf-mitigated")?.trim()?.equals("challenge", ignoreCase = true) == true,
             )
             admission()
             val storedCookieRevision = cookieRevision?.value
-            if (reusable != null && response.status == 200 && value.finalUrl == request.url &&
+            if (reusable != null && !value.isChallengePage && response.status == 200 && value.finalUrl == request.url &&
                 storedCookieRevision != null && storedCookieRevision == cookieJar.revision(grant)) {
                 // Own Set-Cookie storage advances this proof; unrelated writes never do.
                 reusable.stage(this, grant.sourceId, request, storedCookieRevision, value)
             } else responseSlot?.clear()
-            if (cacheKey != null && request.method != NetworkMethod.POST && request.cache == NetworkCacheMode.DEFAULT) {
+            if (cacheKey != null && !value.isChallengePage && request.method != NetworkMethod.POST && request.cache == NetworkCacheMode.DEFAULT) {
                 cache.put(cacheKey, value)
             }
             value
@@ -707,7 +707,7 @@ class HostNetworkGateway(
     }
 
     fun rememberLastGood(grant: SourceNetworkGrant, request: SourceNetworkRequest, response: SourceNetworkResponse) {
-        if (request.method == NetworkMethod.POST || response.text.isNullOrEmpty()) return
+        if (request.method == NetworkMethod.POST || response.isChallengePage || response.text.isNullOrEmpty()) return
         val uri = parseAllowedUri(request.url, grant)
         denyProtectedSurface(grant, uri)
         val key = cacheKey(grant, request, uri) ?: return
@@ -1159,8 +1159,6 @@ class HostNetworkGateway(
     private data class DecodedText(val text: String, val mode: DecodeMode)
 
     private companion object {
-        // Separate foreground/background gateways must share the source's request lane.
-        val sourceLanes = ConcurrentHashMap<String, Mutex>()
         const val MAX_BODY_BYTES = 64 * 1024
         const val MAX_REDIRECTS = 5
         val UTF8_BOM = byteArrayOf(0xef.toByte(), 0xbb.toByte(), 0xbf.toByte())

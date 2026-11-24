@@ -211,21 +211,31 @@ class ControlledWebLoginSessionInstrumentedTest {
 
     @Test
     fun opening_login_evicts_idle_browser_on_main_before_clearing_its_cookies() = runBlocking(Dispatchers.Main) {
-        val previous = ControlledWebLoginSession.idleBrowserEvictor
-        var evicted = false
-        ControlledWebLoginSession.idleBrowserEvictor = {
-            assertEquals(android.os.Looper.getMainLooper(), android.os.Looper.myLooper())
-            evicted = true
-            setCookie(origin.canonical, "idle=old-source; Secure")
+        val idleBrowser = VerifiedBrowserGetTransport.IdleBrowserSlot()
+        val transport = VerifiedBrowserGetTransport(context, partition.sourceId, setOf(origin), idleBrowser)
+        var evictionLooper: android.os.Looper? = null
+        var cookiesAtEviction: String? = null
+        val idleView = object : WebView(context) {
+            override fun destroy() {
+                try {
+                    evictionLooper = android.os.Looper.myLooper()
+                    cookiesAtEviction = CookieManager.getInstance().getCookie(origin.canonical)
+                } finally { super.destroy() }
+            }
         }
-        val session = ControlledWebLoginSession(context, partition.sourceId, setOf(origin), credentials)
+        idleBrowser.retain(VerifiedBrowserGetTransport.WarmBrowser(transport, partition.sourceId, setOf(origin), emptyList(), idleView))
+        val session = ControlledWebLoginSession(context, partition.sourceId, setOf(origin), credentials, idleBrowser = idleBrowser)
         try {
+            setCookie(origin.canonical, "idle=old-source; Secure")
             session.open("${origin.canonical}/login")
-            assertTrue(evicted)
+            assertEquals(android.os.Looper.getMainLooper(), evictionLooper)
+            assertTrue(cookiesAtEviction?.contains("idle=old-source") == true)
+            assertNull(idleBrowser.current)
             assertNull(CookieManager.getInstance().getCookie(origin.canonical))
         } finally {
-            session.cancel()
-            ControlledWebLoginSession.idleBrowserEvictor = previous
+            try { session.cancel() } finally {
+                ControlledWebLoginSession.withBrowserCleanup { idleBrowser.evict() }
+            }
         }
     }
 
@@ -350,23 +360,31 @@ class ControlledWebLoginSessionInstrumentedTest {
     fun current_allowed_page_snapshot_is_memory_bounded() = runBlocking(Dispatchers.Main) {
         val session = ControlledWebLoginSession(context, "fixture.source", setOf(origin), credentials)
         val view = session.open("https://allowed.example/login")
+        val pageUrl = "https://allowed.example/search?query=fixture"
         try {
             view.loadDataWithBaseURL(
-                "https://allowed.example/search?query=fixture",
+                pageUrl,
                 "<html><body><h1>Fixture result</h1></body></html>",
                 "text/html",
                 "utf-8",
-                null,
+                pageUrl,
             )
-            withTimeout(5_000) {
-                awaitProgress100(view)
+            val snapshot = withTimeout(5_000) {
+                var captured = session.captureCurrentPage(maxBytes = 4_096)
+                while (captured == null) {
+                    delay(10)
+                    captured = session.captureCurrentPage(maxBytes = 4_096)
+                }
+                captured
             }
-
-            val snapshot = session.captureCurrentPage(maxBytes = 4_096)
-            assertEquals("https://allowed.example/search?query=fixture", snapshot.requestUrl)
-            assertEquals("https://allowed.example/search?query=fixture", snapshot.pageUrl)
+            assertEquals(pageUrl, snapshot.requestUrl)
+            assertEquals(pageUrl, snapshot.pageUrl)
             assertTrue(snapshot.html.contains("Fixture result"))
             assertTrue(runCatching { session.captureCurrentPage(maxBytes = 16) }.exceptionOrNull() is IllegalArgumentException)
+
+            // Reopening the exact same URL retires the old visible DOM before the GET starts.
+            session.openVerifiedPage(snapshot.requestUrl)
+            assertNull(session.captureCurrentPage(maxBytes = 4_096))
         } finally {
             session.cancel()
         }
@@ -381,7 +399,7 @@ class ControlledWebLoginSessionInstrumentedTest {
         tracker.onPageStarted(requestUrl)
         tracker.onMainFrameNavigation(redirectedPageUrl, isRedirect = true, hasGesture = false)
         tracker.onPageStarted(redirectedPageUrl)
-        tracker.onPageFinished(redirectedPageUrl)
+        tracker.onPageCommitted(redirectedPageUrl)
 
         assertEquals(
             VerifiedPageNavigationBinding(requestUrl, redirectedPageUrl),
@@ -404,7 +422,7 @@ class ControlledWebLoginSessionInstrumentedTest {
         tracker.start(requestUrl)
         tracker.onPageStarted(requestUrl)
         tracker.onPageStarted(redirectedPageUrl)
-        tracker.onPageFinished(redirectedPageUrl)
+        tracker.onPageCommitted(redirectedPageUrl)
 
         assertEquals(
             VerifiedPageNavigationBinding(requestUrl, redirectedPageUrl),
@@ -419,13 +437,13 @@ class ControlledWebLoginSessionInstrumentedTest {
         val laterPageUrl = "https://allowed.example/book/1234.htm"
         tracker.start(requestUrl)
         tracker.onPageStarted(requestUrl)
-        tracker.onPageFinished(requestUrl)
+        tracker.onPageCommitted(requestUrl)
         assertEquals(VerifiedPageNavigationBinding(requestUrl, requestUrl), tracker.bindingFor(requestUrl))
 
         tracker.onMainFrameNavigation(laterPageUrl, isRedirect = false, hasGesture = false)
         assertNull(tracker.bindingFor(requestUrl))
         tracker.onPageStarted(laterPageUrl)
-        tracker.onPageFinished(laterPageUrl)
+        tracker.onPageCommitted(laterPageUrl)
 
         assertNull(tracker.bindingFor(laterPageUrl))
         assertNull(tracker.bindingFor(requestUrl))
@@ -438,10 +456,10 @@ class ControlledWebLoginSessionInstrumentedTest {
         val redirectedPageUrl = "https://allowed.example/book/1234.htm"
         tracker.start(requestUrl)
         tracker.onPageStarted(requestUrl)
-        tracker.onPageFinished(requestUrl)
+        tracker.onPageCommitted(requestUrl)
         tracker.onMainFrameNavigation(redirectedPageUrl, isRedirect = true, hasGesture = false)
         tracker.onPageStarted(redirectedPageUrl)
-        tracker.onPageFinished(redirectedPageUrl)
+        tracker.onPageCommitted(redirectedPageUrl)
 
         assertEquals(
             VerifiedPageNavigationBinding(requestUrl, redirectedPageUrl),
@@ -457,14 +475,21 @@ class ControlledWebLoginSessionInstrumentedTest {
     }
 
     @Test
-    fun explicit_verified_page_binding_accepts_an_already_settled_exact_page() {
+    fun explicit_verified_page_binding_waits_for_same_url_replacement_to_commit() {
         val tracker = VerifiedPageNavigationTracker()
         val requestUrl = "https://allowed.example/index.php"
 
-        tracker.start(requestUrl, settledPageUrl = requestUrl)
+        tracker.start(requestUrl)
+        tracker.onPageStarted(requestUrl)
+        tracker.onPageCommitted(requestUrl)
+        assertEquals(VerifiedPageNavigationBinding(requestUrl, requestUrl), tracker.bindingFor(requestUrl))
+
+        tracker.start(requestUrl)
+        assertNull(tracker.bindingFor(requestUrl))
         tracker.onMainFrameNavigation(requestUrl, isRedirect = false, hasGesture = false)
         tracker.onPageStarted(requestUrl)
-        tracker.onPageFinished(requestUrl)
+        assertNull(tracker.bindingFor(requestUrl))
+        tracker.onPageCommitted(requestUrl)
 
         assertEquals(
             VerifiedPageNavigationBinding(requestUrl, requestUrl),
@@ -479,7 +504,9 @@ class ControlledWebLoginSessionInstrumentedTest {
         tracker.start(requestUrl)
         tracker.onPageStarted("https://allowed.example/")
         tracker.onPageStarted(requestUrl)
-        tracker.onPageFinished(requestUrl)
+        tracker.onPageCommitted("https://allowed.example/")
+        assertNull(tracker.bindingFor(requestUrl))
+        tracker.onPageCommitted(requestUrl)
 
         assertEquals(
             VerifiedPageNavigationBinding(requestUrl, requestUrl),
@@ -488,15 +515,15 @@ class ControlledWebLoginSessionInstrumentedTest {
     }
 
     @Test
-    fun explicit_verified_page_binding_survives_gestureless_reload_of_the_request_before_first_finish() {
+    fun explicit_verified_page_binding_survives_gestureless_reload_of_the_request_before_first_commit() {
         val tracker = VerifiedPageNavigationTracker()
         val requestUrl = "https://allowed.example/api?module=list&page=1"
         tracker.start(requestUrl)
         tracker.onPageStarted(requestUrl)
-        // A site check script reloads the exact request before the first document finishes.
+        // A site check script reloads the exact request before the first document commits.
         tracker.onMainFrameNavigation(requestUrl, isRedirect = false, hasGesture = false)
         tracker.onPageStarted(requestUrl)
-        tracker.onPageFinished(requestUrl)
+        tracker.onPageCommitted(requestUrl)
 
         assertEquals(VerifiedPageNavigationBinding(requestUrl, requestUrl), tracker.bindingFor(requestUrl))
 
@@ -505,7 +532,7 @@ class ControlledWebLoginSessionInstrumentedTest {
         gesture.onPageStarted(requestUrl)
         gesture.onMainFrameNavigation(requestUrl, isRedirect = false, hasGesture = true)
         gesture.onPageStarted(requestUrl)
-        gesture.onPageFinished(requestUrl)
+        gesture.onPageCommitted(requestUrl)
         assertNull(gesture.bindingFor(requestUrl))
     }
 

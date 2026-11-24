@@ -12,8 +12,10 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withTimeout
 import org.tsuyomi.core.media.api.CoverRequest
+import org.tsuyomi.core.media.api.CoverRepository
 import org.tsuyomi.core.media.api.FallbackSpec
 import org.tsuyomi.core.media.api.MediaKind
+import org.tsuyomi.core.media.api.OfflineMediaReadbacks
 import kotlinx.serialization.json.*
 import org.tsuyomi.reader.engine.*
 import org.tsuyomi.shared.model.BookIdentity
@@ -26,6 +28,7 @@ internal class NormalizedForumReaderStore(
     private val source: InstalledForumReaderSource,
     private val media: SourceCoverCacheState?,
     private val referrerUrl: String,
+    private val completedMedia: OfflineMediaReadbacks? = null,
 ) : ForumReaderStore {
     private fun key(lease: ForumSourceLease, suffix: String) = ForumCacheCodec.key(lease, suffix)
     private val initialKey = ForumCacheCodec.initialKey(source.book, source.fingerprint)
@@ -119,51 +122,77 @@ internal class NormalizedForumReaderStore(
         require(boundary.lease == lease)
         write(lease, "story-boundary", fence) { ForumCacheCodec.boundary(boundary) }
     }
-    override suspend fun cacheResources(lease: ForumSourceLease, images: List<ReaderBlock.Image>, remainingMillis: Long, fence: ForumCacheWriteFence) =
-        resources(lease, images, remainingMillis, fence, download = true)
-    override suspend fun verifyResources(lease: ForumSourceLease, images: List<ReaderBlock.Image>, remainingMillis: Long, fence: ForumCacheWriteFence) =
-        resources(lease, images, remainingMillis, fence, download = false)
-    private suspend fun resources(lease: ForumSourceLease, images: List<ReaderBlock.Image>, remainingMillis: Long, fence: ForumCacheWriteFence, download: Boolean) {
+    override suspend fun cacheResources(lease: ForumSourceLease, images: List<ReaderBlock.Image>, remainingMillis: Long, fence: ForumCacheWriteFence): ForumResourceReadback {
         require(fence.lease == lease)
-        if (remainingMillis <= 0) throw ForumEvidenceException(ForumEvidenceFailureKind.CAPPED)
-        if (images.isEmpty()) return
+        val readbacks = resourceOperation(remainingMillis) {
+            if (images.isEmpty()) emptyList() else {
+                val (repository, requests) = resourceRequests(lease, images, fence)
+                requests.map { request ->
+                    repository.cacheForOffline(request) { action -> commitMedia(fence, action) }
+                }
+            }
+        }
+        return ForumResourceReadback { remaining ->
+            resourceOperation(remaining) {
+                // A later write in the same batch can evict the exact entry we validated.
+                for (readback in readbacks) {
+                    if (!readback.verify(completedMedia) { admitResourceReadback(lease, fence) })
+                        throw java.io.IOException("forum-download-resource-changed")
+                }
+            }
+        }
+    }
+
+    override suspend fun verifyResources(lease: ForumSourceLease, images: List<ReaderBlock.Image>, remainingMillis: Long, fence: ForumCacheWriteFence) {
+        require(fence.lease == lease)
+        resourceOperation(remainingMillis) {
+            if (images.isEmpty()) return@resourceOperation
+            val (repository, requests) = resourceRequests(lease, images, fence)
+            for (request in requests) {
+                if (!repository.verifyOffline(request, completedMedia) { admitResourceReadback(lease, fence) })
+                    throw java.io.IOException("forum-download-resource-evicted")
+            }
+        }
+    }
+
+    private fun admitResourceReadback(lease: ForumSourceLease, fence: ForumCacheWriteFence) {
+        runBlocking(Dispatchers.Main.immediate) {
+            if (!source.isCurrent(lease) || !fence.isCurrent()) throw CancellationException("Forum download retired")
+        }
+    }
+
+    private fun resourceRequests(
+        lease: ForumSourceLease,
+        images: List<ReaderBlock.Image>,
+        fence: ForumCacheWriteFence,
+    ): Pair<CoverRepository, List<CoverRequest>> {
         val media = media ?: throw java.io.IOException("forum-resource-cache-unavailable")
         val repository = media.repository ?: throw java.io.IOException("forum-resource-cache-unavailable")
         if (media.sourceId != lease.book.sourceId || media.packageRevision != lease.packageRevision ||
             media.credentialRevision != source.credentialPartition)
             throw CancellationException("Forum resource cache partition retired")
-        try {
-            withTimeout(remainingMillis) {
-                val requests = images.distinctBy { it.resource }.map { image ->
-                    val resource = image.resource as? ReaderResourceRef.RemoteHttps
-                        ?: throw ForumEvidenceException(ForumEvidenceFailureKind.STRUCTURAL)
-                    if (!source.isMediaGranted(resource.url, resource.purpose)) throw ForumEvidenceException(ForumEvidenceFailureKind.STRUCTURAL)
-                    CoverRequest(lease.book.sourceId, requireNotNull(media.packageRevision),
-                        media.credentialRevision ?: throw CancellationException("Forum media credentials retired"),
-                        resource.url, referrerUrl, 1080, 2400, FallbackSpec(image.altText ?: lease.book.remoteBookId, null),
-                        mediaKind = MediaKind.READER_ILLUSTRATION,
-                        purpose = resource.purpose,
-                        sourceReference = org.tsuyomi.core.media.api.SourceMediaReference.Forum(lease.book.sourceId, lease.book.remoteBookId, image, referrerUrl,
-                            networkAdmission = fence.networkAdmission) {
-                            if (!source.isCurrent(lease) || !fence.isCurrent()) throw CancellationException("Forum download retired")
-                            if (image !in images) throw ForumEvidenceException(ForumEvidenceFailureKind.STRUCTURAL)
-                        })
-                }
-                if (download) for (request in requests) {
-                    repository.cacheForOffline(request) { action ->
-                        commitMedia(fence, action)
-                    }
-                }
-                // Later writes in this very batch may evict earlier bytes under the shared quota.
-                for (request in requests) {
-                    val available = repository.readOffline(request) {
-                        runBlocking(Dispatchers.Main.immediate) {
-                            if (!source.isCurrent(lease) || !fence.isCurrent()) throw CancellationException("Forum download retired")
-                        }
-                    }
-                    if (available == null) throw java.io.IOException("forum-download-resource-evicted")
-                }
-            }
+        val requests = images.distinctBy { it.resource }.map { image ->
+            val resource = image.resource as? ReaderResourceRef.RemoteHttps
+                ?: throw ForumEvidenceException(ForumEvidenceFailureKind.STRUCTURAL)
+            if (!source.isMediaGranted(resource.url, resource.purpose)) throw ForumEvidenceException(ForumEvidenceFailureKind.STRUCTURAL)
+            CoverRequest(lease.book.sourceId, requireNotNull(media.packageRevision),
+                media.credentialRevision ?: throw CancellationException("Forum media credentials retired"),
+                resource.url, referrerUrl, 1080, 2400, FallbackSpec(image.altText ?: lease.book.remoteBookId, null),
+                mediaKind = MediaKind.READER_ILLUSTRATION,
+                purpose = resource.purpose,
+                sourceReference = org.tsuyomi.core.media.api.SourceMediaReference.Forum(lease.book.sourceId, lease.book.remoteBookId, image, referrerUrl,
+                    networkAdmission = fence.networkAdmission) {
+                    if (!source.isCurrent(lease) || !fence.isCurrent()) throw CancellationException("Forum download retired")
+                    if (image !in images) throw ForumEvidenceException(ForumEvidenceFailureKind.STRUCTURAL)
+                })
+        }
+        return repository to requests
+    }
+
+    private suspend fun <T> resourceOperation(remainingMillis: Long, action: suspend () -> T): T {
+        if (remainingMillis <= 0) throw ForumEvidenceException(ForumEvidenceFailureKind.CAPPED)
+        return try {
+            withTimeout(remainingMillis) { action() }
         } catch (_: TimeoutCancellationException) {
             throw ForumEvidenceException(ForumEvidenceFailureKind.CAPPED)
         } catch (cancelled: CancellationException) {

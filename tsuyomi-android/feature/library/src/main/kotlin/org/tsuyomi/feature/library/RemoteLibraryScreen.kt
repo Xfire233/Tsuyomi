@@ -54,8 +54,8 @@ import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.sourcecontract.RemoteTarget
 import org.tsuyomi.shared.sourcecontract.SourceBookSummary
 
-/** L042-M25: one targeted metadata refresh re-reads at most this many selected books. */
-const val RemoteMetadataRefreshLimit = 20
+/** L042-M25: one targeted refresh reads at most this many selected books. */
+const val RemoteBookRefreshLimit = 20
 
 
 fun remoteLibrarySelectionId(book: SourceBookSummary): String =
@@ -82,10 +82,10 @@ fun RemoteLibraryScreen(
     state: RemoteLibraryViewState,
     message: String?,
     onNavigateUp: () -> Unit,
-    onRefresh: () -> Unit,
+    onRefresh: (() -> Unit)?,
     onToggleSelection: (SourceBookSummary) -> Unit,
     onClearSelection: () -> Unit,
-    onRequestCopy: () -> Unit,
+    onRequestCopy: (() -> Unit)?,
     onOpenVerification: () -> Unit,
     onOpenBook: (SourceBookSummary) -> Unit,
     modifier: Modifier = Modifier,
@@ -113,8 +113,8 @@ fun RemoteLibraryScreen(
     onRequestMoveBook: (SourceBookSummary) -> Unit = {},
     websiteRemovalAvailable: Boolean = true,
     metadataChangedBooks: Set<BookIdentity> = emptySet(),
-    /** Null when the source cannot refresh mirrored metadata. */
-    onRefreshSelectedMetadata: ((List<SourceBookSummary>) -> Unit)? = null,
+    /** Null when the source cannot refresh selected books. */
+    onRefreshSelectedBooks: ((List<SourceBookSummary>) -> Unit)? = null,
     /** Host-owned contextual recovery, including refresh failures with retained books. */
     failureRecovery: (@Composable () -> Unit)? = null,
 ) {
@@ -135,7 +135,7 @@ fun RemoteLibraryScreen(
                     ),
                 )
             }
-            if (books.isNotEmpty()) {
+            if (books.isNotEmpty() && onRequestCopy != null) {
                 add(
                     TsuyomiOverflowAction(
                         label = stringResource(R.string.remote_library_copy_all),
@@ -146,10 +146,11 @@ fun RemoteLibraryScreen(
         }
     } else {
         val selectedBooks = books.filter { remoteLibrarySelectionId(it) in selectedIds }
-        listOfNotNull(onRefreshSelectedMetadata?.let { refresh ->
-            val withinLimit = selectedBooks.size in 1..RemoteMetadataRefreshLimit
+        listOfNotNull(onRefreshSelectedBooks?.let { refresh ->
+            val withinLimit = selectedBooks.size in 1..RemoteBookRefreshLimit
             TsuyomiOverflowAction(
-                label = if (withinLimit) "刷新所选书目信息" else "刷新所选书目信息（最多 $RemoteMetadataRefreshLimit 本）",
+                label = if (withinLimit) stringResource(R.string.remote_library_refresh_selected_books)
+                else stringResource(R.string.remote_library_refresh_selected_books_limit, RemoteBookRefreshLimit),
                 onClick = { refresh(selectedBooks) },
                 enabled = withinLimit,
             )
@@ -169,7 +170,7 @@ fun RemoteLibraryScreen(
                     },
                 ),
             )
-            add(TsuyomiTopBarAction(TsuyomiIcons.Copy, stringResource(R.string.remote_library_copy_selected), onRequestCopy))
+            if (onRequestCopy != null) add(TsuyomiTopBarAction(TsuyomiIcons.Copy, stringResource(R.string.remote_library_copy_selected), onRequestCopy))
             if (selectedCount == 1 && selectedBook != null) {
                 if (groupingEnabled) {
                     add(TsuyomiTopBarAction(TsuyomiIcons.MoveToFolder, "移至网站分类", onClick = { onRequestMoveBook(selectedBook) }))
@@ -190,7 +191,11 @@ fun RemoteLibraryScreen(
                     targets.firstOrNull { it.targetId == selectedTargetId }?.displayName ?: sourceName
                 },
                 subtitle = if (selectedCount != 0) {
-                    if (websiteRemovalAvailable) "批量复制；网站移动/移除仅限单本" else "复制到本地书架"
+                    when {
+                        websiteRemovalAvailable -> "批量复制；网站移动/移除仅限单本"
+                        onRequestCopy != null -> "复制到本地书架"
+                        else -> null
+                    }
                 } else if (!groupingEnabled && selectedTargetId == null && sourceName.isNotBlank()) {
                     "$sourceName · ${books.size} 本"
                 } else {
@@ -202,8 +207,8 @@ fun RemoteLibraryScreen(
                 actions = if (selectedCount != 0) {
                     selectionActions
                 } else {
-                    listOf(
-                        TsuyomiTopBarAction(TsuyomiIcons.Refresh, stringResource(R.string.remote_library_refresh), onRefresh),
+                    listOfNotNull(
+                        onRefresh?.let { TsuyomiTopBarAction(TsuyomiIcons.Refresh, stringResource(R.string.remote_library_refresh), it) },
                         TsuyomiTopBarAction(
                             icon = when (layout) {
                                 LibraryLayout.GRID -> TsuyomiIcons.Grid
@@ -230,15 +235,15 @@ fun RemoteLibraryScreen(
                 RemoteLibraryViewState.IDLE -> StateView(
                     kind = TsuyomiStateKind.EMPTY,
                     title = stringResource(R.string.remote_library_idle_title),
-                    message = stringResource(R.string.remote_library_idle_message),
-                    actionLabel = stringResource(R.string.remote_library_refresh),
+                    message = onRefresh?.let { stringResource(R.string.remote_library_idle_message) },
+                    actionLabel = onRefresh?.let { stringResource(R.string.remote_library_refresh) },
                     onAction = onRefresh,
                     modifier = Modifier.fillMaxSize(),
                 )
                 RemoteLibraryViewState.EMPTY -> StateView(
                     kind = TsuyomiStateKind.EMPTY,
                     title = stringResource(R.string.remote_library_empty_title),
-                    actionLabel = stringResource(R.string.remote_library_refresh),
+                    actionLabel = onRefresh?.let { stringResource(R.string.remote_library_refresh) },
                     onAction = onRefresh,
                     modifier = Modifier.fillMaxSize(),
                 )
@@ -246,8 +251,8 @@ fun RemoteLibraryScreen(
                 RemoteLibraryViewState.VERIFICATION_REQUIRED,
                 -> StateView(
                     kind = TsuyomiStateKind.EMPTY,
-                    title = stringResource(R.string.remote_library_login_title),
-                    message = stringResource(R.string.remote_library_login_message),
+                    title = stringResource(if (state == RemoteLibraryViewState.LOGIN_REQUIRED) R.string.remote_library_login_title else R.string.remote_library_verification_title),
+                    message = stringResource(if (state == RemoteLibraryViewState.LOGIN_REQUIRED) R.string.remote_library_login_message else R.string.remote_library_verification_message),
                     actionLabel = stringResource(R.string.remote_library_open_verification),
                     onAction = onOpenVerification,
                     modifier = Modifier.fillMaxSize(),
@@ -258,7 +263,7 @@ fun RemoteLibraryScreen(
                     kind = TsuyomiStateKind.ERROR,
                     title = stringResource(R.string.remote_library_error_title),
                     message = message ?: stringResource(R.string.remote_library_error_message),
-                    actionLabel = stringResource(R.string.remote_library_retry),
+                    actionLabel = onRefresh?.let { stringResource(R.string.remote_library_retry) },
                     onAction = onRefresh,
                     modifier = Modifier.fillMaxSize(),
                 )
@@ -278,10 +283,10 @@ fun RemoteLibraryScreen(
                     onOpenBook = onOpenBook,
                     onLongPressBook = onToggleSelection,
                     onToggleBookSelection = onToggleSelection,
-                    onCopyToLocal = { book ->
+                    onCopyToLocal = onRequestCopy?.let { copy -> { book ->
                         if (remoteLibrarySelectionId(book) !in selectedIds) onToggleSelection(book)
-                        onRequestCopy()
-                    },
+                        copy()
+                    } },
                     onMoveToTarget = { book, target ->
                         onSelectTarget(target.targetId)
                         onRequestMoveBook(book)
@@ -296,6 +301,7 @@ fun RemoteLibraryScreen(
             }
         }
         }
+        val retryRefresh = onRefresh.takeIf { refreshFailure }
         if (LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK) {
             val showMessage = message != null && state != RemoteLibraryViewState.ERROR
             TsuyomiMeasuredPager(itemCount = 1 + (if (showMessage) 1 else 0) + (if (failureRecovery != null) 1 else 0), itemKey = { "mirror-surface:$it" },
@@ -303,10 +309,10 @@ fun RemoteLibraryScreen(
                 state = surfacePagerState,
                 itemContent = { index ->
                     if (showMessage && index == 0) {
-                        TsuyomiMeasuredPager(itemCount = if (refreshFailure) 2 else 1, itemKey = { "mirror-status:$it" }, fillViewport = false,
+                        TsuyomiMeasuredPager(itemCount = if (retryRefresh != null) 2 else 1, itemKey = { "mirror-status:$it" }, fillViewport = false,
                             itemContent = { statusIndex ->
                                 if (statusIndex == 0) TsuyomiMeasuredTextPager(message.orEmpty(), fillViewport = false, alwaysShowPageControls = false)
-                                else TsuyomiButton(stringResource(R.string.remote_library_retry), onRefresh)
+                                else if (retryRefresh != null) TsuyomiButton(stringResource(R.string.remote_library_retry), retryRefresh)
                             })
                     } else if (failureRecovery != null && index == (if (showMessage) 1 else 0)) {
                         failureRecovery()
@@ -318,7 +324,7 @@ fun RemoteLibraryScreen(
                     Row(Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite }.padding(horizontal = 20.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically) {
                         Text(message, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        if (refreshFailure) TsuyomiButton(stringResource(R.string.remote_library_retry), onRefresh, style = TsuyomiButtonStyle.TEXT)
+                        if (retryRefresh != null) TsuyomiButton(stringResource(R.string.remote_library_retry), retryRefresh, style = TsuyomiButtonStyle.TEXT)
                     }
                 }
                 failureRecovery?.invoke()

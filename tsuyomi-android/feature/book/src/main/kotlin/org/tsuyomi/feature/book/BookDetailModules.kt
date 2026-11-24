@@ -120,9 +120,11 @@ fun BookDetailTopBar(
     onToggleUpdateChecksExcluded: () -> Unit = {},
     directoryAvailable: Boolean = true,
     onOpenWebsite: (() -> Unit)? = null,
+    cacheAvailable: Boolean = directoryAvailable,
+    refreshWebsiteFavorites: TsuyomiOverflowAction? = null,
 ) {
     val actions = buildList {
-        if (directoryAvailable) add(
+        if (cacheAvailable) add(
             TsuyomiTopBarAction(
                 icon = TsuyomiIcons.Cache,
                 label = stringResource(R.string.book_cache_detail),
@@ -132,6 +134,7 @@ fun BookDetailTopBar(
     }
     val overflow = buildList {
         add(TsuyomiOverflowAction(stringResource(R.string.book_refresh_detail), onRefresh))
+        refreshWebsiteFavorites?.let(::add)
         if (inLibrary) {
             add(
                 TsuyomiOverflowAction(

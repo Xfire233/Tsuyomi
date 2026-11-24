@@ -13,7 +13,7 @@
     <string name="browse_topbar_refresh">刷新来源列表</string>
     <string name="browse_empty_title">尚无可用内容源</string>
     <string name="browse_empty_message">Tsuyomi 不内置任何内容源。可从已验证仓库安装，或自行选择本地内容源包；未签名文件须单独确认风险。</string>
-    <string name="browse_import_action">导入本地来源包</string>
+    <string name="browse_import_action">导入本地插件</string>
     <string name="browse_section_installed">已安装</string>
     <string name="browse_section_installable">可安装</string>
     <string name="browse_source_capabilities_search">搜索</string>
@@ -52,8 +52,8 @@
     <string name="browse_catalog_update_action">更新</string>
     <string name="browse_catalog_installed">已安装</string>
     <string name="browse_catalog_incompatible">不兼容</string>
-    <string name="browse_catalog_identity_conflict">确认发布者更换</string>
-    <string name="browse_catalog_identity_conflict_message">新版本由不同的发布者签名。请在确认页选择保留或清除旧版登录状态；取消将保留现有版本与阅读数据。</string>
+    <string name="browse_catalog_identity_conflict">发布者不匹配</string>
+    <string name="browse_catalog_identity_conflict_message">仓库未授权更换当前来源的发布者，不能从此处更新。若信任新发布者，可导入本地文件并在安装确认页选择如何处理旧登录状态。本地书籍与阅读进度不受影响。</string>
     <string name="browse_catalog_preparing">正在准备</string>
     <string name="browse_catalog_details_title">来源详情</string>
     <string name="browse_catalog_publisher">发布者指纹</string>
@@ -148,9 +148,13 @@
     <string name="browse_source_capabilities_home">来源主页</string>
     <string name="source_home_loading">正在读取来源主页</string>
     <string name="source_home_loading_message">正在加载 %1$s 的首屏目录和封面</string>
-    <string name="source_home_verification_title">来源主页需要登录验证</string>
+    <string name="source_home_login_title">需要登录来源网站</string>
+    <string name="source_home_verification_title">网站返回了验证页面</string>
     <string name="source_home_failure_title">无法读取来源主页</string>
-    <string name="source_home_verification_message">此来源需要先完成登录或安全验证。现有本地内容未改动。</string>
+    <string name="source_home_login_message">需要登录来源网站后继续。现有本地内容未改动。</string>
+    <string name="source_home_verification_message">可打开网站查看。现有本地内容未改动。</string>
+    <string name="source_home_access_denied">网站拒绝访问此目录。现有内容未改动。</string>
+    <string name="source_home_content_missing">网站未返回所请求的目录内容。现有内容未改动。</string>
     <string name="source_home_failure_message">本地书架未改动。请稍后重试，或使用已缓存内容。</string>
     <string name="source_home_open_verification">前往登录验证</string>
     <string name="source_home_retry">重新加载</string>
@@ -165,7 +169,8 @@
     <string name="source_home_loading_section_message">首次访问只加载当前栏目的首屏目录。</string>
     <string name="source_home_updating">正在更新目录…</string>
     <string name="source_home_inline_failure">更新失败。现有内容仍可继续浏览。</string>
-    <string name="source_home_inline_verification">登录状态已失效，需要完成验证后才能更新；现有内容仍可继续浏览。</string>
+    <string name="source_home_inline_login">需要登录来源网站后继续；现有内容仍可浏览。</string>
+    <string name="source_home_inline_verification">网站返回了验证页面；现有内容仍可浏览。</string>
     <string name="source_home_append_failure">续页失败。现有内容仍可继续浏览。</string>
     <string name="source_home_retry_append">重试续页</string>
     <string name="source_home_cursor_page">目录数据页 %1$d</string>
@@ -180,7 +185,7 @@
     <string name="browse_source_enabled">启用来源</string>
     <string name="browse_source_favorites_pull">允许拉取网站收藏</string>
     <string name="browse_source_enabled_summary">关闭后暂停访问该来源网站；本地书籍、阅读进度、已下载章节和网站收藏镜像均保留。</string>
-    <string name="browse_source_favorites_pull_summary">允许刷新该来源的网站收藏列表；不会自动后台刷新，也不影响其他阅读功能。</string>
+    <string name="browse_source_favorites_pull_summary">开启后可手动刷新网站收藏；关闭会停止拉取并保留已有镜像。此设置不会修改网站收藏。</string>
     <string name="browse_source_disabled">来源已停用。可在来源信息中重新开启；本地内容保留。</string>
     <string name="browse_source_pull_disabled">网站收藏拉取已关闭。可在来源信息中重新允许；已有镜像保留。</string>
     <string name="browse_source_favorites_unsupported">此来源未获准读取网站收藏。</string>

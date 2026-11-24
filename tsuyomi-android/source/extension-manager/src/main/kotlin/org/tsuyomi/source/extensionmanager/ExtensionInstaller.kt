@@ -28,7 +28,8 @@ class ExtensionInstaller(
 
     /**
      * Prepares an archive obtained through a root-verified catalog. [RepositoryInstallBinding] has
-     * no public constructor, preventing a local import from manufacturing repository authority.
+     * no public constructor. A publisher transition requires an exact legacy migration from the
+     * active archive; local identity-transition approval does not authorize a repository install.
      */
     fun prepareRepository(candidateFile: File, repositoryBinding: RepositoryInstallBinding): PreparedExtensionInstall =
         prepareInternal(candidateFile, repositoryBinding)
@@ -45,6 +46,7 @@ class ExtensionInstaller(
             throw ExtensionInstallException(ExtensionInstallError.REPOSITORY_BINDING_MISMATCH)
         }
         val active = if (repositoryBinding == null) readReplaceableActive(candidate.manifest.sourceId) else readRepositoryActive(candidate.manifest.sourceId)
+        val publisherChanged = active != null && candidate.publisherIdentity != active.publisherIdentity
         val isLegacyMigration = if (repositoryBinding == null) {
             if (active != null) {
                 if (candidate.publisherIdentity == active.publisherIdentity && candidate.manifest.version == active.manifest.version && (
@@ -62,16 +64,16 @@ class ExtensionInstaller(
                 if (candidate.manifest.version <= active.manifest.version) {
                     throw ExtensionInstallException(ExtensionInstallError.REPOSITORY_VERSION_REJECTED)
                 }
-                val keyChanged = candidate.manifest.publisherKeyId != active.manifest.publisherKeyId
-                keyChanged && repositoryBinding.legacyMigration?.let { migration ->
-                    migration.fromPublisherFingerprint == active.publisherFingerprint && migration.fromPackageSha256 == active.packageSha256
-                } == true
+                publisherChanged && repositoryBinding.legacyMigration?.matchesActive(active) == true
             } else {
                 false
             }
         }
         val requiresPublisherTransition = !isLegacyMigration &&
-            (active != null && candidate.publisherIdentity != active.publisherIdentity || packageExecutionTrust.requiresPublisherTransition(candidate))
+            (publisherChanged || packageExecutionTrust.requiresPublisherTransition(candidate))
+        if (repositoryBinding != null && requiresPublisherTransition) {
+            throw ExtensionInstallException(ExtensionInstallError.KEY_ROTATION_NOT_AUTHORIZED)
+        }
         val addedCapabilities = addedCapabilities(candidate.manifest, active?.manifest) +
             (candidate.effectiveCapabilities - active?.effectiveCapabilities.orEmpty())
         val resourceLimitIncreases = resourceLimitIncreases(candidate.manifest, active?.manifest) +

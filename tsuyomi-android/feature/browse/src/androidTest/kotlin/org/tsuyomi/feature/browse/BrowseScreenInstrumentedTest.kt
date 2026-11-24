@@ -43,6 +43,7 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.performTouchInput
+import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -275,6 +276,9 @@ class BrowseScreenInstrumentedTest {
         composeRule.onNodeWithText("进入来源").performClick()
         composeRule.onNodeWithTag("browse-source-identity-${source.sourceId}").performClick()
         composeRule.onNodeWithContentDescription("更多 示例来源 操作").performClick()
+        composeRule.runOnIdle {
+            assertEquals(List(2) { BrowseSourceAction.OpenHome(source.sourceId) }, sourceActions)
+        }
         composeRule.onNodeWithText("搜索此来源").performClick()
         composeRule.onNodeWithText("搜索此来源").assertDoesNotExist()
         composeRule.onNodeWithContentDescription("更多 示例来源 操作").performClick()
@@ -285,9 +289,10 @@ class BrowseScreenInstrumentedTest {
         composeRule.onNodeWithText(source.sourceId).assertIsDisplayed()
         composeRule.onNodeWithText("版本").assertIsDisplayed()
         composeRule.onNodeWithText(source.summary).assertIsDisplayed()
-        composeRule.onNodeWithText("来源主页").assertIsDisplayed()
-        composeRule.onNodeWithText("网站收藏读取").assertIsDisplayed()
-        composeRule.onNodeWithText("登录验证").assertIsDisplayed()
+        // Source options now precede the capabilities; the scrollable dialog must expose them.
+        for (capability in listOf("来源主页", "网站收藏读取", "登录验证")) {
+            composeRule.onNodeWithText(capability).performScrollTo().assertIsDisplayed()
+        }
         composeRule.onNodeWithText("关闭").performClick()
         assertEquals(
             listOf(
@@ -835,6 +840,13 @@ class BrowseScreenInstrumentedTest {
             repositoryName = "官方书库",
             official = true,
         ).copy(installedVersion = "0.2.38", updateAvailable = true, identityConflict = true)
+        val normalUpdate = catalogItem(
+            sourceId = "org.tsuyomi.source.signed",
+            name = "可更新的来源",
+            repositoryId = source.repositoryId,
+            repositoryName = source.repositoryName,
+            official = true,
+        ).copy(installedVersion = "0.9.0", updateAvailable = true)
         val actions = mutableListOf<BrowseCatalogAction>()
         composeRule.setContent {
             DisplayEnvironmentProvider(standardEnvironment) {
@@ -842,12 +854,16 @@ class BrowseScreenInstrumentedTest {
                     BrowseScreen(
                         managementRevision = 0L,
                         state = BrowseUiState.Installed("Wenku8", "0.2.38", BrowsePublisherIdentity.LOCAL_UNSIGNED),
-                        installedSources = listOf(installedSource(
-                            sourceId = source.sourceId,
-                            name = "Wenku8",
-                            homeAvailable = true,
-                        ).copy(publisherIdentity = BrowsePublisherIdentity.LOCAL_UNSIGNED)),
-                        catalog = BrowseCatalogState(status = BrowseCatalogStatus.READY, items = listOf(source)),
+                        installedSources = listOf(
+                            installedSource(source.sourceId, source.name, homeAvailable = true).copy(
+                                version = requireNotNull(source.installedVersion),
+                                publisherIdentity = BrowsePublisherIdentity.LOCAL_UNSIGNED,
+                            ),
+                            installedSource(normalUpdate.sourceId, normalUpdate.name, homeAvailable = true).copy(
+                                version = requireNotNull(normalUpdate.installedVersion),
+                            ),
+                        ),
+                        catalog = BrowseCatalogState(status = BrowseCatalogStatus.READY, items = listOf(source, normalUpdate)),
                         onRequestImport = {},
                         onApproveInstall = { _, _, _ -> },
                         onApproveUnsigned = { _, _, _ -> error("Unexpected unsigned approval") },
@@ -861,10 +877,23 @@ class BrowseScreenInstrumentedTest {
         }
 
         composeRule.onNodeWithText("可安装").performClick()
-        composeRule.onNodeWithText("需先卸载当前来源").assertIsDisplayed().assertIsNotEnabled()
-        composeRule.onNodeWithText("Wenku8").performClick()
-        composeRule.onNodeWithText("仓库中的已签名包不能直接覆盖", substring = true).assertIsDisplayed()
-        assertEquals(emptyList<BrowseCatalogAction>(), actions)
+        composeRule.onNodeWithTag("browse-catalog-install-${source.repositoryId}-${source.sourceId}")
+            .assertIsDisplayed().assertIsNotEnabled().performTouchInput { click() }
+        composeRule.runOnIdle { assertEquals(emptyList<BrowseCatalogAction>(), actions) }
+        // A native tap on the disabled install region may open the containing details row.
+        if (!composeRule.onNodeWithText("来源详情").isDisplayed()) {
+            composeRule.onNodeWithText(source.name).performClick()
+        }
+        composeRule.onNodeWithText(source.publisherFingerprint).performScrollTo().assertIsDisplayed()
+        val conflictGuidance = InstrumentationRegistry.getInstrumentation().targetContext
+            .getString(R.string.browse_catalog_identity_conflict_message)
+        composeRule.onNodeWithText(conflictGuidance).performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("关闭").performClick()
+        composeRule.onNodeWithTag("browse-catalog-install-${normalUpdate.repositoryId}-${normalUpdate.sourceId}")
+            .assertIsEnabled().performTouchInput { click() }
+        composeRule.runOnIdle {
+            assertEquals(listOf(BrowseCatalogAction.Install(normalUpdate.sourceId, normalUpdate.repositoryId)), actions)
+        }
     }
 
     @Test

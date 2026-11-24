@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import org.tsuyomi.shared.librarydomain.UpdateCandidate
+import org.tsuyomi.shared.librarydomain.UpdateCandidateCapture
 import org.tsuyomi.shared.librarydomain.UpdatePolicy
 import org.tsuyomi.shared.librarydomain.UpdateProbe
 import org.tsuyomi.shared.librarydomain.UpdateProbeResult
@@ -33,7 +34,7 @@ import org.tsuyomi.shared.model.BookIdentity
 class UpdateCoordinator(
     private val store: UpdateStore,
     private val probe: UpdateProbe,
-    private val candidates: suspend () -> List<UpdateCandidate>,
+    private val candidates: suspend () -> UpdateCandidateCapture,
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val sessionId: () -> String = { UUID.randomUUID().toString() },
     private val leaseDurationMillis: Long = DEFAULT_LEASE_DURATION_MILLIS,
@@ -63,13 +64,17 @@ class UpdateCoordinator(
             val now = clock()
             store.recoverExpiredSessions(now)
             val leaseExpiresAt = now + leaseDurationMillis
-            val lease = store.claimQueuedSession(now, leaseExpiresAt) ?: store.startSession(
-                id = sessionId(),
-                trigger = trigger,
-                candidates = captureCandidates(),
-                now = now,
-                leaseExpiresAt = leaseExpiresAt,
-            ) ?: return UpdateRunOutcome.BUSY
+            val lease = store.claimQueuedSession(now, leaseExpiresAt) ?: run {
+                val capture = candidates()
+                store.startSession(
+                    id = sessionId(),
+                    trigger = trigger,
+                    candidates = capture.books,
+                    now = now,
+                    leaseExpiresAt = leaseExpiresAt,
+                    unavailableMirrors = capture.unavailableMirrors,
+                ) ?: return UpdateRunOutcome.BUSY
+            }
 
             try {
                 if (!onSessionStarted(lease)) {
@@ -202,11 +207,6 @@ class UpdateCoordinator(
     }
 
 
-    private suspend fun captureCandidates(): List<UpdateCandidate> {
-        val unique = LinkedHashMap<BookIdentity, UpdateCandidate>()
-        candidates().forEach { candidate -> unique.putIfAbsent(candidate.identity, candidate) }
-        return unique.values.toList()
-    }
 
     private class UpdateLeaseLostException : RuntimeException()
 

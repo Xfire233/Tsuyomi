@@ -5,6 +5,7 @@
 package org.tsuyomi.reader.ui
 
 import android.content.Context
+import android.os.Trace
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
@@ -297,7 +298,12 @@ internal fun rememberReaderPageLayout(
         }
         if (columnWidth > 0 && pageHeight > 0 && items.any { item ->
                 item.richText?.let(::needsPreparation) == true || item.tableCells.orEmpty().any(::needsPreparation) }) {
-            prepareReaderRubyItems(items, bodyStyle, headingStyle, textMeasurer, density, columnWidth, pageHeight)
+            Trace.beginSection("Tsuyomi.Reader.prepareRuby")
+            try {
+                prepareReaderRubyItems(items, bodyStyle, headingStyle, textMeasurer, density, columnWidth, pageHeight)
+            } finally {
+                Trace.endSection()
+            }
         } else items
     }
     // Image readiness can repaginate the document without changing native text line breaks.
@@ -345,21 +351,26 @@ internal fun rememberReaderPageLayout(
             }, artworkOnly = true, rightToLeft = document.readingDirection == ReaderReadingDirection.RTL,
                 pairArtwork = pairArtwork)
         } else {
-            paginateReaderDocument(
-                items = preparedItems,
-                imageSizesPx = paginationImageSizes,
-                textMeasurer = textMeasurer,
-                textPlans = textPlans,
-                density = density,
-                bodyStyle = bodyStyle,
-                headingStyle = headingStyle,
-                pageWidthPx = columnWidth,
-                pageHeightPx = pageHeight,
-                paragraphSpacingPx = paragraphSpacingPx,
-                dividerHeightPx = dividerHeightPx,
-                cellPaddingPx = cellPaddingPx,
-                rightToLeft = document.readingDirection == ReaderReadingDirection.RTL,
-            )
+            Trace.beginSection("Tsuyomi.Reader.paginate")
+            try {
+                paginateReaderDocument(
+                    items = preparedItems,
+                    imageSizesPx = paginationImageSizes,
+                    textMeasurer = textMeasurer,
+                    textPlans = textPlans,
+                    density = density,
+                    bodyStyle = bodyStyle,
+                    headingStyle = headingStyle,
+                    pageWidthPx = columnWidth,
+                    pageHeightPx = pageHeight,
+                    paragraphSpacingPx = paragraphSpacingPx,
+                    dividerHeightPx = dividerHeightPx,
+                    cellPaddingPx = cellPaddingPx,
+                    rightToLeft = document.readingDirection == ReaderReadingDirection.RTL,
+                )
+            } finally {
+                Trace.endSection()
+            }
         }
     }
 }
@@ -579,16 +590,18 @@ private fun measureTextSegment(
     } else {
         0
     }
-    var fitted = measureReaderText(richText, startCharacterIndex, endCharacterIndex,
-        segmentStyle, textMeasurer, density, width)
+    fun measureFit(end: Int): MeasuredReaderText =
+        if (startCharacterIndex == 0 && end == displayText.length && segmentStyle == planStyle) measured
+        else measureReaderText(richText, startCharacterIndex, end, segmentStyle, textMeasurer, density, width)
+
+    var fitted = measureFit(endCharacterIndex)
     // A sliced paragraph can have different native edge/line-height metrics. Keep the full
     // plan's grapheme/ruby boundaries, but admit only the final native slice that really fits.
     while (fitted.body.size.height + quotePadding > availableHeightPx && lastFittingLine > firstLine) {
         lastFittingLine--
         endCharacterIndex = result.getLineEnd(lastFittingLine, visibleEnd = false)
             .coerceAtLeast(startCharacterIndex + minimumEnd).coerceAtMost(displayText.length)
-        fitted = measureReaderText(richText, startCharacterIndex, endCharacterIndex,
-            segmentStyle, textMeasurer, density, width)
+        fitted = measureFit(endCharacterIndex)
     }
     if (richText.rubies.isNotEmpty() && lastFittingLine < result.lineCount - 1 &&
         fitted.body.size.height + quotePadding < availableHeightPx) {
@@ -608,8 +621,7 @@ private fun measureTextSegment(
         while (low <= high) {
             val middle = (low + high).ushr(1)
             val candidateEnd = result.getLineEnd(middle, visibleEnd = false)
-            val candidate = measureReaderText(richText, startCharacterIndex, candidateEnd,
-                segmentStyle, textMeasurer, density, width)
+            val candidate = measureFit(candidateEnd)
             if (candidate.body.size.height + quotePadding <= availableHeightPx) {
                 lastFittingLine = middle
                 endCharacterIndex = candidateEnd
@@ -678,8 +690,9 @@ private fun measureTableRowSegment(
         val end = if (endLine < body.lineCount) body.getLineStart(endLine) else richText.displayText.length
         val cellStyle = style.copy(fontWeight = if (row.cells[index].header) FontWeight.SemiBold else style.fontWeight,
             textIndent = if (startLine == 0) style.textIndent else TextIndent.None)
-        ReaderTableSegmentCell(richText, start, end,
-            measureReaderText(richText, start, end, cellStyle, textMeasurer, density, cellWidth))
+        val measured = if (startLine == 0 && end == richText.displayText.length) layouts[index]
+        else measureReaderText(richText, start, end, cellStyle, textMeasurer, density, cellWidth)
+        ReaderTableSegmentCell(richText, start, end, measured)
     }
     var cellOffset = item.rootCodePointStart
     var firstVisibleOffset: Int? = null

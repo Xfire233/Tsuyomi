@@ -11,7 +11,7 @@
     <string name="transfer_reset_preferences_title">重置界面与阅读偏好</string>
     <string name="transfer_reset_preferences_summary">恢复显示、阅读、书架布局和功能说明默认值；不会删除任何书籍或数据</string>
     <string name="transfer_reset_preferences_dialog_title">重置界面与阅读偏好？</string>
-    <string name="transfer_reset_preferences_dialog_message">仅将界面显示、阅读排版与书架视图恢复为默认设置。书架中的书籍、收藏夹、阅读进度、已安装来源及网站登录状态均不会改动。</string>
+    <string name="transfer_reset_preferences_dialog_message">仅将显示、阅读、书架布局和功能说明恢复为默认设置。书籍、收藏夹、阅读进度、阅读历史、来源包、登录凭据、网站登录状态、网站镜像和缓存均不会改动。</string>
     <string name="transfer_reset_preferences_confirm">确认重置</string>
     <string name="transfer_reset_preferences_cancel">取消</string>
     <string name="transfer_working_title">正在处理备份文件…</string>

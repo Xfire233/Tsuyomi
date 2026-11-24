@@ -32,6 +32,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -40,6 +41,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.platform.LocalContext
@@ -89,24 +91,30 @@ private enum class VerificationRouteFailure {
     COOKIE_METADATA_INCOMPLETE,
 }
 
+// The debug instrumentation fixture can intercept the first load before the view is attached.
+internal var verificationFixtureOnWebViewCreated: ((WebView) -> Unit)? = null
 
 @Composable
 fun ManualVerificationRoute(
     packageInfo: VerifiedHxpPackage,
     onCompleted: suspend (suspend () -> Unit) -> Boolean,
     onCancel: () -> Unit,
-    onVerifiedPageCompleted: suspend () -> Unit,
+    onVerifiedPageCompleted: suspend (sessionSaved: Boolean) -> Unit,
     modifier: Modifier = Modifier,
     verifiedPageRequestUrl: String? = null,
     verifiedPageRequestResolved: Boolean = true,
     requireExactRequest: Boolean = false,
     automaticRenewal: Boolean = false,
     requireCookieMetadata: Boolean = false,
+    readPreview: Boolean = false,
+    onSaveFavoritePreview: (suspend (String, () -> Boolean) -> Boolean)? = null,
     cookieMetadataOwnerCurrent: () -> Boolean = { true },
     onAutomaticRenewalAborted: () -> Unit = {},
     classifyRenewalPage: (suspend (CapturedVerifiedPage) -> Boolean)? = null,
+    classifyForegroundPage: (suspend (CapturedVerifiedPage) -> Boolean)? = null,
     admitRequestedPage: (suspend () -> String?)? = null,
-    onUseVerifiedPage: (suspend (CapturedVerifiedPage) -> VerifiedPageUseResult)? = null,
+    previewRequestCurrent: ((String) -> Boolean)? = null,
+    onUseVerifiedPage: (suspend (CapturedVerifiedPage, foregroundCurrent: (() -> Boolean)?) -> VerifiedPageUseResult)? = null,
     verifiedPageOpenLabel: String? = null,
     verifiedPageUnboundMessage: String? = null,
     onRecognizeBookUrl: (suspend (String) -> Boolean)? = null,
@@ -131,18 +139,25 @@ fun ManualVerificationRoute(
             abortAutomaticRenewalCurrent()
         }
     }
-    val session = remember(packageInfo.packageSha256, packageInfo.effectiveGrantFingerprint, requireCookieMetadata) {
+    var foregroundPageAborted by remember(packageInfo.packageSha256, packageInfo.effectiveGrantFingerprint) { mutableStateOf(false) }
+    val onUserInteraction = {
+        foregroundPageAborted = true
+        abortAutomaticRenewal()
+    }
+    val session = remember(packageInfo.packageSha256, packageInfo.effectiveGrantFingerprint, requireCookieMetadata, readPreview) {
         ControlledWebLoginSession(
             context = context,
             sourceId = packageInfo.manifest.sourceId.value,
             allowedOrigins = origins,
             credentials = SourceCredentialStore(context),
-            onBlockedNavigation = { blockedNavigation = true; abortAutomaticRenewal() },
+            onBlockedNavigation = { blockedNavigation = true; onUserInteraction() },
             requireCookieMetadata = requireCookieMetadata,
+            restoreIncompleteSession = !readPreview,
+            idleBrowser = (context.applicationContext as TsuyomiApplication).verifiedBrowserIdleSlot,
             onRenderProcessGone = {
                 webView = null
                 failure = VerificationRouteFailure.START_FAILED
-                abortAutomaticRenewal()
+                onUserInteraction()
                 verificationWork?.cancel()
             },
         )
@@ -152,12 +167,17 @@ fun ManualVerificationRoute(
     var bookWorking by remember(session) { mutableStateOf(false) }
     var bookFailure by remember(session) { mutableStateOf(false) }
     var leaving by remember(session) { mutableStateOf(false) }
-    var bookUrlRevision by remember(session) { mutableStateOf(0L) }
+    var bookUrlRevision by remember(session) { mutableLongStateOf(0L) }
     var browserFinished by remember(session) { mutableStateOf(false) }
     var automaticCompleted by remember(session) { mutableStateOf(false) }
+    var nextPreviewGeneration by remember(session) { mutableStateOf<Long?>(null) }
     val classifyRenewalPageCurrent by rememberUpdatedState(classifyRenewalPage)
+    val classifyForegroundPageCurrent by rememberUpdatedState(classifyForegroundPage)
+    val useVerifiedPageCurrent by rememberUpdatedState(onUseVerifiedPage)
+    val verifiedPageCompletedCurrent by rememberUpdatedState(onVerifiedPageCompleted)
     val recognizeBookUrl by rememberUpdatedState(onRecognizeBookUrl)
     val admitRequestedPageCurrent by rememberUpdatedState(admitRequestedPage)
+    val previewRequestCurrentValue by rememberUpdatedState(previewRequestCurrent)
     val cookieMetadataOwnerCurrentValue by rememberUpdatedState(cookieMetadataOwnerCurrent)
     LaunchedEffect(session, currentBookUrl) {
         recognizedBookUrl = null
@@ -177,11 +197,113 @@ fun ManualVerificationRoute(
     val requestUrl = verifiedPageRequestUrl?.takeIf { url ->
         origins.any { url.startsWith(it.canonical) }
     }
-    val initialUrl = if (requireExactRequest) requestUrl else requestUrl ?: homepageUrl
+    val initialUrl = when {
+        readPreview -> homepageUrl
+        requireExactRequest -> requestUrl
+        else -> requestUrl ?: homepageUrl
+    }
     val effectiveVerifiedPageOpenLabel = verifiedPageOpenLabel
         ?: stringResource(R.string.verification_open_requested_page)
     val effectiveVerifiedPageUnboundMessage = verifiedPageUnboundMessage
         ?: stringResource(R.string.verification_snapshot_unbound)
+
+    suspend fun consumePage(
+        snapshot: CapturedVerifiedPage,
+        useVerifiedPage: suspend (CapturedVerifiedPage, foregroundCurrent: (() -> Boolean)?) -> VerifiedPageUseResult,
+        foregroundCurrent: (() -> Boolean)? = null,
+    ) {
+        if (onSaveFavoritePreview != null && foregroundCurrent?.invoke() == true)
+            session.observeFavoritePreviewSession(snapshot.requestUrl)
+        val result = try {
+            useVerifiedPage(snapshot, foregroundCurrent)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            if (foregroundCurrent?.invoke() != false) snapshotFailure = VerifiedPageFailure.UNBOUND
+            return
+        }
+        if (!result.accepted && foregroundCurrent?.invoke() == false) return
+        snapshotDiagnostic = result.diagnostic
+        if (readPreview && foregroundCurrent?.invoke() != true) return
+        if (!result.accepted) {
+            snapshotFailure = VerifiedPageFailure.REJECTED
+            return
+        }
+        result.nextPreviewUrl?.let { nextUrl ->
+            try {
+                if (readPreview && admitRequestedPageCurrent?.invoke() == nextUrl && foregroundCurrent?.invoke() == true) {
+                    nextPreviewGeneration = checkNotNull(session.documentGeneration()) + 1L
+                    session.openVerifiedPage(nextUrl, exact = true) {
+                        !leaving && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+                            previewRequestCurrentValue?.invoke(nextUrl) == true
+                    }
+                } else snapshotFailure = VerifiedPageFailure.UNBOUND
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) { snapshotFailure = VerifiedPageFailure.UNBOUND }
+            return
+        }
+        if (leaving) return
+        leaving = true
+        if (readPreview) {
+            if (onSaveFavoritePreview != null && result.positivePreview) {
+                val url = snapshot.requestUrl
+                try {
+                    val existing = session.savedFavoritePreviewRevision(url)
+                    if (existing != null) {
+                        onSaveFavoritePreview(existing) { foregroundCurrent?.invoke() == true }
+                    } else if (session.canSaveFavoritePreview(url) && foregroundCurrent?.invoke() == true) {
+                        val completed = onCompleted {
+                            var revision: String? = null
+                            try { session.finish(favoritePreviewUrl = url, onFavoritePreviewSaved = { revision = it }) }
+                            finally { browserFinished = true; webView = null }
+                            revision?.let { onSaveFavoritePreview(it) { lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) } }
+                        }
+                        if (!completed) {
+                            failure = VerificationRouteFailure.NOT_AUTHORIZED
+                            leaving = false
+                        }
+                        return
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: org.tsuyomi.core.webview.CookieMetadataCompletionException) {
+                    failure = when (error.reason) {
+                        org.tsuyomi.core.webview.CookieMetadataCompletionFailure.UNSUPPORTED_PROVIDER -> VerificationRouteFailure.COOKIE_METADATA_UNSUPPORTED
+                        org.tsuyomi.core.webview.CookieMetadataCompletionFailure.INCOMPLETE_CAPTURE -> VerificationRouteFailure.COOKIE_METADATA_INCOMPLETE
+                    }
+                    leaving = false
+                    return
+                } catch (_: Exception) {
+                    failure = VerificationRouteFailure.START_FAILED
+                    leaving = false
+                    return
+                }
+            }
+            verifiedPageCompletedCurrent(false)
+            return
+        }
+        val saveSession = foregroundCurrent == null
+        try {
+            if (saveSession) session.finish(preserveProvenAccount = true) else session.cancel()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: org.tsuyomi.core.webview.CookieMetadataCompletionException) {
+            leaving = false
+            failure = when (error.reason) {
+                org.tsuyomi.core.webview.CookieMetadataCompletionFailure.UNSUPPORTED_PROVIDER -> VerificationRouteFailure.COOKIE_METADATA_UNSUPPORTED
+                org.tsuyomi.core.webview.CookieMetadataCompletionFailure.INCOMPLETE_CAPTURE -> VerificationRouteFailure.COOKIE_METADATA_INCOMPLETE
+            }
+            return
+        } catch (_: Exception) {
+            failure = VerificationRouteFailure.START_FAILED
+            leaving = false
+            return
+        } finally {
+            browserFinished = true
+            webView = null
+        }
+        verifiedPageCompletedCurrent(saveSession)
+    }
 
     LaunchedEffect(session, initialUrl, requestUrl, verifiedPageRequestResolved) {
         if (!verifiedPageRequestResolved) return@LaunchedEffect
@@ -196,11 +318,13 @@ fun ManualVerificationRoute(
                     failure = VerificationRouteFailure.NOT_AUTHORIZED
                     return@LaunchedEffect
                 }
-                if (requireExactRequest && admitRequestedPageCurrent?.invoke() != initialUrl) {
+                if (requireExactRequest && admitRequestedPageCurrent?.invoke() != requestUrl) {
                     failure = VerificationRouteFailure.NOT_AUTHORIZED
                     return@LaunchedEffect
                 }
-                webView = session.open(initialUrl, bindAsVerifiedPage = requestUrl != null)
+                webView = session.open(initialUrl, bindAsVerifiedPage = requestUrl != null && !readPreview).also { view ->
+                    if (BuildConfig.BUILD_TYPE == "debug") verificationFixtureOnWebViewCreated?.invoke(view)
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: org.tsuyomi.core.webview.CookieMetadataCompletionException) {
@@ -211,6 +335,58 @@ fun ManualVerificationRoute(
             } catch (_: Throwable) {
                 failure = VerificationRouteFailure.START_FAILED
             }
+        }
+    }
+
+    // Observe only the explicit initial opening. Never navigate or try a subsequent document
+    // if the first exact page is not already a normal terminal Search result.
+    LaunchedEffect(session, webView, lifecycle) {
+        val view = webView ?: return@LaunchedEffect
+        val request = verifiedPageRequestUrl ?: return@LaunchedEffect
+        val classify = classifyForegroundPageCurrent ?: return@LaunchedEffect
+        var generation: Long? = null
+        fun active() = !foregroundPageAborted && !leaving && !blockedNavigation && failure == null && webView === view
+        fun visible() = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && view.isShown && view.hasWindowFocus()
+        fun current() = active() && visible() && generation != null && session.initialRequestedDocumentGeneration() == generation
+        suspend fun capture() = session.captureCurrentPage(
+            packageInfo.manifest.capabilities.network.maxResponseBytes.coerceAtMost(MAX_VERIFIED_PAGE_BYTES),
+            requireRequestBinding = true,
+        )?.takeIf { it.requestUrl == request && it.pageUrl == request && current() }
+        val approvedPage = try {
+            withTimeoutOrNull(20_000L) {
+                while (active() && !snapshotWorking && !bookWorking) {
+                    val loadedGeneration = session.initialRequestedDocumentGeneration()
+                    if (generation != null && loadedGeneration != generation) return@withTimeoutOrNull null
+                    generation = loadedGeneration
+                    if (generation != null && visible()) {
+                        val first = capture()
+                        if (!current()) return@withTimeoutOrNull null
+                        if (first != null) {
+                            if (!classify(first) || !current()) return@withTimeoutOrNull null
+                            delay(1_000L)
+                            if (!current()) return@withTimeoutOrNull null
+                            val final = capture() ?: return@withTimeoutOrNull null
+                            return@withTimeoutOrNull final.takeIf { (final == first || classify(final)) && current() }
+                        }
+                    }
+                    delay(250L)
+                }
+                null
+            }
+        } catch (cancelled: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            null
+        } catch (_: Exception) {
+            null
+        } ?: return@LaunchedEffect
+        if (!current()) return@LaunchedEffect
+        val useVerifiedPage = useVerifiedPageCurrent ?: return@LaunchedEffect
+        verificationWork = currentCoroutineContext()[Job]
+        snapshotWorking = true
+        try {
+            consumePage(approvedPage, useVerifiedPage, foregroundCurrent = ::current)
+        } finally {
+            snapshotWorking = false
         }
     }
     LaunchedEffect(session, webView, automaticRenewal, automaticAborted, lifecycle) {
@@ -228,8 +404,9 @@ fun ManualVerificationRoute(
                             val snapshot = session.captureCurrentPage(
                                 packageInfo.manifest.capabilities.network.maxResponseBytes.coerceAtMost(MAX_VERIFIED_PAGE_BYTES),
                                 rawTextDocument = true,
+                                requireRequestBinding = true,
                             )
-                            if (snapshot.requestUrl != verifiedPageRequestUrl || snapshot.pageUrl != verifiedPageRequestUrl ||
+                            if (snapshot == null || snapshot.requestUrl != verifiedPageRequestUrl || snapshot.pageUrl != verifiedPageRequestUrl ||
                                 session.renewalGeneration() != generation || classifyRenewalPageCurrent?.invoke(snapshot) != true) break
                             if (session.renewalGeneration() != generation || automaticAborted ||
                                 !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) break
@@ -282,8 +459,10 @@ fun ManualVerificationRoute(
     DisposableEffect(session, lifecycle) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP, Lifecycle.Event.ON_DESTROY ->
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP, Lifecycle.Event.ON_DESTROY -> {
+                    foregroundPageAborted = true
                     if (!automaticCompleted) abortAutomaticRenewal()
+                }
                 else -> Unit
             }
         }
@@ -296,13 +475,15 @@ fun ManualVerificationRoute(
         }
     }
 
-    val routeModifier = if (!automaticRenewal) modifier else modifier
-        .onPreviewKeyEvent { abortAutomaticRenewal(); false }
-        .pointerInput(session) {
+    val routeModifier = if (!automaticRenewal && classifyForegroundPage == null) modifier else modifier
+        .onPreviewKeyEvent { onUserInteraction(); false }
+        .pointerInput(session, automaticRenewal) {
             awaitPointerEventScope {
                 while (true) {
-                    awaitPointerEvent(PointerEventPass.Initial)
-                    abortAutomaticRenewal()
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    if (automaticRenewal || event.type == PointerEventType.Scroll || event.changes.any { it.pressed || it.previousPressed }) {
+                        onUserInteraction()
+                    }
                 }
             }
         }
@@ -337,7 +518,7 @@ fun ManualVerificationRoute(
         else -> VerificationContent(
             sourceName = packageInfo.manifest.displayName,
             webView = requireNotNull(webView),
-            onUserInteraction = abortAutomaticRenewal,
+            onUserInteraction = onUserInteraction,
             blockedNavigation = blockedNavigation,
             onCurrentUrlChanged = { url ->
                 if (currentBookUrl != url) bookUrlRevision++
@@ -348,6 +529,7 @@ fun ManualVerificationRoute(
             onOpenNativeBook = recognizedBookUrl?.takeIf { it == currentBookUrl && !leaving }?.let { url ->
                 onOpenNativeBook?.let { openBook ->
                     {
+                        onUserInteraction()
                         scope.launch(Dispatchers.Main.immediate) {
                             if (bookWorking || snapshotWorking || leaving || failure != null) return@launch
                             verificationWork = currentCoroutineContext()[Job]
@@ -391,9 +573,10 @@ fun ManualVerificationRoute(
             snapshotDiagnostic = snapshotDiagnostic,
             verifiedPageOpenLabel = effectiveVerifiedPageOpenLabel,
             verifiedPageUnboundMessage = effectiveVerifiedPageUnboundMessage,
+            useCurrentPageLabel = stringResource(if (onSaveFavoritePreview != null) R.string.cookie_favorite_save_preview else R.string.verification_use_current_page),
             onOpenRequestedPage = verifiedPageRequestUrl?.let { requestUrl ->
                 {
-                    abortAutomaticRenewal()
+                    onUserInteraction()
                     scope.launch(Dispatchers.Main.immediate) {
                         if (leaving || bookWorking || snapshotWorking || failure != null) return@launch
                         snapshotFailure = VerifiedPageFailure.NONE
@@ -401,6 +584,11 @@ fun ManualVerificationRoute(
                         try {
                             if (requireExactRequest && admitRequestedPageCurrent?.invoke() != requestUrl) {
                                 snapshotFailure = VerifiedPageFailure.UNBOUND
+                            } else if (readPreview) {
+                                session.openVerifiedPage(requestUrl, exact = true) {
+                                    !leaving && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+                                        previewRequestCurrentValue?.invoke(requestUrl) == true
+                                }
                             } else session.openVerifiedPage(requestUrl)
                         } catch (cancelled: CancellationException) { throw cancelled }
                         catch (_: Exception) { snapshotFailure = VerifiedPageFailure.UNBOUND }
@@ -409,6 +597,7 @@ fun ManualVerificationRoute(
             },
             onUseCurrentPage = onUseVerifiedPage?.let { useVerifiedPage ->
                 {
+                    onUserInteraction()
                     scope.launch(Dispatchers.Main.immediate) {
                         if (bookWorking || snapshotWorking || leaving || failure != null) return@launch
                         verificationWork = currentCoroutineContext()[Job]
@@ -416,51 +605,29 @@ fun ManualVerificationRoute(
                         snapshotFailure = VerifiedPageFailure.NONE
                         snapshotDiagnostic = null
                         try {
-                            val accepted = try {
-                                val snapshot = session.captureCurrentPage(
+                            val view = webView
+                            val generation = if (readPreview) session.documentGeneration() else null
+                            val previewCurrent: (() -> Boolean)? = if (readPreview) ({
+                                generation != null && (nextPreviewGeneration == null || generation == nextPreviewGeneration) &&
+                                    session.documentGeneration() == generation &&
+                                    view != null && webView === view && view.isShown && view.hasWindowFocus() &&
+                                    lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+                            }) else null
+                            val snapshot = try {
+                                session.captureCurrentPage(
                                     packageInfo.manifest.capabilities.network.maxResponseBytes
                                         .coerceAtMost(MAX_VERIFIED_PAGE_BYTES),
+                                    requireRequestBinding = readPreview,
                                 )
-                                if (snapshot.requestUrl != verifiedPageRequestUrl) {
-                                    snapshotFailure = VerifiedPageFailure.UNBOUND
-                                    false
-                                } else {
-                                    val result = useVerifiedPage(snapshot)
-                                    snapshotDiagnostic = result.diagnostic
-                                    if (!result.accepted) snapshotFailure = VerifiedPageFailure.REJECTED
-                                    result.accepted
-                                }
                             } catch (cancelled: CancellationException) {
                                 throw cancelled
-                            } catch (_: Throwable) {
-                                snapshotFailure = VerifiedPageFailure.UNBOUND
-                                false
+                            } catch (_: Exception) {
+                                null
                             }
-                            if (accepted) {
-                                leaving = true
-                                try {
-                                    session.finish(preserveProvenAccount = true)
-                                } catch (cancelled: CancellationException) {
-                                    browserFinished = true
-                                    webView = null
-                                    throw cancelled
-                                } catch (error: org.tsuyomi.core.webview.CookieMetadataCompletionException) {
-                                    browserFinished = true
-                                    webView = null
-                                    leaving = false
-                                    failure = when (error.reason) {
-                                        org.tsuyomi.core.webview.CookieMetadataCompletionFailure.UNSUPPORTED_PROVIDER -> VerificationRouteFailure.COOKIE_METADATA_UNSUPPORTED
-                                        org.tsuyomi.core.webview.CookieMetadataCompletionFailure.INCOMPLETE_CAPTURE -> VerificationRouteFailure.COOKIE_METADATA_INCOMPLETE
-                                    }
-                                    return@launch
-                                } catch (_: Exception) {
-                                    failure = VerificationRouteFailure.START_FAILED
-                                    leaving = false
-                                    return@launch
-                                }
-                                onVerifiedPageCompleted()
-                            } else if (snapshotFailure == VerifiedPageFailure.NONE) {
-                                snapshotFailure = VerifiedPageFailure.REJECTED
+                            if (snapshot == null || snapshot.requestUrl != verifiedPageRequestUrl || previewCurrent?.invoke() == false) {
+                                snapshotFailure = VerifiedPageFailure.UNBOUND
+                            } else {
+                                consumePage(snapshot, useVerifiedPage, foregroundCurrent = previewCurrent)
                             }
                         } finally {
                             snapshotWorking = false
@@ -468,9 +635,9 @@ fun ManualVerificationRoute(
                     }
                 }
             },
-            onCancel = { abortAutomaticRenewal(); leaving = true; scope.launch(Dispatchers.Main.immediate) { session.cancel(); onCancel() } },
+            onCancel = { onUserInteraction(); leaving = true; scope.launch(Dispatchers.Main.immediate) { session.cancel(); onCancel() } },
             onComplete = {
-                abortAutomaticRenewal()
+                onUserInteraction()
                 if (!leaving && !bookWorking && !snapshotWorking && failure == null) {
                     leaving = true
                     scope.launch(Dispatchers.Main.immediate) {
@@ -482,7 +649,7 @@ fun ManualVerificationRoute(
                                 leaving = false
                             } else {
                                 val completed = onCompleted {
-                                    try { session.finish(preserveProvenAccount = requireExactRequest) }
+                                    try { session.finish(preserveProvenAccount = requireExactRequest && !readPreview) }
                                     finally { browserFinished = true; webView = null }
                                 }
                                 if (!completed) {
@@ -529,6 +696,7 @@ private fun VerificationContent(
     snapshotDiagnostic: SourceDiagnostic?,
     verifiedPageOpenLabel: String,
     verifiedPageUnboundMessage: String,
+    useCurrentPageLabel: String,
     onOpenRequestedPage: (() -> Unit)?,
     onUseCurrentPage: (() -> Unit)?,
     onCancel: () -> Unit,
@@ -662,7 +830,7 @@ private fun VerificationContent(
                 }
                 if (onUseCurrentPage != null) {
                     TsuyomiVerificationAction(
-                        text = stringResource(R.string.verification_use_current_page),
+                        text = useCurrentPageLabel,
                         onClick = onUseCurrentPage,
                         enabled = !bookWorking,
                         working = snapshotWorking,

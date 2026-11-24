@@ -42,6 +42,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -815,8 +816,10 @@ internal fun NavGraphBuilder.modernAccountRoutes(owner: SourceRouteOwner, nav: N
             owner.beginExplicitNativeRead()
             modern.checkAccount(recoveryOwnerId = entry.id)
         }
+        val preview = owner.cookieReadPreviewDisplay(entry.id)
         val statusText = when {
             modern.working -> stringResource(R.string.modern_source_loading)
+            preview != null -> stringResource(R.string.cookie_read_preview_only)
             modern.failure != null -> modernFailureMessage(requireNotNull(modern.failure))
             else -> modern.receipt
         }
@@ -832,11 +835,12 @@ internal fun NavGraphBuilder.modernAccountRoutes(owner: SourceRouteOwner, nav: N
         }
         val accountContent: @Composable (Int) -> Unit = { index ->
             when (accountItems[index]) {
-                "account" -> ModernAccountText(if (modern.authenticated) modern.accountName ?: stringResource(R.string.modern_source_signed_in)
+                "account" -> ModernAccountText(if (preview != null) preview.accountName ?: stringResource(R.string.modern_source_signed_in)
+                    else if (modern.authenticated) modern.accountName ?: stringResource(R.string.modern_source_signed_in)
                     else stringResource(if (modern.accountState == "anonymous") R.string.modern_source_signed_out else R.string.modern_source_account_unknown), title = true)
-                "status" -> ModernAccountText(requireNotNull(statusText), Modifier.padding(16.dp).testTag("modern-source-status"), error = modern.failure != null)
+                "status" -> ModernAccountText(requireNotNull(statusText), Modifier.padding(16.dp).testTag("modern-source-status"), error = preview == null && modern.failure != null)
                 "refresh" -> TsuyomiButton(stringResource(R.string.modern_source_status_refresh), onClick = { owner.beginExplicitNativeRead(); scope.launch { modern.checkAccount(recoveryOwnerId = entry.id) } }, enabled = !modern.working)
-                "verification" -> TsuyomiButton(stringResource(if (modern.cookieMetadataRequiredPackage != null) R.string.cookie_metadata_complete else R.string.title_verification), onClick = { owner.navigateToModernReadVerification("account") }, enabled = !modern.working)
+                "verification" -> TsuyomiButton(stringResource(cookieRecoveryLabel(owner)), onClick = { owner.navigateToModernReadVerification("account") }, enabled = !modern.working)
                 "favorites" -> TsuyomiButton(stringResource(R.string.title_remote_library), onClick = owner::navigateToRemoteLibrary)
                 "history" -> TsuyomiButton(stringResource(R.string.modern_source_history), onClick = { nav.navigate(Routes.SourceHistory) })
                 "write-status" -> ModernAccountText(stringResource(R.string.modern_source_write_status), title = true)
@@ -875,6 +879,14 @@ internal fun NavGraphBuilder.modernAccountRoutes(owner: SourceRouteOwner, nav: N
             owner.installer.activePackage?.let { packageInfo ->
                 if (owner.flow.open(packageInfo) !in setOf(SourceSessionOpenResult.UNAVAILABLE, SourceSessionOpenResult.SUPERSEDED)) modern.pullHistory(recoveryOwnerId = entry.id)
             }
+        }
+        val preview = owner.cookieReadPreviewDisplay(entry.id)
+        val previewPackage = owner.installer.activePackage
+        if (preview != null && previewPackage != null) {
+            CookieReadPreviewList(preview, stringResource(R.string.modern_source_history), nav,
+                onReadAgain = { owner.navigateToCookieReadPreviewOrLogin() },
+                onOpen = { book -> scope.launch { openModernBook(owner, nav, book, previewPackage) } })
+            return@appDestination
         }
         Scaffold(topBar = { TsuyomiTopBar(stringResource(R.string.modern_source_history), onNavigateUp = { nav.navigateUp() },
             actions = listOf(TsuyomiTopBarAction(TsuyomiIcons.Refresh, stringResource(R.string.modern_source_refresh), { owner.beginExplicitNativeRead(); scope.launch { modern.pullHistory(recoveryOwnerId = entry.id) } }))) }) { padding ->
@@ -931,73 +943,113 @@ internal fun ModernReadRecoveryLifetime(owner: SourceRouteOwner, entry: NavBackS
 internal fun ModernSourceMirror(owner: SourceRouteOwner, nav: NavHostController, packageInfo: VerifiedHxpPackage, entry: NavBackStackEntry) {
     val scope = rememberCoroutineScope()
     val modern = owner.flow.modern
+    val pullDisabled = mirrorDisabledReason(owner, packageInfo.manifest.sourceId.value)
     val renewalToken by entry.savedStateHandle.getStateFlow(NativeReadRenewalRetryKey, 0L).collectAsState()
     val renewalPending = renewalToken > 0L
     ModernReadRecoveryLifetime(owner, entry)
     val readVerification = modern.readVerification("favorites", entry.id)
-    LaunchedEffect(packageInfo, readVerification) {
-        if (readVerification != null && !modern.verificationNavigationBlocked) owner.autoRenewNativeRead(packageInfo, readVerification,
+    LaunchedEffect(packageInfo, readVerification, pullDisabled) {
+        if (pullDisabled == null && readVerification != null && !modern.verificationNavigationBlocked) owner.autoRenewNativeRead(packageInfo, readVerification,
             { modern.readVerification("favorites", entry.id) === readVerification }, modern::clearReadVerification, entry.id)
     }
     NativeReadRenewalRetry(owner, entry, packageInfo) {
-        owner.beginExplicitNativeRead()
-        val before = modern.localPublicationGeneration
-        modern.pullFavorites(recoveryOwnerId = entry.id)
-        if (modern.localPublicationGeneration != before && modern.canNotifyLocalPublication(packageInfo.manifest.sourceId.value)) owner.notifyLibraryChanged()
+        // Only the bound list retry may resume a pull. The fallback is a Room-only restore.
+        modern.restoreFavorites()
     }
     var selected by remember(packageInfo.packageSha256, owner.credentialGeneration, modern.authorityGeneration) { mutableStateOf(emptySet<String>()) }
     var removeBook by remember(packageInfo.packageSha256, owner.credentialGeneration, modern.authorityGeneration) { mutableStateOf<SourceBookSummary?>(null) }
     var removeLease by remember(packageInfo.packageSha256, owner.credentialGeneration, modern.authorityGeneration) {
         mutableStateOf<org.tsuyomi.source.extensionmanager.SourceFavoriteWriteLease?>(null)
     }
-    LaunchedEffect(packageInfo.packageSha256, owner.credentialGeneration) {
-        if (nav.currentBackStackEntry !== entry || renewalPending) return@LaunchedEffect
-        if (owner.requiresExplicitNativeRead(packageInfo)) return@LaunchedEffect
-        if (owner.flow.open(packageInfo) !in setOf(SourceSessionOpenResult.UNAVAILABLE, SourceSessionOpenResult.SUPERSEDED)) modern.restoreFavorites(recoveryOwnerId = entry.id)
+    val currentMirrorEntry by nav.currentBackStackEntryAsState()
+    LaunchedEffect(packageInfo, owner.credentialGeneration, currentMirrorEntry === entry, renewalPending) {
+        if (currentMirrorEntry !== entry || renewalPending) return@LaunchedEffect
+        if (owner.flow.open(packageInfo) !in setOf(SourceSessionOpenResult.UNAVAILABLE, SourceSessionOpenResult.SUPERSEDED)) modern.restoreFavorites()
     }
-    val selectedBook = modern.favorites.singleOrNull { remoteLibrarySelectionId(it) in selected }
-    val metadataChanged = modern.favoriteMetadataChanged
-    val favoriteFailure = mirrorDisabledReason(owner, packageInfo.manifest.sourceId.value) ?: modern.failure ?: modern.favoriteSnapshotUnavailableReason
+    val bound = owner.flow.operationPackage?.let {
+        it.manifest.sourceId == packageInfo.manifest.sourceId && it.packageSha256 == packageInfo.packageSha256 &&
+            it.effectiveGrantFingerprint == packageInfo.effectiveGrantFingerprint
+    } == true
+    val books = if (bound) modern.favorites else emptyList()
+    fun mounted() = books === modern.favorites
+    val preview = owner.cookieReadPreviewDisplay(entry.id)?.takeIf { pullDisabled == null }
+    if (preview != null && books.isEmpty()) {
+        CookieReadPreviewList(preview, stringResource(R.string.title_remote_library), nav,
+            onReadAgain = { owner.navigateToCookieReadPreviewOrLogin() },
+            onOpen = { book -> scope.launch(Dispatchers.Main.immediate) {
+                if (owner.cookieReadPreviewDisplay(entry.id) == preview) owner.openFavoriteDetail(packageInfo, book, entry)
+            } })
+        return
+    }
+    val selectedBook = books.singleOrNull { remoteLibrarySelectionId(it) in selected }
+    val metadataChanged = if (bound) modern.favoriteMetadataChanged else emptySet()
+    val artwork = remember(packageInfo, owner.credentialGeneration, owner.flow.mediaRetirement) { FavoriteMirrorArtwork() }
+    var refreshingBooks by remember(packageInfo, owner.credentialGeneration) { mutableStateOf(false) }
+    var bookRefreshMessage by remember(packageInfo, owner.credentialGeneration) { mutableStateOf<String?>(null) }
+    val canRefreshBooks = bound && owner.installer.isSourceEnabled(packageInfo.manifest.sourceId.value)
+    val resources = LocalResources.current
+    val favoriteFailure = pullDisabled ?: modern.failure?.takeIf { bound && modern.ownsReadFailure("favorites", entry.id) }
     val state = when {
-        favoriteFailure in setOf("login-required", "session-expired") -> RemoteLibraryViewState.LOGIN_REQUIRED
-        favoriteFailure == "verification-required" -> RemoteLibraryViewState.VERIFICATION_REQUIRED
-        modern.working && modern.favorites.isEmpty() -> RemoteLibraryViewState.LOADING
-        favoriteFailure != null && modern.favorites.isEmpty() -> RemoteLibraryViewState.ERROR
-        modern.favorites.isNotEmpty() -> RemoteLibraryViewState.CONTENT
-        modern.favoritesObservedAt != null -> RemoteLibraryViewState.EMPTY
+        books.isEmpty() && favoriteFailure in setOf("login-required", "session-expired") -> RemoteLibraryViewState.LOGIN_REQUIRED
+        books.isEmpty() && favoriteFailure == "verification-required" -> RemoteLibraryViewState.VERIFICATION_REQUIRED
+        modern.isReadingFavorites(entry.id) && books.isEmpty() -> RemoteLibraryViewState.LOADING
+        favoriteFailure != null && books.isEmpty() -> RemoteLibraryViewState.ERROR
+        books.isNotEmpty() -> RemoteLibraryViewState.CONTENT
+        bound && modern.favoritesKnownEmpty -> RemoteLibraryViewState.EMPTY
         else -> RemoteLibraryViewState.IDLE
     }
     RemoteLibraryScreen(sourceId = packageInfo.manifest.sourceId.value, sourceName = packageInfo.manifest.displayName,
-        books = modern.favorites, selectedIds = selected, state = state,
-        message = if (modern.working) stringResource(R.string.modern_source_loading) else favoriteFailure?.let { modernFailureMessage(it) }
-            ?: modern.receipt ?: modern.favoritesObservedAt?.let { stringResource(R.string.modern_source_observed_at, formatModernLocalTimestamp(it)) },
-        refreshFailure = favoriteFailure != null && modern.favorites.isNotEmpty(),
-        failureRecovery = if (modern.cookieMetadataRequiredPackage != null) {
+        books = books, selectedIds = selected, state = state,
+        message = if (refreshingBooks || modern.isReadingFavorites(entry.id)) stringResource(R.string.modern_source_loading)
+            else bookRefreshMessage ?: preview?.let { stringResource(R.string.cookie_favorite_preview_retained) }
+            ?: favoriteFailure?.let { modernFailureMessage(it) }
+            ?: modern.favoritesObservedAt?.takeIf { bound }?.let { stringResource(R.string.modern_source_observed_at, formatModernLocalTimestamp(it)) },
+        refreshFailure = favoriteFailure != null && books.isNotEmpty(),
+        failureRecovery = if (bound && pullDisabled == null && modern.ownsFavoriteCookieRecovery(entry.id)) {
             { CookieMetadataRecovery(owner) }
         } else null,
-        onNavigateUp = { nav.navigateUp() }, onRefresh = { scope.launch {
+        onNavigateUp = { nav.navigateUp() }, onRefresh = if (!bound || pullDisabled != null || modern.working) null else ({ scope.launch(Dispatchers.Main.immediate) {
+            if (nav.currentBackStackEntry !== entry || !owner.flow.controlledBrowserOwner(packageInfo)()) return@launch
+            bookRefreshMessage = null
             owner.beginExplicitNativeRead()
             val before = modern.localPublicationGeneration
             modern.pullFavorites(recoveryOwnerId = entry.id)
             if (modern.localPublicationGeneration != before && modern.canNotifyLocalPublication(packageInfo.manifest.sourceId.value)) owner.notifyLibraryChanged()
-        } },
+        } }),
         onToggleSelection = { book -> val id = remoteLibrarySelectionId(book); selected = if (id in selected) selected - id else selected + id },
-        onClearSelection = { selected = emptySet() }, onRequestCopy = { scope.launch {
+        onClearSelection = { selected = emptySet() }, onRequestCopy = if (!modern.canCopyFavoriteShelf()) null else ({ scope.launch {
             val before = modern.localPublicationGeneration
-            modern.copyFavorites(modern.favorites.filter { selected.isEmpty() || remoteLibrarySelectionId(it) in selected }.mapTo(linkedSetOf()) { it.identity })
+            modern.copyFavorites(books.filter { selected.isEmpty() || remoteLibrarySelectionId(it) in selected }.mapTo(linkedSetOf()) { it.identity })
             selected = emptySet()
             if (modern.localPublicationGeneration != before && modern.canNotifyLocalPublication(packageInfo.manifest.sourceId.value)) owner.notifyLibraryChanged()
-        } }, onOpenVerification = { owner.navigateToModernReadVerification("favorites") },
-        onOpenBook = { book -> scope.launch {
-            if (openModernBook(owner, nav, book, packageInfo) && book.identity in metadataChanged)
+        } }), onOpenVerification = { owner.navigateToModernReadVerification("favorites") },
+        onOpenBook = { book -> scope.launch(Dispatchers.Main.immediate) {
+            if (!mounted()) return@launch
+            if (owner.openFavoriteDetail(packageInfo, book, entry) && book.identity in metadataChanged)
                 modern.acknowledgeFavoriteMetadata(book.identity)
         } },
         metadataChangedBooks = metadataChanged,
-        onRefreshSelectedMetadata = { books -> scope.launch {
-            owner.beginExplicitNativeRead()
-            modern.refreshFavoriteMetadata(books.mapTo(linkedSetOf()) { it.identity })
-        } },
-        coverState = { book -> owner.flow.coverState(book) }, onCoverVisibility = owner.flow::setCoverVisible,
+        onRefreshSelectedBooks = if (!canRefreshBooks || refreshingBooks || modern.working) null else ({ selectedBooks ->
+            scope.launch(Dispatchers.Main.immediate) {
+                val captured = owner.flow.controlledBrowserOwner(packageInfo)
+                fun current() = nav.currentBackStackEntry === entry && captured()
+                if (refreshingBooks || !current() || !mounted()) return@launch
+                owner.beginExplicitNativeRead()
+                refreshingBooks = true
+                bookRefreshMessage = null
+                try {
+                    val count = owner.flow.refreshFavoriteBooks(packageInfo, selectedBooks) { current() && mounted() }
+                    if (!current()) return@launch
+                    modern.restoreFavorites()
+                    if (!current()) return@launch
+                    owner.notifyLibraryChanged()
+                    bookRefreshMessage = resources.getString(R.string.source_favorite_books_refreshed, count, selectedBooks.size - count)
+                } finally { refreshingBooks = false }
+            }
+        }),
+        coverState = { book -> artwork.coverState(owner.flow, book, packageInfo, nav, entry,
+            foreground = currentMirrorEntry === entry, resolveMissing = canRefreshBooks && !refreshingBooks && !modern.working,
+            mounted = ::mounted) },
         websiteRemovalAvailable = modern.favoriteWriteUnavailableReason(packageInfo, false) == null,
         unresolvedBookOperations = modern.unresolvedFavoriteOperations,
         removeConfirmationBook = removeBook,
@@ -1020,6 +1072,28 @@ internal fun ModernSourceMirror(owner: SourceRouteOwner, nav: NavHostController,
             }
         },
     )
+}
+
+@Composable
+private fun CookieReadPreviewList(preview: CookieReadPreviewResult,
+    title: String, nav: NavHostController, onReadAgain: () -> Unit, onOpen: (SourceBookSummary) -> Unit) {
+    Scaffold(topBar = { TsuyomiTopBar(title, onNavigateUp = { nav.navigateUp() }, actions = listOf(
+        TsuyomiTopBarAction(TsuyomiIcons.Refresh, stringResource(R.string.cookie_read_preview), onReadAgain))) }) { padding ->
+        LazyColumn(Modifier.fillMaxSize().padding(padding), contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            item { ModernAccountText(stringResource(if (preview.allRows) R.string.cookie_read_preview_only else R.string.cookie_read_preview_partial)) }
+            if (preview.books.isEmpty()) item { ModernAccountText(stringResource(R.string.cookie_read_preview_no_rows)) }
+            items(preview.books, key = ::remoteLibrarySelectionId) { book ->
+                TsuyomiNavigationCard(title = book.title, supportingText = book.author, onClick = { onOpen(book) })
+            }
+        }
+    }
+}
+
+internal fun cookieRecoveryLabel(owner: SourceRouteOwner): Int = when {
+    owner.cookieReadPreviewAvailable() -> R.string.cookie_read_preview
+    owner.flow.modern.cookieMetadataRequiredPackage != null && !owner.flow.modern.cookieMetadataProviderUnsupported -> R.string.cookie_metadata_complete
+    else -> R.string.title_verification
 }
 
 /** Returns whether Detail was actually opened for [book]. */
@@ -1046,7 +1120,10 @@ private fun ModernSourceState(modern: ModernSourceController, retry: () -> Unit,
 @Composable
 private fun CookieMetadataRecovery(owner: SourceRouteOwner) {
     if (owner.flow.modern.cookieMetadataRequiredPackage != null) {
-        TsuyomiButton(stringResource(R.string.cookie_metadata_complete), onClick = owner::navigateToCookieMetadataCompletion,
+        TsuyomiButton(stringResource(cookieRecoveryLabel(owner)), onClick = {
+            if (owner.flow.modern.cookieMetadataProviderUnsupported) owner.navigateToCookieReadPreviewOrLogin()
+            else owner.navigateToCookieMetadataCompletion()
+        },
             enabled = !owner.flow.modern.working, modifier = Modifier.padding(horizontal = 20.dp, vertical = 8.dp))
     }
 }

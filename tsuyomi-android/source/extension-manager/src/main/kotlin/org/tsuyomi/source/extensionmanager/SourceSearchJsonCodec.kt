@@ -37,12 +37,19 @@ class PausedSourceSearch internal constructor(
     val networkRequest: SourceNetworkRequest,
     val step: Int,
     val handleId: String,
+    private val verificationRequired: Boolean,
     internal val retryBudget: SourceReadRetryBudget? = null,
     internal val automaticReadRecovery: Boolean = false,
 ) {
     val automaticResumeAllowed: Boolean get() = networkRequest.method == NetworkMethod.GET
+    val foregroundPageEligible: Boolean get() = verificationRequired && automaticResumeAllowed
 
     override fun toString(): String = "PausedSourceSearch(sourceId=${request.sourceId}, step=$step)"
+}
+
+/** Normalized in-memory result; claiming it succeeds once against the same still-live handle. */
+class PreparedPausedSearchPage internal constructor(val page: SourceSearchPage, private val claimHandle: () -> Boolean) {
+    fun claim(): Boolean = claimHandle()
 }
 
 internal object SourceSearchJsonCodec {
@@ -93,6 +100,16 @@ internal object SourceSearchJsonCodec {
         "cursor" to (request.cursor?.let(::JsonPrimitive) ?: JsonNull),
     ))
 
+    fun terminalPage(root: JsonObject, request: SourceSearchRequest, origins: Set<HttpsOrigin>, descriptor: SourceSearchDescriptor): SourceSearchPage {
+        root.exact("kind", "page")
+        require(root.string("kind") == "page") { "Search step is not a terminal result" }
+        return page(root.getValue("page").jsonObject, request, origins, descriptor.schemaVersion).also {
+            require(!descriptor.authorRequiresId || it.items.all { item ->
+                item.authorReference?.let { reference -> reference.id != null } != false
+            }) { "Missing source author ID" }
+        }
+    }
+
     fun page(root: JsonObject, request: SourceSearchRequest, origins: Set<HttpsOrigin>, version: Int = 1): SourceSearchPage {
         root.exact("schemaVersion", "sourceId", "requestId", "items", "nextCursor")
         require(root.integer("schemaVersion") == version)
@@ -139,12 +156,17 @@ internal object SourceSearchJsonCodec {
         root.exact("request", "semantics", "automaticReadRecovery")
         require(root.string("semantics") == "read-only")
         root.boolean("automaticReadRecovery")
-        return admitNativeRead(root.getValue("request").jsonObject, origins)
+        return admitReadRequest(root.getValue("request").jsonObject, origins)
     }
 
     fun admitNativeRead(root: JsonObject, origins: Set<HttpsOrigin>): SourceNetworkRequest {
-        root.shape(setOf("url", "method", "headers", "decode", "cache"),
-            setOf("query", "queryEncoding", "form", "utf8Body", "semanticCacheKey", "referrerUrl"))
+        require("headers" in root) { "Unexpected search fields" }
+        return admitReadRequest(root, origins)
+    }
+
+    private fun admitReadRequest(root: JsonObject, origins: Set<HttpsOrigin>): SourceNetworkRequest {
+        root.shape(setOf("url", "method", "decode", "cache"),
+            setOf("headers", "query", "queryEncoding", "form", "utf8Body", "semanticCacheKey", "referrerUrl"))
         val built = parseRequest(root)
         require(built.method == NetworkMethod.GET || built.method == NetworkMethod.POST)
         require(built.method != NetworkMethod.GET || built.form == null && built.utf8Body == null)

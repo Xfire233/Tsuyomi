@@ -1636,7 +1636,12 @@ private fun ReaderSurfaceContent(
                                     if (overlay == null && seekPreview == null) illustrations.openAt(position)
                                 } else null,
                                 onPrevious = { turnRenderedPage(-1) },
-                                onCenter = { chromeVisible = !chromeVisible },
+                                onCenter = toggleChrome@{
+                                    // A body drag can reach the tap handler while seek owns scrolling.
+                                    if (seekPreview != null) return@toggleChrome false
+                                    chromeVisible = !chromeVisible
+                                    true
+                                },
                                 onNext = { turnRenderedPage(1) },
                                 // Local callable-reference equality omits the captured page/layout.
                                 // A lambda lets updated callbacks track the actual rendered owner.
@@ -3082,7 +3087,7 @@ private fun Modifier.readerTapZones(
     pagingEnabled: Boolean,
     tapPagingEnabled: Boolean,
     onPrevious: () -> Boolean,
-    onCenter: () -> Unit,
+    onCenter: () -> Boolean,
     onNext: () -> Boolean,
     onDrag: (Float) -> Unit,
     onDragEnd: () -> Unit,
@@ -3095,10 +3100,7 @@ private fun Modifier.readerTapZones(
     val currentOnDragEnd by rememberUpdatedState(onDragEnd)
     val currentOnDragCancel by rememberUpdatedState(onDragCancel)
     return semantics {
-        onClick(label = "显示或隐藏阅读控制") {
-            onCenter()
-            true
-        }
+        onClick(label = "显示或隐藏阅读控制", action = onCenter)
         customActions = listOf(
             CustomAccessibilityAction("上一页") { onPrevious() },
             CustomAccessibilityAction("下一页") { onNext() },

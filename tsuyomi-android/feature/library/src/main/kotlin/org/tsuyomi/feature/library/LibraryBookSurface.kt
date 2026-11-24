@@ -37,15 +37,21 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import org.tsuyomi.core.ui.theme.TsuyomiSpacing
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
@@ -873,7 +879,8 @@ internal fun ProductionBookCover(
     onCoverVisibility: (LibraryEntry, Boolean) -> Unit,
     modifier: Modifier,
 ) {
-    val visible = LocalTsuyomiPagerItemVisible.current
+    var placed by remember(entryKey(entry)) { mutableStateOf(false) }
+    val visible = LocalTsuyomiPagerItemVisible.current && placed
     DisposableEffect(entryKey(entry), entry.book.coverUrl, entry.book.canonicalUrl, entry.book.coverPurpose, visible) {
         if (visible) onCoverVisibility(entry, true)
         onDispose { if (visible) onCoverVisibility(entry, false) }
@@ -887,11 +894,16 @@ internal fun ProductionBookCover(
             else -> R.string.remote_library_pending_other_description
         },
     ) else null
-    CoverImage(
-        state = coverState(entry),
-        modifier = modifier,
-        unresolvedBadge = unresolved,
-        unresolvedDescription = unresolvedDescription,
-    )
+    CompositionLocalProvider(LocalTsuyomiPagerItemVisible provides visible) {
+        CoverImage(
+            state = coverState(entry),
+            modifier = modifier.onGloballyPositioned {
+                val bounds = it.boundsInWindow()
+                placed = bounds.width > 0f && bounds.height > 0f
+            },
+            unresolvedBadge = unresolved,
+            unresolvedDescription = unresolvedDescription,
+        )
+    }
 }
 

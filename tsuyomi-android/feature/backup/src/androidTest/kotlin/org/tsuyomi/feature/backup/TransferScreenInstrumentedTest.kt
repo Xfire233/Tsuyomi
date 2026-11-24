@@ -16,8 +16,11 @@ import androidx.compose.ui.test.FontScale
 import androidx.compose.ui.test.ForcedSize
 import androidx.compose.ui.test.then
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.hasText
@@ -34,6 +37,7 @@ import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performClick
+import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
@@ -51,6 +55,7 @@ class TransferScreenInstrumentedTest {
 
     @Test
     fun dataOwnsCanonicalPreferenceResetAndRequiresConfirmation() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
         var resets = 0
         composeRule.setContent {
             DisplayEnvironmentProvider(standardEnvironment) {
@@ -70,14 +75,37 @@ class TransferScreenInstrumentedTest {
             }
         }
 
-        composeRule.onNodeWithText("重置界面与阅读偏好").assertIsDisplayed().performClick()
-        assertEquals(0, resets)
-        composeRule.onNodeWithText(
-            "仅清除界面与阅读偏好并恢复当前宪章默认值。书籍、收藏夹、进度、历史、来源包、登录凭据、网站镜像和缓存均不会改动。",
-        ).assertIsDisplayed()
-        composeRule.onNodeWithText("确认重置").performClick()
+        val reset = composeRule.onNode(
+            hasText(context.getString(R.string.transfer_reset_preferences_title)) and hasClickAction(),
+        )
+        val pane = SemanticsMatcher.expectValue(
+            SemanticsProperties.PaneTitle,
+            context.getString(R.string.transfer_reset_preferences_dialog_title),
+        )
+        val dialog = composeRule.onNode(pane)
+        val inDialog = hasAnyAncestor(pane)
+        val cancel = composeRule.onNode(
+            hasText(context.getString(R.string.transfer_reset_preferences_cancel)) and inDialog and hasClickAction(),
+        )
+        val confirm = composeRule.onNode(
+            hasText(context.getString(R.string.transfer_reset_preferences_confirm)) and inDialog and hasClickAction(),
+        )
 
-        assertEquals(1, resets)
+        dialog.assertDoesNotExist()
+        reset.performScrollTo().assertIsDisplayed().assertIsEnabled().performClick()
+        composeRule.runOnIdle { assertEquals(0, resets) }
+        composeRule.onNode(inDialog and hasText(context.getString(R.string.transfer_reset_preferences_dialog_message)))
+            .assertIsDisplayed()
+        confirm.assertIsDisplayed().assertIsEnabled()
+        cancel.assertIsDisplayed().assertIsEnabled().assertIsFocused().performClick()
+        dialog.assertDoesNotExist()
+        composeRule.runOnIdle { assertEquals(0, resets) }
+
+        reset.assertIsDisplayed().performClick()
+        composeRule.runOnIdle { assertEquals(0, resets) }
+        confirm.assertIsDisplayed().assertIsEnabled().performClick()
+        dialog.assertDoesNotExist()
+        composeRule.runOnIdle { assertEquals(1, resets) }
     }
 
     @OptIn(ExperimentalTestApi::class)

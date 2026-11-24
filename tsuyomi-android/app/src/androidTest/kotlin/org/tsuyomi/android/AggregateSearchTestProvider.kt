@@ -9,6 +9,7 @@ import kotlinx.coroutines.CancellationException
 import org.tsuyomi.core.webview.CapturedVerifiedPage
 import org.tsuyomi.shared.sourcecontract.*
 import org.tsuyomi.source.extensionmanager.PausedSourceSearch
+import org.tsuyomi.source.extensionmanager.PreparedPausedSearchPage
 import org.tsuyomi.source.extensionmanager.VerifiedHxpPackage
 
 /** Explicit modern descriptor seam; never upgrades or rewrites the historical replay archive. */
@@ -25,7 +26,6 @@ internal class AggregateSearchTestProvider(
     override suspend fun covers(source: UpdateSource): Pair<SourceCoverCache, SourceCoverCacheState>? = null
     override suspend fun installed() = packages
     override suspend fun evidence(sourceId: String) = leases[sourceId]
-    override fun cacheAuthorityMatches(source: UpdateSource) = leases[source.lease.sourceId]?.lease == source.lease
     override suspend fun publishCache(source: UpdateSource, commit: () -> Unit) {
         if (!cacheAuthorityMatches(source)) throw CancellationException("Search fixture source retired")
         commit()
@@ -40,6 +40,8 @@ internal class AggregateSearchTestProvider(
             return pageResult(request)
         }
         override fun paused(requestId: String): PausedSourceSearch? = null
+        override suspend fun canUseForegroundPage(paused: PausedSourceSearch, snapshot: CapturedVerifiedPage): Boolean = false
+        override suspend fun prepareForegroundPage(paused: PausedSourceSearch, snapshot: CapturedVerifiedPage): PreparedPausedSearchPage? = null
         override suspend fun resume(paused: PausedSourceSearch, snapshot: CapturedVerifiedPage): SourceSearchPage =
             error("Test provider has no paused SDK handle")
         override fun close() { if (!closed) { closed = true; closes++ } }

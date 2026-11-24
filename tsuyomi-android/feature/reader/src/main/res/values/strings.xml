@@ -6,10 +6,12 @@
     <string name="reader_chapter_failure">章节未能加载</string>
     <string name="reader_failure_network">无法连接或读取此章节。请检查网络后重试，也可以使用已有离线缓存。</string>
     <string name="reader_failure_permission">此来源当前没有读取此章节的授权。</string>
-    <string name="reader_failure_verification">此来源需要完成登录或人工验证后才能继续。</string>
+    <string name="reader_failure_login">需要登录来源网站才能读取此章节。</string>
+    <string name="reader_failure_verification">网站返回了验证页面。可打开网站查看。</string>
+    <string name="reader_failure_access_denied">网站拒绝访问此章节。</string>
+    <string name="reader_failure_content_missing">网站未返回所请求的章节内容。</string>
     <string name="reader_failure_source">来源返回的章节内容无法读取。请稍后重试或使用已有离线缓存。</string>
     <string name="reader_failure_runtime">来源暂时无法处理此章节。请稍后重试。</string>
-    <string name="reader_diagnostic_id">诊断编号：%1$s</string>
     <string name="reader_retry">重试网络请求</string>
     <string name="reader_offline">使用已有离线缓存</string>
     <string name="reader_no_document">没有可阅读的章节</string>

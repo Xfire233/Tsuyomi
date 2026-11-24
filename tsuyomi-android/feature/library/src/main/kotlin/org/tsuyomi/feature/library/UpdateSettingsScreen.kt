@@ -44,6 +44,7 @@ import androidx.compose.ui.unit.dp
 import org.tsuyomi.core.ui.theme.TsuyomiSpacing
 import org.tsuyomi.shared.librarydomain.UpdateCadence
 import org.tsuyomi.shared.librarydomain.UpdatePolicy
+import org.tsuyomi.shared.librarydomain.UpdateSessionSummary
 import org.tsuyomi.shared.librarydomain.UpdateSnapshot
 import org.tsuyomi.shared.model.BookIdentity
 
@@ -53,7 +54,6 @@ fun UpdateSettingsScreen(
     knownSourceIds: Set<String>,
     snapshot: UpdateSnapshot,
     bookLabels: Map<BookIdentity, String>,
-    sourceLabels: Map<String, String> = emptyMap(),
     onSetPolicy: suspend (UpdatePolicy) -> Unit,
     onExcludeBook: suspend (BookIdentity.Remote, Boolean) -> Unit,
     onExcludeSource: suspend (String, Boolean) -> Unit,
@@ -62,6 +62,7 @@ fun UpdateSettingsScreen(
     notificationPermissionRequestable: Boolean,
     onRequestNotifications: (() -> Unit)?,
     modifier: Modifier = Modifier,
+    sourceLabels: Map<String, String> = emptyMap(),
 ) {
     val scope = rememberCoroutineScope()
     val policy = snapshot.policy
@@ -87,8 +88,7 @@ fun UpdateSettingsScreen(
             modifier = modifier.fillMaxSize().testTag("library-update-settings"),
             itemContent = { index -> when {
                 index == 0 -> snapshot.session?.let { session ->
-                    UpdatePagedText(stringResource(R.string.updates_recent_summary, updateSessionStateLabel(session.state), session.completed, session.total, session.updated, session.failed),
-                        Modifier.testTag("updates-session-summary"))
+                    UpdatePagedText(updateSessionSummary(session), Modifier.testTag("updates-session-summary"))
                 }
                 index == 1 -> SettingsSectionHeader(stringResource(R.string.updates_schedule_heading), Modifier.testTag("updates-section-schedule"))
                 index in 2..6 -> {
@@ -143,14 +143,7 @@ fun UpdateSettingsScreen(
                 SettingsSectionHeader(stringResource(R.string.updates_recent_heading))
                 SettingsGroup(Modifier.padding(horizontal = TsuyomiSpacing.Md)) {
                     Text(
-                        stringResource(
-                            R.string.updates_recent_summary,
-                            updateSessionStateLabel(session.state),
-                            session.completed,
-                            session.total,
-                            session.updated,
-                            session.failed,
-                        ),
+                        updateSessionSummary(session),
                         modifier = Modifier.padding(TsuyomiSpacing.Md),
                         style = MaterialTheme.typography.bodyMedium,
                     )
@@ -299,6 +292,15 @@ fun UpdateSettingsScreen(
 }
 
 @Composable
+private fun updateSessionSummary(session: UpdateSessionSummary): String {
+    val summary = stringResource(R.string.updates_recent_summary, updateSessionStateLabel(session.state),
+        session.completed, session.total, session.updated, session.failed)
+    if (session.unavailableMirrorReasons.isEmpty()) return summary
+    val labels = session.unavailableMirrorReasons.mapNotNull { updateReasonLabel(it) }.distinct().joinToString(" · ")
+    return "$summary\n${stringResource(R.string.updates_mirror_unavailable, labels)}"
+}
+
+@Composable
 private fun UpdateCadence.label(): String = stringResource(
     when (this) {
         UpdateCadence.OFF -> R.string.updates_cadence_off
@@ -352,6 +354,8 @@ internal fun updateReasonLabelRes(code: String): Int = when {
         "source-not-installed",
         "source-unavailable",
         "source-unverified",
+        "protected-mirror-proof-unavailable",
+        "mirror-snapshot-unavailable",
         "source-credentials-unavailable",
         "source-access-denied",
         "source-execution-not-approved",

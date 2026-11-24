@@ -51,6 +51,13 @@
     <string name="book_collapse_introduction">收起</string>
     <string name="book_full_directory">全文目录</string>
     <string name="book_directory_incomplete">部分外链章节未导入</string>
+    <string name="book_unavailable_chapter_number">第 %1$d 章</string>
+    <string name="book_unavailable_chapter_range">第 %1$d–%2$d 章</string>
+    <string name="book_unavailable_chapters_notice">%1$s无可读内容，请检查原页面。</string>
+    <string name="book_unavailable_chapter_ranges_notice">%1$s等 %2$d 段章节无可读内容，请检查原页面。</string>
+    <string name="book_unavailable_chapters_details">查看无可读内容的章节</string>
+    <string name="book_unavailable_chapters_title">无可读内容的章节</string>
+    <string name="book_unavailable_chapters_advice">请检查原页面。</string>
     <string name="book_chapter_count">%1$d章</string>
     <string name="book_page_count">%1$d页</string>
     <string name="book_unread_only">仅看未读</string>

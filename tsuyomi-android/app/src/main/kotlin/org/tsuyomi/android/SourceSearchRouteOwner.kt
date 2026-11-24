@@ -14,6 +14,10 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 import org.tsuyomi.feature.search.*
 import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.sourcecontract.*
@@ -31,21 +35,27 @@ internal class SourceSearchRouteOwner(
     private val store: SourceSearchStore,
     private val tagUsage: SourceHomeTagUsage,
 ) : Closeable {
+    private val savedApplied = savedState.get<String>(AppliedReceiptKey)?.let {
+        runCatching { Json.parseToJsonElement(it).jsonObject }.getOrNull()
+    }
+    private val restoredResultSetId = (savedApplied?.get("id") as? JsonPrimitive)?.takeIf { it.isString }?.content
     var uiState by mutableStateOf(SearchUiState(draft = savedState.get<String>(DraftKey)
-        ?.let { runCatching { SourceSearchStore.decodeDraft(kotlinx.serialization.json.Json.parseToJsonElement(it) as kotlinx.serialization.json.JsonObject) }.getOrNull() }
-        ?: SearchDraft(), layout = savedState[LayoutKey] ?: SearchLayout.LIST))
+        ?.let { runCatching { SourceSearchStore.decodeDraft(Json.parseToJsonElement(it).jsonObject) }.getOrNull() }
+        ?: SearchDraft(), layout = savedState[LayoutKey] ?: SearchLayout.LIST,
+        sort = savedState[SortKey] ?: SearchLoadedSort.ARRIVAL, resultSetId = restoredResultSetId))
         private set
     val layout: StateFlow<SearchLayout> = savedState.getStateFlow(LayoutKey, SearchLayout.LIST)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val jobs = GlobalJobs
     private val admissionLock = Any()
     private val publicationMutex = Mutex()
-    private val historyMutex = Mutex()
     @Volatile private var revision = 0L
     @Volatile private var closed = false
     private var attempt = 0L
+    private var submission = 0L
     private var operation: Job? = null
     private var applied: SearchDraft? = null
+    private var appliedReceipt: AppliedReceipt? = null
     private val books = linkedMapOf<BookIdentity.Remote, SourceBookSummary>()
     private val normalizedSizes = hashMapOf<BookIdentity.Remote, Int>()
     private var normalizedBytes = 0
@@ -57,6 +67,11 @@ internal class SourceSearchRouteOwner(
     private var capMessage = "已达到结果上限，请缩小查询范围"
 
     private class AttemptFailure(val source: UpdateSource?, var status: SearchSourceStatus)
+
+    // A new invocation starts with a new envelope even when it executes the same draft.
+    private class AppliedReceipt(val draft: JsonObject, val resultSetId: String) {
+        val children = linkedMapOf<String, JsonPrimitive>()
+    }
 
     private class Child(val source: UpdateSource, val descriptor: SourceSearchDescriptor?, val name: String) {
         @Volatile var client: SourceSearchSession? = null
@@ -75,7 +90,12 @@ internal class SourceSearchRouteOwner(
         @Volatile var expired = false
         var offline = false
         var offlineAvailable = false
-        var cacheAllowed = true
+        @Volatile var cacheAllowed = true
+        @Volatile var cacheVersion = 0L
+        var cacheSave: Job? = null
+        var cacheDirty = false
+        var cacheProbe: Job? = null
+        var cacheSaveFailed = false
         var message: String? = null
     }
 
@@ -88,8 +108,9 @@ internal class SourceSearchRouteOwner(
                 jobs.withPermit { descriptorOption(packageInfo) }
             } }.awaitAll() }
             if (closed) return@async
-            val saved = withContext(Dispatchers.IO) { store.readHistory() }
-            uiState = uiState.copy(sources = options, history = saved)
+            val saved = store.readHistory()
+            uiState = uiState.copy(sources = options, history = saved.orEmpty(),
+                historyIssue = SearchHistoryIssue.READ.takeIf { saved == null })
             restoreApplied()
             initialized = true
             refresh()
@@ -100,23 +121,50 @@ internal class SourceSearchRouteOwner(
 
     private suspend fun restoreApplied() {
         val expected = revision
-        val serialized = savedState.get<String>(AppliedDraftKey) ?: return
-        val draft = runCatching { SourceSearchStore.decodeDraft(kotlinx.serialization.json.Json.parseToJsonElement(serialized) as kotlinx.serialization.json.JsonObject) }.getOrNull() ?: return
-        for (option in uiState.sources.filter { draft.selectedSourceIds?.contains(it.sourceId) != false }) {
-            val source = provider.retainedEvidence(option.sourceId) ?: continue
-            val items = withContext(Dispatchers.IO) { store.read(SourceSearchStore.cacheKey(draft, source))?.let { provider.decorateSummaries(source, it) } } ?: continue
-            val sizes = admissionSizes(items)
-            if (!current(expected) || provider.retainedEvidence(option.sourceId)?.lease != source.lease) continue
-            if (!current(expected)) return
-            if (items.any { it.identity.sourceId != option.sourceId } || !canAdmit(sizes)) continue
-            val child = Child(source, option.descriptor, option.name)
-            child.expired = true; child.offlineAvailable = true
-            child.message = option.unavailableReason ?: "已恢复结果；续页不会恢复，请重新搜索"
-            items.forEach { child.admitted[it.identity] = it }
-            children[option.sourceId] = child
-            admit(items, sizes)
+        // A legacy draft never attests to result admission.
+        savedState.remove<String>(LegacyAppliedDraftKey)
+        val snapshot = savedApplied ?: return
+        val encodedDraft = snapshot["draft"] as? JsonObject ?: return
+        val draft = SourceSearchStore.decodeDraft(encodedDraft) ?: return
+        val receipts = (snapshot["children"] as? JsonObject)?.takeIf { it.size <= MaxSavedChildren } ?: return
+        val restored = AppliedReceipt(encodedDraft, restoredResultSetId ?: UUID.randomUUID().toString())
+        uiState = uiState.copy(resultSetId = restored.resultSetId)
+        applied = draft
+        appliedReceipt = restored
+        val options = uiState.sources.associateBy { it.sourceId }
+        try {
+            for ((sourceId, value) in receipts) {
+                if (!current(expected)) return
+                if (draft.selectedSourceIds?.contains(sourceId) == false) continue
+                val option = options[sourceId] ?: continue
+                val proof = (value as? JsonPrimitive)?.takeIf { it.isString } ?: continue
+                val source = provider.retainedEvidence(sourceId) ?: continue
+                val key = SourceSearchStore.cacheKey(draft, source)
+                val authority = cacheReceiptAuthority(key, source)
+                if (proof.content.substringBefore(':') != authority) continue
+                val items = withContext(Dispatchers.IO) {
+                    val cached = store.read(key) ?: return@withContext null
+                    if (cacheProof(authority, cached) != proof.content) return@withContext null
+                    provider.decorateSummaries(source, cached)
+                } ?: continue
+                if (items.any { it.identity.sourceId != sourceId }) continue
+                val sizes = admissionSizes(items)
+                if (!current(expected)) return
+                val retained = provider.retainedEvidence(sourceId)
+                if (!current(expected)) return
+                if (retained?.lease != source.lease || !canAdmit(sizes)) continue
+                val child = Child(source, option.descriptor, option.name)
+                child.expired = true; child.offlineAvailable = true
+                child.message = option.unavailableReason ?: "已恢复结果；续页不会恢复，请重新搜索"
+                items.forEach { child.admitted[it.identity] = it }
+                children[sourceId] = child
+                admit(items, sizes)
+                restored.children[sourceId] = proof
+            }
+        } finally {
+            if (current(expected) && children.isEmpty()) terminalPhase = SearchPhase.EXPIRED
+            if (!closed && appliedReceipt === restored) saveAppliedReceipt()
         }
-        if (children.isNotEmpty()) applied = draft
     }
 
     private suspend fun descriptorOption(packageInfo: VerifiedHxpPackage): SearchSourceOption {
@@ -125,7 +173,8 @@ internal class SourceSearchRouteOwner(
         return try {
             val source = provider.evidence(id) ?: return base.copy(unavailableReason = provider.unavailableReason(id) ?: "来源不可用或未受信任")
             if (source.lease.packageSha256 != packageInfo.packageSha256) return base.copy(unavailableReason = "来源已更新，请重新打开搜索")
-            val descriptor = provider.open(source) { throw CancellationException("Descriptor cannot request transport") }.use { it.descriptor() }
+            val probe = provider.open(source) { throw CancellationException("Descriptor cannot request transport") }
+            val descriptor = try { probe.descriptor() } finally { probe.closeAndAwait() }
             if (!provider.isCurrent(source)) base.copy(unavailableReason = "来源已变化，请重新打开搜索")
             else if (descriptor == null) base.copy(unavailableReason = "来源需要升级以支持搜索")
             else base.copy(descriptor = descriptor)
@@ -158,10 +207,13 @@ internal class SourceSearchRouteOwner(
             SearchAction.LoadMore -> loadMore()
             is SearchAction.UseOffline -> useOffline(action.sourceId)
             is SearchAction.RestoreHistory -> uiState.history.firstOrNull { it.id == action.id }?.let { edit(it.draft) }
-            is SearchAction.DeleteHistory -> saveHistory { entries -> entries.filterNot { it.id == action.id } }
-            SearchAction.ClearHistory -> saveHistory { emptyList() }
+            is SearchAction.DeleteHistory -> saveHistory(SearchHistoryIssue.DELETE) { entries -> entries.filterNot { it.id == action.id } }
+            SearchAction.ClearHistory -> saveHistory(SearchHistoryIssue.CLEAR) { emptyList() }
             is SearchAction.SetLayout -> { savedState[LayoutKey] = action.layout; uiState = uiState.copy(layout = action.layout) }
-            is SearchAction.SetSort -> { uiState = uiState.copy(sort = action.sort); refresh() }
+            is SearchAction.SetSort -> if (action.sort != uiState.sort) {
+                savedState[SortKey] = action.sort
+                uiState = uiState.copy(sort = action.sort, items = orderedBooks(action.sort))
+            }
             is SearchAction.Verify, is SearchAction.OpenBook -> Unit // Route-owned verification/navigation.
         }
     }
@@ -170,7 +222,7 @@ internal class SourceSearchRouteOwner(
         uiState = uiState.copy(draft = draft)
         SourceSearchStore.safeDraft(draft)?.let { savedState[DraftKey] = SourceSearchStore.encodeDraft(it).toString() }
             ?: savedState.remove<String>(DraftKey)
-        refresh()
+        refresh(updateItems = false)
     }
 
     fun enterSource(sourceId: String) = edit(uiState.draft.copy(selectedSourceIds = setOf(sourceId)))
@@ -214,15 +266,15 @@ internal class SourceSearchRouteOwner(
         return null
     }
 
-    private fun invalid(draft: SearchDraft): String? {
-        if (draft.query.isBlank()) return "请输入查询内容"
-        if (draft.query.codePointCount(0, draft.query.length) > 512 || draft.query.any(Char::isISOControl)) return "查询内容过长或包含无效字符"
-        if (draft.authorBindingInvalid) return "需要选择作者查询方式"
+    private fun invalid(draft: SearchDraft): SearchSubmitReason? {
+        if (draft.query.isBlank()) return SearchSubmitReason.EMPTY_QUERY
+        if (draft.query.codePointCount(0, draft.query.length) > 512 || draft.query.any(Char::isISOControl)) return SearchSubmitReason.INVALID_TEXT
+        if (draft.authorBindingInvalid) return SearchSubmitReason.INVALID_AUTHOR_BINDING
         if (draft.kind == SourceSearchKind.BOOK_ID || draft.kind == SourceSearchKind.BOOK_URL) {
-            if (draft.selectedSourceIds?.size != 1) return "请选择一个来源以查找编号或链接"
-            if (draft.kind == SourceSearchKind.BOOK_URL && SourceSearchStore.safeDraft(draft) == null) return "请使用不含凭据的来源规范书籍链接"
+            if (draft.selectedSourceIds?.size != 1) return SearchSubmitReason.SINGLE_SOURCE_REQUIRED
+            if (draft.kind == SourceSearchKind.BOOK_URL && SourceSearchStore.safeDraft(draft) == null) return SearchSubmitReason.INVALID_URL
         }
-        if (uiState.sources.none { selected(it, draft) && exclusion(it, draft) == null }) return "没有适用来源，请调整来源或条件"
+        if (uiState.sources.none { selected(it, draft) && exclusion(it, draft) == null }) return SearchSubmitReason.NO_ELIGIBLE_SOURCE
         return null
     }
 
@@ -236,18 +288,23 @@ internal class SourceSearchRouteOwner(
         (operation?.isActive == true || children.values.any { !it.expired })
 
     suspend fun submit(force: Boolean = false, intent: SearchDraft? = null, tagSelection: Boolean = false) {
+        val beforeInitialize = revision
+        val submitted = ++submission
+        val draft = normalizedDraft(intent ?: uiState.draft)
         initialize()
-        uiState = uiState.copy(sources = uiState.sources.map { option ->
+        if (!current(beforeInitialize) || submitted != submission) return
+        val options = uiState.sources.map { option ->
             when {
                 !provider.sourceEnabled(option.sourceId) -> option.copy(unavailableReason = "来源已停用，请在已安装来源中启用")
                 option.unavailableReason == "来源已停用，请在已安装来源中启用" ->
                     provider.installed().firstOrNull { it.manifest.sourceId.value == option.sourceId }?.let { descriptorOption(it) } ?: option
                 else -> option
             }
-        })
-        val draft = normalizedDraft(intent ?: uiState.draft)
+        }
+        if (!current(beforeInitialize) || submitted != submission) return
+        uiState = uiState.copy(sources = options)
         invalid(draft)?.let { reason ->
-            uiState = uiState.copy(submitDisabledReason = reason, statusMessage = reason,
+            uiState = uiState.copy(submitEnabled = false, submitDisabledReason = reason, statusMessage = reason.message,
                 phase = if (books.isEmpty() && uiState.sources.none { selected(it, draft) && exclusion(it, draft) == null }) SearchPhase.ZERO_ELIGIBLE else uiState.phase)
             return
         }
@@ -256,24 +313,31 @@ internal class SourceSearchRouteOwner(
         val previousSizes = normalizedSizes.toMap()
         val previousBytes = normalizedBytes
         val previousApplied = applied
+        val previousResultSetId = uiState.resultSetId
+        val previousReceipt = appliedReceipt
         val previousChildren = children.toMap()
         retire()
         val expected = revision
         applied = draft
+        val resultSetId = UUID.randomUUID().toString()
+        appliedReceipt = SourceSearchStore.safeDraft(draft)?.let { AppliedReceipt(SourceSearchStore.encodeDraft(it), resultSetId) }
+        saveAppliedReceipt()
         terminalPhase = null
         capMessage = "已达到结果上限，请缩小查询范围"
         attemptFailures.clear()
         clearResults()
         val candidates = uiState.sources.filter { selected(it, draft) && exclusion(it, draft) == null }
-        if (tagSelection && draft.kind == SourceSearchKind.TAG) {
-            candidates.forEach { tagUsage.recordSelection(it.sourceId, draft.query) }
-        }
-        uiState = uiState.copy(phase = SearchPhase.WORKING, items = emptyList(), statuses = emptyList(), statusMessage = null)
+        uiState = uiState.copy(phase = SearchPhase.WORKING, items = emptyList(), statuses = emptyList(), statusMessage = null,
+            resultSetId = resultSetId)
         operation = currentCoroutineContext()[Job]
-        safeHistory(draft)
-        if (!current(expected)) return
-        SourceSearchStore.safeDraft(draft)?.let { savedState[AppliedDraftKey] = SourceSearchStore.encodeDraft(it).toString() }
+        val historySave = scope.launch { safeHistory(draft) }
+        var saves = emptyList<Job>()
         try {
+            if (tagSelection && draft.kind == SourceSearchKind.TAG) candidates.forEach {
+                try { tagUsage.recordSelection(it.sourceId, draft.query) }
+                catch (_: org.json.JSONException) { /* Corrupt optional usage, not a search failure. */ }
+                catch (_: ClassCastException) { /* A malformed stored preference. */ }
+            }
             coroutineScope { candidates.map { option -> launch {
                 val source = provider.evidence(option.sourceId)
                 jobs.withPermit {
@@ -287,9 +351,6 @@ internal class SourceSearchRouteOwner(
                     }
                     val child = Child(source, requireNotNull(option.descriptor), option.name)
                     children[option.sourceId] = child
-                    val key = SourceSearchStore.cacheKey(draft, source)
-                    child.offlineAvailable = withContext(Dispatchers.IO) { store.read(key) != null }
-                    if (!current(expected)) return@withPermit
                     execute(child, expected, cursor = null)
                 }
             } }.joinAll() }
@@ -302,17 +363,20 @@ internal class SourceSearchRouteOwner(
                 books.clear(); books.putAll(previousBooks)
                 normalizedSizes.clear(); normalizedSizes.putAll(previousSizes); normalizedBytes = previousBytes
                 applied = previousApplied
-                children.values.forEach { it.client?.close() }
+                children.values.forEach { it.client?.close(); it.cacheProbe?.cancel(); it.cacheSave?.cancel() }
                 children.clear(); children.putAll(previousChildren)
                 children.values.forEach { it.expired = true; it.pending = false; it.message = "保留上次结果；修改无效的编号或链接后重新搜索" }
-                previousApplied?.let { savedState[AppliedDraftKey] = SourceSearchStore.encodeDraft(it).toString() }
-                    ?: savedState.remove<String>(AppliedDraftKey)
-                uiState = uiState.copy(statusMessage = "编号或链接格式无效，请修改查询；上次结果已保留")
+                appliedReceipt = previousReceipt
+                saveAppliedReceipt()
+                uiState = uiState.copy(resultSetId = previousResultSetId, statusMessage = "编号或链接格式无效，请修改查询；上次结果已保留")
                 terminalPhase = if (previousBooks.isEmpty()) SearchPhase.FAILED else SearchPhase.EXPIRED
             }
+            if (current(expected)) saves = children.values.flatMap { listOfNotNull(it.cacheProbe, it.cacheSave) }
         } finally {
             if (current(expected)) { operation = null; refresh() }
         }
+        saves.joinAll()
+        historySave.join()
     }
 
     private fun compiled(child: Child, draft: SearchDraft): Map<String, String> = buildMap {
@@ -321,7 +385,13 @@ internal class SourceSearchRouteOwner(
         putAll(draft.sourceFilters[child.source.lease.sourceId].orEmpty())
     }
 
-    private suspend fun execute(child: Child, expected: Long, cursor: String?, resume: PausedSourceSearch? = null, snapshot: CapturedVerifiedPage? = null) {
+    private suspend fun execute(
+        child: Child,
+        expected: Long,
+        cursor: String?,
+        resume: PausedSourceSearch? = null,
+        snapshot: CapturedVerifiedPage? = null,
+    ) {
         if (!current(expected) || child.pending || child.expired || terminalPhase == SearchPhase.CAPPED) return
         val draft = applied ?: return
         val request = if (resume != null) resume.request else SourceSearchRequest(
@@ -330,7 +400,10 @@ internal class SourceSearchRouteOwner(
             filters = compiled(child, draft), cursor = cursor,
         )
         child.request = request
-        if (resume != null) child.cacheAllowed = false
+        if (resume != null) {
+            synchronized(admissionLock) { child.cacheAllowed = false }
+            child.cacheSave?.cancel()
+        }
         child.pending = true
         child.failure = null
         child.retryReady = false
@@ -345,7 +418,7 @@ internal class SourceSearchRouteOwner(
                     }
                 }
                 if (!current(expected) || children[child.source.lease.sourceId] !== child || child.expired) {
-                    opened.close()
+                    opened.closeAndAwait()
                     return
                 }
                 child.client = opened
@@ -356,60 +429,8 @@ internal class SourceSearchRouteOwner(
                 else requireNotNull(child.client).resume(resume, requireNotNull(snapshot))
             }
             if (!valid(child, expected) || child.request !== request) return
-            require(page.sourceId == request.sourceId && page.requestId == request.requestId)
-            require(page.items.all { it.identity.sourceId == request.sourceId })
-            require(page.items.size <= 100 && page.items.map { it.identity }.distinct().size == page.items.size)
-            publicationMutex.withLock {
-            if (!valid(child, expected) || child.request !== request || terminalPhase == SearchPhase.CAPPED) return@withLock
-            val sizes = admissionSizes(page.items)
-            if (!valid(child, expected) || child.request !== request) return@withLock
-            if (!canAdmit(sizes)) {
-                terminalPhase = SearchPhase.CAPPED
-                child.cursor = null
-                child.message = "已达到结果上限，请缩小查询范围"
-                return@withLock
-            }
-            // Captured authentication and every later page in its lineage remain memory-only.
-            // Browser completion can persist a new credential authority only after this callback.
-            if (child.cacheAllowed) {
-                val sourceItems = LinkedHashMap(child.admitted).apply { page.items.forEach { put(it.identity, it) } }
-                val key = SourceSearchStore.cacheKey(draft, child.source)
-                withContext(Dispatchers.IO) {
-                    store.write(key, sourceItems.values.toList()) { commit ->
-                        if (!provider.cacheAuthorityMatches(child.source)) throw CancellationException("Search cache source retired")
-                        provider.publishCache(child.source) {
-                            if (child.expired) throw CancellationException("Search child retired")
-                            synchronized(admissionLock) {
-                                if (!current(expected) || child.request !== request) throw CancellationException("Search cache admission retired")
-                                commit()
-                            }
-                        }
-                    }
-                }
-            }
-            if (!valid(child, expected) || child.request !== request) return@withLock
-            admit(page.items, sizes)
-            page.items.forEach { child.admitted[it.identity] = it }
-            if (child.cacheAllowed) child.offlineAvailable = true
-            child.exhausted = page.nextCursor == null
-            val next = page.nextCursor
-            if (next != null && (books.size == SourceSearchStore.MaxItems || normalizedBytes + 2 + (books.size - 1).coerceAtLeast(0) == SourceSearchStore.MaxBytes)) {
-                terminalPhase = SearchPhase.CAPPED
-                child.cursor = null; child.message = capMessage
-                child.client?.close(); child.client = null; child.paused = null
-            } else if (next != null && (next == request.cursor || next in child.seenCursors)) {
-                child.cursor = null; child.expired = true; child.message = "来源返回重复续页，请重新搜索"
-                child.client?.close(); child.client = null; child.paused = null
-            } else if (next != null && child.seenCursors.size >= MaxContinuationCursors) {
-                terminalPhase = SearchPhase.CAPPED
-                capMessage = "已达到来源分页上限，请重新搜索"
-                child.cursor = null; child.message = capMessage
-                child.client?.close(); child.client = null; child.paused = null
-            } else {
-                next?.let { child.seenCursors.add(it) }
-                child.cursor = next
-            }
-            child.message = if (child.exhausted) "已完成" else child.message
+            if (publishSearchPage(child, expected, request, page) && current(expected) && child.cacheAllowed) {
+                saveCache(child, draft, expected)
             }
         } catch (cancelled: CancellationException) {
             if (current(expected) && children[child.source.lease.sourceId] === child && child.request === request) expire(child)
@@ -425,6 +446,7 @@ internal class SourceSearchRouteOwner(
             val code = when (failure.code) {
                 SourceFailureCodeV1.LOGIN_REQUIRED, SourceFailureCodeV1.SESSION_EXPIRED -> SourceErrorCode.SESSION_REQUIRED
                 SourceFailureCodeV1.VERIFICATION_REQUIRED -> SourceErrorCode.VERIFICATION_REQUIRED
+                SourceFailureCodeV1.ACCESS_DENIED -> SourceErrorCode.ACCESS_DENIED
                 SourceFailureCodeV1.RATE_LIMITED -> SourceErrorCode.RATE_LIMITED
                 SourceFailureCodeV1.CURSOR_EXPIRED -> SourceErrorCode.SEARCH_CURSOR_EXPIRED
                 SourceFailureCodeV1.INVALID_INPUT -> SourceErrorCode.INVALID_SEARCH_INPUT
@@ -443,17 +465,159 @@ internal class SourceSearchRouteOwner(
                 SourceDiagnostic("aggregate-search-failed", "search", "source-search-failed"))
             child.message = "来源搜索失败"
         } finally {
-            if (current(expected) && children[child.source.lease.sourceId] === child && child.request === request) { child.pending = false; refresh() }
+            if (current(expected) && children[child.source.lease.sourceId] === child && child.request === request) {
+                child.pending = false
+                if (child.failure != null && child.cacheProbe == null && !child.expired) probeOffline(child, draft, expected)
+                refresh()
+            }
+        }
+    }
+
+    private suspend fun publishSearchPage(
+        child: Child,
+        expected: Long,
+        request: SourceSearchRequest,
+        page: SourceSearchPage,
+        claimForeground: (() -> Boolean)? = null,
+    ): Boolean {
+        require(page.sourceId == request.sourceId && page.requestId == request.requestId)
+        require(page.items.all { it.identity.sourceId == request.sourceId })
+        require(page.items.size <= 100 && page.items.map { it.identity }.distinct().size == page.items.size)
+        val sizes = admissionSizes(page.items)
+        var published = false
+        publicationMutex.withLock {
+            val job = currentCoroutineContext()
+            provider.publishPage(child.source) {
+                job.ensureActive()
+                if (!current(expected) || children[request.sourceId] !== child || child.expired ||
+                    child.request !== request || terminalPhase == SearchPhase.CAPPED) return@publishPage
+                if (!canAdmit(sizes)) {
+                    if (claimForeground == null) {
+                        terminalPhase = SearchPhase.CAPPED
+                        child.cursor = null
+                        child.message = capMessage
+                    }
+                    return@publishPage
+                }
+                if (claimForeground != null) {
+                    if (!claimForeground()) return@publishPage
+                    synchronized(admissionLock) { child.cacheAllowed = false }
+                    child.cacheSave?.cancel()
+                    child.failure = null
+                    child.retryReady = false
+                    child.paused = null
+                }
+                synchronized(admissionLock) { child.cacheVersion++ }
+                admit(page.items, sizes)
+                page.items.forEach { child.admitted[it.identity] = it }
+                // Only a matching committed snapshot may restore this source after recreation.
+                recordAdmittedCache(request.sourceId, null)
+                advance(child, request, page.nextCursor)
+                child.pending = false
+                refresh()
+                published = true
+            }
+        }
+        return published
+    }
+
+    private fun advance(child: Child, request: SourceSearchRequest, next: String?) {
+        child.exhausted = next == null
+        when {
+            next == null -> { child.cursor = null; child.message = "已完成" }
+            books.size == SourceSearchStore.MaxItems || normalizedBytes + 2 + (books.size - 1).coerceAtLeast(0) == SourceSearchStore.MaxBytes -> {
+                terminalPhase = SearchPhase.CAPPED
+                child.cursor = null; child.message = capMessage
+                child.client?.close(); child.client = null
+            }
+            next == request.cursor || next in child.seenCursors -> {
+                child.cursor = null; child.expired = true; child.message = "来源返回重复续页，请重新搜索"
+                child.client?.close(); child.client = null
+            }
+            child.seenCursors.size >= MaxContinuationCursors -> {
+                terminalPhase = SearchPhase.CAPPED
+                capMessage = "已达到来源分页上限，请重新搜索"
+                child.cursor = null; child.message = capMessage
+                child.client?.close(); child.client = null
+            }
+            else -> { child.seenCursors.add(next); child.cursor = next }
+        }
+    }
+
+    private fun probeOffline(child: Child, draft: SearchDraft, expected: Long) {
+        val sourceId = child.source.lease.sourceId
+        val key = SourceSearchStore.cacheKey(draft, child.source)
+        child.cacheProbe = scope.launch {
+            val found = withContext(Dispatchers.IO) { store.read(key)?.all { it.identity.sourceId == sourceId } == true }
+            if (found && current(expected) && children[sourceId] === child && child.cacheAllowed) {
+                child.offlineAvailable = true
+                refresh(updateItems = false)
+            }
+        }
+    }
+
+    private fun saveCache(child: Child, draft: SearchDraft, expected: Long) {
+        child.cacheDirty = true
+        if (child.cacheSave?.isActive == true) return
+        val sourceId = child.source.lease.sourceId
+        val key = SourceSearchStore.cacheKey(draft, child.source)
+        child.cacheSave = scope.launch {
+            fun stillCurrent() = current(expected) && children[sourceId] === child && child.cacheAllowed
+            while (child.cacheDirty && stillCurrent()) {
+                child.cacheDirty = false
+                val version = child.cacheVersion
+                val items = child.admitted.values.toList()
+                try {
+                    fun checkSnapshot() {
+                        if (!current(expected) || !child.cacheAllowed || child.cacheVersion != version) {
+                            throw CancellationException("Search cache admission retired")
+                        }
+                    }
+                    val digest = store.write(key, items, preflight = {
+                        checkSnapshot()
+                        if (!provider.cacheAuthorityMatches(child.source)) throw CancellationException("Search cache source retired")
+                    }) { commit ->
+                        provider.publishCache(child.source) {
+                            synchronized(admissionLock) {
+                                checkSnapshot()
+                                commit()
+                            }
+                        }
+                    }
+                    if (!stillCurrent()) return@launch
+                    if (child.cacheVersion != version) continue
+                    child.cacheSaveFailed = digest == null
+                    if (digest != null) {
+                        recordAdmittedCache(sourceId, "${cacheReceiptAuthority(key, child.source)}:$digest")
+                        child.offlineAvailable = true
+                    }
+                    if (digest == null && !child.offlineAvailable && child.cacheProbe == null) probeOffline(child, draft, expected)
+                    refresh(updateItems = false)
+                } catch (cancelled: CancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    if (stillCurrent() && child.cacheVersion != version) continue
+                    if (stillCurrent() && !valid(child, expected)) refresh()
+                    return@launch
+                }
+            }
         }
     }
 
     suspend fun loadMore() {
+        if (operation?.isActive == true) return
         if (!uiState.canLoadMore || uiState.loadingMore) return
         val expected = revision
         operation = currentCoroutineContext()[Job]
-        try { coroutineScope { children.values.filter { it.cursor != null && it.failure == null && !it.expired }.map { child -> launch {
-            jobs.withPermit { execute(child, expected, child.cursor) }
-        } }.joinAll() } } finally { if (current(expected)) { operation = null; refresh() } }
+        var saves = emptyList<Job>()
+        try {
+            coroutineScope { children.values.filter { it.cursor != null && it.failure == null && !it.expired }.map { child -> launch {
+                jobs.withPermit { execute(child, expected, child.cursor) }
+            } }.joinAll() }
+            if (current(expected)) saves = children.values.mapNotNull { it.cacheSave }
+        } finally {
+            if (current(expected)) { operation = null; refresh() }
+        }
+        saves.joinAll()
     }
 
     suspend fun retry(sourceId: String) {
@@ -469,6 +633,7 @@ internal class SourceSearchRouteOwner(
             if (child.request === failedRequest && (child.failure != null || child.retryReady))
                 execute(child, expected, failedRequest?.cursor)
         }
+        child.cacheSave?.join()
     }
 
     suspend fun useOffline(sourceId: String) {
@@ -477,13 +642,26 @@ internal class SourceSearchRouteOwner(
         val draft = applied ?: return
         val expected = revision
         if (!valid(child, expected)) { refresh(); return }
-        val cached = withContext(Dispatchers.IO) { store.read(SourceSearchStore.cacheKey(draft, child.source))?.let { provider.decorateSummaries(child.source, it) } }
+        val request = child.request
+        val writer = child.cacheSave
+        writer?.join()
+        if (!current(expected) || child.pending || child.request !== request || child.cacheSave !== writer) return
+        val key = SourceSearchStore.cacheKey(draft, child.source)
+        val saveReceipt = appliedReceipt != null
+        val snapshot = withContext(Dispatchers.IO) {
+            val cached = store.read(key) ?: return@withContext null
+            if (cached.any { it.identity.sourceId != sourceId }) return@withContext null
+            val proof = if (saveReceipt) cacheProof(cacheReceiptAuthority(key, child.source), cached) else null
+            provider.decorateSummaries(child.source, cached) to proof
+        }
         if (!valid(child, expected)) { refresh(); return }
-        if (cached == null) { child.offlineAvailable = false; child.message = "此查询的离线缓存已不可用"; refresh(); return }
-        require(cached.all { it.identity.sourceId == sourceId })
+        if (child.pending || child.request !== request || child.cacheSave !== writer) return
+        if (snapshot == null) { child.offlineAvailable = false; child.message = "此查询的离线缓存已不可用"; refresh(); return }
+        val (cached, proof) = snapshot
         val sizes = admissionSizes(cached)
         publicationMutex.withLock {
             if (!valid(child, expected)) { refresh(); return@withLock }
+            if (child.pending || child.request !== request || child.cacheSave !== writer) return@withLock
             if (!canAdmit(sizes, sourceId)) { terminalPhase = SearchPhase.CAPPED; refresh(); return@withLock }
             val previous = books.iterator()
             while (previous.hasNext()) {
@@ -495,6 +673,9 @@ internal class SourceSearchRouteOwner(
             }
             admit(cached, sizes)
             child.admitted.clear(); cached.forEach { child.admitted[it.identity] = it }
+            synchronized(admissionLock) { child.cacheAllowed = false }
+            child.cacheSave?.cancel()
+            recordAdmittedCache(sourceId, proof)
             child.cursor = null; child.paused = null; child.failure = null; child.offline = true; child.expired = true
             child.client?.close(); child.client = null
             child.message = "离线结果不含续页，请重新搜索以更新"
@@ -511,15 +692,63 @@ internal class SourceSearchRouteOwner(
             child.paused)
     }
 
-    suspend fun resume(binding: SearchVerificationBinding, snapshot: CapturedVerifiedPage): VerifiedPageUseResult {
+    suspend fun canAutoUseForegroundPage(binding: SearchVerificationBinding, snapshot: CapturedVerifiedPage): Boolean {
+        val child = children[binding.sourceId] ?: return false
+        val paused = binding.paused ?: return false
+        val client = child.client ?: return false
+        return foregroundBindingCurrent(binding, child, client) && client.canUseForegroundPage(paused, snapshot) &&
+            foregroundBindingCurrent(binding, child, client)
+    }
+
+    private fun foregroundBindingCurrent(binding: SearchVerificationBinding, child: Child, client: SourceSearchSession): Boolean =
+        bindingCurrent(binding, child) && child.failure?.code == SourceErrorCode.VERIFICATION_REQUIRED &&
+            !child.pending && !child.expired && terminalPhase != SearchPhase.CAPPED && child.client === client
+
+    suspend fun resume(
+        binding: SearchVerificationBinding,
+        snapshot: CapturedVerifiedPage,
+        terminalPageOnly: Boolean = false,
+        foregroundCurrent: (() -> Boolean)? = null,
+    ): VerifiedPageUseResult {
         val child = children[binding.sourceId] ?: return VerifiedPageUseResult(false)
         val paused = child.paused ?: return VerifiedPageUseResult(false)
-        if (!bindingCurrent(binding, child) || snapshot.requestUrl != paused.networkRequest.url || !provider.isCurrent(child.source)) {
+        if (!bindingCurrent(binding, child)) return VerifiedPageUseResult(false)
+        if (terminalPageOnly) return useForegroundPage(binding, snapshot, child, paused, foregroundCurrent ?: return VerifiedPageUseResult(false))
+        val sourceCurrent = provider.isCurrent(child.source)
+        if (!bindingCurrent(binding, child)) return VerifiedPageUseResult(false)
+        if (snapshot.requestUrl != paused.networkRequest.url || !sourceCurrent) {
             expire(child); refresh(); return VerifiedPageUseResult(false)
         }
-        jobs.withPermit { execute(child, binding.revision, child.request?.cursor, paused, snapshot) }
-        if (!child.expired) child.coverPresenter?.retryFailedVisible()
-        return VerifiedPageUseResult(child.failure == null && !child.expired, child.failure?.diagnostic)
+        return jobs.withPermit {
+            if (!bindingCurrent(binding, child)) return@withPermit VerifiedPageUseResult(false)
+            val before = child.cacheVersion
+            execute(child, binding.revision, child.request?.cursor, paused, snapshot)
+            if (!current(binding.revision) || children[binding.sourceId] !== child) return@withPermit VerifiedPageUseResult(false)
+            if (!child.expired) child.coverPresenter?.retryFailedVisible()
+            VerifiedPageUseResult(child.cacheVersion != before && child.failure == null && !child.expired, child.failure?.diagnostic)
+        }
+    }
+
+    private suspend fun useForegroundPage(
+        binding: SearchVerificationBinding,
+        snapshot: CapturedVerifiedPage,
+        child: Child,
+        paused: PausedSourceSearch,
+        foregroundCurrent: () -> Boolean,
+    ): VerifiedPageUseResult {
+        val client = child.client ?: return VerifiedPageUseResult(false)
+        val request = child.request ?: return VerifiedPageUseResult(false)
+        fun current() = foregroundCurrent() && foregroundBindingCurrent(binding, child, client)
+        if (!current()) return VerifiedPageUseResult(false)
+        return try {
+            val staged = client.prepareForegroundPage(paused, snapshot) ?: return VerifiedPageUseResult(false)
+            if (!current()) return VerifiedPageUseResult(false)
+            val accepted = publishSearchPage(child, binding.revision, request, staged.page) { current() && staged.claim() }
+            VerifiedPageUseResult(accepted)
+        } catch (cancelled: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            VerifiedPageUseResult(false)
+        }
     }
 
     suspend fun credentialsReturned(binding: SearchVerificationBinding) {
@@ -530,6 +759,8 @@ internal class SourceSearchRouteOwner(
         val presenter = child.coverPresenter
         child.coverPresenter = null
         child.client?.close(); child.client = null
+        synchronized(admissionLock) { child.cacheAllowed = false }
+        child.cacheSave?.cancel()
         closeCovers(child)
         presenter?.configure(null, null, null, null)
         if (child.paused?.step?.let { it > 0 } == true || replacement == null ||
@@ -573,7 +804,7 @@ internal class SourceSearchRouteOwner(
 
 
     private fun bindingCurrent(binding: SearchVerificationBinding, child: Child): Boolean =
-        binding.owner === this && current(binding.revision) && child.request?.requestId == binding.requestId &&
+        binding.owner === this && current(binding.revision) && children[binding.sourceId] === child && child.request?.requestId == binding.requestId &&
             child.source.packageInfo.packageSha256 == binding.packageInfo.packageSha256 && binding.paused === child.paused
 
     private suspend fun valid(child: Child, expected: Long): Boolean {
@@ -582,6 +813,7 @@ internal class SourceSearchRouteOwner(
         if (!current(expected) || children[child.source.lease.sourceId] !== child) return false
         if (!stable) {
             val reason = provider.unavailableReason(child.source.lease.sourceId)
+            if (!current(expected) || children[child.source.lease.sourceId] !== child) return false
             expire(child)
             if (reason != null) child.message = reason
             revalidateAttemptFailure(child.source.lease.sourceId, expected)
@@ -612,8 +844,8 @@ internal class SourceSearchRouteOwner(
         if (child.expired || child.coverCache != null || child.coverJob?.isActive == true) return
         val expected = revision
         child.coverJob = scope.launch {
-            val lease = provider.covers(child.source) ?: return@launch
-            if (!current(expected) || !provider.isCurrent(child.source) || children[child.source.lease.sourceId] !== child) {
+            val lease = searchStorageOrNull { provider.covers(child.source) } ?: return@launch
+            if (!provider.isCurrent(child.source) || !current(expected) || child.expired || children[child.source.lease.sourceId] !== child) {
                 lease.first.clear(); return@launch
             }
             child.coverCache = lease.first
@@ -640,6 +872,8 @@ internal class SourceSearchRouteOwner(
 
     private fun expire(child: Child) {
         child.expired = true; child.cursor = null; child.paused = null
+        synchronized(admissionLock) { child.cacheAllowed = false }
+        child.cacheSave?.cancel()
         child.client?.close(); child.client = null
         closeCovers(child)
         child.message = "查询会话已失效，请重新搜索"
@@ -657,25 +891,24 @@ internal class SourceSearchRouteOwner(
     private fun retire() {
         synchronized(admissionLock) { revision++ }
         operation?.cancel(); operation = null
-        children.values.forEach { it.client?.close(); it.client = null; it.paused = null; it.cursor = null; closeCovers(it) }
+        children.values.forEach {
+            it.cacheProbe?.cancel(); it.cacheSave?.cancel(); it.client?.close()
+            it.client = null; it.paused = null; it.cursor = null; closeCovers(it)
+        }
         children.clear()
     }
 
     private suspend fun safeHistory(draft: SearchDraft) {
         val safe = SourceSearchStore.safeDraft(draft) ?: return
-        saveHistory { entries ->
+        saveHistory(SearchHistoryIssue.SAVE) { entries ->
             (listOf(SearchHistoryEntry(UUID.randomUUID().toString(), safe.query, safe)) + entries.filterNot { it.draft == safe }).take(20)
         }
     }
-    private suspend fun saveHistory(update: (List<SearchHistoryEntry>) -> List<SearchHistoryEntry>) {
-        historyMutex.withLock {
-            if (closed) return@withLock
-            val entries = update(uiState.history)
-            withContext(NonCancellable) {
-                withContext(Dispatchers.IO) { store.writeHistory(entries) }
-                if (!closed) uiState = uiState.copy(history = entries)
-            }
-        }
+    private suspend fun saveHistory(issue: SearchHistoryIssue, update: (List<SearchHistoryEntry>) -> List<SearchHistoryEntry>) {
+        if (closed) return
+        val entries = store.updateHistory(update)
+        if (!closed) uiState = if (entries == null) uiState.copy(historyIssue = issue)
+            else uiState.copy(history = entries, historyIssue = null)
     }
 
     private suspend fun admissionSizes(items: List<SourceBookSummary>): Map<BookIdentity.Remote, Int> =
@@ -709,7 +942,44 @@ internal class SourceSearchRouteOwner(
 
     private fun current(expected: Long) = !closed && revision == expected
 
-    private fun refresh() {
+    // The cache key binds the draft, package, install generation and credential authority.
+    // Disabled sources can retain admitted metadata, so live enablement counters are not part of this proof.
+    private fun cacheReceiptAuthority(key: String, source: UpdateSource): String =
+        SourceSearchStore.digest("$key\u0000${source.lease.effectiveGrantFingerprint}")
+
+    private fun cacheProof(authority: String, items: List<SourceBookSummary>): String =
+        "$authority:${SourceSearchStore.contentDigest(SourceSearchStore.encodeItems(items))}"
+
+    private fun recordAdmittedCache(sourceId: String, proof: String?) {
+        val receipts = appliedReceipt?.children ?: return
+        if (proof == null) {
+            if (receipts.remove(sourceId) == null) return
+        } else {
+            if (receipts[sourceId]?.content == proof || (sourceId !in receipts && receipts.size >= MaxSavedChildren)) return
+            receipts[sourceId] = JsonPrimitive(proof)
+        }
+        saveAppliedReceipt()
+    }
+
+    private fun saveAppliedReceipt() {
+        val receipt = appliedReceipt
+        if (receipt == null) savedState.remove<String>(AppliedReceiptKey)
+        else savedState[AppliedReceiptKey] = JsonObject(mapOf("draft" to receipt.draft, "id" to JsonPrimitive(receipt.resultSetId),
+            "children" to JsonObject(receipt.children))).toString()
+    }
+
+    private fun orderedBooks(sort: SearchLoadedSort): List<SourceBookSummary> {
+        if (sort == SearchLoadedSort.ARRIVAL) return books.values.toList()
+        val identityTie = compareBy<SourceBookSummary> { it.identity.sourceId }.thenBy { it.identity.remoteBookId }
+        val order = when (sort) {
+            SearchLoadedSort.TITLE -> compareBy<SourceBookSummary> { it.title }.then(identityTie)
+            SearchLoadedSort.AUTHOR -> compareBy<SourceBookSummary> { it.author.orEmpty() }.then(identityTie)
+            SearchLoadedSort.SOURCE, SearchLoadedSort.ARRIVAL -> identityTie
+        }
+        return books.values.sortedWith(order)
+    }
+
+    private fun refresh(updateItems: Boolean = true) {
         if (closed) return
         val draft = uiState.draft
         val intent = normalizedDraft(draft)
@@ -726,6 +996,7 @@ internal class SourceSearchRouteOwner(
                 verificationAvailable = verification(child.source.lease.sourceId) != null,
                 offlineAvailable = child.offlineAvailable && !child.pending, actionPending = child.pending,
                 failureReason = failureReason,
+                cacheSaveFailed = child.cacheSaveFailed,
             )
         } + attemptFailures.values.mapNotNull { it.status.takeIf { status -> status.sourceId !in children } }
         val pending = children.values.any { it.pending }
@@ -739,18 +1010,11 @@ internal class SourceSearchRouteOwner(
             children.values.all { it.exhausted } -> SearchPhase.COMPLETE
             else -> SearchPhase.PARTIAL
         }
-        val items = books.values.toList()
-        val identityTie = compareBy<SourceBookSummary> { it.identity.sourceId }.thenBy { it.identity.remoteBookId }
-        val ordered = when (uiState.sort) {
-            SearchLoadedSort.ARRIVAL -> items
-            SearchLoadedSort.TITLE -> items.sortedWith(compareBy<SourceBookSummary> { it.title }.then(identityTie))
-            SearchLoadedSort.AUTHOR -> items.sortedWith(compareBy<SourceBookSummary> { it.author.orEmpty() }.then(identityTie))
-            SearchLoadedSort.SOURCE -> items.sortedWith(identityTie)
-        }
         val reason = invalid(intent) ?: if (ownsAppliedSubmission(intent)) {
-            if (pending || operation?.isActive == true) "相同查询正在执行" else "当前条件已搜索；请修改条件或使用恢复操作"
+            if (pending || operation?.isActive == true) SearchSubmitReason.IN_FLIGHT else SearchSubmitReason.ALREADY_SEARCHED
         } else null
-        uiState = uiState.copy(sources = options, items = ordered, statuses = statuses, phase = phase,
+        uiState = uiState.copy(sources = options, items = if (updateItems) orderedBooks(uiState.sort) else uiState.items,
+            statuses = statuses, phase = phase,
             submitEnabled = reason == null, submitDisabledReason = reason, draftChanged = applied != null && applied != intent,
             loadingMore = pending && books.isNotEmpty(),
             canLoadMore = terminalPhase == null && children.values.any { it.cursor != null && !it.expired && it.failure == null },
@@ -775,7 +1039,6 @@ internal class SourceSearchRouteOwner(
             else -> failureMessage(failure.code)
         }
         if (failure.diagnostic.stage == "search-v1-projection") return when (failure.diagnostic.safeCode) {
-            "access-denied" -> "来源拒绝访问，请检查账号权限"
             "method-rejected" -> "来源拒绝此请求方式"
             "server-unavailable" -> "来源服务暂不可用"
             "maintenance" -> "来源正在维护"
@@ -791,7 +1054,8 @@ internal class SourceSearchRouteOwner(
 
     private fun failureMessage(code: SourceErrorCode): String = when (code) {
         SourceErrorCode.SESSION_REQUIRED -> "来源需要登录"
-        SourceErrorCode.VERIFICATION_REQUIRED -> "来源需要人工验证"
+        SourceErrorCode.VERIFICATION_REQUIRED -> "网站返回了验证页面"
+        SourceErrorCode.ACCESS_DENIED -> "网站拒绝访问"
         SourceErrorCode.NETWORK_OFFLINE -> "网络不可用，可使用已有离线结果"
         SourceErrorCode.NETWORK_TIMEOUT -> "来源请求超时"
         SourceErrorCode.ORIGIN_NOT_GRANTED -> "目标网址不在来源允许范围内"
@@ -819,7 +1083,10 @@ internal class SourceSearchRouteOwner(
         private val GlobalJobs = Semaphore(3)
         internal const val MaxContinuationCursors = 256
         private const val DraftKey = "source.search.draft.v1"
-        private const val AppliedDraftKey = "source.search.applied.v1"
+        private const val LegacyAppliedDraftKey = "source.search.applied.v1"
+        private const val AppliedReceiptKey = "source.search.applied.v2"
+        private const val SortKey = "source.search.loaded-sort"
+        private const val MaxSavedChildren = 16 // Installed extension quota.
         internal const val LayoutKey = "source.search.layout"
     }
 }
@@ -834,6 +1101,7 @@ internal class SearchVerificationBinding(
     val paused: PausedSourceSearch?,
 ) {
     val requestUrl: String? get() = paused?.takeIf { it.automaticResumeAllowed }?.networkRequest?.url
+    val foregroundPageEligible: Boolean get() = paused?.foregroundPageEligible == true
     override fun toString() = "SearchVerificationBinding(redacted)"
 }
 

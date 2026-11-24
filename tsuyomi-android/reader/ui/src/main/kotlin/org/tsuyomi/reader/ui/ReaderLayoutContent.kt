@@ -327,29 +327,34 @@ private fun rubyAnnotationStyle(style: TextStyle): TextStyle = style.copy(
     textIndent = androidx.compose.ui.text.style.TextIndent.None,
 )
 
-private fun rubyNativeLineLimit(style: TextStyle, measurer: TextMeasurer, widthPx: Int, heightPx: Int): Int {
-    val line = measurer.measure("漢", style = style, maxLines = 1,
-        constraints = Constraints(maxWidth = widthPx.coerceAtLeast(1)))
-    return (heightPx / line.size.height.coerceAtLeast(1)).coerceAtLeast(1)
+// Keep identical native probes across ruby runs and split fragments within this width pass.
+private class ReaderRubyLineProbe(private val measurer: TextMeasurer, val constraints: Constraints) {
+    private val lines = HashMap<TextStyle, TextLayoutResult>(3)
+
+    fun measure(style: TextStyle): TextLayoutResult = lines.getOrPut(style) {
+        measurer.measure("漢", style = style, maxLines = 1, constraints = constraints)
+    }
+
+    fun limit(style: TextStyle, heightPx: Int): Int =
+        (heightPx / measure(style).size.height.coerceAtLeast(1)).coerceAtLeast(1)
 }
 
 private fun measureReaderRuby(ruby: ReaderRuby, style: TextStyle, measurer: TextMeasurer,
-    widthPx: Int, heightPx: Int): MeasuredReaderRuby {
+    lineProbe: ReaderRubyLineProbe, heightPx: Int): MeasuredReaderRuby {
     val baseStyle = style.copy(textIndent = androidx.compose.ui.text.style.TextIndent.None)
     val base = measurer.measure(ruby.base, style = baseStyle,
-        maxLines = rubyNativeLineLimit(baseStyle, measurer, widthPx, heightPx),
-        constraints = Constraints(maxWidth = widthPx.coerceAtLeast(1)))
+        maxLines = lineProbe.limit(baseStyle, heightPx), constraints = lineProbe.constraints)
     if (base.multiParagraph.didExceedMaxLines || base.size.height > heightPx) {
         return MeasuredReaderRuby(base, emptyList(), base.size.width, base.size.height, 0, fits = false)
     }
     val annotationStyle = rubyAnnotationStyle(style)
-    val lineLimit = rubyNativeLineLimit(annotationStyle, measurer, widthPx, heightPx)
+    val lineLimit = lineProbe.limit(annotationStyle, heightPx)
     val annotations = ArrayList<MeasuredReaderRubyAnnotation>()
     var annotationHeight = 0
     var width = base.size.width
     for (annotation in ruby.annotations) {
         val layout = measurer.measure(annotation.text, style = annotationStyle, maxLines = lineLimit,
-            constraints = Constraints(maxWidth = widthPx.coerceAtLeast(1)))
+            constraints = lineProbe.constraints)
         if (layout.multiParagraph.didExceedMaxLines || layout.size.height.toLong() + annotationHeight + base.size.height > heightPx) {
             return MeasuredReaderRuby(base, annotations, width, annotationHeight + base.size.height, annotationHeight, fits = false)
         }
@@ -374,8 +379,8 @@ private fun measureReaderRuby(ruby: ReaderRuby, style: TextStyle, measurer: Text
 
 /** A shaping window, not an admission cap: every unconsumed character enters a later native fragment. */
 private inline fun forEachRubyNativeFragment(text: AnnotatedString, style: TextStyle, measurer: TextMeasurer,
-    widthPx: Int, heightPx: Int, consume: (Int, Int, TextLayoutResult) -> Unit) {
-    val lineLimit = rubyNativeLineLimit(style, measurer, widthPx, heightPx)
+    lineProbe: ReaderRubyLineProbe, heightPx: Int, consume: (Int, Int, TextLayoutResult) -> Unit) {
+    val lineLimit = lineProbe.limit(style, heightPx)
     val boundaries = if (text.length > 2048) java.text.BreakIterator.getCharacterInstance(java.util.Locale.ROOT)
         .apply { setText(text.text) } else null
     var start = 0
@@ -386,14 +391,13 @@ private inline fun forEachRubyNativeFragment(text: AnnotatedString, style: TextS
             if (windowEnd <= start) windowEnd = boundaries.following(start)
         }
         val window = text.subSequence(start, windowEnd)
-        val layout = measurer.measure(window, style = style, maxLines = lineLimit,
-            constraints = Constraints(maxWidth = widthPx.coerceAtLeast(1)))
+        val layout = measurer.measure(window, style = style, maxLines = lineLimit, constraints = lineProbe.constraints)
         var lastLine = layout.lineCount - 1
         while (lastLine > 0 && layout.getLineBottom(lastLine) > heightPx) lastLine--
         val consumed = layout.getLineEnd(lastLine, visibleEnd = false)
             .coerceAtLeast(Character.charCount(window.text.codePointAt(0))).coerceAtMost(window.length)
         val fitted = if (consumed == window.length) layout else measurer.measure(window.subSequence(0, consumed),
-            style = style, maxLines = lineLimit, constraints = Constraints(maxWidth = widthPx.coerceAtLeast(1)))
+            style = style, maxLines = lineLimit, constraints = lineProbe.constraints)
         consume(start, start + consumed, fitted)
         start += consumed
     }
@@ -402,11 +406,11 @@ private inline fun forEachRubyNativeFragment(text: AnnotatedString, style: TextS
 internal fun readerRubyFragments(richText: ReaderRichText, style: TextStyle, measurer: TextMeasurer,
     widthPx: Int, heightPx: Int): List<ReaderRichText> {
     if (richText.rubies.isEmpty()) return listOf(richText)
-    val nativeLine = measurer.measure("漢", style = style, maxLines = 1,
-        constraints = Constraints(maxWidth = widthPx.coerceAtLeast(1)))
+    val lineProbe = ReaderRubyLineProbe(measurer, Constraints(maxWidth = widthPx.coerceAtLeast(1)))
+    val nativeLine = lineProbe.measure(style)
     val descent = kotlin.math.ceil((nativeLine.size.height - nativeLine.firstBaseline).coerceAtLeast(0f)).toInt()
     val fragmentHeight = (heightPx - descent).coerceAtLeast(1)
-    val measurements = richText.rubies.map { measureReaderRuby(it, style, measurer, widthPx, fragmentHeight) }
+    val measurements = richText.rubies.map { measureReaderRuby(it, style, measurer, lineProbe, fragmentHeight) }
     if (measurements.all { it.fits }) {
         return listOf(richText.withRubyMeasurements(measurements))
     }
@@ -419,7 +423,7 @@ internal fun readerRubyFragments(richText: ReaderRichText, style: TextStyle, mea
             fragments += richText.displayFragment(ruby.displayOffset, ruby.displayOffset + 1, measured, ruby)
         } else {
             for (annotation in ruby.annotations) {
-                forEachRubyNativeFragment(AnnotatedString(annotation.text), rubyAnnotationStyle(style), measurer, widthPx, fragmentHeight) { first, end, layout ->
+                forEachRubyNativeFragment(AnnotatedString(annotation.text), rubyAnnotationStyle(style), measurer, lineProbe, fragmentHeight) { first, end, layout ->
                     val layer = MeasuredReaderRubyAnnotation(layout, 0f, 0f, annotation.sourceIndex, first, end)
                     fragments += richText.rubyFragment(ruby, MeasuredReaderRuby(null, listOf(layer), layout.size.width, layout.size.height, 0),
                         ruby.startCodePoint, ruby.startCodePoint, annotation.startCodePoint, annotation.endCodePoint, annotationOnly = true)
@@ -427,7 +431,7 @@ internal fun readerRubyFragments(richText: ReaderRichText, style: TextStyle, mea
             }
             var sourceCursor = ruby.startCodePoint
             forEachRubyNativeFragment(ruby.base, style.copy(textIndent = androidx.compose.ui.text.style.TextIndent.None),
-                measurer, widthPx, fragmentHeight) { _, _, layout ->
+                measurer, lineProbe, fragmentHeight) { _, _, layout ->
                 val sourceEnd = sourceCursor + layout.layoutInput.text.text.codePointCount(0, layout.layoutInput.text.length)
                 fragments += richText.rubyFragment(ruby, MeasuredReaderRuby(layout, emptyList(), layout.size.width, layout.size.height, 0),
                     sourceCursor, sourceEnd, sourceCursor, sourceEnd, annotationOnly = false)
@@ -476,7 +480,14 @@ internal fun measureReaderText(
         }
     } else end
     val rubies = richText.rubies.filter { it.displayOffset in start until end }
-    val measuredRubies = rubies.map { ruby -> ruby.measured ?: measureReaderRuby(ruby, style, measurer, widthPx, Int.MAX_VALUE) }
+    val constraints = Constraints(maxWidth = widthPx.coerceAtLeast(1))
+    var lineProbe: ReaderRubyLineProbe? = null
+    val measuredRubies = rubies.map { ruby ->
+        ruby.measured ?: run {
+            val probe = lineProbe ?: ReaderRubyLineProbe(measurer, constraints).also { lineProbe = it }
+            measureReaderRuby(ruby, style, measurer, probe, Int.MAX_VALUE)
+        }
+    }
     val placeholders = rubies.mapIndexed { index, ruby ->
         val measured = measuredRubies[index]
         AnnotatedString.Range(Placeholder(
@@ -486,7 +497,6 @@ internal fun measureReaderText(
         ), ruby.displayOffset - start, ruby.displayOffset - start + 1)
     }
     val text = richText.displayText.subSequence(start, textEnd)
-    val constraints = Constraints(maxWidth = widthPx.coerceAtLeast(1))
     var body = measurer.measure(text, style = style, placeholders = placeholders, constraints = constraints)
     if (!readerRubyBoundsFitLines(body, rubies, start)) {
         // Android caches explicit line-height metrics from the first line, before a later tall ruby.
