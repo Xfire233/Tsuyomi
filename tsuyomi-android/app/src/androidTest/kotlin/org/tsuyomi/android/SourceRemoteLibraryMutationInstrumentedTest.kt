@@ -123,7 +123,7 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
                 library.setSourceEnabled(sourceId, true)
                 flow.sourceOptionsChanged(sourceId, sourceEnabledChanged = true, favoritesPullChanged = false)
                 release.complete(Unit)
-                assertEquals(RemoteAddUiResult.Confirmed, withTimeout(5_000) { inFlight.await() })
+                assertEquals(RemoteAddUiResult.Unresolved, withTimeout(5_000) { inFlight.await() })
                 val expected = when (action) {
                     "add" -> RemoteAddUiResult.Failure("source-changed")
                     "targeted-add" -> RemoteTargetedAddResult.Failure("source-changed")
@@ -133,7 +133,7 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
                 assertEquals(expected, withTimeout(5_000) { queued.await() })
                 assertEquals(1, writes)
                 assertEquals(0, reads)
-                assertEquals(RemoteReconciliationState.CONFIRMED, library.bookReconciliation(sourceId, holder.identity.remoteBookId, SourceGatewayFactory.durableOwner(context, packageInfo))?.state)
+                assertEquals(RemoteReconciliationState.UNRESOLVED, library.bookReconciliation(sourceId, holder.identity.remoteBookId, SourceGatewayFactory.durableOwner(context, packageInfo))?.state)
                 assertEquals(null, library.bookReconciliation(sourceId, queuedBook.identity.remoteBookId, SourceGatewayFactory.durableOwner(context, packageInfo)))
             } finally {
                 queryObserver = null
@@ -311,8 +311,8 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
             }
             try {
                 flow.open(packageInfo)
-                flow.copyRemoteLibraryToLocal(packageInfo, listOf(book))
-                val local = requireNotNull(library.book(book.identity))
+                val local = org.tsuyomi.shared.librarydomain.LibraryBook(book.identity, book.title, SOURCE_FLOW_TEST_TIME, SOURCE_FLOW_TEST_TIME)
+                library.addToLibrary(local)
                 library.saveRemoteMirrorSnapshot(RemoteMirrorReplaceRequest(
                     sourceId, packageInfo.manifest.displayName, listOf(RemoteMirrorBookSnapshot(local, "default")),
                     emptyList(), SOURCE_FLOW_TEST_TIME, durableOwner = SourceGatewayFactory.durableOwner(context, packageInfo),
@@ -326,11 +326,10 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
                 library.setFavoritesPullEnabled(sourceId, false)
                 flow.sourceOptionsChanged(sourceId, sourceEnabledChanged = true, favoritesPullChanged = true)
                 release.complete(Unit)
-                assertEquals(RemoteMutationUiResult.Confirmed, mutation.await())
-                assertEquals(RemoteReconciliationState.CONFIRMED, library.bookReconciliation(sourceId, book.identity.remoteBookId, SourceGatewayFactory.durableOwner(context, packageInfo))?.state)
+                assertEquals(RemoteMutationUiResult.Unresolved, mutation.await())
+                assertEquals(RemoteReconciliationState.UNRESOLVED, library.bookReconciliation(sourceId, book.identity.remoteBookId, SourceGatewayFactory.durableOwner(context, packageInfo))?.state)
                 val projected = requireNotNull(flow.remoteMirrorSnapshot(packageInfo)).books.firstOrNull { it.book.identity == book.identity }
-                if (operation == RemoteOperation.REMOVE) assertEquals(null, projected)
-                else assertEquals("favorites", requireNotNull(projected).targetId)
+                assertEquals("default", requireNotNull(projected).targetId)
                 assertTrue(library.libraryEntry(book.identity)?.localMembership == true)
                 assertEquals(RemoteLibrarySnapshotRefreshResult.Failure("source-disabled"), flow.refreshRemoteLibrarySnapshot(packageInfo))
                 assertEquals(1, writes)
@@ -387,30 +386,28 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
             val initial = requireNotNull(library.sourceRemotePolicy(sourceId))
             assertFalse(initial.favoritesPullEnabled)
             assertTrue(flow.listRemoteTargets() is RemoteTargetReadResult.Success)
-            assertEquals(RemoteAddUiResult.Confirmed, flow.addSelectedBookToWebsite())
-            assertEquals(RemoteMutationUiResult.Confirmed, flow.moveBookOnWebsite(book, "favorites", "特别收藏"))
-            
-            assertEquals(RemoteMutationUiResult.Confirmed, flow.removeBookFromWebsite(book))
+            assertEquals(RemoteAddUiResult.Unresolved, flow.addSelectedBookToWebsite())
+            assertEquals(RemoteMutationUiResult.Failure("remote-mutation-blocked-unresolved"), flow.moveBookOnWebsite(book, "favorites", "特别收藏"))
+            assertEquals(RemoteMutationUiResult.Failure("remote-mutation-blocked-unresolved"), flow.removeBookFromWebsite(book))
             assertEquals(RemoteLibrarySnapshotRefreshResult.Failure("favorites-pull-disabled"), flow.refreshRemoteLibrarySnapshot(packageInfo))
-            assertEquals(listOf(1, 1, 1, 1, 0), listOf(adds, removes, moves, targets, pulls))
+            assertEquals(listOf(1, 0, 0, 1, 0), listOf(adds, removes, moves, targets, pulls))
             assertTrue(library.libraryEntry(book.identity)?.localMembership == true)
         } finally { flow.close() }
     }
 
     @Test
-    fun libraryMarkersUseOnlyTheCurrentActorAndNeverAttributeUnknownHistory() = runBlocking {
+    fun libraryMarkersUseOnlyTheCurrentActor() = runBlocking {
         val installed = installFixture()
         val source = installed.manifest.sourceId.value
         val identity = org.tsuyomi.shared.model.BookIdentity.Remote(source, "scoped-library-marker")
         val book = org.tsuyomi.shared.librarydomain.LibraryBook(identity, "Scoped marker", java.time.Instant.EPOCH, java.time.Instant.EPOCH)
-        suspend fun unresolved(owner: String?) {
+        suspend fun unresolved(owner: String) {
             val id = library.beginRemoteMutation(org.tsuyomi.core.database.RemoteMutationRequest(book,
                 packageDigest = installed.packageSha256, packageVersion = installed.manifest.version.original,
                 capabilitySetFingerprint = "grant", registryGeneration = 1, startedAt = java.time.Instant.EPOCH, durableOwner = owner))
             assertTrue(library.transitionRemoteMutation(id, RemoteReconciliationState.PENDING_USER_ACTION, RemoteReconciliationState.IN_FLIGHT, java.time.Instant.EPOCH))
             assertTrue(library.transitionRemoteMutation(id, RemoteReconciliationState.IN_FLIGHT, RemoteReconciliationState.UNRESOLVED, java.time.Instant.EPOCH))
         }
-        unresolved(null)
         unresolved("publisher/account-a")
         val second = library.beginRemoteMutation(org.tsuyomi.core.database.RemoteMutationRequest(book,
             packageDigest = installed.packageSha256, packageVersion = installed.manifest.version.original,
@@ -427,7 +424,6 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
         owner = null
         projection.reload("failed")
         assertEquals(null, projection.state.entries.single { it.book.identity == identity }.reconciliation)
-        assertEquals(RemoteReconciliationState.UNRESOLVED, library.bookReconciliation(source, identity.remoteBookId)?.state)
         assertEquals(RemoteReconciliationState.UNRESOLVED, library.bookReconciliation(source, identity.remoteBookId, "publisher/account-a")?.state)
     }
 
@@ -443,12 +439,14 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
             })
         }
         try {
+            val retiredOwner = "fixture-retired-native-owner"
             flow.open(packageInfo)
             val id = library.beginRemoteMutation(org.tsuyomi.core.database.RemoteMutationRequest(
                 book = org.tsuyomi.shared.librarydomain.LibraryBook(book.identity, book.title, java.time.Instant.EPOCH, java.time.Instant.EPOCH),
                 operation = "REMOVE", packageDigest = "captured-native-package", packageVersion = "1", capabilitySetFingerprint = "captured-native-grant",
                 registryGeneration = 4, startedAt = java.time.Instant.EPOCH, pinLocalBook = false,
                 credentialAuthority = "a".repeat(64), credentialStorageRevision = "captured-native-revision", writeIdentityMode = "credential-bound", capturedOwnerGeneration = 4,
+                durableOwner = retiredOwner,
             ))
             assertTrue(library.transitionRemoteMutation(id, RemoteReconciliationState.PENDING_USER_ACTION, RemoteReconciliationState.IN_FLIGHT, java.time.Instant.EPOCH))
             assertTrue(library.transitionRemoteMutation(id, RemoteReconciliationState.IN_FLIGHT, RemoteReconciliationState.UNRESOLVED, java.time.Instant.EPOCH))
@@ -457,7 +455,8 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
             assertEquals(RemoteMutationUiResult.Failure("no-reconciliation-record"), flow.retryRemoteMutation(book, options = null))
             assertFalse(flow.acknowledgeUnresolved(book.identity))
             assertEquals(0, calls.get())
-            assertEquals(RemoteReconciliationState.UNRESOLVED, library.bookReconciliation(book.identity.sourceId, book.identity.remoteBookId)?.state)
+            assertEquals(RemoteReconciliationState.UNRESOLVED,
+                library.bookReconciliation(book.identity.sourceId, book.identity.remoteBookId, retiredOwner)?.state)
         } finally { flow.close() }
     }
 
@@ -468,7 +467,18 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
         val armed = AtomicBoolean(true)
         val legacy = installUnsignedLegacyFixture()
         val sourceId = legacy.manifest.sourceId.value
-        putCredential(sourceId)
+        val credentials = (context.applicationContext as TsuyomiApplication).sourceCredentials
+        val legacyBinding = SourceGatewayFactory.handoverBinding(legacy)
+        val handoverGen = requireNotNull(credentials.beginHandover(legacyBinding, credentials.handoverState(sourceId).generation))
+        assertTrue(org.tsuyomi.core.security.VerifiedBrowserSessionStore(credentials).completeHandover(
+            legacyBinding,
+            handoverGen,
+            legacyBinding.origins.associateWith { origin ->
+                org.tsuyomi.core.security.VerifiedBrowserSession("fixture_session=accepted", "fixture-webview-agent/1")
+                    .takeIf { origin == "https://www.wenku8.net" }
+            },
+            requiresStableUid = false,
+        ))
         val legacyOwner = SourceGatewayFactory.durableOwner(context, legacy)
         val book = summary(sourceId, "retired-legacy-write", "Captured legacy mutation")
         val installer = SourceInstallController(context, library)
@@ -676,10 +686,10 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
                 assertEquals(RemoteReconciliationState.CANCELLED, record.state)
                 assertEquals("CANCELLED", reconciliationState(record.id))
                 assertTrue(library.unresolvedReconciliationsForSource(sourceId, SourceGatewayFactory.durableOwner(context, packageInfo)).isEmpty())
-                assertEquals(RemoteMutationUiResult.Confirmed, mutate(SOURCE_FLOW_TEST_TIME.plusSeconds(1)))
+                assertEquals(RemoteMutationUiResult.Unresolved, mutate(SOURCE_FLOW_TEST_TIME.plusSeconds(1)))
                 assertEquals(1, calls.get())
                 assertEquals(
-                    RemoteReconciliationState.CONFIRMED,
+                    RemoteReconciliationState.UNRESOLVED,
                     library.bookReconciliation(sourceId, book.identity.remoteBookId, SourceGatewayFactory.durableOwner(context, packageInfo))?.state,
                 )
             } finally {
@@ -689,7 +699,7 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
 
 
     @Test
-    fun removeBookFromWebsiteConfirmsReconciliationAndRetainsLocalData() = runBlocking {
+    fun removeAcknowledgementLeavesUnresolvedReconciliationAndRetainsLocalData() = runBlocking {
         val packageInfo = installFixture()
         val sourceId = packageInfo.manifest.sourceId.value
         val book = summary(sourceId, "4001", "删除测试")
@@ -697,7 +707,7 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
         val session = FakeSession(
             removeRemote = { remoteBookId, token ->
                 directActionTokens.accept(sourceId, remoteBookId, token)
-                RemoteLibraryRemoveResult(book.identity, RemoteLibraryRemoveOutcome.APPLIED)
+                RemoteLibraryRemoveResult(book.identity, RemoteLibraryRemoveOutcome.ALREADY_ABSENT)
             },
         )
         val controller = controller { session }
@@ -712,21 +722,21 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
 
             // Remove from remote website
             val result = controller.removeSelectedBookFromWebsite(SOURCE_FLOW_TEST_TIME)
-            assertEquals(RemoteMutationUiResult.Confirmed, result)
+            assertEquals(RemoteMutationUiResult.Unresolved, result)
 
             // Verify local entry still exists (D15: remote remove never deletes local data)
             val entry = requireNotNull(library.libraryEntries().firstOrNull { it.book.identity == book.identity })
             assertTrue(entry.localMembership)
             val record = requireNotNull(library.bookReconciliation(sourceId, book.identity.remoteBookId, SourceGatewayFactory.durableOwner(context, packageInfo)))
             assertEquals("remove", record.operation)
-            assertEquals(RemoteReconciliationState.CONFIRMED, record.state)
+            assertEquals(RemoteReconciliationState.UNRESOLVED, record.state)
         } finally {
             controller.close()
         }
     }
 
     @Test
-    fun moveBookOnWebsiteConfirmsReconciliationWithTargetBinding() = runBlocking {
+    fun moveAcknowledgementRetainsUnresolvedExactTargetBinding() = runBlocking {
         val packageInfo = installFixture()
         val sourceId = packageInfo.manifest.sourceId.value
         val book = summary(sourceId, "4002", "移动测试")
@@ -747,13 +757,13 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
             controller.addSelectedBook((controller.detailState as? SourceBookState.Content)?.value, SOURCE_FLOW_TEST_TIME)
 
             val result = controller.moveSelectedBookOnWebsite("favorites", "特别收藏", SOURCE_FLOW_TEST_TIME)
-            assertEquals(RemoteMutationUiResult.Confirmed, result)
+            assertEquals(RemoteMutationUiResult.Unresolved, result)
 
             val record = requireNotNull(library.bookReconciliation(sourceId, book.identity.remoteBookId, SourceGatewayFactory.durableOwner(context, packageInfo)))
             assertEquals("move", record.operation)
             assertEquals("favorites", record.targetId)
             assertEquals("特别收藏", record.targetName)
-            assertEquals(RemoteReconciliationState.CONFIRMED, record.state)
+            assertEquals(RemoteReconciliationState.UNRESOLVED, record.state)
         } finally {
             controller.close()
         }
@@ -777,7 +787,7 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
             controller.selectBook(book)
 
             val result = controller.removeSelectedBookFromWebsite(SOURCE_FLOW_TEST_TIME)
-            assertEquals(RemoteMutationUiResult.Confirmed, result)
+            assertEquals(RemoteMutationUiResult.Unresolved, result)
         } finally {
             controller.close()
         }
@@ -876,7 +886,7 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
                 secondController.open(packageInfo)
                 secondController.selectBook(book)
                 val movedResult = secondController.moveSelectedBookOnWebsite("favorites", "特别收藏", SOURCE_FLOW_TEST_TIME)
-                assertEquals(RemoteMutationUiResult.Confirmed, movedResult)
+                assertEquals(RemoteMutationUiResult.Unresolved, movedResult)
             } finally {
                 secondController.close()
             }
@@ -887,7 +897,7 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
     }
 
     @Test
-    fun directAddAndMoveRemainAvailableAcrossControllersWithoutPermissionReceipts() = runBlocking {
+    fun unresolvedAddRemainsBlockedAcrossControllersWithoutAnotherWebsiteAction() = runBlocking {
         val packageInfo = installFixture()
         val sourceId = packageInfo.manifest.sourceId.value
         putCredential(sourceId)
@@ -900,7 +910,7 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
         try {
             first.open(packageInfo)
             first.selectBook(book)
-            assertEquals(RemoteAddUiResult.Confirmed, first.addSelectedBookToWebsite())
+            assertEquals(RemoteAddUiResult.Unresolved, first.addSelectedBookToWebsite())
             assertEquals(policy, library.sourceRemotePolicy(sourceId))
         } finally {
             first.close()
@@ -912,7 +922,7 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
         }) }
         try {
             restored.open(packageInfo)
-            assertEquals(RemoteMutationUiResult.Confirmed, restored.moveBookOnWebsite(book, "favorites", "特别收藏"))
+            assertEquals(RemoteMutationUiResult.Failure("remote-mutation-blocked-unresolved"), restored.moveBookOnWebsite(book, "favorites", "特别收藏"))
             assertEquals(policy, library.sourceRemotePolicy(sourceId))
         } finally {
             restored.close()
@@ -942,6 +952,141 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
             assertEquals("特别收藏", targets[1].displayName)
         } finally {
             controller.close()
+        }
+    }
+
+    @Test
+    fun coldSavedLoginGatedHomeFallsBackOnceToPublicDefaultAndUpdatesPreference() = runBlocking {
+        val baseline = installFixture()
+        val sourceId = baseline.manifest.sourceId.value
+        val script = """
+            const SOURCE_ID = '$sourceId';
+            const ORIGIN = 'https://www.wenku8.net';
+            export const buildHomeRequestV2 = (r) => {
+              const category = (r.selectedFilters && r.selectedFilters.category) || '0';
+              return { url: ORIGIN + '/home?category=' + category, method: 'GET', decode: 'utf-8', cache: 'network-only', headers: {} };
+            };
+            export const parseHomeV2 = (html, _finalUrl, r) => {
+              if (html === 'LOGIN_GATE') {
+                return { kind: 'error', sourceId: r.sourceId, requestId: r.requestId, code: 'login-required' };
+              }
+              return {
+                schemaVersion: 2,
+                sourceId: r.sourceId,
+                requestId: r.requestId,
+                title: 'Public Home',
+                filters: [{ id: 'category', label: 'Category', defaultValue: '0', options: [{ value: '0', label: 'Public' }, { value: '2', label: 'Member' }] }],
+                selectedFilters: Object.assign({}, r.selectedFilters || {}),
+                sections: [{ id: 'main', title: 'Public', items: [] }],
+                features: [],
+                tagReferences: [],
+                nextCursor: null,
+                complete: true,
+              };
+            };
+            const api = { sourceId: SOURCE_ID, buildHomeRequestV2, parseHomeV2 };
+            globalThis.tsuyomiExtension = api;
+            export default api;
+        """.trimIndent().toByteArray(Charsets.UTF_8)
+        val archive = ZipInputStream(context.assets.open("wenku8-fixture.hxp")).use { zip ->
+            var manifest: JSONObject? = null
+            while (true) {
+                val entry = zip.nextEntry ?: break
+                if (entry.name == "manifest.json") manifest = JSONObject(zip.readBytes().toString(Charsets.UTF_8))
+            }
+            val m = requireNotNull(manifest)
+            val policy = JSONObject().put("schemaVersion", 1).put("revision", 2).put("sourceId", sourceId)
+            policy.put("home", JSONObject().put("version", 2))
+            listOf("account", "history", "favorites", "forum").forEach { policy.put(it, JSONObject.NULL) }
+            val contents = linkedMapOf(
+                baseline.manifest.entry to script,
+                "assets/source-policy-v1.json" to policy.toString().toByteArray(Charsets.UTF_8),
+            )
+            m.getJSONObject("capabilities")
+                .put("home", JSONObject().put("enabled", true))
+                .put("remoteLibrary", JSONObject().put("read", false).put("writeOperations", org.json.JSONArray()))
+            m.put("manifestVersion", 2).put("version", "9.1.0").put("signing", JSONObject().put("algorithm", "none"))
+            m.getJSONObject("hostApi").put("minInclusive", "1.4.0")
+            fun digest(bytes: ByteArray): String = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(bytes).joinToString("") { "%02x".format(it.toInt() and 0xff) }
+            val files = JSONObject().apply { contents.forEach { (path, bytes) -> put(path, digest(bytes)) } }
+            m.put("integrity", JSONObject().put("algorithm", "sha256").put("files", files)
+                .put("contentDigest", digest(JsonCanonicalizer(files.toString()).encodedUTF8)))
+            contents["manifest.json"] = m.toString().toByteArray(Charsets.UTF_8)
+            File(context.cacheDir, "modern-home-guest-fallback-test.hxp").also { file ->
+                ZipOutputStream(file.outputStream()).use { out ->
+                    contents.forEach { (path, bytes) ->
+                        out.putNextEntry(ZipEntry(path).apply { time = 0 })
+                        out.write(bytes)
+                        out.closeEntry()
+                    }
+                }
+            }
+        }
+        val preferences = context.getSharedPreferences("source-home-v2", android.content.Context.MODE_PRIVATE)
+        val originalPref = preferences.getString(sourceId, null)
+        try {
+            assertTrue(fixtureInstaller.uninstall(sourceId, fixtureInstaller.managementRevision))
+            fixtureInstaller.prepare(Uri.fromFile(archive), context.contentResolver)
+            val approval = requirePackageApproval(fixtureInstaller, "Synthetic modern home archive must reach approval")
+            if (approval.requiresSessionChoice) fixtureInstaller.selectSessionChoice(BrowseSessionChoice.CLEAR)
+            fixtureInstaller.approve(allowDowngrade = false, allowUnsignedRisk = true, allowUnsignedIdentityTransition = true,
+                expectedPackageSha256 = approval.packageSha256)
+            assertTrue("Synthetic modern home archive must activate: ${fixtureInstaller.state}", fixtureInstaller.state is BrowseUiState.Installed)
+            val installed = requireNotNull(fixtureInstaller.activePackage)
+
+            val requests = java.util.concurrent.CopyOnWriteArrayList<String>()
+            val transport = org.tsuyomi.core.network.HostHttpTransport { request ->
+                val url = request.url.toString()
+                requests += url
+                val body = if (url.contains("category=2")) "LOGIN_GATE" else "PUBLIC_OK"
+                org.tsuyomi.core.network.HostHttpResponse(
+                    200, request.url,
+                    org.tsuyomi.core.network.HostResponseHeaders.of("Content-Type" to "text/html; charset=utf-8"),
+                    body.toByteArray(Charsets.UTF_8),
+                )
+            }
+            preferences.edit().putString(sourceId, JSONObject(mapOf("category" to "2")).toString()).commit()
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main.immediate) {
+                val flow = controller { pkg ->
+                    ExtensionSourceFlowSession(
+                        org.tsuyomi.source.extensionmanager.SourceExtensionClient.open(
+                            pkg, SourceGatewayFactory.create(context, pkg, transport, directActionTokens),
+                        ),
+                        { error("Cold guest fallback must not force interactive verification") },
+                        SourceGatewayFactory.searchCredentialAuthority(context, pkg),
+                        SourceGatewayFactory.credentialStorageRevision(context, pkg),
+                    )
+                }
+                try {
+                    flow.openHome(installed)
+                    flow.modern.loadHome()
+                    assertEquals(null, flow.modern.failure)
+                    assertEquals(emptyMap<String, String>(), flow.modern.home?.selectedFilters)
+                    assertEquals(
+                        listOf("https://www.wenku8.net/home?category=2", "https://www.wenku8.net/home?category=0"),
+                        requests.toList(),
+                    )
+                    assertEquals("{}", preferences.getString(sourceId, null))
+
+                    // Explicit user selection of the login-gated category still surfaces login-required without silent fallback.
+                    flow.modern.loadHome(selected = mapOf("category" to "2"))
+                    assertEquals("login-required", flow.modern.failure)
+                    assertEquals(
+                        listOf(
+                            "https://www.wenku8.net/home?category=2",
+                            "https://www.wenku8.net/home?category=0",
+                            "https://www.wenku8.net/home?category=2",
+                        ),
+                        requests.toList(),
+                    )
+                } finally {
+                    flow.close()
+                }
+            }
+        } finally {
+            archive.delete()
+            preferences.edit().apply { if (originalPref == null) remove(sourceId) else putString(sourceId, originalPref) }.commit()
         }
     }
 }

@@ -11,6 +11,7 @@ import org.bouncycastle.crypto.signers.Ed25519Signer
 import org.erdtman.jcs.JsonCanonicalizer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -35,7 +36,13 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
+import org.tsuyomi.shared.librarydomain.LibraryBook
+import org.tsuyomi.shared.librarydomain.RemoteMirrorBookSnapshot
+import org.tsuyomi.core.database.RemoteMirrorReplaceRequest
 import org.tsuyomi.core.security.SourceCredentialPartition
+import org.tsuyomi.core.security.SourceCredentialStore
+import org.tsuyomi.core.security.SourceCredentialTransferStep
+import org.tsuyomi.core.security.VerifiedBrowserSession
 import org.tsuyomi.core.security.VerifiedBrowserSessionStore
 import org.tsuyomi.shared.sourcecontract.HttpsOrigin
 import org.tsuyomi.source.extensionmanager.OfficialRepositoryClient
@@ -107,15 +114,62 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
             assertFalse(original.packageSha256 == updated.packageSha256)
             assertEquals(owner, SourceGatewayFactory.durableOwner(context, updated))
             assertEquals(document, store.readDocument(book.identity, "chapter", owner))
-            SourceGatewayFactory.observeDurableAccount(context, updated, "42")
-            val accountOwner = SourceGatewayFactory.durableOwner(context, updated)
-            assertFalse(owner == accountOwner)
-            assertEquals(document, store.readDocument(book.identity, "chapter", accountOwner))
-            SourceGatewayFactory.observeDurableAccount(context, updated, "99")
-            val otherOwner = SourceGatewayFactory.durableOwner(context, updated)
-            assertFalse(accountOwner == otherOwner)
-            assertEquals(null, store.readDocument(book.identity, "chapter", otherOwner))
+            // Sources without stable-UID capability must never promote a legacy session into a stableUid.
+            assertFalse(SourceGatewayFactory.requiresStableHandoverUid(updated))
+            assertFalse(SourceGatewayFactory.observeDurableAccount(context, updated, "42"))
+            assertEquals(owner, SourceGatewayFactory.durableOwner(context, updated))
+            assertEquals(document, store.readDocument(book.identity, "chapter", owner))
         } finally { archive.delete() }
+
+        // Signed source with stable-UID capability preserves owner across cookie evolution and compatible update,
+        // promotes on first observed UID, and rejects a conflicting UID with reverification required.
+        val accountSource = "org.tsuyomi.test.durable-account"
+        val keyId = "durable-account-test-key"
+        val privateKey = Ed25519PrivateKeyParameters(ByteArray(32) { (it + 37).toByte() }, 0)
+        val publicKey = Base64.getEncoder().encodeToString(privateKey.generatePublicKey().encoded)
+        val accountV1 = assembleSignedAccountCandidate(accountSource, "1.0.0", keyId, privateKey)
+        val accountV2 = assembleSignedAccountCandidate(accountSource, "1.1.0", keyId, privateKey)
+        try {
+            val installer = SourceInstallController(context, library)
+            installer.restoreInstalled()
+            installer.prepare(Uri.fromFile(accountV1), context.contentResolver)
+            installer.providePublisherKey(publicKey)
+            installer.approve(allowDowngrade = false, allowNonOfficial = true)
+            val installedV1 = requireNotNull(installer.activePackage)
+            assertEquals(accountSource, installedV1.manifest.sourceId.value)
+            assertTrue(SourceGatewayFactory.requiresStableHandoverUid(installedV1))
+            putCredential(accountSource)
+            val accountPartition = SourceCredentialPartition(accountSource, HttpsOrigin("https://www.wenku8.net"))
+            val initialAccountSession = requireNotNull(sessions.getSnapshot(accountPartition))
+            val initialAccountOwner = SourceGatewayFactory.durableOwner(context, installedV1)
+            val accountBook = summary(accountSource, "durable-account-book", "Retained account offline")
+            val accountDocument = org.tsuyomi.shared.sourcecontract.ReaderDocument(
+                org.tsuyomi.shared.locator.DocumentIdentity(accountBook.identity, "chapter"), "Retained account",
+                listOf(org.tsuyomi.shared.sourcecontract.ReaderBlock.Paragraph("p1", "Private account text")))
+            store.writeDocument(accountBook.identity, accountDocument, initialAccountOwner)
+            sessions.put(accountPartition, initialAccountSession.session.copy(requestCookies = "rotated=account-refresh", userAgent = "account-agent"))
+            assertEquals(initialAccountOwner, SourceGatewayFactory.durableOwner(context, installedV1))
+            installer.prepare(Uri.fromFile(accountV2), context.contentResolver)
+            val upgradeApproval = installer.state as BrowseUiState.Approval
+            assertFalse(upgradeApproval.requiresSessionChoice)
+            installer.approve(allowDowngrade = false, allowNonOfficial = true, expectedPackageSha256 = upgradeApproval.packageSha256)
+            val installedV2 = requireNotNull(installer.activePackage)
+            assertEquals(installedV1.publisherFingerprint, installedV2.publisherFingerprint)
+            assertFalse(installedV1.packageSha256 == installedV2.packageSha256)
+            assertEquals(initialAccountOwner, SourceGatewayFactory.durableOwner(context, installedV2))
+            assertEquals(accountDocument, store.readDocument(accountBook.identity, "chapter", initialAccountOwner))
+            assertTrue(SourceGatewayFactory.observeDurableAccount(context, installedV2, "42"))
+            val promotedOwner = SourceGatewayFactory.durableOwner(context, installedV2)
+            assertFalse(initialAccountOwner == promotedOwner)
+            assertEquals(accountDocument, store.readDocument(accountBook.identity, "chapter", promotedOwner))
+            assertTrue(runCatching { SourceGatewayFactory.observeDurableAccount(context, installedV2, "99") }.isFailure)
+            assertFalse(SourceGatewayFactory.canUseOwner(context, installedV2))
+            val otherOwner = SourceGatewayFactory.deriveDurableOwner(accountSource, requireNotNull(installedV2.publisherFingerprint), "99", null)
+            assertNull(store.readDocument(accountBook.identity, "chapter", otherOwner))
+        } finally {
+            accountV1.delete()
+            accountV2.delete()
+        }
     }
 
     @Test
@@ -230,7 +284,7 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
             restored.restoreInstalled()
             assertEquals(active.packageSha256, restored.activePackage?.packageSha256)
             val runtime = UpdateSourceRuntime(context, library)
-            assertTrue(runtime.publishUpdate {
+            assertTrue(runtime.publish {
                 assertTrue((context.applicationContext as TsuyomiApplication).extensionMutationMutex.isLocked)
                 assertEquals(active.packageSha256, runtime.currentSource(active.manifest.sourceId.value)?.lease?.packageSha256)
                 true
@@ -425,6 +479,15 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
             cancelled.prepare(Uri.fromFile(archive), context.contentResolver)
             cancelled.providePublisherKey(publicKey)
             cancelled.selectSessionChoice(org.tsuyomi.feature.browse.BrowseSessionChoice.TRANSFER)
+            SourceCredentialStore(context).retirePrivatePartition(sourceId)
+            cancelled.approve(false, allowLegacyMigration = true, allowNonOfficial = true, expectedPackageSha256 = expectedDigest)
+            assertEquals(BrowseInstallFailure.EXPIRED_APPROVAL, (cancelled.state as BrowseUiState.Failure).reason)
+            assertEquals(signed.packageSha256, cancelled.activePackage?.packageSha256)
+            assertEquals(retainedCredentials, VerifiedBrowserSessionStore(context).getSnapshot(partition)?.session)
+            assertEquals(null, SourceCredentialStore(context).pendingSignerTransfer(sourceId))
+            cancelled.prepare(Uri.fromFile(archive), context.contentResolver)
+            cancelled.providePublisherKey(publicKey)
+            cancelled.selectSessionChoice(org.tsuyomi.feature.browse.BrowseSessionChoice.TRANSFER)
             cancelled.approve(
                 allowDowngrade = false,
                 allowLegacyMigration = true,
@@ -475,17 +538,31 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
             val origin = oldPackage.manifest.capabilities.cookies.origins.first()
             val partition = SourceCredentialPartition(sourceId, origin)
             val sessions = VerifiedBrowserSessionStore(context)
-            sessions.put(partition, org.tsuyomi.core.security.VerifiedBrowserSession("session=retained-unsigned", "transfer-agent"))
-            SourceGatewayFactory.observeDurableAccount(context, oldPackage, "42")
+            val credentials = SourceCredentialStore(context)
+            val oldBinding = SourceGatewayFactory.handoverBinding(oldPackage)
+            val generation = requireNotNull(credentials.beginHandover(oldBinding, credentials.handoverState(sourceId).generation))
+            assertTrue(sessions.completeHandover(oldBinding, generation,
+                oldBinding.origins.associateWith { savedOrigin ->
+                    VerifiedBrowserSession("session=retained-unsigned", "transfer-agent").takeIf { savedOrigin == origin.canonical }
+                }, requiresStableUid = true))
+            assertTrue(credentials.commitVerifiedUid(oldBinding, credentials.handoverState(sourceId).generation, "42"))
             val oldSession = requireNotNull(sessions.getSnapshot(partition))
             val oldOwner = SourceGatewayFactory.durableOwner(context, oldPackage)
-            assertEquals(oldOwner, SourceGatewayFactory.retainedSessionOwner(context, sourceId)?.owner)
+            val dormant = SourceGatewayFactory.deriveDurableOwner(sourceId, "local-unsigned", "dormant", null)
             val book = summary(sourceId, "removed-signer-offline", "Retained offline")
+            val mirrorBook = LibraryBook(book.identity, book.title, SOURCE_FLOW_TEST_TIME, SOURCE_FLOW_TEST_TIME)
+            library.saveRemoteMirrorSnapshot(RemoteMirrorReplaceRequest(sourceId, oldPackage.manifest.displayName,
+                listOf(RemoteMirrorBookSnapshot(mirrorBook, null)), emptyList(), SOURCE_FLOW_TEST_TIME, durableOwner = oldOwner),
+                mirrorAlignment = SourceGatewayFactory.mirrorAlignment(context, oldPackage))
             val document = org.tsuyomi.shared.sourcecontract.ReaderDocument(
                 org.tsuyomi.shared.locator.DocumentIdentity(book.identity, "chapter"), "Retained body",
                 listOf(org.tsuyomi.shared.sourcecontract.ReaderBlock.Paragraph("p1", "Private body retained across removed-package transfer")))
             val records = NormalizedSourceStore(context)
             records.writeDocument(book.identity, document, oldOwner)
+            val hidden = summary(sourceId, "dormant-signer-offline", "Dormant")
+            val hiddenDocument = document.copy(identity = org.tsuyomi.shared.locator.DocumentIdentity(hidden.identity, "chapter"))
+            records.writeDocument(hidden.identity, hiddenDocument, dormant)
+            records.bindAuthority(oldOwner, dormant) // Not part of the approved active owner's direct namespace.
             val mediaOrigin = HttpsOrigin("https://media.example")
             val mediaRequest = org.tsuyomi.core.media.api.CoverRequest(sourceId, oldPackage.packageSha256,
                 SourceGatewayFactory.mediaCredentialRevision(context, oldPackage), "https://media.example/retained.png",
@@ -513,7 +590,7 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
             assertEquals(1, mediaReads)
             assertTrue(install.uninstall(sourceId, install.managementRevision))
             assertEquals(null, application.packageTrust.publisherKeys.resolve(keyId))
-            assertEquals("42", sessions.durableAccount(partition, "local-unsigned"))
+            assertEquals("42", credentials.handoverState(sourceId).stableUid)
             assertEquals(document, records.readDocument(book.identity, "chapter", oldOwner))
 
             install.prepare(Uri.fromFile(signed), context.contentResolver)
@@ -521,13 +598,14 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
             install.providePublisherKey(publicKey)
             val declined = install.state as BrowseUiState.Approval
             assertTrue(declined.requiresSignedIdentityTransition)
+            assertTrue(declined.canTransferSession)
             install.approve(false, allowNonOfficial = true, expectedPackageSha256 = declined.packageSha256)
             assertTrue(install.state is BrowseUiState.Approval)
             install.dismissApproval()
             assertEquals(null, application.packageTrust.publisherKeys.resolve(keyId))
             assertEquals(null, install.activePackage)
             assertEquals(oldSession.session, sessions.getSnapshot(partition)?.session)
-            assertEquals("42", sessions.durableAccount(partition, "local-unsigned"))
+            assertEquals("42", credentials.handoverState(sourceId).stableUid)
             assertEquals(document, records.readDocument(book.identity, "chapter", oldOwner))
 
             install.prepare(Uri.fromFile(signed), context.contentResolver)
@@ -535,19 +613,43 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
             val approval = install.state as BrowseUiState.Approval
             assertEquals(null, application.packageTrust.publisherKeys.resolve(keyId))
             install.selectSessionChoice(org.tsuyomi.feature.browse.BrowseSessionChoice.TRANSFER)
-            install.approve(false, allowLegacyMigration = true, allowNonOfficial = true,
-                expectedPackageSha256 = approval.packageSha256)
-            val active = requireNotNull(install.activePackage)
+            val expectedOwner = SourceGatewayFactory.deriveDurableOwner(sourceId,
+                digest(Base64.getDecoder().decode(publicKey)), "42", null)
+            val blockedPath = File(context.noBackupFilesDir, "normalized-source-content/signer-owners/$expectedOwner.json")
+            check(blockedPath.mkdirs())
+            try {
+                install.approve(false, allowLegacyMigration = true, allowNonOfficial = true,
+                    expectedPackageSha256 = approval.packageSha256)
+                assertTrue(install.state is BrowseUiState.Failure)
+                assertEquals(null, install.activePackage)
+                assertEquals(null, sessions.getSnapshot(partition))
+                assertEquals(SourceCredentialTransferStep.NORMALIZED, credentials.pendingSignerTransfer(sourceId)?.step)
+                assertEquals(null, records.readDocument(book.identity, "chapter", expectedOwner))
+                assertFalse(File(context.noBackupFilesDir, "extensions/activation/rollback").exists())
+            } finally {
+                check(blockedPath.delete())
+            }
+            val recovered = SourceInstallController(context, library)
+            recovered.restoreInstalled()
+            val active = requireNotNull(recovered.activePackage)
             assertEquals(digest(signed.readBytes()), active.packageSha256)
             assertEquals(PublisherTrust.USER_ADDED, active.publisherTrust)
             assertEquals(digest(Base64.getDecoder().decode(publicKey)),
                 application.packageTrust.publisherKeys.resolve(keyId)?.fingerprint)
             val newOwner = SourceGatewayFactory.durableOwner(context, active)
             assertFalse(oldOwner == newOwner)
-            assertEquals("42", sessions.durableAccount(partition, requireNotNull(active.publisherFingerprint)))
+            assertEquals(expectedOwner, newOwner)
+            assertEquals("42", credentials.handoverState(sourceId).stableUid)
+            assertEquals(null, credentials.pendingSignerTransfer(sourceId))
+            assertEquals(null, records.readDocument(hidden.identity, "chapter", newOwner))
+            assertEquals(hiddenDocument, records.readDocument(hidden.identity, "chapter", dormant))
             assertEquals(oldSession.session, sessions.getSnapshot(partition)?.session)
             assertEquals(oldSession.cachePartitionId, sessions.getSnapshot(partition)?.cachePartitionId)
             assertEquals(document, records.readDocument(book.identity, "chapter", newOwner))
+            val mirror = requireNotNull(library.remoteMirrorSnapshot(sourceId, expectedDurableOwner = newOwner,
+                mirrorAlignment = SourceGatewayFactory.mirrorAlignment(context, active)))
+            assertEquals(listOf(book.identity), mirror.books.map { it.book.identity })
+            assertEquals(null, library.remoteMirrorSnapshot(sourceId, expectedDurableOwner = oldOwner))
             val offlineRequest = mediaRequest.copy(packageRevision = active.packageSha256,
                 credentialRevision = SourceGatewayFactory.mediaCredentialRevision(context, active))
             val newMedia = mediaFactory.create(context, setOf(mediaOrigin), 1_048_576, sourceId, active.packageSha256,
@@ -973,8 +1075,10 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
                     document = org.tsuyomi.shared.locator.DocumentIdentity(summary.identity, "chapter-1"),
                     blockId = "p1", characterOffset = 7, chapterProgress = 0.4, capturedAt = SOURCE_FLOW_TEST_TIME))
             library.saveProgress(progress)
-            library.upsertRemoteMirrorBook(book, null, SOURCE_FLOW_TEST_TIME)
-            val retainedMirror = requireNotNull(library.remoteMirrorSnapshot(sourceId))
+            val mirrorOwner = SourceGatewayFactory.durableOwner(context, packageInfo)
+            library.saveRemoteMirrorSnapshot(RemoteMirrorReplaceRequest(sourceId, packageInfo.manifest.displayName,
+                listOf(RemoteMirrorBookSnapshot(book, null)), emptyList(), SOURCE_FLOW_TEST_TIME, durableOwner = mirrorOwner))
+            val retainedMirror = requireNotNull(library.remoteMirrorSnapshot(sourceId, mirrorOwner))
             val install = SourceInstallController(context, library)
             install.restoreInstalled()
             assertFalse(requireNotNull(install.setSourceOption(sourceId, false, favoritesPull = false)).sourceEnabled)
@@ -996,7 +1100,7 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
             assertTrue(restoredInstall.executableInstalledPackages.isEmpty())
             assertEquals(book, library.book(summary.identity))
             assertEquals(progress, library.progress(summary.identity))
-            assertEquals(retainedMirror, library.remoteMirrorSnapshot(sourceId))
+            assertEquals(retainedMirror, library.remoteMirrorSnapshot(sourceId, mirrorOwner))
 
             // Reimport after uninstall and a real signed update must not overwrite either opt-out.
             assertTrue(restoredInstall.uninstall(sourceId, restoredInstall.managementRevision))
@@ -1016,7 +1120,7 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
             assertEquals(optedOut.favoritesPullRevision, afterUpdate.favoritesPullRevision)
             assertEquals(book, library.book(summary.identity))
             assertEquals(progress, library.progress(summary.identity))
-            assertEquals(retainedMirror, library.remoteMirrorSnapshot(sourceId))
+            assertEquals(retainedMirror, library.remoteMirrorSnapshot(sourceId, mirrorOwner))
             assertTrue(requireNotNull(restoredInstall.setSourceOption(sourceId, true, favoritesPull = false)).sourceEnabled)
             assertTrue(restoredInstall.executableInstalledPackages.any { it.manifest.sourceId.value == sourceId })
             assertFalse(requireNotNull(library.sourceRemotePolicy(sourceId)).favoritesPullEnabled)
@@ -1393,6 +1497,57 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
         }
     }
 
+    private fun assembleSignedAccountCandidate(
+        sourceId: String,
+        version: String,
+        keyId: String,
+        privateKey: Ed25519PrivateKeyParameters,
+    ): File {
+        val entries = linkedMapOf<String, ByteArray>()
+        ZipInputStream(context.assets.open("wenku8-fixture.hxp")).use { input ->
+            while (true) {
+                val entry = input.nextEntry ?: break
+                entries[entry.name] = input.readBytes()
+            }
+        }
+        val manifest = JSONObject(requireNotNull(entries.remove("manifest.json")).toString(Charsets.UTF_8))
+        entries.remove("signature.ed25519")
+        val policy = JSONObject("""{
+            "schemaVersion":1,"revision":2,"sourceId":"$sourceId","home":null,"history":null,"favorites":null,"forum":null,
+            "account":{"version":1,"read":{"origin":"https://www.wenku8.net",
+                "path":[{"kind":"literal","value":"fixture-native-account"}],"query":[],"queryEncoding":"utf-8",
+                "method":"GET","body":null,"headers":[],"cache":"network-only","decode":"utf-8","referrer":null,"redirects":[]}}
+        }""")
+        entries["assets/source-policy-v1.json"] = policy.toString().toByteArray(Charsets.UTF_8)
+        manifest.put("manifestVersion", 1).put("id", sourceId).put("version", version)
+        manifest.getJSONObject("hostApi").put("minInclusive", "1.4.0")
+        manifest.getJSONObject("capabilities").put("remoteLibrary", JSONObject().put("read", false).put("writeOperations", org.json.JSONArray()))
+        val signing = manifest.getJSONObject("signing").put("keyId", keyId)
+        val files = JSONObject().apply { entries.forEach { (path, bytes) -> put(path, digest(bytes)) } }
+        val contentDigest = digest(JsonCanonicalizer(files.toString()).encodedUTF8)
+        manifest.put("integrity", JSONObject().put("algorithm", "sha256").put("files", files).put("contentDigest", contentDigest))
+        val message = java.io.ByteArrayOutputStream().use { output ->
+            output.write("tsuyomi-hxp-v1\u0000".toByteArray(Charsets.US_ASCII))
+            output.write(JsonCanonicalizer(manifest.toString()).encodedUTF8)
+            output.write(0)
+            output.write(contentDigest.toByteArray(Charsets.US_ASCII))
+            output.toByteArray()
+        }
+        entries["manifest.json"] = manifest.toString().toByteArray(Charsets.UTF_8)
+        entries[signing.getString("signatureFile")] = Ed25519Signer().apply {
+            init(true, privateKey)
+            update(message, 0, message.size)
+        }.generateSignature()
+        return File.createTempFile("signed-account-candidate-", ".hxp", context.cacheDir).apply {
+            ZipOutputStream(outputStream()).use { output ->
+                entries.forEach { (name, bytes) ->
+                    output.putNextEntry(ZipEntry(name).apply { time = 0 })
+                    output.write(bytes)
+                    output.closeEntry()
+                }
+            }
+        }
+    }
     private fun assembleUnsignedCandidate(version: String, sourceId: String? = null, archiveComment: String? = null): File {
         val archive = File.createTempFile("unsigned-local-candidate-", ".hxp", context.cacheDir)
         ZipInputStream(context.assets.open("wenku8-fixture.hxp")).use { input ->

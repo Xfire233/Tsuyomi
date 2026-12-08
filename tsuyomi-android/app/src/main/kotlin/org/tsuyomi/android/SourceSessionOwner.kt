@@ -40,6 +40,8 @@ internal interface SourceFlowSession : Closeable {
     val projections: SourceExtensionClient? get() = null
     val credentialAuthority: String? get() = null
     val credentialStorageRevision: String? get() = null
+    val hasCurrentHandover: Boolean get() = true
+    fun rebindPromotedRevision(previousRevision: String, promotedRevision: String) {}
     /** Saved-content ownership only; never interchangeable with ownerGeneration or request admission. */
     val durableOwner: String? get() = null
     suspend fun closeAndAwait() = close()
@@ -94,11 +96,18 @@ internal class ExtensionSourceFlowSession(
     private val delegate: SourceExtensionClient,
     private val verifiedPageClient: suspend (CapturedVerifiedPage) -> SourceExtensionClient,
     override val credentialAuthority: String,
-    override val credentialStorageRevision: String,
+    credentialStorageRevision: String,
     private val durableIdentity: () -> String = { "unknown" },
+    private val handoverCurrent: () -> Boolean = { true },
 ) : SourceFlowSession {
+    private val storageRevision = java.util.concurrent.atomic.AtomicReference(credentialStorageRevision)
+    override val credentialStorageRevision: String get() = storageRevision.get()
     override val projections: SourceExtensionClient get() = delegate
-    override val durableOwner: String get() = durableIdentity()
+    override val durableOwner: String? get() = try { durableIdentity() } catch (_: org.tsuyomi.core.security.CredentialStorageException) { null }
+    override val hasCurrentHandover: Boolean get() = handoverCurrent()
+    override fun rebindPromotedRevision(previousRevision: String, promotedRevision: String) {
+        storageRevision.compareAndSet(previousRevision, promotedRevision)
+    }
     override suspend fun searchDescriptor() = delegate.searchDescriptor()
     override suspend fun home(selectedFilters: Map<String, String>, cursor: String?, offlineOnly: Boolean, admission: (suspend () -> Unit)?) =
         delegate.home(selectedFilters, cursor, offlineOnly, admission)
@@ -237,6 +246,8 @@ internal class SourceSessionOwner(
         forceReopen: Boolean = false,
         expectedGeneration: Long? = null,
     ): SourceSessionOpenResult {
+        // This check takes credential custody; do not hold the session monitor while it runs.
+        if (!forceReopen && !currentHandoverFor(packageInfo)) removeSource(packageInfo.manifest.sourceId.value)
         while (true) {
             val request = synchronized(lock) {
                 checkOpen()
@@ -317,6 +328,7 @@ internal class SourceSessionOwner(
 
                     val outcome = try {
                         currentCoroutineContext().ensureActive()
+                        if (!openedClient.hasCurrentHandover) throw CancellationException("Source handover retired while opening")
                         synchronized(lock) {
                             when {
                                 closed -> PendingOpenOutcome.UNAVAILABLE
@@ -423,6 +435,7 @@ internal class SourceSessionOwner(
         }
         try {
             val preparedClient = openSession(packageInfo)
+            if (!preparedClient.hasCurrentHandover) { preparedClient.closeAndAwait(); return null }
             try {
                 currentCoroutineContext().ensureActive()
             } catch (cancelled: CancellationException) {
@@ -449,6 +462,7 @@ internal class SourceSessionOwner(
     }
 
     fun commitPrepared(prepared: PreparedSourceSession): Boolean {
+        if (!prepared.client.hasCurrentHandover) { discardPrepared(prepared); return false }
         val committed: Pair<SourceFlowSession?, PendingSourceOpen?>? = synchronized(lock) {
             check(prepared.owner === this) { "Prepared session belongs to another owner" }
             checkOpen()
@@ -503,18 +517,29 @@ internal class SourceSessionOwner(
 
     val generation: Long get() = synchronized(lock) { openGeneration }
 
-    fun active(): ActiveSourceSession? = synchronized(lock) {
-        checkOpen()
-        val installed = activePackage ?: return@synchronized null
-        if (client == null || !isPackageTrusted(installed)) return@synchronized null
-        ActiveSourceSession(installed, openGeneration)
+    private fun handoverClient(sourceId: String): SourceFlowSession? = synchronized(lock) {
+        client.takeIf { activePackage?.manifest?.sourceId?.value == sourceId }
     }
 
-    fun clientFor(active: ActiveSourceSession): SourceFlowSession? = synchronized(lock) {
-        clientForLocked(active)
+    fun currentHandoverFor(packageInfo: VerifiedHxpPackage): Boolean =
+        handoverClient(packageInfo.manifest.sourceId.value)?.hasCurrentHandover != false
+
+    fun hasRetiredHandover(sourceId: String): Boolean = handoverClient(sourceId)?.hasCurrentHandover == false
+
+    fun active(): ActiveSourceSession? {
+        val (active, currentClient) = synchronized(lock) {
+            checkOpen()
+            val installed = activePackage ?: return null
+            val currentClient = client?.takeIf { isPackageTrusted(installed) } ?: return null
+            ActiveSourceSession(installed, openGeneration) to currentClient
+        }
+        return active.takeIf { currentClient.hasCurrentHandover }
     }
 
-    /** Display-only memory projection, NOT admission: never invokes trust or persisted credential checks. */
+    fun clientFor(active: ActiveSourceSession): SourceFlowSession? =
+        synchronized(lock) { clientForLocked(active) }?.takeIf { it.hasCurrentHandover }
+
+    /** Display-only projection; still excludes credentials retired by handover. */
     fun clientForDisplayOnly(packageInfo: VerifiedHxpPackage, expectedOwnerGeneration: Long?): SourceFlowSession? = synchronized(lock) {
         // Observe completion even while the opening package is not yet published.
         val capturedClient = client
@@ -526,16 +551,19 @@ internal class SourceSessionOwner(
             installed.effectiveGrantFingerprint != packageInfo.effectiveGrantFingerprint ||
             expectedOwnerGeneration != null && expectedOwnerGeneration != generation) return@synchronized null
         capturedClient
-    }
+    }?.takeIf { it.hasCurrentHandover }
 
     fun performWithCurrentClient(
         active: ActiveSourceSession,
         expectedClient: SourceFlowSession,
         action: () -> Unit,
-    ): Boolean = synchronized(lock) {
-        if (clientForLocked(active) !== expectedClient) return@synchronized false
-        action()
-        true
+    ): Boolean {
+        if (!expectedClient.hasCurrentHandover) return false
+        return synchronized(lock) {
+            if (clientForLocked(active) !== expectedClient) return@synchronized false
+            action()
+            true
+        }
     }
 
     private fun clientForLocked(active: ActiveSourceSession): SourceFlowSession? {
@@ -550,12 +578,15 @@ internal class SourceSessionOwner(
         return client
     }
 
-    fun performWhenReady(packageInfo: VerifiedHxpPackage, action: () -> Unit): Boolean =
-        synchronized(lock) {
-            if (readyClientLocked(packageInfo) == null) return@synchronized false
+    fun performWhenReady(packageInfo: VerifiedHxpPackage, action: () -> Unit): Boolean {
+        val ready = synchronized(lock) { readyClientLocked(packageInfo) } ?: return false
+        if (!ready.hasCurrentHandover) return false
+        return synchronized(lock) {
+            if (readyClientLocked(packageInfo) !== ready) return@synchronized false
             action()
             true
         }
+    }
 
     fun performForLatestRequest(packageInfo: VerifiedHxpPackage, action: () -> Unit): Boolean =
         synchronized(lock) {
@@ -585,7 +616,7 @@ internal class SourceSessionOwner(
         checkOpen()
         val installed = activePackage ?: return@synchronized null
         client?.takeIf { isPackageTrusted(installed) }
-    }
+    }?.takeIf { it.hasCurrentHandover }
 
     fun hasUntrustedActivePackage(): Boolean = synchronized(lock) {
         checkOpen()
@@ -696,16 +727,25 @@ internal class SourceSessionOwner(
             var cleanupOwner: SourceFlowSession? = null
             try {
                 withContext(Dispatchers.IO) {
+                    val handoverGeneration = SourceGatewayFactory.ownerGeneration(context, packageInfo)
+                        ?: throw org.tsuyomi.core.security.CredentialStorageException(org.tsuyomi.core.security.CredentialStorageError.UNAVAILABLE)
                     val credentialAuthority = if (packageInfo.sourcePolicy == null) "legacy" else SourceGatewayFactory.searchCredentialAuthority(context, packageInfo)
-                    val credentialRevision = if (packageInfo.sourcePolicy == null) "legacy" else SourceGatewayFactory.credentialStorageRevision(context, packageInfo)
+                    val credentialRevision = SourceGatewayFactory.credentialStorageRevision(context, packageInfo)
                     val (native, verifiedGet) = Phase2SourceGateway.createSession(context, packageInfo, directActionTokens)
                     ExtensionSourceFlowSession(
                         credentialAuthority = credentialAuthority,
                         credentialStorageRevision = credentialRevision,
                         durableIdentity = { SourceGatewayFactory.durableOwner(context, packageInfo) },
-                        delegate = SourceExtensionClient.open(packageInfo, native, verifiedGet,
+                        handoverCurrent = { SourceGatewayFactory.ownerGeneration(context, packageInfo) == handoverGeneration },
+                        delegate = SourceExtensionClient.open(
+                            packageInfo,
+                            native,
+                            verifiedGet,
+                            verifiedGetAllowed = { SourceGatewayFactory.verifiedGetAllowed(context, packageInfo) },
+                            onVerifiedGetChallenge = { SourceGatewayFactory.revokeExplicitForegroundVerification(context, packageInfo) },
                             nativeReadLease = { operation, book, chapter -> nativeReadLease(packageInfo, operation, book, chapter) },
-                            favoriteWriteAdmission = { lease -> favoriteWriteAdmission(packageInfo, lease) }),
+                            favoriteWriteAdmission = { lease -> favoriteWriteAdmission(packageInfo, lease) },
+                        ),
                         verifiedPageClient = { snapshot ->
                             SourceExtensionClient.open(
                                 packageInfo,
@@ -721,8 +761,8 @@ internal class SourceSessionOwner(
                         },
                     ).also { session ->
                         cleanupOwner = session
-                        if (packageInfo.sourcePolicy != null && (SourceGatewayFactory.searchCredentialAuthority(context, packageInfo) != credentialAuthority ||
-                            SourceGatewayFactory.credentialStorageRevision(context, packageInfo) != credentialRevision)) {
+                        if (SourceGatewayFactory.credentialStorageRevision(context, packageInfo) != credentialRevision ||
+                            (packageInfo.sourcePolicy != null && SourceGatewayFactory.searchCredentialAuthority(context, packageInfo) != credentialAuthority)) {
                             throw CancellationException("Source credentials changed while opening")
                         }
                     }

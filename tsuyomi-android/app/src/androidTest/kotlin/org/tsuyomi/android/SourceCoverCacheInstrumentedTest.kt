@@ -168,7 +168,7 @@ internal class SourceCoverCacheInstrumentedTest : SourceFlowInstrumentedTestFixt
                             popExitTransition = { androidx.compose.animation.ExitTransition.None }) {
                             composable("cover-origin") {}
                             sourceRoutes(nav, routes, libraryFlow, PortableReaderPreferences(), {}, { _, _, _, _, _ -> },
-                                {}, {}, localBook, imports, sourceHomeList = false)
+                                { _, _, _ -> }, {}, localBook, imports, sourceHomeList = false)
                         }
                     }
                 } }

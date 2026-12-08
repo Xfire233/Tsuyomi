@@ -110,9 +110,9 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
             library.setSourceEnabled(sourceId, false)
             flow.sourceOptionsChanged(sourceId, sourceEnabledChanged = true, favoritesPullChanged = true)
             release.complete(Unit)
-            assertEquals(RemoteTargetedAddResult.Partial("default", "favorites", "特别收藏", "source-disabled"), add.await())
-            assertEquals(RemoteReconciliationState.CONFIRMED, library.bookReconciliation(sourceId, book.identity.remoteBookId, SourceGatewayFactory.durableOwner(context, packageInfo))?.state)
-            assertEquals("default", requireNotNull(flow.remoteMirrorSnapshot(packageInfo)).books.single().targetId)
+            assertEquals(RemoteTargetedAddResult.Unresolved, add.await())
+            assertEquals(RemoteReconciliationState.UNRESOLVED, library.bookReconciliation(sourceId, book.identity.remoteBookId, SourceGatewayFactory.durableOwner(context, packageInfo))?.state)
+            assertTrue(requireNotNull(flow.remoteMirrorSnapshot(packageInfo)).books.isEmpty())
             assertEquals(RemoteLibrarySnapshotRefreshResult.Failure("source-disabled"), flow.refreshRemoteLibrarySnapshot(packageInfo))
             assertEquals(RemoteAddUiResult.Failure("source-disabled"), flow.addSelectedBookToWebsite())
             library.setSourceEnabled(sourceId, true)
@@ -179,12 +179,12 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
                 assertEquals("CANCELLED", reconciliationState(record.id))
                 assertTrue(library.unresolvedReconciliationsForSource(sourceId, SourceGatewayFactory.durableOwner(context, packageInfo)).isEmpty())
                 assertEquals(
-                    RemoteAddUiResult.Confirmed,
+                    RemoteAddUiResult.Unresolved,
                     flow.remoteLibrary.addBookToWebsite(book, SOURCE_FLOW_TEST_TIME.plusSeconds(1)),
                 )
                 assertEquals(1, calls.get())
                 assertEquals(
-                    RemoteReconciliationState.CONFIRMED,
+                    RemoteReconciliationState.UNRESOLVED,
                     library.bookReconciliation(sourceId, book.identity.remoteBookId, SourceGatewayFactory.durableOwner(context, packageInfo))?.state,
                 )
             } finally {
@@ -306,12 +306,12 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
             controller.selectBook(secondBook)
             releaseResponse.complete(Unit)
 
-            assertEquals(RemoteAddUiResult.Confirmed, add.await())
+            assertEquals(RemoteAddUiResult.Unresolved, add.await())
             assertEquals(secondBook.identity, controller.selectedBook?.identity)
             assertFalse(controller.remoteLibrary.selectedBookInLibrary)
             assertEquals(null, controller.remoteLibrary.selectedBookReconciliation)
             assertEquals(
-                RemoteReconciliationState.CONFIRMED,
+                RemoteReconciliationState.UNRESOLVED,
                 library.bookReconciliation(sourceId, firstBook.identity.remoteBookId, SourceGatewayFactory.durableOwner(context, packageInfo))?.state,
             )
         } finally {
@@ -355,7 +355,7 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
             assertEquals(RemoteReconciliationState.CANCELLED, library.bookReconciliation(sourceId, selected.identity.remoteBookId, SourceGatewayFactory.durableOwner(context, packageInfo))?.state)
             library.setSourceAvailability(sourceId, availability.verifiedVersion, true, availability.generation + 2)
             assertEquals(
-                RemoteAddUiResult.Confirmed,
+                RemoteAddUiResult.Unresolved,
                 controller.addSelectedBookToWebsite(SOURCE_FLOW_TEST_TIME.plusSeconds(1)),
             )
         } finally {
@@ -457,8 +457,8 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
             val second = async { controller.addSelectedBookToWebsite(SOURCE_FLOW_TEST_TIME.plusSeconds(1)) }
             releaseResponse.complete(Unit)
 
-            assertEquals(RemoteAddUiResult.Confirmed, first.await())
-            assertEquals(RemoteAddUiResult.Failure("book-already-added"), second.await())
+            assertEquals(RemoteAddUiResult.Unresolved, first.await())
+            assertEquals(RemoteAddUiResult.Failure("remote-mutation-blocked-unresolved"), second.await())
             assertEquals(1, calls.get())
         } finally {
             releaseResponse.complete(Unit)
@@ -546,15 +546,15 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
             assertEquals(3, reads)
             assertTrue(requireNotNull(flow.remoteMirrorSnapshot(packageInfo)).books.isEmpty())
             assertTrue(library.libraryEntry(selected.identity)?.localMembership == true)
-            assertEquals(RemoteAddUiResult.Confirmed, flow.addSelectedBookToWebsite(SOURCE_FLOW_TEST_TIME.plusSeconds(1)))
+            assertEquals(RemoteAddUiResult.Unresolved, flow.addSelectedBookToWebsite(SOURCE_FLOW_TEST_TIME.plusSeconds(1)))
             assertEquals(2, calls)
             assertEquals(2, acceptedIds.distinct().size)
-            assertEquals(RemoteReconciliationState.CONFIRMED, library.bookReconciliation(sourceId, selected.identity.remoteBookId, owner)?.state)
+            assertEquals(RemoteReconciliationState.UNRESOLVED, library.bookReconciliation(sourceId, selected.identity.remoteBookId, owner)?.state)
         }
     }
 
     @Test
-    fun targetedAddKeepsConfirmedAddAndReadsBackBeforeNewMove() = runBlocking {
+    fun targetedAddAcknowledgementDoesNotStartMoveAndLaterExplicitReadOnlyObserves() = runBlocking {
         val packageInfo = installFixture()
         val sourceId = packageInfo.manifest.sourceId.value
         val selected = summary(sourceId, "7002", "分步移动")
@@ -572,7 +572,7 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
             addRemote = { remoteBookId, token ->
                 addCalls += 1
                 directActionTokens.accept(sourceId, remoteBookId, token)
-                RemoteLibraryAddResult(selected.identity, RemoteLibraryAddOutcome.APPLIED)
+                RemoteLibraryAddResult(selected.identity, RemoteLibraryAddOutcome.ALREADY_PRESENT)
             },
             moveRemote = { remoteBookId, targetId, token ->
                 moveCalls += 1
@@ -595,15 +595,12 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
                 "特别收藏",
                 "default",
             )
-            assertTrue(initial is RemoteTargetedAddResult.Partial)
+            assertEquals(RemoteTargetedAddResult.Unresolved, initial)
             assertEquals(1, addCalls)
-            assertEquals(1, moveCalls)
-            assertEquals(
-                "default",
-                requireNotNull(controller.remoteMirrorSnapshot(packageInfo)).books.single().targetId,
-            )
+            assertEquals(0, moveCalls)
+            assertTrue(requireNotNull(controller.remoteMirrorSnapshot(packageInfo)).books.isEmpty())
             assertEquals(RemoteReconciliationState.UNRESOLVED, controller.remoteLibrary.selectedBookReconciliation)
-            assertEquals("move", controller.remoteLibrary.selectedBookReconciliationOperation)
+            assertEquals("add", controller.remoteLibrary.selectedBookReconciliationOperation)
             assertEquals(0, reads)
 
             assertEquals(
@@ -611,20 +608,18 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
                 controller.retryRemoteMutation(selected, SOURCE_FLOW_TEST_TIME.plusSeconds(1), options = null),
             )
             assertEquals(1, reads)
-            assertEquals(1, moveCalls)
-            assertEquals(RemoteMutationUiResult.Confirmed, controller.moveBookOnWebsite(selected, "favorites", "特别收藏", SOURCE_FLOW_TEST_TIME.plusSeconds(2)))
+            assertEquals(0, moveCalls)
+            assertEquals(RemoteReconciliationState.CURRENT_STATE_OBSERVED, controller.remoteLibrary.selectedBookReconciliation)
+            assertEquals(RemoteMutationUiResult.Unresolved, controller.moveBookOnWebsite(selected, "favorites", "特别收藏", SOURCE_FLOW_TEST_TIME.plusSeconds(2)))
             assertEquals(1, addCalls)
-            assertEquals(2, moveCalls)
-            assertEquals(
-                "favorites",
-                requireNotNull(controller.remoteMirrorSnapshot(packageInfo)).books.single().targetId,
-            )
+            assertEquals(1, moveCalls)
+            assertTrue(requireNotNull(controller.remoteMirrorSnapshot(packageInfo)).books.isEmpty())
         } finally {
             controller.close()
         }
     }
     @Test
-    fun targetedAddResumesMoveAfterCoordinatorRecreationWithoutRepeatingAdd() = runBlocking {
+    fun unresolvedTargetedAddDoesNotResumeMoveAfterCoordinatorRecreation() = runBlocking {
         val packageInfo = installFixture()
         val sourceId = packageInfo.manifest.sourceId.value
         val selected = summary(sourceId, "7003", "持久目标移动")
@@ -632,7 +627,16 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
         seedEmptyOwnedMirror(packageInfo)
         var addCalls = 0
         var moveCalls = 0
+        var reads = 0
+        var complete = false
         val session = FakeSession(
+            listRemote = { cursor ->
+                reads += 1
+                if (complete) RemoteLibraryPage(listOf(selected.copy(remoteTargetId = "default")), null, true)
+                else if (cursor == null) RemoteLibraryPage(emptyList(), "next", false)
+                else throw SourceException(SourceErrorCode.MALFORMED_SOURCE_RESPONSE,
+                    SourceDiagnostic("incomplete-fixture", "remote-library", "incomplete-page"))
+            },
             addRemote = { remoteBookId, token ->
                 addCalls += 1
                 directActionTokens.accept(sourceId, remoteBookId, token)
@@ -652,7 +656,7 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
         controller { session }.use { firstController ->
             firstController.open(packageInfo)
             assertEquals(
-                RemoteTargetedAddResult.Partial("default", "favorites", "特别收藏", "source-disabled"),
+                RemoteTargetedAddResult.Unresolved,
                 firstController.addBookToWebsiteTarget(
                     selected,
                     "favorites",
@@ -664,7 +668,7 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
 
         val pendingMove = requireNotNull(library.bookReconciliation(sourceId, selected.identity.remoteBookId, SourceGatewayFactory.durableOwner(context, packageInfo)))
         assertEquals("ADD", pendingMove.operation)
-        assertEquals(RemoteReconciliationState.CONFIRMED, pendingMove.state)
+        assertEquals(RemoteReconciliationState.UNRESOLVED, pendingMove.state)
         assertEquals("favorites", pendingMove.targetId)
         assertEquals(1, addCalls)
         assertEquals(0, moveCalls)
@@ -672,11 +676,15 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
         library.setSourceEnabled(sourceId, true)
         controller { session }.use { restoredController ->
             restoredController.open(packageInfo)
-            assertEquals(RemoteMutationUiResult.Confirmed, restoredController.retryRemoteMutation(selected, options = null))
-            assertEquals("favorites", requireNotNull(restoredController.remoteMirrorSnapshot(packageInfo)).books.single().targetId)
+            assertEquals(RemoteMutationUiResult.Unresolved, restoredController.retryRemoteMutation(selected, options = null))
+            assertEquals(2, reads)
+            complete = true
+            assertEquals(RemoteMutationUiResult.CurrentStateObserved, restoredController.retryRemoteMutation(selected, options = null))
+            assertEquals(3, reads)
+            assertTrue(requireNotNull(restoredController.remoteMirrorSnapshot(packageInfo)).books.isEmpty())
         }
         assertEquals(1, addCalls)
-        assertEquals(1, moveCalls)
+        assertEquals(0, moveCalls)
     }
 
     private suspend fun seedEmptyOwnedMirror(packageInfo: VerifiedHxpPackage) {

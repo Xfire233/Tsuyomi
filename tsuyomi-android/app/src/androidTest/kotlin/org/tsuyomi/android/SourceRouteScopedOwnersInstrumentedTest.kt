@@ -208,7 +208,7 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
                                 NavHost(nav, startDestination = Routes.Library) {
                                     composable(Routes.Library) {}
                                     sourceRoutes(nav, routes, libraryFlow, PortableReaderPreferences(flow = "scroll"), {},
-                                        { _, _, _, _, _ -> }, {}, {}, localBook, imports, sourceHomeList = false)
+                                        { _, _, _, _, _ -> }, { _, _, _ -> }, {}, localBook, imports, sourceHomeList = false)
                                 }
                                 val readerEntry = nav.currentBackStackEntryAsState().value
                                 if (readerEntry?.destination?.route == Routes.Reader) {
@@ -371,7 +371,7 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
                                 NavHost(nav, startDestination = Routes.Library) {
                                     composable(Routes.Library) {}
                                     sourceRoutes(nav, routes, libraryFlow, PortableReaderPreferences(flow = "scroll"), {},
-                                        { _, _, _, _, _ -> }, {}, {}, localBook, imports, sourceHomeList = false)
+                                        { _, _, _, _, _ -> }, { _, _, _ -> }, {}, localBook, imports, sourceHomeList = false)
                                 }
                             }
                         } }
@@ -1426,7 +1426,8 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
 
             restored.refresh()
             assertEquals(detailCover, restored.books.single().coverUrl)
-            assertEquals(detailCover, library.remoteMirrorSnapshot(sourceId)?.books?.single()?.book?.coverUrl)
+            assertEquals(detailCover, library.remoteMirrorSnapshot(sourceId,
+                SourceGatewayFactory.durableOwner(context, packageInfo))?.books?.single()?.book?.coverUrl)
         }
     }
 
@@ -1588,7 +1589,7 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
     }
 
     @Test
-    fun cancelled_postwrite_selection_refresh_preserves_confirmed_outcome_without_replay() = runBlocking {
+    fun cancelled_postwrite_selection_refresh_preserves_unresolved_outcome_without_replay() = runBlocking {
         val packageInfo = installFixture()
         val sourceId = packageInfo.manifest.sourceId.value
         val book = summary(sourceId, "postwrite-refresh-cancel", "移除后刷新取消")
@@ -1613,7 +1614,7 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
             owner.execute(SourceDetailRouteOwner.Command.ADD_TO_LIBRARY.name)
             assertTrue(owner.localState.inLibrary)
             val refreshCancelled = AtomicBoolean()
-            val confirmedBeforeRefresh = AtomicBoolean()
+            val unresolvedBeforeRefresh = AtomicBoolean()
             val removal = async(start = CoroutineStart.LAZY) { owner.removeSelectedBookFromWebsite() }
             queryObserver = { sql ->
                 // The legacy REMOVE does not read the local entry; Detail's selection reload does.
@@ -1621,8 +1622,8 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
                     refreshCancelled.compareAndSet(false, true)
                 ) {
                     val mutation = owner.mutation
-                    confirmedBeforeRefresh.set(mutation?.operation == DetailMutationOperation.REMOVE_FROM_REMOTE &&
-                        mutation.phase == DetailMutationPhase.SUCCESS)
+                    unresolvedBeforeRefresh.set(mutation?.operation == DetailMutationOperation.REMOVE_FROM_REMOTE &&
+                        mutation.phase == DetailMutationPhase.ERROR && mutation.safeCode == "remote-result-unresolved")
                     removal.cancel()
                 }
             }
@@ -1631,11 +1632,11 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
                 withTimeout(5_000) { removal.join() }
                 queryObserver = null
                 assertTrue("Cancellation must occur in the post-write selection refresh", refreshCancelled.get())
-                assertTrue("Confirmed feedback must be visible before the cancellable local refresh", confirmedBeforeRefresh.get())
+                assertTrue("Unresolved feedback must be visible before the cancellable local refresh", unresolvedBeforeRefresh.get())
                 assertTrue(removal.isCancelled)
                 assertEquals(DetailMutationOperation.REMOVE_FROM_REMOTE, owner.mutation?.operation)
-                assertEquals(DetailMutationPhase.SUCCESS, owner.mutation?.phase)
-                assertEquals(RemoteReconciliationState.CONFIRMED, library.bookReconciliation(sourceId, book.identity.remoteBookId, SourceGatewayFactory.durableOwner(context, packageInfo))?.state)
+                assertEquals(DetailMutationPhase.ERROR, owner.mutation?.phase)
+                assertEquals(RemoteReconciliationState.UNRESOLVED, library.bookReconciliation(sourceId, book.identity.remoteBookId, SourceGatewayFactory.durableOwner(context, packageInfo))?.state)
                 assertTrue(library.libraryEntry(book.identity)?.localMembership == true)
                 owner.toggleReadLater()
                 assertTrue("A settled cancelled refresh must not leave the Detail action guard working", owner.localState.readLater)
@@ -1713,12 +1714,12 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
                 releaseReplacement.complete(Unit)
                 withTimeout(5_000) { activeReplacement.await() }
                 assertEquals(DetailMutationOperation.REMOVE_FROM_REMOTE, owner.mutation?.operation)
-                assertEquals(DetailMutationPhase.SUCCESS, owner.mutation?.phase)
+                assertEquals(DetailMutationPhase.ERROR, owner.mutation?.phase)
                 assertEquals(2, calls.get())
                 assertEquals(1, acceptedWrites.get())
                 assertEquals(RemoteReconciliationState.CANCELLED,
                     library.bookReconciliation(sourceId, firstBook.identity.remoteBookId, durableOwner)?.state)
-                assertEquals(RemoteReconciliationState.CONFIRMED,
+                assertEquals(RemoteReconciliationState.UNRESOLVED,
                     library.bookReconciliation(sourceId, replacementBook.identity.remoteBookId, durableOwner)?.state)
             } finally {
                 releaseOld.complete(Unit)
@@ -3112,16 +3113,29 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
         val packageInfo = installFixture()
         val sourceId = packageInfo.manifest.sourceId.value
         putCredential(sourceId)
-        SourceGatewayFactory.observeDurableAccount(context, packageInfo, "fixture-favorites-account-1")
+        val credentials = org.tsuyomi.core.security.SourceCredentialStore(context)
+        val binding = SourceGatewayFactory.handoverBinding(packageInfo)
+        val values = binding.origins.associateWith { origin -> credentials.get(
+            org.tsuyomi.core.security.SourceCredentialPartition(sourceId, org.tsuyomi.shared.sourcecontract.HttpsOrigin(origin))) }
+        suspend fun selectAccount(uid: String) {
+            val generation = requireNotNull(credentials.beginHandover(binding, credentials.handoverState(sourceId).generation))
+            assertTrue(credentials.completeHandover(binding, generation, values, requiresStableUid = true))
+            assertTrue(credentials.commitVerifiedUid(binding, credentials.handoverState(sourceId).generation, uid))
+        }
+        selectAccount("fixture-favorites-account-1")
+        val ownerA = SourceGatewayFactory.durableOwner(context, packageInfo)
+        val alignmentA = SourceGatewayFactory.mirrorAlignment(context, packageInfo)
         var reads = 0
         var writes = 0
         val first = summary(sourceId, "401", "网站收藏一").copy(canonicalUrl = "", remoteTargetId = "first")
         val second = summary(sourceId, "402", "网站收藏二").copy(canonicalUrl = "", remoteTargetId = "second")
+        val third = summary(sourceId, "403", "另一个账号的收藏").copy(remoteTargetId = "second")
+        var pages: (String?) -> RemoteLibraryPage = { RemoteLibraryPage(listOf(first, second), null, true) }
         controller {
             FakeSession(
-                listRemote = {
+                listRemote = { cursor ->
                     reads++
-                    RemoteLibraryPage(listOf(first, second), null, true)
+                    pages(cursor)
                 },
                 targetsResult = {
                     RemoteLibraryTargetsResult(
@@ -3142,6 +3156,7 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
             val savedState = SavedStateHandle()
             val owner = SourceRemoteLibraryRouteOwner(flow, { packageInfo }, savedState)
 
+            owner.restore(sourceId)
             assertEquals(RemoteLibraryRouteStatus.Idle, owner.status)
             assertEquals(0, reads)
             assertTrue(library.libraryEntries().isEmpty())
@@ -3192,13 +3207,41 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
             assertEquals(0, writes)
             assertEquals(setOf(first.identity, second.identity), library.libraryEntries().map { it.book.identity }.toSet())
 
-            // A different verified account cannot adopt the previous actor's persisted private state.
-            SourceGatewayFactory.observeDurableAccount(context, packageInfo, "fixture-favorites-account-2")
+            // A new interactive login selects a different UID, never the previous actor's persisted shelf.
+            selectAccount("fixture-favorites-account-2")
+            val ownerB = SourceGatewayFactory.durableOwner(context, packageInfo)
+            val alignmentB = SourceGatewayFactory.mirrorAlignment(context, packageInfo)
             val switched = SourceRemoteLibraryRouteOwner(flow, { packageInfo }, SavedStateHandle())
             switched.restore(sourceId)
             assertTrue(switched.books.isEmpty())
             assertNull(flow.remoteLibrary.knownFavoriteMembership(packageInfo, first.identity))
             assertEquals("Account switch and restore cannot pull the list", 2, reads)
+            flow.open(packageInfo)
+            pages = { cursor ->
+                if (cursor == null) RemoteLibraryPage(emptyList(), "page-two", false)
+                else RemoteLibraryPage(listOf(third), null, true)
+            }
+            switched.refresh()
+            assertEquals(listOf(third), switched.books)
+            assertEquals(listOf(first.identity, second.identity),
+                requireNotNull(library.remoteMirrorSnapshot(sourceId, ownerA, alignmentA)).books.map { it.book.identity })
+
+            // Returning to A selects the same durable owner, but does not inherit its previous alignment.
+            selectAccount("fixture-favorites-account-1")
+            assertEquals(ownerA, SourceGatewayFactory.durableOwner(context, packageInfo))
+            flow.open(packageInfo)
+            switched.restore(sourceId)
+            assertTrue(switched.books.isEmpty())
+            pages = { RemoteLibraryPage(listOf(first), null, true, membershipComplete = false) }
+            switched.refresh()
+            assertEquals(listOf(first), switched.books)
+            assertNull(switched.requestCopy())
+            assertNull(flow.remoteMirrorSnapshot(packageInfo))
+            pages = { RemoteLibraryPage(emptyList(), null, true) }
+            switched.refresh()
+            assertEquals(RemoteLibraryRouteStatus.Empty, switched.status)
+            assertEquals(listOf(third.identity),
+                requireNotNull(library.remoteMirrorSnapshot(sourceId, ownerB, alignmentB)).books.map { it.book.identity })
             assertEquals(setOf(first.identity, second.identity), library.libraryEntries().map { it.book.identity }.toSet())
         }
     }
@@ -4059,9 +4102,10 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
         val durableOwner = SourceGatewayFactory.durableOwner(context, pkg)
         val partition = SourceCredentialPartition(sourceId, HttpsOrigin("https://www.wenku8.net"))
         val credentialRevision = requireNotNull(browser.getSnapshot(partition)).storageRevision
-        val candidate = UpdateCandidate(book.identity, book.title)
         val runtime = UpdateSourceRuntime(context, library)
-        val updates = RoomUpdateStore(database)
+        val updateAuthority = requireNotNull(runtime.current(sourceId).read)
+        val candidate = UpdateCandidate(book.identity, book.title, readAuthority = updateAuthority)
+        val updates = RoomUpdateStore(database, runtime)
         val now = System.currentTimeMillis()
         val availability = requireNotNull(library.sourceAvailability(sourceId))
         val policy = requireNotNull(library.sourceRemotePolicy(sourceId))
@@ -4069,7 +4113,7 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
         library.addToLibrary(LibraryBook(book.identity, book.title, Instant.EPOCH, Instant.EPOCH))
         val updateSession = requireNotNull(updates.startSession("mixed-cache-update", "manual", listOf(candidate), now, now + 60_000))
         val updatePublication = UpdatePublicationLease(book.identity, version, pkg.packageSha256, availability.generation,
-            policy.capabilitySetFingerprint, runtime::publishUpdate) {
+            policy.capabilitySetFingerprint, updateAuthority, runtime::publish) {
             browser.getSnapshot(partition)?.storageRevision == credentialRevision
         }
         val updateResult = SourceUpdateProbeResult(book.identity, version, pkg.packageSha256, now,
@@ -4143,7 +4187,7 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
                     assertEquals(document, retained.readDocument(book.identity, chapter.chapterId, durableOwner))
                 }
                 assertEquals(2, detailReads.get()); assertEquals(1, chapterReads.get())
-                assertEquals(updateResult.anchor, updates.previousAnchor(book.identity))
+                assertEquals(updateResult.anchor, updates.previousAnchor(candidate))
                 assertEquals(credentialRevision, browser.getSnapshot(partition)?.storageRevision)
                 assertEquals(mounted, library.progress(book.identity)?.locator)
             }

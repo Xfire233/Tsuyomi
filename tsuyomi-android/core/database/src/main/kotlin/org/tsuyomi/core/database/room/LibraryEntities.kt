@@ -218,20 +218,31 @@ internal data class SourceRemotePolicyEntity(
     @ColumnInfo(name = "favorites_pull_revision", defaultValue = "0") val favoritesPullRevision: Long = 0,
 )
 
-@Entity(tableName = "remote_mirror_bindings")
+@Entity(tableName = "remote_mirror_bindings", primaryKeys = ["source_id", "durable_owner"])
 internal data class RemoteMirrorBindingEntity(
-    @PrimaryKey @ColumnInfo(name = "source_id") val sourceId: String,
+    @ColumnInfo(name = "source_id") val sourceId: String,
+    @ColumnInfo(name = "durable_owner") val durableOwner: String,
     @ColumnInfo(name = "display_name") val displayName: String,
     val frozen: Boolean,
     @ColumnInfo(name = "updated_at_epoch_second") val updatedAtEpochSecond: Long,
+    @ColumnInfo(name = "mirror_alignment") val mirrorAlignment: String?,
 )
 
 @Entity(
     tableName = "remote_mirror_targets",
-    primaryKeys = ["source_id", "target_id"],
+    primaryKeys = ["source_id", "durable_owner", "target_id"],
+    foreignKeys = [
+        ForeignKey(
+            entity = RemoteMirrorBindingEntity::class,
+            parentColumns = ["source_id", "durable_owner"],
+            childColumns = ["source_id", "durable_owner"],
+            onDelete = ForeignKey.CASCADE,
+        ),
+    ],
 )
 internal data class RemoteMirrorTargetEntity(
     @ColumnInfo(name = "source_id") val sourceId: String,
+    @ColumnInfo(name = "durable_owner") val durableOwner: String,
     @ColumnInfo(name = "target_id") val targetId: String,
     @ColumnInfo(name = "display_name") val displayName: String,
     @ColumnInfo(name = "parent_id") val parentId: String?,
@@ -242,7 +253,7 @@ internal data class RemoteMirrorTargetEntity(
 
 @Entity(
     tableName = "remote_mirror_items",
-    primaryKeys = ["source_id", "remote_book_id"],
+    primaryKeys = ["source_id", "durable_owner", "remote_book_id"],
     foreignKeys = [
         ForeignKey(
             entity = BookEntity::class,
@@ -250,19 +261,33 @@ internal data class RemoteMirrorTargetEntity(
             childColumns = ["source_id", "remote_book_id"],
             onDelete = ForeignKey.CASCADE,
         ),
+        ForeignKey(
+            entity = RemoteMirrorBindingEntity::class,
+            parentColumns = ["source_id", "durable_owner"],
+            childColumns = ["source_id", "durable_owner"],
+            onDelete = ForeignKey.CASCADE,
+        ),
     ],
     indices = [Index(value = ["source_id", "remote_book_id"])],
 )
 internal data class RemoteMirrorItemEntity(
     @ColumnInfo(name = "source_id") val sourceId: String,
+    @ColumnInfo(name = "durable_owner") val durableOwner: String,
     @ColumnInfo(name = "remote_book_id") val remoteBookId: String,
     @ColumnInfo(name = "target_id") val targetId: String?,
     @ColumnInfo(name = "updated_at_epoch_second") val updatedAtEpochSecond: Long,
+    @ColumnInfo(name = "first_observed_at_epoch_second") val firstObservedAtEpochSecond: Long?,
 )
 
 internal data class RemoteMirrorBookRow(
     @androidx.room.Embedded val book: BookEntity,
     @ColumnInfo(name = "mirror_target_id") val targetId: String?,
+    @ColumnInfo(name = "first_observed_at_epoch_second") val firstObservedAtEpochSecond: Long?,
+)
+
+internal data class RemoteMirrorSourceRootRow(
+    @ColumnInfo(name = "source_id") val sourceId: String,
+    @ColumnInfo(name = "display_name") val displayName: String,
 )
 
 @Entity(

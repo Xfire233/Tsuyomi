@@ -44,6 +44,7 @@ import org.tsuyomi.core.network.remoteLibraryTargetsContext
 import org.tsuyomi.core.network.remoteLibraryRemoveContext
 import org.tsuyomi.core.network.remoteLibraryMoveContext
 import org.tsuyomi.core.network.updateCheckContext
+import org.tsuyomi.core.network.responseUtf8Size
 import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.sourcecontract.DecodeMode
 import org.tsuyomi.shared.sourcecontract.NetworkCacheMode
@@ -109,6 +110,8 @@ class SourceExtensionClient private constructor(
     private val gateway: HostNetworkGateway,
     private val runtime: QuickJsRuntimeLane,
     private val verifiedGet: HostNetworkGateway? = null,
+    private val verifiedGetAllowed: () -> Boolean = { true },
+    private val onVerifiedGetChallenge: (() -> Unit)? = null,
     private val searchAdmission: suspend (SourceSearchRequest) -> Unit = {},
     private val nativeReadLease: suspend (SourcePolicyNativeReadOperation, String, SourceChapter?) -> SourceReadLease = { _, _, _ -> throw SourceProjectionException(SourceFailureCodeV1.UNSUPPORTED) },
     private val favoriteWriteAdmission: (suspend (SourceFavoriteWriteLease) -> Unit)? = null,
@@ -560,7 +563,7 @@ class SourceExtensionClient private constructor(
         val page = malformedResponse("search-v1-resume", "invalid-foreground-search-result") {
             require(requestUrl == paused.networkRequest.url && pageUrl == requestUrl)
             withContext(Dispatchers.Default) {
-                require(text.isNotBlank() && text.length <= grant.maxResponseBytes && text.encodeToByteArray().size <= grant.maxResponseBytes)
+                require(text.isNotBlank() && text.responseUtf8Size() in 0L..grant.maxResponseBytes.toLong())
                 SourceSearchJsonCodec.admitUrl(pageUrl, grant.origins)
             }
             // A probe must not give extension code a chance to change the live continuation's JS state.
@@ -1278,7 +1281,11 @@ class SourceExtensionClient private constructor(
             val nextCursor = root.optionalString("nextCursor")
             val complete = root["complete"]?.jsonPrimitive?.booleanOrNull
                 ?: fail(SourceErrorCode.MALFORMED_SOURCE_RESPONSE, "remote-library-read-parse", "missing-complete")
-            RemoteLibraryPage(items, nextCursor, complete)
+            val membershipComplete = root["membershipComplete"]?.let { element ->
+                (element as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
+                    ?: fail(SourceErrorCode.MALFORMED_SOURCE_RESPONSE, "remote-library-read-parse", "invalid-membership-proof")
+            } ?: true
+            RemoteLibraryPage(items, nextCursor, complete, membershipComplete)
         }.also { admission?.invoke() }
     }
 
@@ -1494,7 +1501,7 @@ class SourceExtensionClient private constructor(
             }
         }
         val response = try {
-            if (!offlineOnly && cacheableGet && verifiedGet != null &&
+            if (!offlineOnly && cacheableGet && verifiedGet != null && verifiedGetAllowed() &&
                 android.os.SystemClock.elapsedRealtime() < verifiedGetStickyUntilRealtimeMs) {
                 val cached = if (refresh) null else try {
                     gateway.request(grant, request.copy(cache = NetworkCacheMode.OFFLINE_ONLY), operationContext,
@@ -1565,6 +1572,9 @@ class SourceExtensionClient private constructor(
             if (!offlineOnly) admission?.invoke()
             if (usedVerifiedGet) {
                 verifiedGetStickyUntilRealtimeMs = 0L
+                if (error.code == SourceErrorCode.SESSION_REQUIRED || error.code == SourceErrorCode.VERIFICATION_REQUIRED) {
+                    onVerifiedGetChallenge?.invoke()
+                }
                 gateway.forgetLastGood(grant, request)
                 throw error
             }
@@ -1577,7 +1587,7 @@ class SourceExtensionClient private constructor(
             ) {
                 throw error
             }
-            val retried = if (verifiedGet == null) {
+            val retried = if (verifiedGet == null || !verifiedGetAllowed()) {
                 Log.w("TsuyomiWebView", "fallback-unavailable reason=no-verified-transport")
                 null
             } else {
@@ -1588,6 +1598,7 @@ class SourceExtensionClient private constructor(
                     null
                 }
             }
+            var finalError = error
             if (retried != null) {
                 try {
                     admission?.invoke()
@@ -1596,18 +1607,28 @@ class SourceExtensionClient private constructor(
                     if (cacheableGet) verifiedGetStickyUntilRealtimeMs = android.os.SystemClock.elapsedRealtime() + 180_000L
                     admission?.invoke()
                     return@withSourceReadRetryBudget retried
-                } catch (_: SourceException) {
+                } catch (verifiedError: SourceException) {
                     verifiedGetStickyUntilRealtimeMs = 0L
+                    if (verifiedError.code == SourceErrorCode.SESSION_REQUIRED ||
+                        verifiedError.code == SourceErrorCode.VERIFICATION_REQUIRED) {
+                        onVerifiedGetChallenge?.invoke()
+                    }
+                    finalError = verifiedError
                 }
             }
-            if (!allowOfflineFallback || refresh) {
-                throw error
+            if (
+                !allowOfflineFallback ||
+                refresh ||
+                finalError.code != SourceErrorCode.SESSION_REQUIRED &&
+                finalError.code != SourceErrorCode.VERIFICATION_REQUIRED
+            ) {
+                throw finalError
             }
             val cached = try {
                 gateway.request(grant, request.copy(cache = NetworkCacheMode.OFFLINE_ONLY), operationContext,
                     admission = { admission?.invoke() })
             } catch (_: HostNetworkException) {
-                throw error
+                throw finalError
             }
             try {
                 admission?.invoke()
@@ -1616,7 +1637,7 @@ class SourceExtensionClient private constructor(
                 return@withSourceReadRetryBudget cached
             } catch (_: SourceException) {
                 gateway.forgetLastGood(grant, request)
-                throw error
+                throw finalError
             }
         } catch (error: SourceProjectionException) {
             if (manifest.sourceId.value == WENKU8_SOURCE_ID && nativeLease == null) {
@@ -1854,6 +1875,22 @@ class SourceExtensionClient private constructor(
             ),
         )
 
+        fun canVerifyHandoverUid(packageInfo: VerifiedHxpPackage): Boolean =
+            packageInfo.publisherIdentity is HxpPublisherIdentity.Signed &&
+                packageInfo.sourcePolicy?.account?.read?.method == NetworkMethod.GET &&
+                packageInfo.sourcePolicy?.favorites?.writeIdentity == null &&
+                "source-account:read" in packageInfo.effectiveCapabilities
+
+        /** The handover host gets only a UID, never an account observation or reusable client. */
+        suspend fun verifyHandoverUid(packageInfo: VerifiedHxpPackage, gateway: HostNetworkGateway, lease: SourceReadLease): String? {
+            if (!canVerifyHandoverUid(packageInfo)) return null
+            lease.admit()
+            return open(packageInfo, gateway).useAndAwait { client ->
+                val account = client.projections.account(lease, allowReadVerification = false, requireFreshSuccess = true)
+                account.accountId.takeIf { account.state == "authenticated" }
+            }
+        }
+
         /**
          * favoriteWriteAdmission is a trusted native gate, not an extension or UI flag. Its owner
          * must check the exact current dedicated-account site receipt, signed package trust,
@@ -1867,6 +1904,8 @@ class SourceExtensionClient private constructor(
             packageInfo: VerifiedHxpPackage,
             gateway: HostNetworkGateway,
             verifiedGet: HostNetworkGateway? = null,
+            verifiedGetAllowed: () -> Boolean = { true },
+            onVerifiedGetChallenge: (() -> Unit)? = null,
             searchAdmission: suspend (SourceSearchRequest) -> Unit = {},
             nativeReadLease: suspend (SourcePolicyNativeReadOperation, String, SourceChapter?) -> SourceReadLease = { _, _, _ -> throw SourceProjectionException(SourceFailureCodeV1.UNSUPPORTED) },
             favoriteWriteAdmission: (suspend (SourceFavoriteWriteLease) -> Unit)? = null,
@@ -1875,7 +1914,17 @@ class SourceExtensionClient private constructor(
             val runtime = createRuntime(manifest)
             return try {
                 runtime.evaluateModule(packageInfo.readVerifiedEntryModule(), manifest.entry)
-                SourceExtensionClient(packageInfo, gateway, runtime, verifiedGet, searchAdmission, nativeReadLease, favoriteWriteAdmission)
+                SourceExtensionClient(
+                    packageInfo,
+                    gateway,
+                    runtime,
+                    verifiedGet,
+                    verifiedGetAllowed,
+                    onVerifiedGetChallenge,
+                    searchAdmission,
+                    nativeReadLease,
+                    favoriteWriteAdmission,
+                )
                     .also { it.requirePolicyExports() }
             } catch (failure: Throwable) {
                 try {

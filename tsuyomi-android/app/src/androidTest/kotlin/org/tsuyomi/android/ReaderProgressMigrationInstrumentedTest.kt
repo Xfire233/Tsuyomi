@@ -19,6 +19,7 @@ import org.junit.runner.RunWith
 import org.tsuyomi.core.database.MIGRATION_17_18
 import org.tsuyomi.core.database.MIGRATION_18_19
 import org.tsuyomi.core.database.MIGRATION_19_20
+import org.tsuyomi.core.database.MIGRATION_20_21
 import org.tsuyomi.core.database.RoomLibraryRepository
 import org.tsuyomi.core.database.TsuyomiDatabase
 import org.tsuyomi.reader.engine.ReaderDocumentSession
@@ -51,7 +52,7 @@ class ReaderProgressMigrationInstrumentedTest {
             blocks = listOf(ReaderBlock.Paragraph("p-1", "First paragraph"), ReaderBlock.Paragraph("p-3", "0123456789")),
         )
         fun openDatabase() = Room.databaseBuilder(context, TsuyomiDatabase::class.java, databaseName)
-            .addMigrations(MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20)
+            .addMigrations(MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21)
             .build()
         try {
             helper.createDatabase(databaseName, 17).use { db ->

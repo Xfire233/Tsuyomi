@@ -6,6 +6,7 @@ package org.tsuyomi.core.webview
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Bitmap
 import android.os.SystemClock
 import android.util.Log
 import android.view.ViewGroup
@@ -13,11 +14,10 @@ import android.webkit.CookieManager
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import java.net.URI
-import java.nio.charset.Charset
-import java.nio.charset.StandardCharsets
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Job
@@ -27,24 +27,22 @@ import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
-import org.json.JSONTokener
+import org.tsuyomi.core.network.HostBrowserTextResponse
 import org.tsuyomi.core.network.HostHttpRequest
-import org.tsuyomi.core.network.HostHttpResponse
 import org.tsuyomi.core.network.HostResponseHeaders
-import org.tsuyomi.core.network.HostHttpTransport
+import org.tsuyomi.core.network.HostSourceTransport
 import org.tsuyomi.core.network.HostNetworkError
 import org.tsuyomi.core.network.HostNetworkException
+import org.tsuyomi.core.security.SourceCredentialHandoverKind
 import org.tsuyomi.core.security.SourceCredentialPartition
 import org.tsuyomi.core.security.SourceCredentialStore
 import org.tsuyomi.core.security.VerifiedBrowserSession
 import org.tsuyomi.core.security.VerifiedBrowserSessionStore
-import org.tsuyomi.shared.sourcecontract.DecodeMode
 import org.tsuyomi.shared.sourcecontract.HttpsOrigin
 import org.tsuyomi.shared.sourcecontract.NetworkMethod
 import kotlin.coroutines.resume
@@ -52,13 +50,9 @@ import kotlin.coroutines.resume
 internal fun isActiveMainFrameError(view: WebView, activeWebView: WebView?, request: WebResourceRequest?): Boolean =
     view === activeWebView && request?.isForMainFrame == true
 
-internal fun settledAllowedUrl(url: String?, fallback: URI, allowedOrigins: Set<HttpsOrigin>): URI =
-    url?.let { runCatching { URI(it) }.getOrNull() }
-        ?.takeIf { uri -> allowedOrigins.any { it.allows(uri) } } ?: fallback
-
 private val CHALLENGE_TITLES = listOf(
     "just a moment", "attention required", "checking your browser", "security check",
-    "请稍候", "安全检查", "正在验证", "ddos-guard",
+    "请稍候", "安全检查", "安全验证", "正在验证", "ddos-guard",
 )
 
 internal fun isChallengeTitle(title: String): Boolean = CHALLENGE_TITLES.any { title.contains(it, ignoreCase = true) }
@@ -80,15 +74,18 @@ class VerifiedBrowserGetTransport(
     private val sourceId: String,
     private val allowedOrigins: Set<HttpsOrigin>,
     private val idleBrowser: IdleBrowserSlot,
-) : HostHttpTransport, java.io.Closeable {
+    private val onChallengeDetected: () -> Unit = {},
+) : HostSourceTransport, java.io.Closeable {
     private val appContext = context.applicationContext
     private val credentials = SourceCredentialStore(appContext)
+    private val handoverGeneration = credentials.handoverState(sourceId).generation
     private val credentialPartitions = allowedOrigins.sortedBy { it.canonical }.map { SourceCredentialPartition(sourceId, it) }
     private var nextRequestAt = 0L
     private var pacingMillis = MIN_INTERVAL_MS
     private var lastFetchAt = 0L
     private var burst = 0
     private var pendingCapture: CancellableContinuation<String>? = null
+    private val persistedTransportSessions = mutableMapOf<String, VerifiedBrowserSession>()
     @Volatile private var closed = false
 
     override fun close() {
@@ -101,31 +98,39 @@ class VerifiedBrowserGetTransport(
     }
 
 
-    override suspend fun execute(request: HostHttpRequest): HostHttpResponse {
+    override suspend fun execute(request: HostHttpRequest): HostBrowserTextResponse {
         if (closed) throw HostNetworkException(HostNetworkError.TRANSPORT)
         if (request.method != NetworkMethod.GET || request.body != null) {
             throw HostNetworkException(HostNetworkError.INVALID_REQUEST)
         }
-        val origin = originOf(request.url) ?: throw HostNetworkException(HostNetworkError.DISALLOWED_ORIGIN)
-        if (allowedOrigins.none { it.canonical == origin.canonical }) {
-            throw HostNetworkException(HostNetworkError.DISALLOWED_ORIGIN)
-        }
+        val origin = allowedOrigins.firstOrNull { it.allows(request.url) }
+            ?: throw HostNetworkException(HostNetworkError.DISALLOWED_ORIGIN)
         pace()
         val response = ControlledWebLoginSession.withIdleBrowser {
             withContext(Dispatchers.Main) { fetch(request, origin) }
         } ?: throw HostNetworkException(HostNetworkError.TRANSPORT)
+        currentCoroutineContext().ensureActive()
+        if (closed) throw HostNetworkException(HostNetworkError.TRANSPORT)
         return response
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-    private suspend fun fetch(request: HostHttpRequest, origin: HttpsOrigin): HostHttpResponse {
+    private suspend fun fetch(request: HostHttpRequest, origin: HttpsOrigin): HostBrowserTextResponse {
         var activeWebView: WebView? = null
         var failure: Throwable? = null
         try {
             if (closed) throw HostNetworkException(HostNetworkError.TRANSPORT)
-            val key = credentialSnapshotKey()
-            val sessions = restoreSessions(origin)
-            if (credentialSnapshotKey() != key) throw HostNetworkException(HostNetworkError.TRANSPORT)
+            val (key, restored) = withContext(Dispatchers.IO) {
+                try {
+                    val snapshotKey = credentialSnapshotKey()
+                    val loaded = restoreSessions(origin)
+                    if (credentialSnapshotKey() != snapshotKey) throw HostNetworkException(HostNetworkError.TRANSPORT)
+                    snapshotKey to loaded
+                } catch (_: org.tsuyomi.core.security.CredentialStorageException) {
+                    throw HostNetworkException(HostNetworkError.TRANSPORT)
+                }
+            }
+            val sessions = restored.map { it.origin to it.session }
             val previous = idleBrowser.current
             val view = if (previous != null && previous.owner === this && previous.sourceId == sourceId &&
                 previous.origins == allowedOrigins && previous.credentialSnapshotKey == key) {
@@ -133,6 +138,8 @@ class VerifiedBrowserGetTransport(
                 previous.view.also { activeWebView = it }.apply { settings.javaScriptEnabled = true; onResume() }
             } else {
                 idleBrowser.evict()
+                persistedTransportSessions.clear()
+                restored.forEach { persistedTransportSessions[it.origin.canonical] = it.session }
                 restoreCookies(sessions)
                 WebView(appContext).also { activeWebView = it }.apply {
                     settings.apply {
@@ -154,18 +161,41 @@ class VerifiedBrowserGetTransport(
                 }
             }
             activeWebView = view
-            var mainFrameError: Throwable? = null
-            val finished = Channel<Unit>(Channel.CONFLATED)
+            val navigation = VerifiedPageNavigationTracker()
+            val requestUrl = URI(buildString {
+                append(origin.canonical)
+                append(request.url.rawPath.ifEmpty { "/" })
+                request.url.rawQuery?.let { append('?').append(it) }
+            }).toASCIIString()
+            val priorRendererId = previous?.takeIf { it.view === view }?.rendererId
+            var mainFrameError: HostNetworkException? = null
+            var frameEpoch = 0L
+            var frameUrl: String? = null
+            var mainFrameHttpError = false
+            var inChallengeTransition = false
+            var committed: CommittedBrowserDocument? = null
+            var committedAt = 0L
+            var previousRendererId = priorRendererId
+            fun retireDocument() {
+                frameEpoch++
+                frameUrl = null
+                committed = null
+            }
+            fun allowedUrl(url: String?): String? = url?.substringBefore('#')?.takeIf { target ->
+                runCatching { URI(target) }.getOrNull()?.let { uri -> allowedOrigins.any { it.allows(uri) } } == true
+            }
             view.webViewClient = object : WebViewClient() {
                 override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
                     if (activeWebView !== view) return true
                     val error = HostNetworkException(HostNetworkError.TRANSPORT)
                     activeWebView = null
+                    mainFrameError = error
+                    retireDocument()
+                    navigation.clear()
                     try {
                         (view.parent as? ViewGroup)?.removeView(view)
                         view.destroy()
                     } finally {
-                        finished.close(error)
                         pendingCapture?.let { continuation ->
                             pendingCapture = null
                             if (continuation.isActive) continuation.resumeWith(Result.failure(error))
@@ -174,41 +204,141 @@ class VerifiedBrowserGetTransport(
                     return true
                 }
 
-                override fun shouldOverrideUrlLoading(view: WebView, webRequest: WebResourceRequest): Boolean =
-                    activeWebView !== view || runCatching { URI(webRequest.url.toString()) }.getOrNull()
-                        ?.let { uri -> allowedOrigins.none { it.allows(uri) } } != false
+                override fun shouldOverrideUrlLoading(view: WebView, webRequest: WebResourceRequest): Boolean {
+                    if (activeWebView !== view || closed) return true
+                    val url = allowedUrl(webRequest.url.toString())
+                    if (webRequest.isForMainFrame) {
+                        retireDocument()
+                        val challengeNav = url != null && navigation.matchesTarget(url) && (
+                            mainFrameHttpError || inChallengeTransition || hasCloudflareChallengeQuery(url) ||
+                                hasCloudflareChallengeQuery(frameUrl) || isChallengeTitle(view.title.orEmpty())
+                            )
+                        if (challengeNav) inChallengeTransition = true
+                        if (url == null || (webRequest.method != "GET" && !challengeNav) ||
+                            !navigation.onMainFrameNavigation(
+                                url,
+                                webRequest.isRedirect,
+                                webRequest.hasGesture(),
+                                allowReload = true,
+                                allowChallenge = challengeNav,
+                            )
+                        ) {
+                            navigation.clear()
+                            mainFrameError = HostNetworkException(HostNetworkError.TRANSPORT)
+                            return true
+                        }
+                    }
+                    return url == null
+                }
+
+                override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
+                    if (activeWebView !== view || closed) return
+                    val previousHttpError = mainFrameHttpError
+                    val previousUrl = frameUrl
+                    val previousChallenge = inChallengeTransition
+                    val previousTitle = view.title.orEmpty()
+                    retireDocument()
+                    mainFrameHttpError = false
+                    val target = allowedUrl(url)
+                    if (target == null) {
+                        navigation.clear()
+                        mainFrameError = HostNetworkException(HostNetworkError.TRANSPORT)
+                        view.stopLoading()
+                        return
+                    }
+                    val challengeNav = navigation.matchesTarget(target) && (
+                        previousHttpError || previousChallenge || hasCloudflareChallengeQuery(target) ||
+                            hasCloudflareChallengeQuery(previousUrl) || isChallengeTitle(previousTitle)
+                        )
+                    inChallengeTransition = challengeNav
+                    frameUrl = target
+                    navigation.onPageStarted(
+                        target,
+                        allowedUrl(view.originalUrl),
+                        allowReload = true,
+                        allowChallenge = challengeNav,
+                    )
+                }
+
+                override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, errorResponse: WebResourceResponse) {
+                    if (isActiveMainFrameError(view, activeWebView, request) && allowedUrl(request.url.toString()) == frameUrl) {
+                        mainFrameHttpError = true
+                    }
+                }
+
+                private fun probeCommit(view: WebView, target: String) {
+                    if (activeWebView !== view || closed || mainFrameError != null) return
+                    if (target != frameUrl || target != allowedUrl(view.url) || committed != null) return
+                    val epoch = frameEpoch
+                    navigation.onPageCommitted(target, allowedUrl(view.originalUrl))
+                    if (navigation.bindingFor(target)?.requestUrl != requestUrl) return
+                    view.evaluateJavascript(browserDocumentScript(target, requireReady = false)) { rendererId ->
+                        if (activeWebView !== view || closed || mainFrameError != null || frameEpoch != epoch ||
+                            committed != null || target != allowedUrl(view.url) || rendererId == null || !rendererId.isBrowserDocumentId() ||
+                            rendererId == previousRendererId
+                        ) return@evaluateJavascript
+                        committed = CommittedBrowserDocument(target, rendererId)
+                        committedAt = SystemClock.uptimeMillis()
+                        previousRendererId = rendererId
+                    }
+                }
+
+                override fun onPageCommitVisible(view: WebView, url: String) {
+                    val target = allowedUrl(url) ?: return
+                    probeCommit(view, target)
+                }
 
                 override fun onPageFinished(view: WebView, url: String) {
-                    if (activeWebView === view && view.url == url) finished.trySend(Unit)
+                    val target = allowedUrl(url) ?: return
+                    probeCommit(view, target)
                 }
 
                 override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
                     if (isActiveMainFrameError(view, activeWebView, request)) {
+                        retireDocument()
+                        navigation.clear()
                         mainFrameError = HostNetworkException(HostNetworkError.TRANSPORT)
-                        finished.trySend(Unit)
                     }
                 }
             }
+            val preLoadKey = withContext(Dispatchers.IO) {
+                try { credentialSnapshotKey() }
+                catch (_: org.tsuyomi.core.security.CredentialStorageException) { throw HostNetworkException(HostNetworkError.TRANSPORT) }
+            }
+            if (preLoadKey != key) throw HostNetworkException(HostNetworkError.TRANSPORT)
+            navigation.start(requestUrl)
             val extraHeaders = request.referrer?.let { mapOf("Referer" to it.toASCIIString()) }.orEmpty()
-            if (extraHeaders.isEmpty()) view.loadUrl(request.url.toString()) else view.loadUrl(request.url.toString(), extraHeaders)
-            val isCurrent = { activeWebView === view && !closed }
-            awaitSettled(finished, view, request.timeoutMs, isCurrent) { mainFrameError }
-            val html = captureHtml(view, request.maxResponseBytes)
-            mainFrameError?.let { throw it }
-            if (!isCurrent()) throw HostNetworkException(HostNetworkError.TRANSPORT)
-            if (pageMarkersOf(html).contains(ACCESS_DENIED_MARKER)) {
+            if (extraHeaders.isEmpty()) view.loadUrl(requestUrl) else view.loadUrl(requestUrl, extraHeaders)
+            fun checkActive() {
+                mainFrameError?.let { throw it }
+                if (activeWebView !== view || closed || !currentCredentialGeneration()) throw HostNetworkException(HostNetworkError.TRANSPORT)
+            }
+            fun isCurrent(document: CommittedBrowserDocument): Boolean =
+                activeWebView === view && !closed && mainFrameError == null && committed === document &&
+                    allowedUrl(view.url) == document.pageUrl && navigation.bindingFor(document.pageUrl)?.requestUrl == requestUrl &&
+                    currentCredentialGeneration()
+
+            val (document, response) = awaitReadableResponse(
+                view, request,
+                { committed?.takeIf { SystemClock.uptimeMillis() - committedAt >= SETTLE_MS } },
+                ::checkActive, ::isCurrent,
+            )
+            val stillCurrent = { isCurrent(document) }
+            currentCoroutineContext().ensureActive()
+            if (!stillCurrent()) throw HostNetworkException(HostNetworkError.TRANSPORT)
+            if (pageMarkersOf(response.text).contains(ACCESS_DENIED_MARKER)) {
                 noteBlocked()
                 throw HostNetworkException(HostNetworkError.TRANSPORT)
             }
             noteServed()
-            val renewedKey = persistCookies(sessions, view.settings.userAgentString.orEmpty(), isCurrent, key)
-            if (!isCurrent()) throw HostNetworkException(HostNetworkError.TRANSPORT)
-            if (credentialSnapshotKey() != renewedKey) throw HostNetworkException(HostNetworkError.TRANSPORT)
-            val bytes = encode(html, request.decode)
-            if (bytes.size > request.maxResponseBytes) throw HostNetworkException(HostNetworkError.RESPONSE_LIMIT)
-            val resolvedUrl = settledAllowedUrl(view.url, request.url, allowedOrigins)
-            // Only a fully completed request may leave behind an idle browser. The identity is
-            // recaptured after cookie renewal, whose encrypted revision may have changed.
+            // Persist rotated WAF/clearance cookies into the generation- and base-revision-bound
+            // `.refresh` AEAD overlay without modifying `.record` or retiring active sessions.
+            val postReadKey = withContext(Dispatchers.IO) {
+                try { credentialSnapshotKey() }
+                catch (_: org.tsuyomi.core.security.CredentialStorageException) { throw HostNetworkException(HostNetworkError.TRANSPORT) }
+            }
+            if (!stillCurrent() || postReadKey != key) throw HostNetworkException(HostNetworkError.TRANSPORT)
+            persistTransportCookies(view, restored)
             view.stopLoading()
             view.webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = true
@@ -227,14 +357,9 @@ class VerifiedBrowserGetTransport(
             }
             view.settings.javaScriptEnabled = false
             view.onPause()
-            idleBrowser.retain(WarmBrowser(this, sourceId, allowedOrigins.toSet(), renewedKey, view))
+            idleBrowser.retain(WarmBrowser(this, sourceId, allowedOrigins.toSet(), key, view, document.rendererId))
             activeWebView = null
-            return HostHttpResponse(
-                status = 200,
-                finalUrl = resolvedUrl,
-                headers = HostResponseHeaders.of("content-type" to "text/html; charset=${charsetName(request.decode)}"),
-                bytes = bytes,
-            )
+            return response
         } catch (error: Throwable) {
             failure = error
             throw error
@@ -253,9 +378,15 @@ class VerifiedBrowserGetTransport(
         }
     }
 
+    private fun currentCredentialGeneration(): Boolean = credentials.handoverState(sourceId).let {
+        it.kind == SourceCredentialHandoverKind.READY && it.generation == handoverGeneration
+    }
+
     private fun credentialSnapshotKey(): List<String?> = buildList {
-        add(credentials.privatePartition(sourceId))
+        if (!currentCredentialGeneration()) throw HostNetworkException(HostNetworkError.TRANSPORT)
+        add(handoverGeneration)
         credentialPartitions.forEach { add(credentials.recordRevision(it)) }
+        if (!currentCredentialGeneration()) throw HostNetworkException(HostNetworkError.TRANSPORT)
     }
 
     /**
@@ -305,19 +436,65 @@ class VerifiedBrowserGetTransport(
         if (html.contains("password", ignoreCase = true)) add("password")
     }.joinToString(",")
 
-    private fun restoreSessions(initial: HttpsOrigin): List<Pair<HttpsOrigin, VerifiedBrowserSession>> {
+    private data class RestoredSession(
+        val origin: HttpsOrigin,
+        val baseRevision: String,
+        val baseHasMetadata: Boolean,
+        val session: VerifiedBrowserSession,
+    )
+
+    private fun restoreSessions(initial: HttpsOrigin): List<RestoredSession> {
         val store = VerifiedBrowserSessionStore(credentials)
-        val initialSession = store.getSnapshot(SourceCredentialPartition(sourceId, initial))?.session
-            ?: throw HostNetworkException(HostNetworkError.TRANSPORT)
+        fun load(origin: HttpsOrigin): RestoredSession? {
+            val partition = SourceCredentialPartition(sourceId, origin)
+            val base = store.getSnapshot(partition) ?: return null
+            val effective = store.getEffectiveSession(partition) ?: base.session
+            return RestoredSession(origin, base.storageRevision, base.session.cookieInfo != null, effective)
+        }
+        val initialSession = load(initial) ?: throw HostNetworkException(HostNetworkError.TRANSPORT)
         return buildList {
-            add(initial to initialSession)
+            add(initialSession)
             allowedOrigins.forEach { origin ->
                 if (origin.canonical == initial.canonical) return@forEach
-                store.getSnapshot(SourceCredentialPartition(sourceId, origin))
-                    ?.session
-                    ?.takeIf { it.userAgent == initialSession.userAgent }
-                    ?.let { add(origin to it) }
+                load(origin)
+                    ?.takeIf { it.session.userAgent == initialSession.session.userAgent }
+                    ?.let(::add)
             }
+        }
+    }
+
+    private suspend fun persistTransportCookies(view: WebView, restored: List<RestoredSession>) {
+        val userAgent = view.settings.userAgentString?.takeIf(String::isNotBlank) ?: return
+        val metadataSupported = cookieMetadataSupported()
+        val updates = restored.mapNotNull { entry ->
+            if (entry.session.userAgent != userAgent) return@mapNotNull null
+            if (entry.baseHasMetadata && !metadataSupported) return@mapNotNull null
+            val captured = try {
+                captureBrowserCookies(entry.origin, userAgent, includeMetadata = entry.baseHasMetadata)
+            } catch (_: CookieMetadataCompletionException) {
+                null
+            } ?: return@mapNotNull null
+            if (captured == persistedTransportSessions[entry.origin.canonical]) return@mapNotNull null
+            entry to captured
+        }
+        if (updates.isEmpty()) return
+        val persisted = withContext(Dispatchers.IO) {
+            val store = VerifiedBrowserSessionStore(credentials)
+            updates.filter { (entry, captured) ->
+                try {
+                    store.putTransportRefresh(
+                        SourceCredentialPartition(sourceId, entry.origin),
+                        handoverGeneration,
+                        entry.baseRevision,
+                        captured,
+                    )
+                } catch (_: org.tsuyomi.core.security.CredentialStorageException) {
+                    false
+                }
+            }
+        }
+        persisted.forEach { (entry, captured) ->
+            persistedTransportSessions[entry.origin.canonical] = captured
         }
     }
 
@@ -331,9 +508,7 @@ class VerifiedBrowserGetTransport(
                     cookies.setCookie("${origin.canonical}/", header) { accepted ->
                         if (continuation.isActive) {
                             if (accepted) continuation.resume(Unit)
-                            else continuation.resumeWith(Result.failure(
-                                CookieMetadataCompletionException(CookieMetadataCompletionFailure.INCOMPLETE_CAPTURE),
-                            ))
+                            else continuation.resumeWith(Result.failure(HostNetworkException(HostNetworkError.TRANSPORT)))
                         }
                     }
                 }
@@ -342,115 +517,95 @@ class VerifiedBrowserGetTransport(
         cookies.flush()
     }
 
-    private suspend fun persistCookies(
-        sessions: List<Pair<HttpsOrigin, VerifiedBrowserSession>>,
-        userAgent: String,
-        isCurrent: () -> Boolean,
-        expectedKey: List<String?>,
-    ): List<String?> {
-        val completion = currentCoroutineContext()
-        completion.ensureActive()
-        if (!isCurrent()) throw HostNetworkException(HostNetworkError.TRANSPORT)
-        val includeMetadata = sessions.all { it.second.cookieInfo != null } &&
-            ControlledWebLoginSession.isCookieMetadataSupported()
-        val candidates = try {
-            sessions.mapNotNull { (origin, session) ->
-                if (session.cookieInfo != null && !includeMetadata) return@mapNotNull null
-                val captured = captureBrowserCookies(origin, userAgent.ifBlank { session.userAgent }, includeMetadata)
-                    ?: return@mapNotNull null
-                if (captured == session) null else SourceCredentialPartition(sourceId, origin) to captured
-            }
-        } catch (_: CookieMetadataCompletionException) {
-            // A read cannot silently complete legacy custody or discard prior full metadata.
-            return expectedKey
-        }
-        // No mutation means no exclusive owner, invalidation, encryption or fsync.
-        if (candidates.isEmpty()) return expectedKey
-        return credentials.withExclusiveAccess {
-            completion.ensureActive()
-            if (!isCurrent() || credentialSnapshotKey() != expectedKey) throw HostNetworkException(HostNetworkError.TRANSPORT)
-            val store = VerifiedBrowserSessionStore(credentials)
-            candidates.forEach { (partition, session) ->
-                completion.ensureActive()
-                if (store.getSnapshot(partition)?.session != session) store.put(partition, session)
-            }
-            credentialSnapshotKey()
-        }
-    }
 
-    private suspend fun awaitSettled(
-        finished: Channel<Unit>,
+    private suspend fun awaitReadableResponse(
         view: WebView,
-        timeoutMs: Int,
-        isCurrent: () -> Boolean,
-        mainFrameError: () -> Throwable?,
-    ) {
-        val settled = withTimeoutOrNull(timeoutMs.coerceIn(3_000, 25_000).toLong()) {
-            finished.receive()
-            delay(SETTLE_MS)
+        request: HostHttpRequest,
+        committed: () -> CommittedBrowserDocument?,
+        checkActive: () -> Unit,
+        isCurrent: (CommittedBrowserDocument) -> Boolean,
+    ): Pair<CommittedBrowserDocument, HostBrowserTextResponse> {
+        var sawChallenge = false
+        var interactiveChallengeSinceMs: Long? = null
+        val result = withTimeoutOrNull(request.timeoutMs.coerceIn(3_000, 25_000).toLong()) {
             while (true) {
-                if (!isCurrent()) throw HostNetworkException(HostNetworkError.TRANSPORT)
-                mainFrameError()?.let { throw it }
-                val interstitial = suspendCancellableCoroutine<Boolean> { continuation ->
-                    view.evaluateJavascript(CHALLENGE_SCRIPT) { value ->
-                        if (continuation.isActive) continuation.resume(value == "true")
+                checkActive()
+                val document = committed()
+                if (document != null && isCurrent(document)) {
+                    val challengeProbe = document.probeScript(requireReady = true, result = CHALLENGE_SCRIPT)
+                    val ready = evaluateDocument(view, challengeProbe) == "false"
+                    checkActive()
+                    val titleBlocked = isChallengeTitle(view.title.orEmpty())
+                    if (ready && isCurrent(document) && !titleBlocked) {
+                        interactiveChallengeSinceMs = null
+                        val captured = evaluateDocument(view, captureBrowserDocumentScript(request.maxResponseBytes, true, document))
+                        checkActive()
+                        if (!isCurrent(document) || captured == "null") throw HostNetworkException(HostNetworkError.TRANSPORT)
+                        val stillReady = evaluateDocument(view, challengeProbe)
+                        checkActive()
+                        if (!isCurrent(document) || stillReady == "null") throw HostNetworkException(HostNetworkError.TRANSPORT)
+                        if (stillReady == "false" && !isChallengeTitle(view.title.orEmpty())) {
+                            return@withTimeoutOrNull document to captureText(captured, document, request.maxResponseBytes)
+                        }
+                    } else if (isCurrent(document) && (!ready || titleBlocked)) {
+                        sawChallenge = true
+                        val interactive = evaluateDocument(
+                            view,
+                            document.probeScript(requireReady = false, result = INTERACTIVE_CHALLENGE_SCRIPT),
+                        ) == "true"
+                        checkActive()
+                        if (interactive) {
+                            val now = SystemClock.uptimeMillis()
+                            val since = interactiveChallengeSinceMs ?: now.also { interactiveChallengeSinceMs = it }
+                            if (now - since >= INTERACTIVE_CHALLENGE_FAIL_FAST_MS) {
+                                Log.w(WEBVIEW_TIMING_TAG, "interactive-challenge-fail-fast elapsed=${now - since}ms")
+                                onChallengeDetected()
+                                throw HostNetworkException(HostNetworkError.TRANSPORT)
+                            }
+                        } else {
+                            interactiveChallengeSinceMs = null
+                        }
                     }
                 }
-                if (!isCurrent()) throw HostNetworkException(HostNetworkError.TRANSPORT)
-                mainFrameError()?.let { throw it }
-                if (view.progress == 100 && !isChallengeTitle(view.title.orEmpty()) && !interstitial) return@withTimeoutOrNull true
                 delay(CHALLENGE_POLL_MS)
             }
             @Suppress("UNREACHABLE_CODE")
-            false
+            null
         }
-        if (settled != true) throw HostNetworkException(HostNetworkError.TRANSPORT)
+        if (result != null) return result
+        if (sawChallenge) onChallengeDetected()
+        throw HostNetworkException(HostNetworkError.TRANSPORT)
     }
 
-    private suspend fun captureHtml(view: WebView, maxBytes: Int): String {
-        val rawResult = try {
-            suspendCancellableCoroutine<String> { continuation ->
-                pendingCapture = continuation
-                view.evaluateJavascript(
-                    """(function(){var root=document.documentElement;var html=root?root.outerHTML:'';return JSON.stringify({html:html.length<=$maxBytes?html:null,oversized:html.length>$maxBytes});})()""",
-                ) { value -> if (continuation.isActive) continuation.resume(value) }
-            }
-        } finally {
-            pendingCapture = null
+    private suspend fun evaluateDocument(view: WebView, script: String): String = try {
+        suspendCancellableCoroutine { continuation ->
+            pendingCapture = continuation
+            view.evaluateJavascript(script) { value -> if (continuation.isActive) continuation.resume(value ?: "null") }
         }
-        val payload = when (val value = JSONTokener(rawResult).nextValue()) {
-            is JSONObject -> value
-            is String -> JSONObject(value)
-            else -> throw HostNetworkException(HostNetworkError.TRANSPORT)
-        }
-        if (payload.getBoolean("oversized")) throw HostNetworkException(HostNetworkError.RESPONSE_LIMIT)
-        val html = payload.optString("html")
-        if (html.isBlank()) throw HostNetworkException(HostNetworkError.TRANSPORT)
-        return html
+    } finally {
+        pendingCapture = null
     }
 
-    private fun encode(html: String, decode: DecodeMode): ByteArray {
-        val charset = when (decode) {
-            DecodeMode.AUTO, DecodeMode.UTF8 -> StandardCharsets.UTF_8
-            DecodeMode.GB18030 -> Charset.forName("GB18030")
-            DecodeMode.BIG5_HKSCS -> Charset.forName("Big5-HKSCS")
+    private fun captureText(rawResult: String, document: CommittedBrowserDocument, maxBytes: Int): HostBrowserTextResponse {
+        val payload = runCatching { JSONObject(rawResult) }.getOrNull() ?: throw HostNetworkException(HostNetworkError.DECODE)
+        if (payload.optBoolean("oversized")) throw HostNetworkException(HostNetworkError.RESPONSE_LIMIT)
+        if (payload.optBoolean("malformed")) throw HostNetworkException(HostNetworkError.DECODE)
+        val text = if (payload.has("text") && !payload.isNull("text")) {
+            try { payload.getString("text") } catch (_: org.json.JSONException) { throw HostNetworkException(HostNetworkError.DECODE) }
+        } else throw HostNetworkException(HostNetworkError.DECODE)
+        if (text.isBlank()) throw HostNetworkException(HostNetworkError.TRANSPORT)
+        val contentType = if (payload.has("contentType") && !payload.isNull("contentType")) {
+            try { payload.getString("contentType") } catch (_: org.json.JSONException) { throw HostNetworkException(HostNetworkError.DECODE) }
+        } else throw HostNetworkException(HostNetworkError.DECODE)
+        if (contentType != "text/html" && contentType != "application/json" && contentType != "text/plain") {
+            throw HostNetworkException(HostNetworkError.DECODE)
         }
-        return html.toByteArray(charset)
-    }
-
-    private fun charsetName(decode: DecodeMode): String = when (decode) {
-        DecodeMode.AUTO, DecodeMode.UTF8 -> "utf-8"
-        DecodeMode.GB18030 -> "gb18030"
-        DecodeMode.BIG5_HKSCS -> "big5-hkscs"
-    }
-
-    private fun originOf(uri: URI): HttpsOrigin? {
-        if (!uri.scheme.equals("https", ignoreCase = true) || uri.host.isNullOrBlank() || uri.userInfo != null) {
-            return null
-        }
-        return runCatching {
-            HttpsOrigin("https://${uri.host}${if (uri.port in 1..65535 && uri.port != 443) ":${uri.port}" else ""}")
-        }.getOrNull()
+        return HostBrowserTextResponse(
+            status = 200,
+            finalUrl = URI(document.pageUrl),
+            headers = HostResponseHeaders.of("content-type" to "$contentType; charset=utf-8"),
+            text = text,
+        ).also { it.requireWithin(maxBytes) }
     }
 
     /** The application owns one idle slot. Browser operations use it under the shared session lock on Main. */
@@ -488,14 +643,18 @@ class VerifiedBrowserGetTransport(
         val origins: Set<HttpsOrigin>,
         val credentialSnapshotKey: List<String?>,
         val view: WebView,
+        val rendererId: String?,
     )
 
     private companion object {
         const val IDLE_TIMEOUT_MS = 90_000L
         const val CHALLENGE_POLL_MS = 350L
-        const val CHALLENGE_SCRIPT = """(function(){var c=document.getElementById('challenge-running')||document.getElementById('challenge-form')||document.getElementById('cf-challenge-running');var s=document.querySelector('script[src*="/cdn-cgi/challenge-platform/"]');return Boolean(c||document.querySelector('meta[http-equiv="refresh" i]')||(s&&((document.body?(document.body.innerText||document.body.textContent||''):'').length<256)));})()"""
-        /** Bounded settle after onPageFinished so late DOM mutations are still captured. */
+        /** Keep the short challenge grace, measured from commit rather than completion of subresources. */
         const val SETTLE_MS = 250L
+        const val CHALLENGE_SCRIPT = """var c=document.getElementById('challenge-running')||document.getElementById('challenge-form')||document.getElementById('cf-challenge-running');var s=Array.prototype.some.call(document.querySelectorAll('script[src*="/cdn-cgi/challenge-platform/"]'),function(el){return !/\/cdn-cgi\/challenge-platform\/(?:h\/[\w-]+\/)?scripts\/jsd\//i.test(el.getAttribute('src')||'');});return Boolean(c||document.querySelector('meta[http-equiv="refresh" i]')||(s&&((document.body?(document.body.innerText||document.body.textContent||''):'').length<256)));"""
+        /** Short grace for auto-passing managed Turnstile before failing fast to visible manual verification. */
+        const val INTERACTIVE_CHALLENGE_FAIL_FAST_MS = 3_500L
+        const val INTERACTIVE_CHALLENGE_SCRIPT = """return Boolean(document.querySelector('iframe[src*="challenges.cloudflare.com"],input[name="cf-turnstile-response"],.cf-turnstile,iframe[src*="hcaptcha.com"],iframe[src*="recaptcha"]'));"""
 
         /** Sustained fetches inside this window count as one burst. */
         const val BURST_WINDOW_MS = 5_000L

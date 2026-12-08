@@ -26,12 +26,15 @@ import org.tsuyomi.core.database.RoomLibraryRepository
 import org.tsuyomi.core.database.RoomUpdateStore
 import org.tsuyomi.core.database.TsuyomiDatabase
 import org.tsuyomi.core.library.UpdateCoordinator
+import org.tsuyomi.core.security.SourceCredentialHandoverKind
+import org.tsuyomi.shared.librarydomain.UpdateAccess
 import org.tsuyomi.shared.librarydomain.UpdateCadence
 import org.tsuyomi.shared.librarydomain.UpdatePolicy
+import org.tsuyomi.shared.librarydomain.UpdateSnapshot
 
 /** Schedules durable update checks; policy persistence remains owned by [UpdateCoordinator]. */
 interface UpdateScheduler {
-    fun enqueueManual()
+    fun enqueueManual(sourceId: String? = null)
 
     suspend fun setPolicy(policy: UpdatePolicy)
 
@@ -47,13 +50,28 @@ internal class UpdateRuntime(
     private val sourceRuntime = UpdateSourceRuntime(applicationContext, libraryRepository)
 
     val coordinator = UpdateCoordinator(
-        store = RoomUpdateStore(database),
+        store = RoomUpdateStore(database, sourceRuntime),
         probe = UpdateSourceProbe(applicationContext, sourceRuntime),
         candidates = sourceRuntime::candidates,
     )
     val scheduler = WorkManagerUpdateScheduler(applicationContext, coordinator)
 
+    val access: UpdateAccess get() = sourceRuntime
+
     suspend fun restore() = scheduler.restore()
+}
+
+/** Fail closed if a UI frame races ahead of Room's replacement projection after handover. */
+internal fun UpdateSnapshot.admittedDuringHandover(application: TsuyomiApplication): UpdateSnapshot {
+    val retired = sourcePublicationStamps.filter { (source, generation) ->
+        val state = application.sourceCredentials.handoverState(source)
+        state.kind != SourceCredentialHandoverKind.READY || state.generation != generation
+    }.keys
+    if (retired.isEmpty()) return this
+    val visibleUpdates = updates.filterNot { it.identity.sourceId in retired }
+    return if (session?.reportSourceIds?.any(retired::contains) == true) {
+        copy(updates = visibleUpdates, session = null, sessionItems = emptyList(), totalSessionItems = 0, hasMoreSessionItems = false)
+    } else copy(updates = visibleUpdates)
 }
 
 internal class WorkManagerUpdateScheduler(
@@ -63,12 +81,13 @@ internal class WorkManagerUpdateScheduler(
 ) : UpdateScheduler {
     private val schedulingLock = Mutex()
 
-    override fun enqueueManual() {
+    override fun enqueueManual(sourceId: String?) {
+        require(sourceId == null || sourceId.isNotBlank())
         workManager.enqueueUniqueWork(
-            MANUAL_WORK_NAME,
+            sourceId?.let { "$MANUAL_WORK_NAME:$it" } ?: MANUAL_WORK_NAME,
             ExistingWorkPolicy.KEEP,
             OneTimeWorkRequestBuilder<UpdateWorker>()
-                .setInputData(workDataOf(UpdateWorker.TriggerKey to UpdateWorker.TriggerManual))
+                .setInputData(workDataOf(UpdateWorker.TriggerKey to UpdateWorker.TriggerManual, UpdateWorker.SourceIdKey to sourceId))
                 .addTag(MANUAL_WORK_NAME)
                 .build(),
         )
@@ -82,7 +101,7 @@ internal class WorkManagerUpdateScheduler(
     override suspend fun cancel() = schedulingLock.withLock {
         val policy = coordinator.snapshots.first().policy
         coordinator.cancel()
-        workManager.cancelUniqueWork(MANUAL_WORK_NAME).await()
+        workManager.cancelAllWorkByTag(MANUAL_WORK_NAME).await()
         if (policy.cadence == UpdateCadence.OFF) {
             workManager.cancelUniqueWork(PERIODIC_WORK_NAME).await()
         } else {

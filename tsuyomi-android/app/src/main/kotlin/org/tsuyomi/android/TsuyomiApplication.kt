@@ -16,8 +16,11 @@ import androidx.work.WorkManager
 import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.tsuyomi.core.database.MIGRATION_1_2
 import org.tsuyomi.core.database.MIGRATION_2_3
 import org.tsuyomi.core.database.MIGRATION_3_4
@@ -37,6 +40,7 @@ import org.tsuyomi.core.database.MIGRATION_16_17
 import org.tsuyomi.core.database.MIGRATION_17_18
 import org.tsuyomi.core.database.MIGRATION_18_19
 import org.tsuyomi.core.database.MIGRATION_19_20
+import org.tsuyomi.core.database.MIGRATION_20_21
 import org.tsuyomi.core.database.RoomLibraryRepository
 import org.tsuyomi.core.database.RoomTransferRepository
 import org.tsuyomi.core.database.TsuyomiDatabase
@@ -44,6 +48,7 @@ import org.tsuyomi.core.preferences.DataStoreDisplayPreferencesRepository
 import org.tsuyomi.core.display.DisplayController
 import org.tsuyomi.core.display.LocalDeviceClassifier
 import org.tsuyomi.core.library.UpdateCoordinator
+import org.tsuyomi.shared.librarydomain.UpdateAccess
 import org.tsuyomi.shared.librarydomain.UpdateSessionLease
 import org.tsuyomi.core.preferences.FeatureIntroductionPreferencesRepository
 import org.tsuyomi.core.preferences.InterfacePreferencesResetter
@@ -107,6 +112,7 @@ class TsuyomiApplication : Application() {
                 MIGRATION_17_18,
                 MIGRATION_18_19,
                 MIGRATION_19_20,
+                MIGRATION_20_21,
             )
             .addCallback(object : androidx.room.RoomDatabase.Callback() {
                 override fun onOpen(db: androidx.sqlite.db.SupportSQLiteDatabase) {
@@ -153,6 +159,27 @@ class TsuyomiApplication : Application() {
     val updateScheduler: UpdateScheduler by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         updateRuntime.scheduler
     }
+    internal val updateAccess: UpdateAccess get() = updateRuntime.access
+    internal suspend fun updateReadAuthority(sourceId: String) = updateAccess.current(sourceId)?.read
+
+    internal suspend fun publishSmartUpdateProjection(
+        isCurrent: suspend () -> Boolean,
+        publish: (Boolean) -> Unit,
+    ) = SourceGatewayFactory.withSourcePublication(this) {
+        val revision = updateAccess.publish {
+            if (isCurrent()) sourceCredentials.handoverChanges.value else null
+        }
+        // Release the asynchronous credential permit before dispatching Main; a synchronous
+        // browser writer there may already be waiting for the same permit.
+        withContext(Dispatchers.Main.immediate) {
+            val operation = currentCoroutineContext()
+            SourceGatewayFactory.withSourceCredentialPublication(this@TsuyomiApplication) {
+                operation.ensureActive()
+                publish(revision != null && revision == sourceCredentials.handoverChanges.value)
+            }
+        }
+    }
+
     private val updateScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     internal val importRecoveryScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 

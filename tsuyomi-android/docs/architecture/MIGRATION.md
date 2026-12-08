@@ -25,6 +25,8 @@ Migration preserves supported user contracts, not Flutter/GetX/Hive/Drift struct
 
 ## Delivery phases and their admission gates
 
+The Phase entries below describe the original delivery sequence, not current website-action authorization. The [UI Constitution](../design/UI_CONSTITUTION.md#a-active-constraint-spine) and [ADR 0012](../adr/0012-capability-gated-remote-library-writes.md#decision) own consent and live operation admission.
+
 ### Phase 0: protocol baseline
 
 - freeze transfer v1 and HXP manifest v1 boundaries;
@@ -67,6 +69,10 @@ Migration preserves supported user contracts, not Flutter/GetX/Hive/Drift struct
 - implement ESJZone using the proven public contract;
 - implement Yamibo, including its thread/reply identity and variable-height semantic locator requirements;
 - extend the public protocol only when a source requirement cannot be represented without a private host API.
+
+## Room v21 cutover order
+
+Land the reconciled contracts before changing consumers. Complete [account handover recovery](SOURCES.md#account-handover-and-source-admission), [credential-envelope and Room ownership migration](DATA.md#v20-backfill-and-owner-moves), and [scoped update-ledger migration](DATA.md#scoped-chapter-update-persistence) before enabling the new shelf, smart-query, and background consumers. Use the changed-owner migration/recovery seams in DATA before rollout; a pre-commit installer rollback is not a Room/credential downgrade path. This sequence adds no Phase, execution, or site-write authorization.
 
 ## Acceptance rule
 

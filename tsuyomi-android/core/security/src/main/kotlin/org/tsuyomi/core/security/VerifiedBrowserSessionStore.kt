@@ -11,6 +11,7 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.IOException
 import java.nio.charset.StandardCharsets
+import org.tsuyomi.shared.sourcecontract.HttpsOrigin
 
 /** Browser-derived request state retained only inside one encrypted source/origin partition. */
 data class VerifiedBrowserSession(
@@ -75,13 +76,89 @@ class VerifiedBrowserSessionStore(
         credentials.put(partition, encode(session), renewCachePartition)
     }
 
+
+    fun completeHandover(
+        binding: SourceCredentialHandoverBinding,
+        generation: String,
+        sessions: Map<String, VerifiedBrowserSession?>,
+        requiresStableUid: Boolean,
+    ): Boolean = withEncodedSessions(sessions) { credentials.completeHandover(binding, generation, it, requiresStableUid) }
+
+    fun refreshReady(
+        binding: SourceCredentialHandoverBinding,
+        generation: String,
+        sessions: Map<String, VerifiedBrowserSession?>,
+    ): Boolean = withEncodedSessions(sessions) { credentials.refreshReady(binding, generation, it) }
+
+    fun readySnapshots(
+        sourceId: String,
+        generation: String,
+        origins: Set<HttpsOrigin>,
+        publisher: String? = null,
+    ): Map<HttpsOrigin, VerifiedBrowserSessionSnapshot?>? =
+        credentials.readySnapshots(sourceId, generation, origins, publisher)?.let(::decodeSnapshotSet)
+    fun verificationSnapshots(binding: SourceCredentialHandoverBinding, generation: String): Map<String, VerifiedBrowserSessionSnapshot?>? =
+        credentials.verificationSnapshots(binding, generation)?.let(::decodeSnapshotSet)
+
+    private fun <K> decodeSnapshotSet(snapshots: Map<K, SourceCredentialSnapshot?>): Map<K, VerifiedBrowserSessionSnapshot?>? {
+        return try {
+            snapshots.mapValues { (_, snapshot) ->
+                if (snapshot == null) null else VerifiedBrowserSessionSnapshot(
+                    decode(snapshot.plaintext) ?: return null, snapshot.cachePartitionId, snapshot.storageRevision,
+                )
+            }
+        } finally { snapshots.values.forEach { it?.plaintext?.fill(0) } }
+    }
+
+    private inline fun withEncodedSessions(
+        sessions: Map<String, VerifiedBrowserSession?>,
+        use: (Map<String, ByteArray?>) -> Boolean,
+    ): Boolean {
+        val encoded = sessions.mapValues { (_, value) -> value?.let(::encode) }
+        return try { use(encoded) } finally { encoded.values.forEach { it?.fill(0) } }
+    }
+
     fun getSnapshot(partition: SourceCredentialPartition): VerifiedBrowserSessionSnapshot? {
         val encrypted = credentials.getSnapshot(partition) ?: return null
-        val session = decode(encrypted.plaintext) ?: run {
+        val session = try { decode(encrypted.plaintext) } finally { encrypted.plaintext.fill(0) }
+        if (session == null) {
             credentials.discardCorruptSnapshot(partition, encrypted.storageRevision)
             return null
         }
         return VerifiedBrowserSessionSnapshot(session, encrypted.cachePartitionId, encrypted.storageRevision)
+    }
+
+    /**
+     * Returns the effective browser session for transport restoration: prefers an authenticated
+     * same-session transport cookie refresh overlay when its user agent matches the base record.
+     */
+    fun getEffectiveSession(partition: SourceCredentialPartition): VerifiedBrowserSession? {
+        val base = getSnapshot(partition)?.session ?: return null
+        val refreshedBytes = try {
+            credentials.getTransportRefresh(partition)
+        } catch (_: CredentialStorageException) {
+            null
+        } ?: return base
+        val refreshed = try {
+            decode(refreshedBytes)
+        } finally {
+            refreshedBytes.fill(0)
+        }
+        return refreshed?.takeIf { it.userAgent == base.userAgent } ?: base
+    }
+
+    fun putTransportRefresh(
+        partition: SourceCredentialPartition,
+        expectedGeneration: String,
+        expectedBaseRevision: String,
+        session: VerifiedBrowserSession,
+    ): Boolean {
+        val encoded = encode(session)
+        return try {
+            credentials.putTransportRefresh(partition, expectedGeneration, expectedBaseRevision, encoded)
+        } finally {
+            encoded.fill(0)
+        }
     }
 
     /** Live encrypted-record change detection only, not authentication of a browser session. */
@@ -89,6 +166,8 @@ class VerifiedBrowserSessionStore(
 
     fun delete(partition: SourceCredentialPartition): Boolean = credentials.delete(partition)
 
+    fun durableAccountStatus(partition: SourceCredentialPartition, publisher: String): SourceCredentialStore.DurableAccountStatus =
+        credentials.durableAccountStatus(partition, publisher)
     fun durableAccount(partition: SourceCredentialPartition, publisher: String): String? = credentials.durableAccount(partition, publisher)
     fun observeDurableAccount(partition: SourceCredentialPartition, publisher: String, accountId: String) =
         credentials.observeDurableAccount(partition, publisher, accountId)

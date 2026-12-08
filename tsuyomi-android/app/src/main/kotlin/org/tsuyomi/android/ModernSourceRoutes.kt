@@ -940,7 +940,7 @@ internal fun ModernReadRecoveryLifetime(owner: SourceRouteOwner, entry: NavBackS
 }
 
 @Composable
-internal fun ModernSourceMirror(owner: SourceRouteOwner, nav: NavHostController, packageInfo: VerifiedHxpPackage, entry: NavBackStackEntry) {
+internal fun ModernSourceMirror(owner: SourceRouteOwner, nav: NavHostController, packageInfo: VerifiedHxpPackage, entry: NavBackStackEntry, handoverGeneration: String?) {
     val scope = rememberCoroutineScope()
     val modern = owner.flow.modern
     val pullDisabled = mirrorDisabledReason(owner, packageInfo.manifest.sourceId.value)
@@ -956,13 +956,13 @@ internal fun ModernSourceMirror(owner: SourceRouteOwner, nav: NavHostController,
         // Only the bound list retry may resume a pull. The fallback is a Room-only restore.
         modern.restoreFavorites()
     }
-    var selected by remember(packageInfo.packageSha256, owner.credentialGeneration, modern.authorityGeneration) { mutableStateOf(emptySet<String>()) }
-    var removeBook by remember(packageInfo.packageSha256, owner.credentialGeneration, modern.authorityGeneration) { mutableStateOf<SourceBookSummary?>(null) }
-    var removeLease by remember(packageInfo.packageSha256, owner.credentialGeneration, modern.authorityGeneration) {
+    var selected by remember(packageInfo.packageSha256, owner.credentialGeneration, handoverGeneration, modern.authorityGeneration) { mutableStateOf(emptySet<String>()) }
+    var removeBook by remember(packageInfo.packageSha256, owner.credentialGeneration, handoverGeneration, modern.authorityGeneration) { mutableStateOf<SourceBookSummary?>(null) }
+    var removeLease by remember(packageInfo.packageSha256, owner.credentialGeneration, handoverGeneration, modern.authorityGeneration) {
         mutableStateOf<org.tsuyomi.source.extensionmanager.SourceFavoriteWriteLease?>(null)
     }
     val currentMirrorEntry by nav.currentBackStackEntryAsState()
-    LaunchedEffect(packageInfo, owner.credentialGeneration, currentMirrorEntry === entry, renewalPending) {
+    LaunchedEffect(packageInfo, owner.credentialGeneration, handoverGeneration, currentMirrorEntry === entry, renewalPending) {
         if (currentMirrorEntry !== entry || renewalPending) return@LaunchedEffect
         if (owner.flow.open(packageInfo) !in setOf(SourceSessionOpenResult.UNAVAILABLE, SourceSessionOpenResult.SUPERSEDED)) modern.restoreFavorites()
     }
@@ -978,18 +978,19 @@ internal fun ModernSourceMirror(owner: SourceRouteOwner, nav: NavHostController,
             onReadAgain = { owner.navigateToCookieReadPreviewOrLogin() },
             onOpen = { book -> scope.launch(Dispatchers.Main.immediate) {
                 if (owner.cookieReadPreviewDisplay(entry.id) == preview) owner.openFavoriteDetail(packageInfo, book, entry)
-            } })
+            } }, onKeep = { book -> owner.keepFavoritePreviewBook(entry.id, preview, book) })
         return
     }
     val selectedBook = books.singleOrNull { remoteLibrarySelectionId(it) in selected }
     val metadataChanged = if (bound) modern.favoriteMetadataChanged else emptySet()
-    val artwork = remember(packageInfo, owner.credentialGeneration, owner.flow.mediaRetirement) { FavoriteMirrorArtwork() }
-    var refreshingBooks by remember(packageInfo, owner.credentialGeneration) { mutableStateOf(false) }
-    var bookRefreshMessage by remember(packageInfo, owner.credentialGeneration) { mutableStateOf<String?>(null) }
+    val artwork = remember(packageInfo, owner.credentialGeneration, handoverGeneration, owner.flow.mediaRetirement) { FavoriteMirrorArtwork() }
+    var refreshingBooks by remember(packageInfo, owner.credentialGeneration, handoverGeneration) { mutableStateOf(false) }
+    var bookRefreshMessage by remember(packageInfo, owner.credentialGeneration, handoverGeneration) { mutableStateOf<String?>(null) }
     val canRefreshBooks = bound && owner.installer.isSourceEnabled(packageInfo.manifest.sourceId.value)
     val resources = LocalResources.current
     val favoriteFailure = pullDisabled ?: modern.failure?.takeIf { bound && modern.ownsReadFailure("favorites", entry.id) }
     val state = when {
+        handoverGeneration == null -> RemoteLibraryViewState.VERIFICATION_REQUIRED
         books.isEmpty() && favoriteFailure in setOf("login-required", "session-expired") -> RemoteLibraryViewState.LOGIN_REQUIRED
         books.isEmpty() && favoriteFailure == "verification-required" -> RemoteLibraryViewState.VERIFICATION_REQUIRED
         modern.isReadingFavorites(entry.id) && books.isEmpty() -> RemoteLibraryViewState.LOADING
@@ -1013,7 +1014,7 @@ internal fun ModernSourceMirror(owner: SourceRouteOwner, nav: NavHostController,
             bookRefreshMessage = null
             owner.beginExplicitNativeRead()
             val before = modern.localPublicationGeneration
-            modern.pullFavorites(recoveryOwnerId = entry.id)
+            modern.pullFavorites(recoveryOwnerId = entry.id) { nav.currentBackStackEntry === entry }
             if (modern.localPublicationGeneration != before && modern.canNotifyLocalPublication(packageInfo.manifest.sourceId.value)) owner.notifyLibraryChanged()
         } }),
         onToggleSelection = { book -> val id = remoteLibrarySelectionId(book); selected = if (id in selected) selected - id else selected + id },
@@ -1022,7 +1023,10 @@ internal fun ModernSourceMirror(owner: SourceRouteOwner, nav: NavHostController,
             modern.copyFavorites(books.filter { selected.isEmpty() || remoteLibrarySelectionId(it) in selected }.mapTo(linkedSetOf()) { it.identity })
             selected = emptySet()
             if (modern.localPublicationGeneration != before && modern.canNotifyLocalPublication(packageInfo.manifest.sourceId.value)) owner.notifyLibraryChanged()
-        } }), onOpenVerification = { owner.navigateToModernReadVerification("favorites") },
+        } }), onOpenVerification = {
+            if (handoverGeneration == null) owner.navigateToVerificationFor(packageInfo)
+            else owner.navigateToModernReadVerification("favorites", packageInfo)
+        },
         onOpenBook = { book -> scope.launch(Dispatchers.Main.immediate) {
             if (!mounted()) return@launch
             if (owner.openFavoriteDetail(packageInfo, book, entry) && book.identity in metadataChanged)
@@ -1050,10 +1054,11 @@ internal fun ModernSourceMirror(owner: SourceRouteOwner, nav: NavHostController,
         coverState = { book -> artwork.coverState(owner.flow, book, packageInfo, nav, entry,
             foreground = currentMirrorEntry === entry, resolveMissing = canRefreshBooks && !refreshingBooks && !modern.working,
             mounted = ::mounted) },
-        websiteRemovalAvailable = modern.favoriteWriteUnavailableReason(packageInfo, false) == null,
+        websiteRemovalAvailable = modern.favoritesCompleteForDisplay && modern.favoriteWriteUnavailableReason(packageInfo, false) == null,
         unresolvedBookOperations = modern.unresolvedFavoriteOperations,
-        removeConfirmationBook = removeBook,
+        removeConfirmationBook = removeBook.takeIf { modern.favoritesCompleteForDisplay },
         onRequestRemoveBook = { book ->
+            if (!mounted() || !modern.favoritesCompleteForDisplay) return@RemoteLibraryScreen
             val options = owner.installer.sourcePolicies[book.identity.sourceId]
             removeLease = options?.let { modern.captureFavoriteAction(packageInfo, book, false, it) }
             removeBook = book.takeIf { removeLease != null }
@@ -1063,8 +1068,10 @@ internal fun ModernSourceMirror(owner: SourceRouteOwner, nav: NavHostController,
             val lease = removeLease
             removeBook = null; removeLease = null
             if (lease != null) scope.launch {
+                fun current() = nav.currentBackStackEntry === entry && mounted() && modern.favoritesCompleteForDisplay
+                if (!current()) return@launch
                 val before = modern.localPublicationGeneration
-                val result = modern.setFavorite(book, false, lease)
+                val result = modern.setFavorite(book, false, lease, ::current)
                 if (modern.localPublicationGeneration != before && modern.canNotifyLocalPublication(book.identity.sourceId)) {
                     if (result == RemoteMutationUiResult.Confirmed) selected = selected - remoteLibrarySelectionId(book)
                     owner.notifyLibraryChanged()
@@ -1076,7 +1083,10 @@ internal fun ModernSourceMirror(owner: SourceRouteOwner, nav: NavHostController,
 
 @Composable
 private fun CookieReadPreviewList(preview: CookieReadPreviewResult,
-    title: String, nav: NavHostController, onReadAgain: () -> Unit, onOpen: (SourceBookSummary) -> Unit) {
+    title: String, nav: NavHostController, onReadAgain: () -> Unit, onOpen: (SourceBookSummary) -> Unit,
+    onKeep: (suspend (SourceBookSummary) -> Boolean)? = null) {
+    val scope = rememberCoroutineScope()
+    var keepResults by remember(preview) { mutableStateOf(emptyMap<String, Boolean>()) }
     Scaffold(topBar = { TsuyomiTopBar(title, onNavigateUp = { nav.navigateUp() }, actions = listOf(
         TsuyomiTopBarAction(TsuyomiIcons.Refresh, stringResource(R.string.cookie_read_preview), onReadAgain))) }) { padding ->
         LazyColumn(Modifier.fillMaxSize().padding(padding), contentPadding = PaddingValues(16.dp),
@@ -1085,6 +1095,17 @@ private fun CookieReadPreviewList(preview: CookieReadPreviewResult,
             if (preview.books.isEmpty()) item { ModernAccountText(stringResource(R.string.cookie_read_preview_no_rows)) }
             items(preview.books, key = ::remoteLibrarySelectionId) { book ->
                 TsuyomiNavigationCard(title = book.title, supportingText = book.author, onClick = { onOpen(book) })
+                if (onKeep != null) {
+                    val key = remoteLibrarySelectionId(book)
+                    val kept = keepResults[key]
+                    TsuyomiButton(
+                        text = stringResource(if (kept == true) R.string.cookie_preview_book_kept else R.string.cookie_preview_keep_book),
+                        style = TsuyomiButtonStyle.TEXT,
+                        enabled = kept != true,
+                        onClick = { scope.launch { keepResults = keepResults + (key to onKeep(book)) } },
+                    )
+                    if (kept == false) ModernAccountText(stringResource(R.string.cookie_preview_keep_failed))
+                }
             }
         }
     }
@@ -1163,10 +1184,10 @@ internal fun modernFailureMessage(code: String): String {
         "cookie-metadata-provider-unsupported" -> R.string.cookie_metadata_provider_unsupported
         "account-unconfirmed" -> R.string.modern_source_account_unknown
         "login-required" -> R.string.modern_source_login_required
-        "session-expired" -> R.string.modern_source_login_failure
+        "session-expired", "source-reverification-required" -> R.string.modern_source_login_failure
         "verification-required" -> R.string.modern_source_verification_failure
         "cancelled" -> R.string.modern_source_cancelled
-        "incomplete", "capped", "cursor-expired" -> R.string.modern_source_incomplete
+        "incomplete", "capped", "cursor-expired", "incomplete-page", "page-limit" -> R.string.modern_source_incomplete
         "access-denied", "method-rejected" -> R.string.modern_source_denied
         "rate-limited" -> R.string.modern_source_rate_limit
         "server-unavailable", "maintenance" -> R.string.modern_source_unavailable
@@ -1198,7 +1219,7 @@ internal fun favoriteWriteUnavailableMessageResource(code: String): Int {
         "favorite-remove-policy-unverified" -> R.string.modern_source_write_remove_policy_missing
         "account-unconfirmed" -> R.string.modern_source_account_unknown
         "login-required" -> R.string.modern_source_login_required
-        "session-expired" -> R.string.modern_source_login_failure
+        "session-expired", "source-reverification-required" -> R.string.modern_source_login_failure
         "favorite-account-identity-missing" -> R.string.modern_source_write_account_missing
         "favorite-owner-retired", "cancelled" -> R.string.modern_source_write_owner_retired
         "source-not-installed" -> R.string.remote_destination_source_missing

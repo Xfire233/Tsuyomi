@@ -33,6 +33,8 @@ import org.tsuyomi.shared.librarydomain.CollectionKind
 import org.tsuyomi.shared.librarydomain.LibraryCollection
 import org.tsuyomi.shared.librarydomain.LibraryEntry
 import org.tsuyomi.shared.librarydomain.LibraryBook
+import org.tsuyomi.shared.librarydomain.UpdateAccess
+import org.tsuyomi.shared.librarydomain.UpdateSourceAdmission
 import org.tsuyomi.core.database.RoomLibraryRepository
 import org.tsuyomi.core.database.CollectionDeletionPlan
 import org.tsuyomi.core.database.CollectionDeletionPolicy
@@ -96,7 +98,7 @@ internal class LibraryFlowController private constructor(
     initialFirstVisibleIndex: Int,
     initialFirstVisibleOffset: Int,
 ) {
-    private var sourceMirrorSnapshot: suspend (String) -> org.tsuyomi.shared.librarydomain.RemoteMirrorSnapshot? = repository::remoteMirrorSnapshot
+    private var sourceMirrorSnapshot: suspend (String) -> org.tsuyomi.shared.librarydomain.RemoteMirrorSnapshot? = { null }
 
     fun configureSourceMirrorSnapshots(provider: suspend (String) -> org.tsuyomi.shared.librarydomain.RemoteMirrorSnapshot?) {
         sourceMirrorSnapshot = provider
@@ -107,6 +109,17 @@ internal class LibraryFlowController private constructor(
     fun configureSourceReconciliationOwners(provider: suspend (String) -> String?) {
         sourceReconciliationOwner = provider
     }
+
+    private var updateApplication: TsuyomiApplication? = null
+
+    fun configureUpdateAccess(application: TsuyomiApplication) {
+        updateApplication = application
+    }
+
+    private suspend fun UpdateAccess.readUpdateAdmissions(sourceIds: Set<String>): Map<String, UpdateSourceAdmission> =
+        sourceIds.mapNotNull { sourceId ->
+            current(sourceId)?.takeIf { it.read != null }?.let { sourceId to it }
+        }.toMap()
 
     private suspend fun ownedEntries(entries: List<LibraryEntry>, owners: MutableMap<String, String?> = mutableMapOf()): List<LibraryEntry> =
         entries.map { entry ->
@@ -208,6 +221,36 @@ internal class LibraryFlowController private constructor(
         sourceTagLabels = labels
     }
     private val collectionEntryCache = mutableMapOf<String, List<LibraryEntry>>()
+    private var sourceDisplayRevision = 0L
+
+    /** Retire only the affected website projection; independently kept local entries are not removed. */
+    fun retireSourceDisplay(sourceIds: Set<String>) {
+        sourceDisplayRevision++
+        fun retired(identity: BookIdentity) = identity is BookIdentity.Remote && identity.sourceId in sourceIds
+        val affectedSmartIds = if (rootEntries.any { retired(it.book.identity) }) {
+            collections.filter { it.kind == CollectionKind.SMART }.mapTo(hashSetOf()) { it.collectionId }
+        } else emptySet()
+        collectionEntryCache.keys.removeAll(affectedSmartIds)
+        if (selectedCollectionId in affectedSmartIds) clearSelection()
+        fun clearLedger(entry: LibraryEntry): LibraryEntry = if (!retired(entry.book.identity)) entry else
+            entry.copy(reconciliation = null, reconciliationOperation = null)
+        rootEntries = rootEntries.map(::clearLedger)
+        readLaterEntries = readLaterEntries.map(::clearLedger)
+        continueEntries = continueEntries.map(::clearLedger)
+        searchableEntries = searchableEntries.map(::clearLedger)
+        collectionEntryCache.replaceAll { _, entries -> entries.map(::clearLedger) }
+        val localIds = rootEntries.mapTo(hashSetOf()) { it.book.identity }
+        updatePresentationBooks = updatePresentationBooks.filterKeys { !retired(it) || it in localIds }
+        state = state.copy(entries = if (selectedCollectionId in affectedSmartIds) emptyList() else state.entries.map(::clearLedger),
+            collectionCounts = state.collectionCounts - affectedSmartIds,
+            mirrorShortcuts = state.mirrorShortcuts.mapNotNull { shortcut ->
+                if (shortcut.sourceId !in sourceIds) shortcut
+                else if (shortcut.targetId == null) shortcut.copy(count = null) else null
+            }, updates = state.updates.filterKeys { !retired(it) },
+            updateOnlyEntries = state.updateOnlyEntries.filterNot { retired(it.book.identity) },
+            updateSession = state.updateSession?.takeUnless { report -> report.reportSourceIds.any(sourceIds::contains) })
+    }
+
 
     fun configureInstalledMirrorRoots(provider: suspend () -> List<LibraryMirrorShortcut>) {
         installedMirrorRootsProvider = provider
@@ -404,6 +447,7 @@ internal class LibraryFlowController private constructor(
     }
 
     suspend fun reload(failureMessage: String) = reloadMutex.withLock {
+        val displayRevision = sourceDisplayRevision
         val selectedId = selectedCollectionId
         val hasCurrentProjection = if (selectedId == null) rootLoaded else selectedId in collectionEntryCache
         state = state.copy(
@@ -412,7 +456,7 @@ internal class LibraryFlowController private constructor(
             failure = null,
             refreshFailure = null,
         )
-        state = try {
+        try {
             preferencesRepository.migrateLegacyRootPresentation(
                 listOf(
                     SystemLibraryFilter.ALL,
@@ -427,31 +471,28 @@ internal class LibraryFlowController private constructor(
             val nextRootEntries = ownedEntries(repository.libraryEntries(), ledgerOwners)
             val nextContinueEntries = ownedEntries(repository.readerHistoryEntries(), ledgerOwners)
             val nextReadLaterEntries = ownedEntries(repository.readLaterEntries(), ledgerOwners)
-            val collectionCounts = nextCollections.associate { collection ->
-                collection.collectionId to repository.collectionEntries(collection.collectionId).size
+            val mirrorSnapshots = repository.remoteMirrorSourceRoots().map { (sourceId, displayName) ->
+                Triple(sourceId, displayName, sourceMirrorSnapshot(sourceId))
             }
-            val mirrorSnapshots = repository.remoteMirrorBindings().map { binding ->
-                binding to sourceMirrorSnapshot(binding.sourceId)
-            }
-            val snapshotMirrorShortcuts = mirrorSnapshots.flatMap { (binding, snapshot) ->
+            val snapshotMirrorShortcuts = mirrorSnapshots.flatMap { (sourceId, displayName, snapshot) ->
                 buildList {
                     add(
                         LibraryMirrorShortcut(
-                            sourceId = binding.sourceId,
+                            sourceId = sourceId,
                             targetId = null,
-                            label = binding.displayName,
-                            count = snapshot?.books?.size ?: 0,
-                            frozen = binding.frozen,
+                            label = displayName,
+                            count = snapshot?.takeIf { it.membershipComplete }?.books?.size,
+                            frozen = snapshot?.binding?.frozen == true,
                         ),
                     )
                     snapshot?.targets?.forEach { target ->
                         add(
                             LibraryMirrorShortcut(
-                                sourceId = binding.sourceId,
+                                sourceId = sourceId,
                                 targetId = target.targetId,
                                 label = target.displayName,
-                                count = snapshot.books.count { it.targetId == target.targetId },
-                                frozen = target.frozen || binding.frozen,
+                                count = if (snapshot.membershipComplete) snapshot.books.count { it.targetId == target.targetId } else null,
+                                frozen = target.frozen || snapshot.binding.frozen,
                             ),
                         )
                     }
@@ -463,7 +504,7 @@ internal class LibraryFlowController private constructor(
                 putAll(snapshotRoots)
                 installedMirrorRoots.forEach { installed ->
                     val snapshot = snapshotRoots[installed.sourceId]
-                    put(installed.sourceId, installed.copy(count = snapshot?.count ?: 0, frozen = installed.frozen || snapshot?.frozen == true))
+                    put(installed.sourceId, installed.copy(count = snapshot?.count, frozen = installed.frozen || snapshot?.frozen == true))
                 }
             }.values
             val mirrorShortcuts = rootMirrors + snapshotMirrorShortcuts.filter { it.targetId != null }
@@ -487,8 +528,8 @@ internal class LibraryFlowController private constructor(
             }
             val nextUpdatePresentationBooks = linkedMapOf<BookIdentity, LibraryBook>().apply {
                 nextRootEntries.forEach { entry -> put(entry.book.identity, entry.book) }
-                mirrorSnapshots.forEach { (binding, snapshot) ->
-                    if (!binding.frozen) snapshot?.books?.forEach { mirrorBook ->
+                mirrorSnapshots.forEach { (_, _, snapshot) ->
+                    snapshot?.takeUnless { it.binding.frozen }?.books?.forEach { mirrorBook ->
                         putIfAbsent(mirrorBook.book.identity, mirrorBook.book)
                     }
                 }
@@ -500,67 +541,96 @@ internal class LibraryFlowController private constructor(
                     presentationPreferences.websiteGroupingBySource[sourceId] == true
                 }
             val validSelectedId = selectedId?.takeIf { id -> nextCollections.any { it.collectionId == id } }
-            val nextEntries = validSelectedId?.let { id ->
-                ownedEntries(repository.collectionEntries(id), ledgerOwners).also { collectionEntryCache[id] = it }
-            } ?: when (state.filter) {
-                SystemLibraryFilter.CONTINUE -> nextContinueEntries
-                SystemLibraryFilter.READ_LATER -> nextReadLaterEntries
-                else -> nextRootEntries
+            val smartIds = nextCollections.filter { it.kind == CollectionKind.SMART }.mapTo(hashSetOf()) { it.collectionId }
+            val application = updateApplication?.takeIf { smartIds.isNotEmpty() }
+            val access = application?.updateAccess
+            val sourceIds = nextRootEntries.mapNotNullTo(hashSetOf()) { (it.book.identity as? BookIdentity.Remote)?.sourceId }
+            val admissions = access?.publish { access.readUpdateAdmissions(sourceIds) }.orEmpty()
+            val updateScopes = admissions.mapValues { requireNotNull(it.value.read).scope }
+            val now = Instant.now()
+            var selectedEntries: List<LibraryEntry> = emptyList()
+            val collectionCounts = nextCollections.associate { collection ->
+                val id = collection.collectionId
+                val entries = repository.collectionEntries(id, now, updateScopes)
+                if (id == validSelectedId) selectedEntries = ownedEntries(entries, ledgerOwners)
+                id to entries.size
             }
-            collections = nextCollections
-            rootEntries = nextRootEntries
-            readLaterEntries = nextReadLaterEntries
-            continueEntries = nextContinueEntries
-            searchableEntries = nextRootEntries + nextReadLaterEntries.filterNot { it.localMembership }
-            updatePresentationBooks = nextUpdatePresentationBooks
-            rootLoaded = true
-            selectedCollectionId = validSelectedId
-            val localIdentities = nextRootEntries.mapTo(hashSetOf()) { it.book.identity }
-            val updateOnlyEntries = state.updates.values.mapNotNull { update ->
-                nextUpdatePresentationBooks[update.identity]
-                    ?.takeIf { it.identity !in localIdentities }
-                    ?.let { book ->
-                        LibraryEntry(
-                            book = book,
-                            libraryAddedAt = book.addedAt,
-                            rating = null,
-                            localTags = emptySet(),
-                            sourceAvailable = true,
-                            reconciliation = null,
-                            localMembership = false,
-                        )
-                    }
+            val publish = publish@{ currentScopes: Boolean ->
+                if (sourceDisplayRevision != displayRevision || selectedId != selectedCollectionId) return@publish
+                // Restrict stale update-dependent projections, not root pins, manual shelves or history.
+                val nextEntries = when {
+                    validSelectedId != null -> if (currentScopes || validSelectedId !in smartIds) selectedEntries else emptyList()
+                    state.filter == SystemLibraryFilter.CONTINUE -> nextContinueEntries
+                    state.filter == SystemLibraryFilter.READ_LATER -> nextReadLaterEntries
+                    else -> nextRootEntries
+                }
+                collectionEntryCache.keys.removeAll(smartIds)
+                if (!currentScopes && validSelectedId in smartIds) clearSelection()
+                if (validSelectedId != null && (currentScopes || validSelectedId !in smartIds)) {
+                    collectionEntryCache[validSelectedId] = nextEntries
+                }
+                collections = nextCollections
+                rootEntries = nextRootEntries
+                readLaterEntries = nextReadLaterEntries
+                continueEntries = nextContinueEntries
+                searchableEntries = nextRootEntries + nextReadLaterEntries.filterNot { it.localMembership }
+                updatePresentationBooks = nextUpdatePresentationBooks
+                rootLoaded = true
+                selectedCollectionId = validSelectedId
+                val localIdentities = nextRootEntries.mapTo(hashSetOf()) { it.book.identity }
+                val updateOnlyEntries = state.updates.values.mapNotNull { update ->
+                    nextUpdatePresentationBooks[update.identity]
+                        ?.takeIf { it.identity !in localIdentities }
+                        ?.let { book ->
+                            LibraryEntry(
+                                book = book,
+                                libraryAddedAt = book.addedAt,
+                                rating = null,
+                                localTags = emptySet(),
+                                sourceAvailable = true,
+                                reconciliation = null,
+                                localMembership = false,
+                            )
+                        }
+                }
+                val restoredTab = if (validSelectedId == null) tabPresentation(state.filter) else null
+                state = state.copy(
+                    entries = nextEntries,
+                    rootNodePlacements = normalizedRootNodes.map { LibraryRootNodePlacement(it.id, it.bookOffset) },
+                    collectionCounts = if (currentScopes) collectionCounts else collectionCounts - smartIds,
+                    updateFilter = if (presentationPreferences.showUpdatesOnly) {
+                        LibraryUpdateFilter.UPDATES_ONLY
+                    } else {
+                        LibraryUpdateFilter.ALL
+                    },
+                    mirrorShortcuts = qualifyMirrorDestinations(mirrorShortcuts),
+                    websiteGroupingSourceIds = websiteGroupingSourceIds,
+                    layout = restoredTab?.layout?.let { name ->
+                        runCatching { org.tsuyomi.feature.library.LibraryLayout.valueOf(name) }.getOrNull()
+                    } ?: state.layout,
+                    sortMode = restoredTab?.sortMode?.let { name ->
+                        runCatching { LibrarySortMode.valueOf(name) }.getOrNull()
+                    } ?: state.sortMode,
+                    sortDescending = restoredTab?.sortDescending ?: state.sortDescending,
+                    firstVisibleIndex = restoredTab?.firstVisibleIndex ?: state.firstVisibleIndex,
+                    firstVisibleOffset = restoredTab?.firstVisibleOffset ?: state.firstVisibleOffset,
+                    isRootProjection = validSelectedId == null && state.filter == SystemLibraryFilter.ALL,
+                    updateOnlyEntries = updateOnlyEntries,
+                    loading = false,
+                    refreshing = false,
+                )
             }
-            val restoredTab = if (validSelectedId == null) tabPresentation(state.filter) else null
-            state.copy(
-                entries = nextEntries,
-                rootNodePlacements = normalizedRootNodes.map { LibraryRootNodePlacement(it.id, it.bookOffset) },
-                collectionCounts = collectionCounts,
-                updateFilter = if (presentationPreferences.showUpdatesOnly) {
-                    LibraryUpdateFilter.UPDATES_ONLY
-                } else {
-                    LibraryUpdateFilter.ALL
-                },
-                mirrorShortcuts = qualifyMirrorDestinations(mirrorShortcuts),
-                websiteGroupingSourceIds = websiteGroupingSourceIds,
-                layout = restoredTab?.layout?.let { name ->
-                    runCatching { org.tsuyomi.feature.library.LibraryLayout.valueOf(name) }.getOrNull()
-                } ?: state.layout,
-                sortMode = restoredTab?.sortMode?.let { name ->
-                    runCatching { LibrarySortMode.valueOf(name) }.getOrNull()
-                } ?: state.sortMode,
-                sortDescending = restoredTab?.sortDescending ?: state.sortDescending,
-                firstVisibleIndex = restoredTab?.firstVisibleIndex ?: state.firstVisibleIndex,
-                firstVisibleOffset = restoredTab?.firstVisibleOffset ?: state.firstVisibleOffset,
-                isRootProjection = validSelectedId == null && state.filter == SystemLibraryFilter.ALL,
-                updateOnlyEntries = updateOnlyEntries,
-                loading = false,
-                refreshing = false,
+            if (application == null || access == null) {
+                currentCoroutineContext().ensureActive()
+                publish(true)
+            } else application.publishSmartUpdateProjection(
+                isCurrent = { access.readUpdateAdmissions(sourceIds) == admissions },
+                publish = publish,
             )
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            state.copy(
+            state = state.copy(
                 loading = false,
                 refreshing = false,
                 failure = failureMessage.takeUnless { hasCurrentProjection },

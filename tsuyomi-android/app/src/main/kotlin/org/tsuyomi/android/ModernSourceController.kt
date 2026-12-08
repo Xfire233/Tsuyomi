@@ -24,6 +24,7 @@ import org.tsuyomi.core.database.ProtectedHistoryImport
 import org.tsuyomi.core.database.ProtectedHistoryImportOutcome
 import org.tsuyomi.core.database.ProtectedSourceAuthority
 import org.tsuyomi.core.database.ProtectedSourceObservation
+import org.tsuyomi.core.database.RemoteMirrorNeedsAlignmentException
 import org.tsuyomi.core.database.RemoteMirrorReplaceRequest
 import org.tsuyomi.core.database.RoomLibraryRepository
 import org.tsuyomi.core.database.RemoteMutationRequest
@@ -34,6 +35,7 @@ import org.tsuyomi.core.network.ProtectedSourceCookieCustody
 import org.tsuyomi.shared.librarydomain.RemoteReconciliationState
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import org.tsuyomi.core.security.CredentialStorageException
 import org.tsuyomi.core.security.SourceCredentialPartition
 import org.tsuyomi.core.security.VerifiedBrowserSessionStore
 import org.tsuyomi.shared.librarydomain.RemoteMirrorBookSnapshot
@@ -114,8 +116,13 @@ internal class ModernSourceController(
         val active = sessions.active() ?: return
         if (active.packageInfo.manifest.sourceId.value != identity.sourceId || active.packageInfo.sourcePolicy?.favorites == null) return
         val generation = ++favoriteKnowledgeGeneration
-        val owner = withContext(Dispatchers.IO) { normalizedAuthority(active) }
-        val display = withContext(Dispatchers.IO) { favoriteDisplayAuthority(active.packageInfo) }
+        val (owner, display, alignment) = withContext(Dispatchers.IO) {
+            try {
+                Triple(normalizedAuthority(active), favoriteDisplayAuthority(active.packageInfo),
+                    SourceGatewayFactory.mirrorAlignment(context, active.packageInfo))
+            } catch (_: CredentialStorageException) { null }
+            catch (_: CancellationException) { currentCoroutineContext().ensureActive(); null }
+        } ?: return
         val coroutine = currentCoroutineContext()
         fun admit() {
             coroutine.ensureActive()
@@ -124,7 +131,7 @@ internal class ModernSourceController(
         }
         var present = withContext(Dispatchers.IO) {
             SourceGatewayFactory.withSourcePublication(context) {
-                library.knownFavoriteMembership(identity, owner, displayAuthority = display, admission = ::admit)
+                library.knownFavoriteMembership(identity, owner, displayAuthority = display, mirrorAlignment = alignment, admission = ::admit)
             }
         }
         if (present == null) {
@@ -133,11 +140,13 @@ internal class ModernSourceController(
                 val proof = captured.authority?.copy(credentialAuthorityHmac = favoriteRecordAuthority(captured, custody?.authority))
                 if (proof != null) {
                     val saved = SourceGatewayFactory.withSourcePublication(context) {
-                        library.retainedProtectedFavoritesSnapshot(proof) { admit(); admitSavedData(captured, custody) }
+                        library.retainedProtectedFavoritesSnapshot(proof, mirrorAlignment = alignment) {
+                            admit(); admitSavedData(captured, custody)
+                        }
                     }
                     if (saved != null && SourceGatewayFactory.durableOwner(context, active.packageInfo, saved.first.accountId) == owner) {
                         present = SourceGatewayFactory.withSourcePublication(context) {
-                            library.knownFavoriteMembership(identity, owner, baselineAuthority = saved.first) {
+                            library.knownFavoriteMembership(identity, owner, baselineAuthority = saved.first, mirrorAlignment = alignment) {
                                 admit(); admitSavedData(captured, custody)
                             }
                         }
@@ -145,6 +154,7 @@ internal class ModernSourceController(
                 }
             } catch (_: HostCookieMetadataRequiredException) { /* Passive restoration never requests Cookie remediation. */ }
             catch (_: SourceProjectionException) { /* Unproved historical custody remains unknown. */ }
+            catch (_: CredentialStorageException) { /* Retired credentials leave membership unknown. */ }
             catch (_: CancellationException) { currentCoroutineContext().ensureActive(); admit() }
         }
         admit()
@@ -162,6 +172,7 @@ internal class ModernSourceController(
         return try { known.takeIf { normalizedAuthority(active) == known.owner &&
             (known.display == null || favoriteDisplayAuthority(packageInfo) == known.display) } }
         catch (_: CancellationException) { null }
+        catch (_: CredentialStorageException) { null }
     }
 
     private var favoriteSnapshotOperation = -1L
@@ -205,7 +216,14 @@ internal class ModernSourceController(
         if (summary.coverUrl.isNullOrBlank() || active.packageInfo.sourcePolicy == null ||
             active.packageInfo.manifest.sourceId.value != summary.identity.sourceId) return
         val client = sessions.clientFor(active) ?: return
-        val owner = withContext(Dispatchers.IO) { normalizedAuthority(active) }
+        val owner = try {
+            withContext(Dispatchers.IO) { normalizedAuthority(active) }
+        } catch (_: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            return
+        } catch (_: CredentialStorageException) {
+            return
+        }
         val capturedRetirement = retirement
         val coroutine = currentCoroutineContext()
         try {
@@ -346,24 +364,40 @@ internal class ModernSourceController(
         val origin = packageInfo.sourcePolicy?.favorites?.read?.destination?.origin ?: return@withContext false
         val proof = favoriteDisplayAuthority(packageInfo) ?: return@withContext false
         val binding = SourceCredentialPartition(proof.sourceId, origin)
-        val publisher = packageInfo.publisherFingerprint ?: return@withContext false
+        if (packageInfo.publisherFingerprint == null) return@withContext false
         val accounts = VerifiedBrowserSessionStore(context)
-        val savedAccount = accounts.durableAccount(binding, publisher)
+        val savedAccount = try {
+            SourceGatewayFactory.displayAccountId(context, packageInfo, origin)
+        } catch (_: CredentialStorageException) { return@withContext false }
         if (!page.doesNotContradictAccount(savedAccount)) return@withContext false
         val availability = library.sourceAvailability(proof.sourceId)?.takeIf { it.available } ?: return@withContext false
         val (sourceRevision, pullRevision) = requirement.favoriteRevisions ?: return@withContext false
-        val owner = SourceGatewayFactory.durableOwner(context, packageInfo)
+        val owner = proof.durableOwner
+        val alignment = try {
+            SourceGatewayFactory.mirrorAlignment(context, packageInfo)
+        } catch (_: CredentialStorageException) { return@withContext false }
         suspend fun admit() {
+            val currentDisplayAccount = try {
+                SourceGatewayFactory.displayAccountId(context, packageInfo, origin)
+            } catch (_: CredentialStorageException) {
+                throw CancellationException("Favorites browser observation retired")
+            }
+            val currentAlignment = try {
+                SourceGatewayFactory.mirrorAlignment(context, packageInfo)
+            } catch (_: CredentialStorageException) {
+                throw CancellationException("Favorites browser observation retired")
+            }
             if (!withContext(Dispatchers.Main.immediate) { routeCurrent() && cookieMetadataRequirement === requirement &&
                         sessions.active() == requirement.active && sessions.clientFor(requirement.active)?.projections === requirement.client } ||
                 favoriteDisplayAuthority(packageInfo) != proof || accounts.recordRevision(binding) != recordRevision ||
-                accounts.durableAccount(binding, publisher) != savedAccount ||
-                library.sourceAvailability(proof.sourceId) != availability || SourceGatewayFactory.durableOwner(context, packageInfo) != owner)
+                currentDisplayAccount != savedAccount ||
+                library.sourceAvailability(proof.sourceId) != availability ||
+                currentAlignment != alignment)
                 throw CancellationException("Favorites browser observation retired")
         }
-        SourceGatewayFactory.withSourcePublication(context) {
+        try { SourceGatewayFactory.withSourcePublication(context) {
             admit()
-            val retained = library.displayedProtectedFavoritesSnapshot(proof, owner, ::admit)
+            val retained = library.displayedProtectedFavoritesSnapshot(proof, mirrorAlignment = alignment, admission = ::admit)
             val now = Instant.now()
             // Use a separate, non-native authority domain: these rows cannot be used as an account or COPY lease.
             val browserAuthority = proof.copy(credentialAuthorityHmac = browserFavoriteHmac(proof))
@@ -371,12 +405,14 @@ internal class ModernSourceController(
                 RemoteMirrorBookSnapshot(mergeLibraryBook(library.book(summary.identity), summary, now), null)
             }
             library.publishProtectedMirror(RemoteMirrorReplaceRequest(proof.sourceId, packageInfo.manifest.displayName,
-                mirrored, emptyList(), now, membershipComplete = false), browserAuthority,
+                mirrored, emptyList(), now, durableOwner = owner, membershipComplete = false), browserAuthority,
                 ProtectedSourceObservation(retained?.third?.normalizedJson.orEmpty(), now.toEpochMilli()),
                 expectedSourceEnabledRevision = sourceRevision, expectedFavoritesPullRevision = pullRevision,
-                durableOwner = owner, displayAuthority = proof, browserObservation = true, admission = ::admit)
+                displayAuthority = proof, browserObservation = true,
+                mirrorAlignment = alignment, admission = ::admit)
             true
-        }
+        } } catch (_: RemoteMirrorNeedsAlignmentException) { false }
+        catch (_: CredentialStorageException) { false }
     }
 
     private fun browserFavoriteHmac(proof: ProtectedSourceAuthority): String =
@@ -441,7 +477,7 @@ internal class ModernSourceController(
     }
     fun readVerification(surface: String, ownerId: String): SourceReadVerification? =
         readRecovery?.takeIf { it.surface == surface && it.ownerId == ownerId }?.capability
-    fun renewalReadRetry(capability: SourceReadVerification, ownerId: String): (suspend () -> Unit)? {
+    fun renewalReadRetry(capability: SourceReadVerification, ownerId: String, routeCurrent: (() -> Boolean)? = null): (suspend () -> Unit)? {
         val recovery = readRecovery?.takeIf { it.ownerId == ownerId && it.capability === capability } ?: return null
         recovery.homeRetry?.let { retry ->
             val bound = HomeReadRetry(retry.append, retry.selected, retry.continuation,
@@ -449,7 +485,7 @@ internal class ModernSourceController(
             return { retryVisibleCovers(); readHome(bound.append, bound.selected, bound.selectedFilter, ownerId, bound) }
         }
         recovery.favoritesRetry?.let { retry ->
-            return { readFavorites(ownerId, retry.copy(verification = capability)) }
+            return { readFavorites(ownerId, retry.copy(verification = capability), routeCurrent) }
         }
         recovery.historyRetry?.let { retry ->
             return { readHistory(ownerId, retry.copy(verification = capability)) }
@@ -496,21 +532,13 @@ internal class ModernSourceController(
     internal fun favoritePresence(packageInfo: VerifiedHxpPackage, identity: BookIdentity.Remote): Boolean? {
         knownFavorite(packageInfo, identity)?.let { return it.present }
         currentFavoriteTarget(packageInfo, identity)?.let { return it.present }
-        val generation = authorityGeneration
-        val observedAt = favoriteSnapshotObservedAt ?: return null
-        val authority = favoriteSnapshotAuthority ?: return null
-        val account = statusAuthority ?: return null
-        val session = sessions.clientForDisplayOnly(packageInfo, account.ownerGeneration - epoch) ?: return null
-        if (!authenticated || packageInfo.sourcePolicy?.favorites == null ||
-            packageInfo.manifest.sourceId.value != identity.sourceId || authority.sourceId != identity.sourceId || account.sourceId != identity.sourceId ||
-            authority.packageSha256 != packageInfo.packageSha256 || account.packageSha256 != packageInfo.packageSha256 ||
-            authority.effectiveGrantFingerprint != packageInfo.effectiveGrantFingerprint || account.effectiveGrantFingerprint != packageInfo.effectiveGrantFingerprint ||
-            authority.ownerGeneration != account.ownerGeneration || authority.credentialRevision != account.credentialRevision ||
-            authority.accountId != account.accountId || account.credentialAuthorityHmac != session.credentialAuthority ||
-            account.credentialRevision != session.credentialStorageRevision) return null
+        val active = sessions.active() ?: return null
+        if (packageInfo.sourcePolicy?.favorites == null || identity.sourceId != packageInfo.manifest.sourceId.value ||
+            active.packageInfo.packageSha256 != packageInfo.packageSha256 ||
+            active.packageInfo.effectiveGrantFingerprint != packageInfo.effectiveGrantFingerprint ||
+            favoriteSnapshotAuthority?.sourceId != identity.sourceId || favoritesObservedAt == null) return null
         val present = favoriteSnapshotBooks.any { it.identity == identity }
-        if (!present && !favoriteSnapshotMembershipComplete) return null
-        return if (generation == authorityGeneration && favoritesObservedAt == observedAt) present else null
+        return present.takeIf { it || favoriteSnapshotMembershipComplete }
     }
 
     /** A mounted snapshot keeps its identity when its own subsequent operation evolves native cookies. */
@@ -538,9 +566,11 @@ internal class ModernSourceController(
     }
 
     /** The saved actor's shelf is independent of the process-local native COPY lineage. */
-    private fun hasCurrentFavoriteSnapshot(): Boolean = admitsSnapshot { favoriteSnapshotCookieAdmission?.admitDisplay() }
+    private fun hasCurrentFavoriteSnapshot(): Boolean = sessions.active() != null &&
+        favoriteSnapshotCookieAdmission?.let { admitsSnapshot { it.admitDisplay() } } == true
     val favoritesKnownEmpty: Boolean get() = favoriteSnapshotMembershipComplete && favoritesObservedAt != null && favorites.isEmpty()
-    private fun hasCurrentHistorySnapshot(): Boolean = hasCurrentSnapshot(historySnapshotCookieAdmission)
+    val favoritesCompleteForDisplay: Boolean get() = favoriteSnapshotMembershipComplete && hasCurrentFavoriteSnapshot()
+    private fun hasCurrentHistorySnapshot(): Boolean = sessions.active() != null && hasCurrentSnapshot(historySnapshotCookieAdmission)
     private fun hasCurrentSnapshot(admission: SnapshotCookieAdmission?): Boolean = admitsSnapshot { admission?.invoke() }
 
     private inline fun admitsSnapshot(admit: () -> Unit): Boolean = try {
@@ -548,6 +578,7 @@ internal class ModernSourceController(
         true
     } catch (_: CancellationException) { false }
     catch (_: SourceProjectionException) { false }
+    catch (_: CredentialStorageException) { false }
 
     /** Opening a mirrored book's Detail clears its mark in the mounted complete mirror only. */
     suspend fun acknowledgeFavoriteMetadata(book: BookIdentity.Remote) {
@@ -564,6 +595,7 @@ internal class ModernSourceController(
 
     /** Display projection from captured policy/session/account authority; never authorizes a write. */
     fun favoriteWriteUnavailableReason(packageInfo: VerifiedHxpPackage, present: Boolean): String? {
+        if (!SourceGatewayFactory.canUseOwner(context, packageInfo)) return "source-reverification-required"
         val readinessGeneration = authorityGeneration
         val account = statusAuthority
         val session = sessions.clientForDisplayOnly(packageInfo, account?.ownerGeneration?.minus(epoch))
@@ -667,7 +699,10 @@ internal class ModernSourceController(
             book.identity.sourceId != packageInfo.manifest.sourceId.value || authority == "anonymous" ||
             packageInfo.publisherIdentity !is HxpPublisherIdentity.Signed ||
             "remote-library:write:${if (present) "add" else "remove"}" !in packageInfo.effectiveCapabilities) return null
-        if (authority != SourceGatewayFactory.searchCredentialAuthority(context, packageInfo) || revision != revisions(packageInfo)) return null
+        val currentAuthority = try {
+            SourceGatewayFactory.searchCredentialAuthority(context, packageInfo) to revisions(packageInfo)
+        } catch (_: CredentialStorageException) { return null }
+        if (authority != currentAuthority.first || revision != currentAuthority.second) return null
         val client = session.projections ?: return null
         val cookieCustody = try { client.captureFavoriteCookieCustody() }
         catch (_: HostCookieMetadataRequiredException) { requireCookieMetadataCompletion(); return null }
@@ -707,10 +742,13 @@ internal class ModernSourceController(
         if (active.packageInfo.manifest.sourceId.value != sourceId) return false
         val session = sessions.clientFor(active) ?: return false
         val authority = statusAuthority ?: return false
+        val currentAuthority = try {
+            SourceGatewayFactory.searchCredentialAuthority(context, active.packageInfo) to revisions(active.packageInfo)
+        } catch (_: CredentialStorageException) { return false }
         return authority.packageSha256 == active.packageInfo.packageSha256 && authority.ownerGeneration == epoch + active.ownerGeneration &&
             session.credentialAuthority == authority.credentialAuthorityHmac && session.credentialStorageRevision == authority.credentialRevision &&
-            session.credentialAuthority == SourceGatewayFactory.searchCredentialAuthority(context, active.packageInfo) &&
-            session.credentialStorageRevision == revisions(active.packageInfo)
+            session.credentialAuthority == currentAuthority.first &&
+            session.credentialStorageRevision == currentAuthority.second
     }
 
     fun canNotifyLocalPublication(sourceId: String): Boolean =
@@ -805,8 +843,9 @@ internal class ModernSourceController(
                     confirmed = try {
                         SourceGatewayFactory.withSourcePublication(context) {
                             library.confirmNativeFavoriteMutation(id, book.identity, if (present) "ADD" else "REMOVE", accepted, Instant.now(),
-                                displayAuthority = requireNotNull(captured.authenticatedAuthority)) {
+                                displayAuthority = requireNotNull(captured.authenticatedAuthority), mirrorAlignment = captured.mirrorAlignment) {
                                 admitFavoriteWrite(captured.active.packageInfo, lease)
+                                admitProtectedOwner(captured, requireNotNull(captured.authenticatedAuthority))
                                 result.admit()
                             }
                         }
@@ -929,8 +968,24 @@ internal class ModernSourceController(
         }
     }
 
-    private fun durableOwner(captured: Captured): String = SourceGatewayFactory.durableOwner(context,
-        captured.active.packageInfo, captured.authenticatedAuthority?.accountId)
+    private fun durableOwner(captured: Captured): String =
+        captured.authenticatedAuthority?.durableOwner ?: captured.durableOwner
+
+    private fun admitProtectedOwner(captured: Captured, authority: ProtectedSourceAuthority) {
+        val packageInfo = captured.active.packageInfo
+        val currentOwner = try {
+            SourceGatewayFactory.durableOwner(context, packageInfo)
+        } catch (_: CredentialStorageException) {
+            throw CancellationException("Protected observation owner retired")
+        }
+        val currentAlignment = try {
+            SourceGatewayFactory.mirrorAlignment(context, packageInfo)
+        } catch (_: CredentialStorageException) {
+            throw CancellationException("Protected observation owner retired")
+        }
+        if (currentOwner != authority.durableOwner || currentAlignment != captured.mirrorAlignment)
+            throw CancellationException("Protected observation owner retired")
+    }
 
     private suspend fun reconcileFavoriteRecords(captured: Captured, bookId: String? = null): Int {
         val authority = captured.authenticatedAuthority ?: throw SourceProjectionException(SourceFailureCodeV1.LOGIN_REQUIRED)
@@ -955,7 +1010,11 @@ internal class ModernSourceController(
                     admitReadback()
                     admitTarget(record.remoteBookId)
                     if (statusAuthority != authority) throw SourceProjectionException(SourceFailureCodeV1.CANCELLED)
-                    library.observeRemoteMutation(record, Instant.now())
+                    library.observeRemoteMutation(record, Instant.now()) {
+                        admitTarget(record.remoteBookId)
+                        admitProtectedOwner(captured, authority)
+                        if (statusAuthority != authority) throw SourceProjectionException(SourceFailureCodeV1.CANCELLED)
+                    }
                 }
             }
             if (changed) observed++
@@ -1027,8 +1086,8 @@ internal class ModernSourceController(
 
     private data class Captured(
         val active: ActiveSourceSession, val client: SourceExtensionClient,
-        val hmac: String, val revisions: String, val retirement: Long,
-        val authority: ProtectedSourceAuthority?, val lease: SourceReadLease,
+        val hmac: String, var revisions: String, val retirement: Long,
+        var authority: ProtectedSourceAuthority?, val lease: SourceReadLease,
         val admit: suspend () -> Unit,
         var authenticatedAuthority: ProtectedSourceAuthority? = null,
         var favoriteReadbackAdmission: (suspend () -> Unit)? = null,
@@ -1036,6 +1095,8 @@ internal class ModernSourceController(
         var favoriteReadbackAuthority: String? = null,
         val sourceEnabledRevision: Long,
         val favoritesPullRevision: Long,
+        var durableOwner: String,
+        var mirrorAlignment: String?,
         var mutationAccepted: Boolean = false,
         var favoritesPullRequired: Boolean = false,
         var favoriteRecoveryRecords: List<org.tsuyomi.shared.librarydomain.RemoteReconciliationRecord> = emptyList(),
@@ -1092,8 +1153,19 @@ internal class ModernSourceController(
         if (requireSourceEnabled && options?.sourceEnabled == false) throw SourceOptionRetired("source-disabled")
         val sourceRevision = options?.sourceEnabledRevision ?: 0L
         val pullRevision = options?.favoritesPullRevision ?: 0L
-        val hmac = SourceGatewayFactory.searchCredentialAuthority(context, packageInfo)
-        val revision = revisions(packageInfo)
+        val hmac: String
+        val revision: String
+        val alignment: String?
+        val durableOwner: String
+        try {
+            hmac = SourceGatewayFactory.searchCredentialAuthority(context, packageInfo)
+            revision = revisions(packageInfo)
+            alignment = SourceGatewayFactory.mirrorAlignment(context, packageInfo)
+            durableOwner = SourceGatewayFactory.durableOwner(context, packageInfo)
+        } catch (_: CredentialStorageException) {
+            throw CancellationException("Source owner retired")
+        }
+        val handover = SourceGatewayFactory.ownerGeneration(context, packageInfo) ?: throw CancellationException("Source owner retired")
         val session = sessions.clientFor(active)
         if (session?.credentialAuthority != hmac || session?.credentialStorageRevision != revision) {
             withContext(Dispatchers.Main.immediate) {
@@ -1132,8 +1204,20 @@ internal class ModernSourceController(
                         (current?.favoritesPullEnabled == false || (current?.favoritesPullRevision ?: 0L) != pullRevision))
                         throw SourceOptionRetired("favorites-pull-disabled")
                 }
+                val expectedRevision = captured?.revisions ?: revision
+                val currentHmac = try {
+                    SourceGatewayFactory.searchCredentialAuthority(context, packageInfo)
+                } catch (_: CredentialStorageException) {
+                    throw CancellationException("Source authority retired")
+                }
+                val currentRevision = try {
+                    revisions(packageInfo)
+                } catch (_: CredentialStorageException) {
+                    throw CancellationException("Source authority retired")
+                }
                 if (retirement != capturedRetirement || sessions.clientFor(active)?.projections !== client ||
-                    SourceGatewayFactory.searchCredentialAuthority(context, packageInfo) != hmac || revisions(packageInfo) != revision ||
+                    currentHmac != hmac || currentRevision != expectedRevision ||
+                    SourceGatewayFactory.ownerGeneration(context, packageInfo) != handover ||
                     library.sourceAvailability(sourceId) != availability || !availability.available ||
                     packageInfo.effectiveGrantFingerprint != grant
                 ) throw CancellationException("Source authority retired")
@@ -1142,7 +1226,8 @@ internal class ModernSourceController(
         }
         admission()
         val authority = hmac.takeIf { it != "anonymous" }?.let {
-            ProtectedSourceAuthority(sourceId, packageInfo.packageSha256, grant, it, revision, owner)
+            ProtectedSourceAuthority(sourceId, packageInfo.packageSha256, grant, it, revision, owner, durableOwner,
+                mirrorAlignment = alignment)
         }
         withContext(Dispatchers.Main.immediate) {
             if (visibleAuthority != authority) {
@@ -1168,19 +1253,24 @@ internal class ModernSourceController(
         trace?.pass(SourceReadTrace.Stage.AUTHORITY_CAPTURE)
         Captured(active, client, hmac, revision, capturedRetirement, authority,
             SourceReadLease(sourceId, packageInfo.packageSha256, grant, nativeRevision, owner, hmac, admission), admission,
-            sourceEnabledRevision = sourceRevision, favoritesPullRevision = pullRevision).also { captured = it }
+            sourceEnabledRevision = sourceRevision, favoritesPullRevision = pullRevision,
+            durableOwner = durableOwner, mirrorAlignment = alignment).also { captured = it }
     }
 
     private fun favoriteDisplayAuthority(packageInfo: VerifiedHxpPackage): ProtectedSourceAuthority? {
-        val hmac = SourceGatewayFactory.searchCredentialAuthority(context, packageInfo)
         val grant = packageInfo.effectiveGrantFingerprint ?: return null
-        return if (hmac == "anonymous") null else ProtectedSourceAuthority(packageInfo.manifest.sourceId.value,
-            packageInfo.packageSha256, grant, hmac, revisions(packageInfo), 0)
+        return try {
+            val hmac = SourceGatewayFactory.searchCredentialAuthority(context, packageInfo)
+            if (hmac == "anonymous") null else ProtectedSourceAuthority(packageInfo.manifest.sourceId.value,
+                packageInfo.packageSha256, grant, hmac, revisions(packageInfo), 0,
+                SourceGatewayFactory.durableOwner(context, packageInfo),
+                mirrorAlignment = SourceGatewayFactory.mirrorAlignment(context, packageInfo))
+        } catch (_: CredentialStorageException) { null }
     }
 
     /** Passive Room read; resolves the requested installed source independently of Browse. */
     suspend fun libraryMirrorSnapshot(packageInfo: VerifiedHxpPackage): org.tsuyomi.shared.librarydomain.RemoteMirrorSnapshot? =
-        retainedFavoriteShelf(packageInfo)?.snapshot?.second
+        retainedFavoriteShelf(packageInfo)?.let { shelf -> shelf.snapshot.second.takeIf { it.books.isNotEmpty() || shelf.complete } }
 
     // Used only for the mounted source. The package-qualified overload is used by Library.
     suspend fun libraryMirrorSnapshot(sourceId: String): org.tsuyomi.shared.librarydomain.RemoteMirrorSnapshot? =
@@ -1188,58 +1278,71 @@ internal class ModernSourceController(
 
     private class RetainedFavoriteShelf(
         val snapshot: Triple<ProtectedSourceAuthority, org.tsuyomi.shared.librarydomain.RemoteMirrorSnapshot, ProtectedSourceObservation>,
+        val complete: Boolean,
         val historical: Boolean = false,
     )
 
     private suspend fun retainedFavoriteShelf(packageInfo: VerifiedHxpPackage): RetainedFavoriteShelf? = withContext(Dispatchers.IO) {
-        val proof = favoriteDisplayAuthority(packageInfo) ?: return@withContext null
-        val availability = library.sourceAvailability(proof.sourceId)?.takeIf {
-            it.available && it.verifiedVersion == packageInfo.manifest.version.original
-        } ?: return@withContext null
-        val owner = SourceGatewayFactory.durableOwner(context, packageInfo)
-        suspend fun admit() {
-            if (favoriteDisplayAuthority(packageInfo) != proof || library.sourceAvailability(proof.sourceId) != availability ||
-                library.sourceRemotePolicy(proof.sourceId)?.capabilitySetFingerprint != proof.effectiveGrantFingerprint ||
-                SourceGatewayFactory.durableOwner(context, packageInfo) != owner)
-                throw CancellationException("Favorites display owner retired")
-        }
         try {
-            val saved = SourceGatewayFactory.withSourcePublication(context) {
-                library.displayedProtectedFavoritesSnapshot(proof, owner, ::admit)
+            val generation = SourceGatewayFactory.ownerGeneration(context, packageInfo) ?: return@withContext null
+            val proof = favoriteDisplayAuthority(packageInfo) ?: return@withContext null
+            val availability = library.sourceAvailability(proof.sourceId)?.takeIf {
+                it.available && it.verifiedVersion == packageInfo.manifest.version.original
+            } ?: return@withContext null
+            val owner = SourceGatewayFactory.durableOwner(context, packageInfo)
+            val alignment = SourceGatewayFactory.mirrorAlignment(context, packageInfo)
+            suspend fun admit() {
+                if (favoriteDisplayAuthority(packageInfo) != proof || library.sourceAvailability(proof.sourceId) != availability ||
+                    library.sourceRemotePolicy(proof.sourceId)?.capabilitySetFingerprint != proof.effectiveGrantFingerprint ||
+                    SourceGatewayFactory.durableOwner(context, packageInfo) != owner ||
+                    SourceGatewayFactory.mirrorAlignment(context, packageInfo) != alignment ||
+                    SourceGatewayFactory.ownerGeneration(context, packageInfo) != generation)
+                    throw CancellationException("Favorites display owner retired")
             }
-            if (saved != null) { admit(); return@withContext RetainedFavoriteShelf(saved) }
+            suspend fun shelf(saved: Triple<ProtectedSourceAuthority, org.tsuyomi.shared.librarydomain.RemoteMirrorSnapshot, ProtectedSourceObservation>,
+                historical: Boolean = false): RetainedFavoriteShelf = RetainedFavoriteShelf(saved,
+                library.protectedFavoritesMembershipComplete(saved.first, ::admit) == true, historical)
+            val saved = SourceGatewayFactory.withSourcePublication(context) {
+                library.displayedProtectedFavoritesSnapshot(proof, mirrorAlignment = alignment, admission = ::admit)?.let { shelf(it) }
+            }
+            if (saved != null) { admit(); return@withContext saved }
             val active = sessions.active()?.takeIf { it.packageInfo.packageSha256 == proof.packageSha256 &&
                 it.packageInfo.effectiveGrantFingerprint == proof.effectiveGrantFingerprint }
-            val client = active?.let { sessions.clientFor(it)?.projections }
-            if (client == null) return@withContext null
+            val client = active?.let { sessions.clientFor(it)?.projections } ?: return@withContext null
             // Only rows without a saved display proof depend on the original native cookie lineage.
             val custody = client.captureFavoriteCookieCustody()
             val native = proof.copy(credentialAuthorityHmac = favoriteRecordAuthority(packageInfo, proof.credentialAuthorityHmac, custody?.authority))
             val historical = SourceGatewayFactory.withSourcePublication(context) {
-                library.retainedProtectedFavoritesSnapshot(native) { admit(); custody?.admit() }
+                library.retainedProtectedFavoritesSnapshot(native, mirrorAlignment = alignment) { admit(); custody?.admit() }
+                    ?.let { shelf(it, historical = true) }
             }
             admit()
-            historical?.let { RetainedFavoriteShelf(it, historical = true) }
+            historical
         } catch (_: HostCookieMetadataRequiredException) { null }
         catch (_: SourceProjectionException) { null }
         catch (_: CancellationException) { currentCoroutineContext().ensureActive(); null }
+        catch (_: CredentialStorageException) { null }
     }
 
     /** Durable cache identity is never the live request generation, grant or ciphertext revision. */
     fun normalizedAuthority(active: ActiveSourceSession): String {
         val packageInfo = active.packageInfo
         val session = sessions.clientFor(active) ?: throw CancellationException("Source cache owner retired")
-        if (packageInfo.sourcePolicy != null &&
-            (session.credentialAuthority != SourceGatewayFactory.searchCredentialAuthority(context, packageInfo) ||
-                session.credentialStorageRevision != revisions(packageInfo))) throw CancellationException("Source cache credentials retired")
-        val owner = SourceGatewayFactory.durableOwner(context, packageInfo)
-        if (normalizedPartition == (active to owner)) return owner
-        if (packageInfo.sourcePolicy != null) {
-            val previous = SourceSearchStore.digest("${packageInfo.packageSha256}\u0000${packageInfo.effectiveGrantFingerprint}\u0000${session.credentialAuthority}\u0000${session.credentialStorageRevision}")
-            normalizedStore.bindAuthority(owner, previous)
+        try {
+            if (packageInfo.sourcePolicy != null &&
+                (session.credentialAuthority != SourceGatewayFactory.searchCredentialAuthority(context, packageInfo) ||
+                    session.credentialStorageRevision != revisions(packageInfo))) throw CancellationException("Source cache credentials retired")
+            val owner = SourceGatewayFactory.durableOwner(context, packageInfo)
+            if (normalizedPartition == (active to owner)) return owner
+            if (packageInfo.sourcePolicy != null) {
+                val previous = SourceSearchStore.digest("${packageInfo.packageSha256}\u0000${packageInfo.effectiveGrantFingerprint}\u0000${session.credentialAuthority}\u0000${session.credentialStorageRevision}")
+                normalizedStore.bindAuthority(owner, previous)
+            }
+            normalizedPartition = active to owner
+            return owner
+        } catch (_: CredentialStorageException) {
+            throw CancellationException("Source cache credentials retired")
         }
-        normalizedPartition = active to owner
-        return owner
     }
 
     /** Shared real lease seam for the separate forum adapter. */
@@ -1342,15 +1445,64 @@ internal class ModernSourceController(
 
     private suspend fun acceptAccount(captured: Captured, observation: SourceAccountObservation) {
         val accountId = observation.accountId
+        var promoted = false
         if (observation.state == "authenticated" && accountId != null) withContext(Dispatchers.IO) {
-            org.tsuyomi.core.security.SourceCredentialStore(context).withMutation {
-                captured.admit()
-                SourceGatewayFactory.observeDurableAccount(context, captured.active.packageInfo, accountId)
-                captured.admit()
+            SourceGatewayFactory.withSourcePublication(context) {
+                val store = (context.applicationContext as? TsuyomiApplication)?.sourceCredentials
+                    ?: org.tsuyomi.core.security.SourceCredentialStore(context)
+                store.withMutation {
+                    captured.admit()
+                    val packageInfo = captured.active.packageInfo
+                    if (SourceGatewayFactory.observeDurableAccount(context, packageInfo, accountId)) {
+                        val oldRevision = captured.revisions
+                        val newRevision = try {
+                            revisions(packageInfo)
+                        } catch (_: CredentialStorageException) {
+                            throw CancellationException("Source owner retired")
+                        }
+                        val newOwner = try {
+                            SourceGatewayFactory.durableOwner(context, packageInfo)
+                        } catch (_: CredentialStorageException) {
+                            throw CancellationException("Source owner retired")
+                        }
+                        val newAlignment = try {
+                            SourceGatewayFactory.mirrorAlignment(context, packageInfo)
+                        } catch (_: CredentialStorageException) {
+                            throw CancellationException("Source owner retired")
+                        }
+                        captured.revisions = newRevision
+                        captured.durableOwner = newOwner
+                        captured.mirrorAlignment = newAlignment
+                        captured.authority = captured.authority?.copy(
+                            credentialRevision = newRevision,
+                            durableOwner = newOwner,
+                            mirrorAlignment = newAlignment,
+                        )
+                        sessions.clientFor(captured.active)?.rebindPromotedRevision(oldRevision, newRevision)
+                        promoted = true
+                    }
+                    captured.admit()
+                }
             }
         }
+        val refreshedOwner = if (observation.state == "authenticated" && captured.authority != null) {
+            withContext(Dispatchers.IO) {
+                try {
+                    SourceGatewayFactory.durableOwner(context, captured.active.packageInfo)
+                } catch (_: CredentialStorageException) {
+                    throw CancellationException("Source owner retired")
+                }
+            }
+        } else null
         accountObservation = observation.takeIf { it.state == "authenticated" }
-        val proof = captured.authority?.takeIf { observation.state == "authenticated" }?.copy(accountId = observation.accountId)
+        val proof = captured.authority?.takeIf { observation.state == "authenticated" }?.let {
+            val owner = requireNotNull(refreshedOwner)
+            if (accountId == null && owner != captured.durableOwner) throw CancellationException("Source owner retired")
+            it.copy(accountId = accountId, durableOwner = owner)
+        }
+        if (promoted && captured.authority != null) {
+            visibleAuthority = captured.authority
+        }
         if (statusAuthority != proof) authorityGeneration++
         if (statusAuthority != proof) favoriteTargetObservation = null
         if (statusAuthority != null && statusAuthority != proof) {
@@ -1600,15 +1752,17 @@ internal class ModernSourceController(
             homeCacheGeneration++
         } else if (!sameProof) homeRead = null
         if (selected != null && selected.size > 16) throw SourceProjectionException(SourceFailureCodeV1.INVALID_INPUT)
-        val filters = selected?.toMap() ?: home?.takeIf { it.sourceId == sourceId }?.selectedFilters ?: savedFilters(sourceId)
+        val coldSavedFilters = !append && renewalRetry == null && selected == null && home?.takeIf { it.sourceId == sourceId } == null
+        val savedChoice = if (coldSavedFilters) savedFilters(sourceId) else emptyMap()
+        val filters = selected?.toMap() ?: home?.takeIf { it.sourceId == sourceId }?.selectedFilters ?: savedChoice
         if (filters.size > 16) throw SourceProjectionException(SourceFailureCodeV1.INVALID_INPUT)
         var advancingPrevious = false
         val previousPage = if (append) renewalRetry?.previousPage ?: home else null
-        suspend fun readPhysical(traversal: SourceHomeTraversal,
+        suspend fun readPhysical(traversal: SourceHomeTraversal, activeFilters: Map<String, String>,
             consumesPrevious: Boolean = false): SourceHomePageV2 {
             admitCurrent()
             // Recovery retains only the selected request, never an unrelated default-page probe.
-            pendingHomeReadRetry = HomeReadRetry(append, filters,
+            pendingHomeReadRetry = HomeReadRetry(append, activeFilters,
                 captured.client.homeContinuationV2(traversal), previousPage, selectedFilter)
             val page = withContext(Dispatchers.IO) {
                 if (consumesPrevious) advancingPrevious = true
@@ -1619,13 +1773,24 @@ internal class ModernSourceController(
         }
         try {
             admitCurrent()
-            val traversal = if (renewalRetry != null) {
+            var activeTraversal = if (renewalRetry != null) {
                 captured.client.renewHomeV2(captured.lease, renewalRetry.continuation,
                     renewalRetry.renewalVerification ?: throw SourceProjectionException(SourceFailureCodeV1.CURSOR_EXPIRED))
             } else if (append) previous!!.second else captured.client.beginHomeV2(captured.lease, filters)
             if (append && renewalRetry == null && filters != home?.selectedFilters) throw SourceProjectionException(SourceFailureCodeV1.INVALID_INPUT)
             admitCurrent()
-            val page = readPhysical(traversal, consumesPrevious = append && renewalRetry == null)
+            val page = try {
+                readPhysical(activeTraversal, filters, consumesPrevious = append && renewalRetry == null)
+            } catch (loginRequired: SourceProjectionException) {
+                // A saved login-gated filter (e.g. ESJZone 日轻 from an earlier logged-in session)
+                // must not trap an unauthenticated user out of the source's public default Home.
+                if (!coldSavedFilters || savedChoice.isEmpty() || loginRequired.code != SourceFailureCodeV1.LOGIN_REQUIRED) {
+                    throw loginRequired
+                }
+                activeTraversal = captured.client.beginHomeV2(captured.lease, emptyMap())
+                admitCurrent()
+                readPhysical(activeTraversal, emptyMap(), consumesPrevious = false)
+            }
             if (renewalRetry == null && selectedFilter?.second == "tag") {
                 val option = selectionPage?.filters?.singleOrNull { it.id == "tag" }?.options
                     ?.singleOrNull { it.value == filters["tag"] }
@@ -1660,7 +1825,7 @@ internal class ModernSourceController(
                 if (serial != operationSerial || generation != homeGeneration || captured.retirement != retirement) throw CancellationException("Home publication retired")
                 // No suspension between final admission, saved choice and mounted Home.
                 preferences.edit { putString(sourceId, JSONObject(page.selectedFilters).toString()) }
-                homeRead = captured to traversal
+                homeRead = captured to activeTraversal
                 home = next
                 homeNavigation = next
                 homeEvidence = captured
@@ -1741,27 +1906,35 @@ internal class ModernSourceController(
     }
 
 
-    suspend fun pullFavorites(recoveryOwnerId: String? = null) = readFavorites(recoveryOwnerId)
+    suspend fun pullFavorites(recoveryOwnerId: String? = null, routeCurrent: (() -> Boolean)? = null): Boolean {
+        val expectedOperation = operationSerial + 1
+        readFavorites(recoveryOwnerId, routeCurrent = routeCurrent)
+        return favoriteSnapshotOperation == expectedOperation && hasCurrentFavoriteSnapshot()
+    }
 
-    private suspend fun readFavorites(recoveryOwnerId: String?, retry: ListReadRetry<SourceFavoriteItemV1>? = null) =
+    private suspend fun readFavorites(recoveryOwnerId: String?, retry: ListReadRetry<SourceFavoriteItemV1>? = null,
+        routeCurrent: (() -> Boolean)? = null) =
         action(recoverySurface = "favorites", recoveryOwnerId = recoveryOwnerId, favoritesPull = true) {
         val captured = capture()
-        try { pullFavorites(captured, allowReadVerification = recoveryOwnerId != null, renewalRetry = retry) }
+        try { pullFavorites(captured, allowReadVerification = recoveryOwnerId != null, renewalRetry = retry, routeCurrent = routeCurrent) }
         catch (_: HostCookieMetadataRequiredException) {
             captured.admit()
             requireCookieMetadataCompletion("favorites", recoveryOwnerId, captured.sourceEnabledRevision to captured.favoritesPullRevision)
             return@action
         }
-        if (reconcileFavoriteRecords(captured) != 0) receipt = context.getString(R.string.modern_source_favorite_reconciled)
+        if (favoritesCompleteForDisplay && reconcileFavoriteRecords(captured) != 0)
+            receipt = context.getString(R.string.modern_source_favorite_reconciled)
     }
 
     private suspend fun pullFavorites(captured: Captured, allowReadVerification: Boolean = false,
         cookieCustody: ProtectedSourceCookieCustody? = null, renewalRetry: ListReadRetry<SourceFavoriteItemV1>? = null,
-        targetBookId: String? = null, writePrerequisite: Boolean = false) {
+        targetBookId: String? = null, writePrerequisite: Boolean = false, routeCurrent: (() -> Boolean)? = null) {
         val trace = SourceReadTrace.current()
         val publicationOperation = operationSerial
         captured.favoritesPullRequired = !writePrerequisite
         suspend fun admitPull() {
+            if (routeCurrent?.let { withContext(Dispatchers.Main.immediate) { it() } } == false)
+                throw CancellationException("Favorites route retired")
             val options = withContext(Dispatchers.IO) { library.sourceRemotePolicy(captured.lease.sourceId) }
             if (options?.sourceEnabled == false || (options?.sourceEnabledRevision ?: 0L) != captured.sourceEnabledRevision)
                 throw SourceOptionRetired("source-disabled")
@@ -1819,7 +1992,7 @@ internal class ModernSourceController(
             }
         } while (!complete)
         val observation = captured.client.listAccountObservationV1(traversal)
-        captured.admit()
+        admitPull()
         cookieCustody?.admit()
         acceptAccount(captured, observation)
         if (complete) trace?.pass(SourceReadTrace.Stage.LIST_COMPLETE, count = items.size)
@@ -1829,6 +2002,7 @@ internal class ModernSourceController(
             if (targetBookId == null) captured.client.admitListPublication(traversal)
             else captured.client.admitFavoriteTarget(traversal, targetBookId)
             captured.admit()
+            admitProtectedOwner(captured, requireNotNull(captured.authenticatedAuthority))
             if (generation != readGeneration) throw CancellationException("Favorites readback retired")
             SourceReadTrace.current()?.pass(SourceReadTrace.Stage.PUBLICATION_ADMISSION)
         }
@@ -1851,30 +2025,40 @@ internal class ModernSourceController(
             credentialAuthorityHmac = requireNotNull(captured.favoriteReadbackAuthority))
         val allRows = membershipComplete && complete
         if (!allRows && items.isEmpty()) throw SourceProjectionException(SourceFailureCodeV1.INCOMPLETE)
-        val displayAuthority = requireNotNull(captured.authority)
+        val displayAuthority = requireNotNull(captured.authority).copy(durableOwner = mirrorAuthority.durableOwner)
         val durableOwner = durableOwner(captured)
+        val alignment = captured.mirrorAlignment
         var revisions = emptyMap<BookIdentity.Remote, FavoriteRevision>()
+        var transient = false
         trace?.begin(SourceReadTrace.Stage.MIRROR_PUBLICATION)
-        val (committed, nativeCopyAvailable) = SourceGatewayFactory.withSourcePublication(context) {
+        val (committed, nativeCopyAvailable) = try { SourceGatewayFactory.withSourcePublication(context) {
             // Preserve unobserved marks on positive-only pulls, in the same publication critical section.
-            val retained = library.displayedProtectedFavoritesSnapshot(displayAuthority, durableOwner, admitReadback)
+            val retained = library.displayedProtectedFavoritesSnapshot(displayAuthority,
+                mirrorAlignment = alignment, admission = admitReadback)
             val mirrored = items.mapTo(hashSetOf()) { it.summary.identity }
             if (!allRows) retained?.second?.books?.forEach { mirrored += it.book.identity as BookIdentity.Remote }
-            val baseline = retained?.third?.normalizedJson ?: library.protectedFavoritesBaseline(mirrorAuthority, admitReadback)
+            val baseline = retained?.third?.normalizedJson ?: if (alignment == null) library.protectedFavoritesBaseline(mirrorAuthority, admitReadback) else null
             val previous = runCatching { decodeFavoriteRevisions(observation.sourceId, baseline.orEmpty(), mirrored) }.getOrDefault(emptyMap())
             revisions = previous + compareFavoriteRevisions(previous, items)
             val normalized = encodeFavoriteRevisions(revisions)
             val merged = books.map { RemoteMirrorBookSnapshot(mergeLibraryBook(library.book(it.identity), it, now), null) }
             val nativeCopyAvailable = library.publishProtectedMirror(RemoteMirrorReplaceRequest(observation.sourceId,
-                captured.active.packageInfo.manifest.displayName, merged, emptyList(), now, membershipComplete = membershipComplete && complete),
+                captured.active.packageInfo.manifest.displayName, merged, emptyList(), now,
+                durableOwner = durableOwner, membershipComplete = allRows),
                 mirrorAuthority, ProtectedSourceObservation(normalized, now.toEpochMilli()),
                 expectedSourceEnabledRevision = captured.sourceEnabledRevision,
                 expectedFavoritesPullRevision = captured.favoritesPullRevision,
-                durableOwner = durableOwner, displayAuthority = displayAuthority) {
+                displayAuthority = displayAuthority,
+                mirrorAlignment = alignment) {
                 admitReadback()
                 trace?.begin(SourceReadTrace.Stage.MIRROR_PUBLICATION)
             }
             requireNotNull(library.protectedMirrorSnapshot(mirrorAuthority, admitReadback)).books to nativeCopyAvailable
+        } } catch (_: RemoteMirrorNeedsAlignmentException) {
+            admitReadback()
+            // The fresh positives are useful on this route. Do not combine them with the unaligned shelf.
+            transient = true
+            items.map { RemoteMirrorBookSnapshot(mergeLibraryBook(null, it.summary, now), null) } to false
         }
         trace?.pass(SourceReadTrace.Stage.MIRROR_PUBLICATION, count = books.size)
         admitReadback()
@@ -1883,6 +2067,7 @@ internal class ModernSourceController(
         trace?.begin(SourceReadTrace.Stage.SNAPSHOT_PUBLICATION)
         favoriteSnapshotAuthority = mirrorAuthority
         favoriteSnapshotCookieAdmission = SnapshotCookieAdmission(displayAdmission = {
+            if (transient && routeCurrent?.invoke() == false) throw CancellationException("Favorites route retired")
             if (sessions.active() != captured.active || retirement != captured.retirement ||
                 favoriteDisplayAuthority(captured.active.packageInfo)?.copy(ownerGeneration = displayAuthority.ownerGeneration) != displayAuthority)
                 throw CancellationException("Favorite shelf owner retired")
@@ -1897,33 +2082,30 @@ internal class ModernSourceController(
         favoriteSnapshotRevisions = revisions
         favoriteSnapshotObservedAt = now
         favoriteSnapshotOperation = publicationOperation
-        if (favoriteTargetObservation?.operation?.let { it <= publicationOperation } == true) favoriteTargetObservation = null
+        if (allRows && favoriteTargetObservation?.operation?.let { it <= publicationOperation } == true) favoriteTargetObservation = null
         val knownTargets = knownFavorites.keys.filter { it.sourceId == observation.sourceId }
         for (identity in knownTargets) restoreKnownFavorite(identity)
         admitReadback()
-        markLocalPublication(captured)
+        if (!transient) markLocalPublication(captured)
         trace?.pass(SourceReadTrace.Stage.SNAPSHOT_PUBLICATION, count = books.size)
     }
 
     // Route hydration never owns native-read working/failure state, clears recovery, or requests account HTTP.
     suspend fun restoreFavorites() {
         val active = sessions.active() ?: return
+        val generation = SourceGatewayFactory.ownerGeneration(context, active.packageInfo) ?: return
         val proof = favoriteDisplayAuthority(active.packageInfo) ?: return
         val retired = retirement
         val serial = operationSerial
         val retained = retainedFavoriteShelf(active.packageInfo)
         val saved = retained?.snapshot
         fun current() = sessions.active() == active && retirement == retired && operationSerial == serial &&
-            favoriteDisplayAuthority(active.packageInfo) == proof
+            SourceGatewayFactory.ownerGeneration(context, active.packageInfo) == generation && favoriteDisplayAuthority(active.packageInfo) == proof
         if (!current()) return
         if (saved == null && favoriteSnapshotAuthority != null && hasCurrentFavoriteSnapshot()) return
         val snapshot = saved?.second
         val books = snapshot?.books?.map { it.toFavoriteSummary() }.orEmpty()
-        val complete = saved?.first?.let {
-            SourceGatewayFactory.withSourcePublication(context) { library.protectedFavoritesMembershipComplete(it) {
-                if (!current()) throw CancellationException("Favorites display owner retired")
-            } }
-        } == true
+        val complete = retained?.complete == true
         if (!current()) return
         val existingMount = favoriteSnapshotCookieAdmission?.takeIf {
             favoriteSnapshotAuthority == saved?.first && hasCurrentFavoriteSnapshot() &&
@@ -1931,7 +2113,9 @@ internal class ModernSourceController(
         }
         val mount = existingMount ?: saved?.let {
             val authority = it.first
-            val allowCopy = SourceGatewayFactory.withSourcePublication(context) {
+            val exactCredential = authority.packageSha256 == proof.packageSha256 && authority.effectiveGrantFingerprint == proof.effectiveGrantFingerprint &&
+                authority.credentialRevision == proof.credentialRevision
+            val allowCopy = exactCredential && SourceGatewayFactory.withSourcePublication(context) {
                 library.protectedFavoritesCopyAvailable(authority) {
                     if (!current()) throw CancellationException("Favorites display owner retired")
                 }
@@ -1939,7 +2123,8 @@ internal class ModernSourceController(
             val admitNative = if (allowCopy) restoredFavoriteCopyAdmission(active, proof, authority)
                 else { { throw SourceProjectionException(SourceFailureCodeV1.INCOMPLETE) } }
             SnapshotCookieAdmission(displayAdmission = {
-                if (sessions.active() != active || retirement != retired || favoriteDisplayAuthority(active.packageInfo) != proof)
+                if (sessions.active() != active || retirement != retired ||
+                    SourceGatewayFactory.ownerGeneration(context, active.packageInfo) != generation || favoriteDisplayAuthority(active.packageInfo) != proof)
                     throw CancellationException("Favorites display owner retired")
                 if (retained?.historical == true) admitNative()
             }, admission = admitNative)
@@ -2005,6 +2190,7 @@ internal class ModernSourceController(
             val admitCopy: suspend () -> Unit = {
                 additionalAdmission?.invoke()
                 admitSavedData(captured, custody)
+                admitProtectedOwner(captured, authority)
                 admitDisplayed()
                 additionalAdmission?.invoke()
                 admitSavedData(captured, custody)
@@ -2069,6 +2255,7 @@ internal class ModernSourceController(
         val admitHistory: suspend () -> Unit = {
             captured.client.admitListPublication(traversal)
             captured.admit()
+            admitProtectedOwner(captured, requireNotNull(captured.authenticatedAuthority))
             if (generation != readGeneration) throw CancellationException("History publication retired")
         }
         admitHistory()
@@ -2116,6 +2303,7 @@ internal class ModernSourceController(
             val admitImport: suspend () -> Unit = {
                 job?.ensureActive()
                 admitSavedData(captured, custody)
+                admitProtectedOwner(captured, authority)
                 admitDisplayed()
                 job?.ensureActive()
             }

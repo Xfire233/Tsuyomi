@@ -496,6 +496,7 @@ class ManualVerificationHandoffInstrumentedTest {
         performPlatformClick("聚合搜索")
         waitForText("输入查询后搜索")
         composeRule.onNode(hasSetTextAction()).performTextInput(query)
+        waitForText(query)
         performPlatformClick("提交搜索")
         waitForText("来源请求未完成")
         assertEquals(1, Phase2SourceGateway.searchRequestCount())
@@ -715,16 +716,13 @@ class ManualVerificationHandoffInstrumentedTest {
         composeRule.onNode(hasSetTextAction()).assertTextContains("two-step")
         assertEquals(2, Phase2SourceGateway.searchRequestCount())
         assertEquals(0, Phase2SourceGateway.websiteMutationCount())
-        val session = requireNotNull(VerifiedBrowserSessionStore(targetContext).getSnapshot(
+        // ADR 0017: explicit user-confirmed page return on unbroken opening lineage saves first-time
+        // non-UID cookies without replaying the native search request.
+        val savedSession = requireNotNull(VerifiedBrowserSessionStore(targetContext).getSnapshot(
             SourceCredentialPartition(WENKU8_SOURCE_ID, WENKU8_ORIGIN),
         )).session
-        assertTrue(session.requestCookies.contains("fixture_session=accepted"))
-        // Saving changed cookies retires only this original search lease. Snapshot metadata is
-        // still visible, but fresh native search must be explicit and its step budget starts anew.
-        waitForText("续页或验证会话已失效，请重新搜索")
-        performPlatformClick("重新搜索")
-        waitForText("雾港纪事")
-        assertEquals(4, Phase2SourceGateway.searchRequestCount())
+        assertTrue(savedSession.requestCookies.contains("fixture_session=accepted"))
+        assertTrue(savedSession.userAgent.isNotBlank())
         performPlatformClick("雾港纪事")
         waitForText("书籍详情")
         waitForDirectoryChapterIndex()
@@ -732,7 +730,7 @@ class ManualVerificationHandoffInstrumentedTest {
         assertEquals(1, Phase2SourceGateway.directoryRequestCount())
         pressBack()
         waitForText("雾港纪事")
-        assertEquals(4, Phase2SourceGateway.searchRequestCount())
+        assertEquals(2, Phase2SourceGateway.searchRequestCount())
     }
 
     @Test
@@ -1465,9 +1463,9 @@ class ManualVerificationHandoffInstrumentedTest {
         waitForText("雾港纪事")
         performPlatformClick("雾港纪事")
         waitForText("简介")
-        composeRule.onNodeWithContentDescription("更多加入选项").performClick()
-        composeRule.onNodeWithText("稍后再读").performClick()
-        waitForText("已完成：更新稍后再读")
+        // SHELVES.md: Read Later no longer creates a root pin; pin locally to appear in ALL.
+        performPlatformClick("加入书架")
+        waitForText("已在书架")
 
         pressBack()
         waitForText("雾港纪事")
@@ -2189,7 +2187,7 @@ class ManualVerificationHandoffInstrumentedTest {
         composeRule.onNodeWithContentDescription("更多操作").performClick()
         waitForText("登录验证")
         composeRule.onNodeWithText("登录验证").performClick()
-        waitForText(completionLabel)
+        waitForText(targetContext.getString(R.string.verification_start_new_sign_in))
         composeRule.waitUntil(timeoutMillis = 15_000) {
             composeRule.runOnUiThread {
                 val view = findWebView(composeRule.activity.window.decorView)
@@ -2643,7 +2641,9 @@ class ManualVerificationHandoffInstrumentedTest {
             Phase2SourceGateway.clearLiveValidationMode(targetContext)
             File(targetContext.noBackupFilesDir, "normalized-source-content").deleteRecursively()
             File(targetContext.cacheDir, "chapter-acquisition").deleteRecursively()
-            VerifiedBrowserSessionStore(targetContext).delete(SourceCredentialPartition(WENKU8_SOURCE_ID, WENKU8_ORIGIN))
+            val credentials = org.tsuyomi.core.security.SourceCredentialStore(targetContext)
+            credentials.restoreHandoverActivationSnapshot(WENKU8_SOURCE_ID, null)
+            credentials.delete(SourceCredentialPartition(WENKU8_SOURCE_ID, WENKU8_ORIGIN))
             File(targetContext.cacheDir, "source-network-cache").deleteRecursively()
             File(targetContext.cacheDir, "normalized-aggregate-search").deleteRecursively()
             File(targetContext.noBackupFilesDir, "aggregate-search-history").deleteRecursively()

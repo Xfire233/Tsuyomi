@@ -271,6 +271,8 @@ data class RemoteLibraryPage(
     val items: List<SourceBookSummary>,
     val nextCursor: String?,
     val complete: Boolean,
+    /** Whether this page accounts for all membership rows, independent of its paging position. */
+    val membershipComplete: Boolean = true,
 ) {
     init {
         require(nextCursor == null || nextCursor.isNotBlank()) { "Invalid remote cursor" }

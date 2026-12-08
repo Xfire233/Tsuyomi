@@ -608,23 +608,30 @@ class Phase3MigrationInstrumentedTest {
             }
         }
         val database = androidx.room.Room.databaseBuilder(context, TsuyomiDatabase::class.java, databaseName)
-            .addMigrations(MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17, MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20).allowMainThreadQueries().build()
+            .addMigrations(MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17, MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21).allowMainThreadQueries().build()
         try {
             val repository = RoomLibraryRepository(database)
-            val accountB = ProtectedSourceAuthority(legacy.sourceId, "a".repeat(64), "grant", "b".repeat(64), "revision-b", 4)
-            assertEquals(listOf(legacy), repository.remoteMirrorSnapshot(legacy.sourceId)?.books?.map { it.book.identity })
+            val accountB = ProtectedSourceAuthority(legacy.sourceId, "a".repeat(64), "grant", "b".repeat(64), "revision-b", 4, "owner-b")
+            assertNull(repository.remoteMirrorSnapshot(legacy.sourceId, accountB.durableOwner))
             assertNull(repository.protectedMirrorSnapshot(accountB) {})
             assertTrue(runCatching { repository.copyProtectedMirror(accountB, setOf(legacy)) {} }.isFailure)
             assertNull(repository.libraryEntry(legacy))
-            assertEquals(listOf(legacy), repository.remoteMirrorSnapshot(legacy.sourceId)?.books?.map { it.book.identity })
+            assertEquals(legacy, repository.book(legacy)?.identity)
+            database.openHelper.writableDatabase.query(
+                "SELECT frozen FROM remote_mirror_bindings WHERE source_id = ? AND durable_owner = ?",
+                arrayOf(legacy.sourceId, LEGACY_UNOWNED_MIRROR_OWNER),
+            ).use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals(1, cursor.getInt(0))
+            }
             val fresh = LibraryBook(BookIdentity.Remote(legacy.sourceId, "account-b-book"), "Account B", Instant.EPOCH, Instant.EPOCH)
             repository.publishProtectedMirror(RemoteMirrorReplaceRequest(legacy.sourceId, "Modern source",
-                listOf(RemoteMirrorBookSnapshot(fresh, null)), emptyList(), Instant.ofEpochSecond(40)), accountB) {}
+                listOf(RemoteMirrorBookSnapshot(fresh, null)), emptyList(), Instant.ofEpochSecond(40), accountB.durableOwner), accountB) {}
             assertEquals(listOf(fresh.identity), repository.protectedMirrorSnapshot(accountB) {}?.books?.map { it.book.identity })
             assertEquals(1, repository.copyProtectedMirror(accountB, setOf(fresh.identity as BookIdentity.Remote)) {})
             assertTrue(repository.libraryEntry(fresh.identity)!!.localMembership)
             assertNull(repository.libraryEntry(legacy))
-            assertNull(repository.remoteMirrorSnapshot(legacy.sourceId))
+            assertNull(repository.remoteMirrorSnapshot(legacy.sourceId, LEGACY_UNOWNED_MIRROR_OWNER))
         } finally { database.close() }
     }
 
@@ -809,7 +816,7 @@ class Phase3MigrationInstrumentedTest {
             val expected = ReaderLocator(DocumentIdentity(identity, "chapter"), blockId = "p-3", characterOffset = 7,
                 capturedAt = Instant.ofEpochSecond(30))
             runBlocking {
-                val migrated = androidx.room.Room.databaseBuilder(context, TsuyomiDatabase::class.java, name).build()
+                val migrated = androidx.room.Room.databaseBuilder(context, TsuyomiDatabase::class.java, name).addMigrations(MIGRATION_20_21).build()
                 try {
                     val library = RoomLibraryRepository(migrated)
                     assertNull(library.progress(invalid))

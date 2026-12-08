@@ -138,9 +138,11 @@ fun UpdateSettingsScreen(
         modifier = modifier.fillMaxSize().testTag("library-update-settings"),
         contentPadding = PaddingValues(bottom = TsuyomiSpacing.Lg),
     ) {
+        if (snapshot.session != null || snapshot.sessionItems.isNotEmpty()) {
+            item { SettingsSectionHeader(stringResource(R.string.updates_recent_heading)) }
+        }
         snapshot.session?.let { session ->
             item {
-                SettingsSectionHeader(stringResource(R.string.updates_recent_heading))
                 SettingsGroup(Modifier.padding(horizontal = TsuyomiSpacing.Md)) {
                     Text(
                         updateSessionSummary(session),
@@ -149,30 +151,28 @@ fun UpdateSettingsScreen(
                     )
                 }
             }
-            if (snapshot.sessionItems.isNotEmpty()) {
-                items(snapshot.sessionItems, key = { item -> "${item.identity.sourceId}:${item.identity.remoteBookId}" }) { item ->
-                    SettingsInfoRow(
-                        title = item.title,
-                        summary = listOfNotNull(
-                            updateItemStateLabel(item.state),
-                            updateReasonLabel(item.reason),
-                        ).distinct().joinToString(" · "),
-                    )
-                }
-            }
-            if (snapshot.hasMoreSessionItems) {
-                item {
-                    TsuyomiButton(
-                        text = stringResource(
-                            R.string.updates_load_more_reports,
-                            snapshot.sessionItems.size,
-                            snapshot.totalSessionItems,
-                        ),
-                        onClick = { scope.launch { onLoadMoreSessionItems() } },
-                        modifier = Modifier.padding(TsuyomiSpacing.Md),
-                        style = TsuyomiButtonStyle.SECONDARY,
-                    )
-                }
+        }
+        items(snapshot.sessionItems, key = { item -> "${item.identity.sourceId}:${item.identity.remoteBookId}" }) { item ->
+            SettingsInfoRow(
+                title = item.title,
+                summary = listOfNotNull(
+                    updateItemStateLabel(item.state),
+                    updateReasonLabel(item.reason),
+                ).distinct().joinToString(" · "),
+            )
+        }
+        if (snapshot.hasMoreSessionItems) {
+            item {
+                TsuyomiButton(
+                    text = stringResource(
+                        R.string.updates_load_more_reports,
+                        snapshot.sessionItems.size,
+                        snapshot.totalSessionItems,
+                    ),
+                    onClick = { scope.launch { onLoadMoreSessionItems() } },
+                    modifier = Modifier.padding(TsuyomiSpacing.Md),
+                    style = TsuyomiButtonStyle.SECONDARY,
+                )
             }
         }
         item {
@@ -353,6 +353,7 @@ internal fun updateReasonLabelRes(code: String): Int = when {
         "ineligible",
         "source-not-installed",
         "source-unavailable",
+        "source-authority-unavailable",
         "source-unverified",
         "protected-mirror-proof-unavailable",
         "mirror-snapshot-unavailable",
@@ -362,14 +363,15 @@ internal fun updateReasonLabelRes(code: String): Int = when {
         "source-maintenance",
         "source-server-unavailable",
         "source-rate-limited",
+        "source-rate-limited-skipped",
         "source-lease-unavailable",
         "source-extension-cancelled",
     ) -> R.string.updates_reason_source_unavailable
     code.startsWith("source-network-") -> R.string.updates_reason_network
-    code in setOf("source-session-required", "source-login-required", "source-session-expired", "source-verification-required") ->
+    code in setOf("source-session-required", "source-login-required", "source-session-expired", "source-verification-required", "source-reverification-required") ->
         R.string.updates_reason_verification
     code in setOf("updates-not-supported", "source-unsupported", "source-upgrade-required") -> R.string.updates_reason_unsupported
-    code == "stale-source-lease" || code == "source-evidence-mismatch" ->
+    code in setOf("stale-source-lease", "source-evidence-mismatch", "source-authority-retired") ->
         R.string.updates_reason_source_changed
     code == "prior-anchor-invalid" || code == "prior-anchor-not-prefix" ->
         R.string.updates_reason_directory_changed

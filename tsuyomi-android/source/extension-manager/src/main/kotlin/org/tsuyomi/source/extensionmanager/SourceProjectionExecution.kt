@@ -62,8 +62,8 @@ internal class SourceProjectionExecution(
         admit(lease)
         require(browserReadPreviewUrl(operation, cursor, page) == pageUrl)
         val id = attempt()
-        require(html.isNotBlank() && html.encodeToByteArray().size <= packageInfo.manifest.capabilities.network.maxResponseBytes)
-        SourceProjectionJsonCodec.boundedBody(html)
+        require(html.isNotBlank())
+        SourceProjectionJsonCodec.boundedBody(html, packageInfo.manifest.capabilities.network.maxResponseBytes)
         val (state, accountId, name) = SourceProjectionJsonCodec.account(
             parse("parseAccountV1", SourceProjectionJsonCodec.request(source, id)), source, id, SourceReadTrace.current())
         if (state != "authenticated") throw SourceProjectionException(SourceFailureCodeV1.LOGIN_REQUIRED)
@@ -87,7 +87,7 @@ internal class SourceProjectionExecution(
     }
 
     suspend fun account(lease: SourceReadLease, allowReadVerification: Boolean = true,
-        cookieCustody: ProtectedSourceCookieCustody? = null): SourceAccountObservation =
+        cookieCustody: ProtectedSourceCookieCustody? = null, requireFreshSuccess: Boolean = false): SourceAccountObservation =
         SourceReadTrace.read(SourceReadTrace.Operation.ACCOUNT) { projection {
         val trace = SourceReadTrace.current()
         trace?.begin(SourceReadTrace.Stage.AUTHORITY_ADMISSION)
@@ -100,6 +100,8 @@ internal class SourceProjectionExecution(
         val context = policyExecution.context("account.read", null, 1)
         trace?.pass(SourceReadTrace.Stage.REQUEST_POLICY)
         val response = network(lease, context.request, context, custody)
+        if (requireFreshSuccess && (response.cacheState != NetworkCacheState.BYPASSED || response.status !in 200..299))
+            throw SourceProjectionException(SourceFailureCodeV1.INCOMPLETE)
         custody?.admit()
         val (state, accountId, displayName) = withReadVerification(context.takeIf { allowReadVerification }, lease, { admit(lease); custody?.admit() }) {
             val root = call("parseAccountV1", response, request)

@@ -1575,8 +1575,9 @@ class LibraryProductionJourneyInstrumentedTest {
         val repository = application.libraryRepository
         val original = libraryPreferences.preferences.first()
         val sourceId = "fixture.mirror.typed-root"
+        val durableOwner = "fixture-owner"
         val now = Instant.parse("2091-01-01T00:00:00Z")
-        check(repository.remoteMirrorBindings().none { it.sourceId == sourceId })
+        check(sourceId !in repository.remoteMirrorSourceRoots())
         try {
             libraryPreferences.updateRootNodes(emptyList())
             libraryPreferences.clearWebsiteGroupingOverride(sourceId)
@@ -1597,11 +1598,16 @@ class LibraryProductionJourneyInstrumentedTest {
                         ),
                     ),
                     updatedAt = now,
+                    durableOwner = durableOwner,
                 ),
             )
             val controller = LibraryFlowController(repository, libraryPreferences)
+            controller.configureSourceMirrorSnapshots { requestedSource ->
+                if (requestedSource != sourceId) null
+                else repository.remoteMirrorSnapshot(sourceId, expectedDurableOwner = durableOwner)
+            }
             controller.configureInstalledMirrorRoots {
-                listOf(org.tsuyomi.feature.library.LibraryMirrorShortcut(sourceId, null, "测试网站", 0, false))
+                listOf(org.tsuyomi.feature.library.LibraryMirrorShortcut(sourceId, null, "测试网站", null, false))
             }
             controller.reload("failed")
 
@@ -1627,8 +1633,8 @@ class LibraryProductionJourneyInstrumentedTest {
         } finally {
             application.databaseForTesting.withTransaction {
                 val database = application.databaseForTesting.openHelper.writableDatabase
-                database.execSQL("DELETE FROM remote_mirror_targets WHERE source_id = ?", arrayOf(sourceId))
-                database.execSQL("DELETE FROM remote_mirror_bindings WHERE source_id = ?", arrayOf(sourceId))
+                database.execSQL("DELETE FROM remote_mirror_targets WHERE source_id = ? AND durable_owner = ?", arrayOf(sourceId, durableOwner))
+                database.execSQL("DELETE FROM remote_mirror_bindings WHERE source_id = ? AND durable_owner = ?", arrayOf(sourceId, durableOwner))
             }
             libraryPreferences.updateRootNodes(original.rootNodes)
             original.websiteGroupingBySource[sourceId]?.let { enabled ->

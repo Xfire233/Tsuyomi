@@ -116,6 +116,7 @@ internal class SourceSearchStore(context: Context) {
             append('\u0000'); append(source.lease.packageSha256)
             append('\u0000'); append(source.lease.sourceGeneration)
             append('\u0000'); append(source.lease.credentialRevision)
+            source.lease.resultCacheScope?.let { append("\u0000owner-era\u0000"); append(it) }
         })
 
         fun digest(value: String): String = MessageDigest.getInstance("SHA-256")

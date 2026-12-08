@@ -591,10 +591,11 @@ internal class SourceDetailRouteOwner(
             ?: return RemoteLibrarySnapshotRefreshResult.Failure("source-changed")
         val current = flow.controlledBrowserOwner(packageInfo)
         if (disposed || !current()) return RemoteLibrarySnapshotRefreshResult.Cancelled
-        return flow.refreshRemoteLibrarySnapshot(packageInfo).also { result ->
-            if (result is RemoteLibrarySnapshotRefreshResult.Success && !disposed && current() && selectedBook?.identity == book.identity) {
+        fun ownsDetail() = !disposed && current() && selectedBook?.identity == book.identity
+        return flow.refreshRemoteLibrarySnapshot(packageInfo, ::ownsDetail).also { result ->
+            if (result is RemoteLibrarySnapshotRefreshResult.Success && ownsDetail()) {
                 flow.remoteLibrary.refreshSelection(book)
-                if (!disposed && current() && selectedBook?.identity == book.identity) onLibraryChanged()
+                if (ownsDetail()) onLibraryChanged()
             }
         }
     }
@@ -613,7 +614,9 @@ internal class SourceDetailRouteOwner(
         favoriteReadRecovery = recovery
         savedState[DetailFavoriteReadPendingKey] = true
         try {
-            if (renewedRead == null) flow.modern.pullFavorites(recoveryOwnerId) else renewedRead()
+            if (renewedRead == null) flow.modern.pullFavorites(recoveryOwnerId) {
+                favoriteReadRecovery === recovery && !disposed && selectedBook?.identity == book.identity && current()
+            } else renewedRead()
             if (favoriteReadRecovery !== recovery || disposed || selectedBook?.identity != book.identity || !current() || flow.modern.failure != null ||
                 !flow.modern.canPublishFavoriteResult(book.identity)) return
             if (renewedRead != null) {
@@ -1089,6 +1092,7 @@ internal class SourceReaderRouteOwner(
 ) {
     private val preparedResume = flow.consumePreparedResumeLoad(savedState)?.takeIf { it.sourceOwner() }
     private var mountedImageOwner = preparedResume?.imageOwner
+    private var mountedCompletionOwner = preparedResume?.sourceOwner
     var document: ReaderDocument? by mutableStateOf(preparedResume?.document)
         private set
     var loading: Boolean by mutableStateOf(false)
@@ -1176,10 +1180,12 @@ internal class SourceReaderRouteOwner(
         val sourceId = savedState.get<String>(ReaderSourceIdKey)
         val packageSha = savedState.get<String>(ReaderPackageShaKey)
         val grant = savedState.get<String>(ReaderGrantKey)
+        val handover = savedState.get<String>(ReaderHandoverGenerationKey)
         val summary = savedState.get<String>(ReaderSummaryKey)
         val chapterBytes = savedState.get<ByteArray>(ReaderChapterKey)
         if (sourceId != packageInfo.manifest.sourceId.value || packageSha != packageInfo.packageSha256 ||
-            grant != packageInfo.effectiveGrantFingerprint.orEmpty() || summary == null || chapterBytes == null) {
+            grant != packageInfo.effectiveGrantFingerprint.orEmpty() || summary == null || chapterBytes == null ||
+            !SourceGatewayFactory.admitsSavedNavigation(flow.applicationContext, packageInfo, handover)) {
             sourceUnavailable()
             return
         }
@@ -1201,7 +1207,7 @@ internal class SourceReaderRouteOwner(
             val selection = withContext(Dispatchers.IO) {
                 val book = SourceValueCodec.decodeSummary(Json.parseToJsonElement(summary).jsonObject)
                 require(book.identity.sourceId == sourceId)
-                SourceFlowSnapshot(book, SourceValueCodec.decodeReaderChapter(chapterBytes, book.identity))
+                SourceFlowSnapshot(book, SourceValueCodec.decodeReaderChapter(chapterBytes, book.identity), handover)
             }
             currentCoroutineContext().ensureActive()
             if (generation != requestGeneration) return
@@ -1665,6 +1671,7 @@ internal class SourceReaderRouteOwner(
             restoredLocator = targetLocator ?: result.restoredLocator
             if (result.document != null) {
                 mountedImageOwner = result.imageOwner
+                mountedCompletionOwner = result.sourceOwner
                 mountedBoundaryLocator = boundaryLocator
                 currentChapter = chapter
                 rememberChapter(chapter)
@@ -1775,6 +1782,15 @@ internal class SourceReaderRouteOwner(
     }
 
 
+    fun completionOwner(chapterId: String, expectedGeneration: Long): (() -> Boolean)? {
+        val mounted = mountedCompletionOwner ?: return null
+        val current = {
+            documentGeneration == expectedGeneration && document?.identity?.contentId == chapterId &&
+                mountedCompletionOwner === mounted && !loading && mounted()
+        }
+        return current.takeIf { it() }
+    }
+
     suspend fun saveProgress(
         locator: ReaderLocator,
         precision: LocatorPrecision,
@@ -1849,7 +1865,7 @@ internal class SourceReaderRouteOwner(
         repository: CoverRepository?,
         packageRevision: String?,
         credentialRevision: String?,
-        settleDelayMillis: Long = 600L,
+        settleDelayMillis: Long = 1_500L,
     ) {
         val activeDocument = document
         val book = flow.selectedBook
@@ -1980,6 +1996,7 @@ internal class SourceReaderRouteOwner(
         }
         document = next
         if (next == null) mountedImageOwner = null
+        if (next == null) mountedCompletionOwner = null
         mountedDocumentOfflineOnly = offlineOnly
         if (savedState.get<String>(ReaderSourceIdKey) != null) savedState[ReaderOfflineKey] = offlineOnly
         documentGeneration++
@@ -2094,6 +2111,39 @@ internal class SourceRemoteLibraryRouteOwner(
     private var requestGeneration = 0L
     private var mountedMirrorOwner: (() -> Boolean)? = null
     private var mountedCopyOwner: (() -> Boolean)? = null
+    internal fun hasCurrentMirror(): Boolean = mountedMirrorOwner?.invoke() == true
+    internal fun canCopyMirror(): Boolean = mountedCopyOwner?.invoke() == true
+    internal fun canMutateMirror(): Boolean = canCopyMirror()
+
+    private fun ownerGeneration(packageInfo: VerifiedHxpPackage): String? = try {
+        val context = flow.applicationContext
+        SourceGatewayFactory.ownerGeneration(context, packageInfo)?.let { generation ->
+            val owner = SourceGatewayFactory.durableOwner(context, packageInfo)
+            val alignment = SourceGatewayFactory.mirrorAlignment(context, packageInfo)
+            SourceSearchStore.digest("mirror-route-v1\u0000$generation\u0000$owner\u0000$alignment")
+        }
+    } catch (_: org.tsuyomi.core.security.CredentialStorageException) { null }
+
+    private fun hasOwner(packageInfo: VerifiedHxpPackage, generation: String): Boolean =
+        packageProvider() == packageInfo && ownerGeneration(packageInfo) == generation
+
+    private fun clearMirror() {
+        mountedMirrorOwner = null
+        mountedCopyOwner = null
+        books = emptyList()
+        targets = emptyList()
+        unresolvedBookOperations = emptyMap()
+        removeConfirmationBook = null
+        moveTargetSelectionBook = null
+        clearSelection()
+    }
+
+    private fun bindSelection(generation: String) {
+        val previous = savedState.get<String>(SelectionOwnerKey)
+        if (previous != generation) clearSelection()
+        savedState[SelectionOwnerKey] = generation
+    }
+
     val visibleBooks: List<SourceBookSummary>
         get() = selectedTargetId?.let { targetId -> books.filter { it.remoteTargetId == targetId } } ?: books
 
@@ -2101,38 +2151,34 @@ internal class SourceRemoteLibraryRouteOwner(
         loading = false
         val request = ++requestGeneration
         val packageInfo = packageProvider()?.takeIf { it.manifest.sourceId.value == sourceId }
-        val sourceOwner = packageInfo?.let(flow::controlledBrowserOwner)
-        if (packageInfo?.sourcePolicy != null && sourceOwner?.invoke() == true) flow.modern.restoreFavorites()
-        val displayOwner = if (packageInfo?.sourcePolicy != null) flow.modern.favoriteSnapshotOwner(displayOnly = true) else null
-        val copyOwner = if (displayOwner != null) flow.modern.favoriteSnapshotOwner() else null
-        reloadUnresolved(sourceId)
-        if (request != requestGeneration) return
-        if (mountedMirrorOwner?.invoke() == false) {
-            books = emptyList()
-            targets = emptyList()
-            clearSelection()
+        val generation = packageInfo?.let(::ownerGeneration)
+        if (packageInfo == null || generation == null) {
+            clearMirror()
             status = RemoteLibraryRouteStatus.Failure("mirror-owner-unavailable")
+            return
         }
-        val snapshot = packageInfo?.let { flow.remoteMirrorSnapshot(it) }
+        val sourceOwner = flow.controlledBrowserOwner(packageInfo)
+        if (packageInfo.sourcePolicy != null && sourceOwner()) flow.modern.restoreFavorites()
+        val displayOwner = if (packageInfo.sourcePolicy != null) flow.modern.favoriteSnapshotOwner(displayOnly = true) else null
+        val copyOwner = if (displayOwner != null) flow.modern.favoriteSnapshotOwner() else null
+        val snapshot = flow.remoteMirrorSnapshot(packageInfo)
+        val operations = if (snapshot != null) unresolvedForOwner(packageInfo, generation) else emptyMap()
         if (request != requestGeneration) return
-        if (packageInfo == null || packageProvider()?.packageSha256 != packageInfo.packageSha256 ||
-            packageProvider()?.effectiveGrantFingerprint != packageInfo.effectiveGrantFingerprint ||
-            (packageInfo.sourcePolicy != null && (snapshot == null || sourceOwner?.invoke() != true || displayOwner?.invoke() != true))) {
-            books = emptyList()
-            targets = emptyList()
-            clearSelection()
+        if (!hasOwner(packageInfo, generation) ||
+            (packageInfo.sourcePolicy != null && (snapshot == null || !sourceOwner() || displayOwner?.invoke() != true))) {
+            clearMirror()
             status = RemoteLibraryRouteStatus.Failure("mirror-owner-unavailable")
             return
         }
         if (snapshot == null) {
-            books = emptyList()
-            targets = emptyList()
-            clearSelection()
+            clearMirror()
             status = RemoteLibraryRouteStatus.Idle
             return
         }
-        mountedMirrorOwner = displayOwner
-        mountedCopyOwner = copyOwner
+        mountedMirrorOwner = { hasOwner(packageInfo, generation) && displayOwner?.invoke() != false }
+        mountedCopyOwner = if (snapshot.membershipComplete) copyOwner ?: mountedMirrorOwner else null
+        bindSelection(generation)
+        unresolvedBookOperations = operations
         books = snapshot.books.map { item ->
             SourceBookSummary(
                 identity = item.book.identity as BookIdentity.Remote,
@@ -2147,27 +2193,34 @@ internal class SourceRemoteLibraryRouteOwner(
         targets = snapshot.targets.map {
             RemoteTarget(it.targetId, it.displayName, it.parentId, it.kind)
         }
-        status = if (books.isEmpty()) RemoteLibraryRouteStatus.Empty else RemoteLibraryRouteStatus.Content
+        status = when {
+            books.isNotEmpty() -> RemoteLibraryRouteStatus.Content
+            snapshot.membershipComplete -> RemoteLibraryRouteStatus.Empty
+            else -> RemoteLibraryRouteStatus.Failure("incomplete-page")
+        }
     }
 
-    suspend fun refresh() {
+    suspend fun refresh(routeCurrent: () -> Boolean = { true }) {
         val request = ++requestGeneration
         val packageInfo = packageProvider() ?: run {
             loading = false
             status = RemoteLibraryRouteStatus.Failure("source-unavailable")
             return
         }
+        val generation = ownerGeneration(packageInfo) ?: run {
+            clearMirror()
+            loading = false
+            status = RemoteLibraryRouteStatus.Failure("mirror-owner-unavailable")
+            return
+        }
         loading = true
         status = RemoteLibraryRouteStatus.Loading
         try {
-            val result = flow.refreshRemoteLibrarySnapshot(packageInfo)
-            if (request != requestGeneration) return
-            if (mountedMirrorOwner?.invoke() == false) {
-                books = emptyList()
-                targets = emptyList()
-                clearSelection()
-            }
-            if (packageProvider()?.packageSha256 != packageInfo.packageSha256) {
+            fun current() = request == requestGeneration && routeCurrent()
+            val result = flow.refreshRemoteLibrarySnapshot(packageInfo, ::current)
+            if (!current()) return
+            if (!hasCurrentMirror()) clearMirror()
+            if (!hasOwner(packageInfo, generation)) {
                 status = RemoteLibraryRouteStatus.Failure("source-changed")
                 return
             }
@@ -2175,18 +2228,20 @@ internal class SourceRemoteLibraryRouteOwner(
                 is RemoteLibrarySnapshotRefreshResult.Success -> {
                     val displayOwner = if (packageInfo.sourcePolicy != null) flow.modern.favoriteSnapshotOwner(displayOnly = true) else null
                     val copyOwner = if (displayOwner != null) flow.modern.favoriteSnapshotOwner() else null
-                    reloadUnresolved(packageInfo.manifest.sourceId.value)
-                    if (request != requestGeneration) return
-                    if (displayOwner != null && !displayOwner()) {
-                        books = emptyList()
-                        targets = emptyList()
-                        clearSelection()
+                    val operations = unresolvedForOwner(packageInfo, generation)
+                    if (!current()) return
+                    if (!hasOwner(packageInfo, generation) || displayOwner?.invoke() == false) {
+                        clearMirror()
                         RemoteLibraryRouteStatus.Failure("mirror-owner-unavailable")
                     } else {
-                        mountedMirrorOwner = displayOwner
-                        mountedCopyOwner = copyOwner
+                        mountedMirrorOwner = { hasOwner(packageInfo, generation) && displayOwner?.invoke() != false }
+                        mountedCopyOwner = if (result.membershipComplete) copyOwner ?: mountedMirrorOwner else null
+                        bindSelection(generation)
+                        unresolvedBookOperations = operations
                         books = result.books
                         targets = result.targets
+                        removeConfirmationBook = null
+                        moveTargetSelectionBook = null
                         selectedIds = selectedIds.intersect(books.mapTo(hashSetOf(), ::remoteLibrarySelectionId))
                         persistSelection()
                         if (books.isEmpty()) RemoteLibraryRouteStatus.Empty else RemoteLibraryRouteStatus.Content
@@ -2197,11 +2252,15 @@ internal class SourceRemoteLibraryRouteOwner(
                 RemoteLibrarySnapshotRefreshResult.Cancelled -> RemoteLibraryRouteStatus.Cancelled
                 is RemoteLibrarySnapshotRefreshResult.Failure -> RemoteLibraryRouteStatus.Failure(result.safeCode)
             }
+        } catch (cancelled: CancellationException) {
+            if (request == requestGeneration) status = RemoteLibraryRouteStatus.Cancelled
+            throw cancelled
         } finally {
             if (request == requestGeneration) loading = false
         }
     }
     fun toggleSelection(book: SourceBookSummary) {
+        if (!hasCurrentMirror() || book !in books) return
         val selectionId = remoteLibrarySelectionId(book)
         selectedIds = if (selectionId in selectedIds) {
             selectedIds - selectionId
@@ -2217,6 +2276,7 @@ internal class SourceRemoteLibraryRouteOwner(
     }
 
     suspend fun requestCopy(): RemoteLibraryCopyResult? {
+        if (!hasCurrentMirror()) return null
         val selected = selectedBooksForCopy()
         if (selected.isEmpty()) return null
         val sourceId = selected.first().identity.sourceId
@@ -2231,16 +2291,15 @@ internal class SourceRemoteLibraryRouteOwner(
     private fun selectedBooksForCopy(): List<SourceBookSummary> =
         if (selectedIds.isEmpty()) visibleBooks else books.filter { remoteLibrarySelectionId(it) in selectedIds }
     private suspend fun copySelectedBooks(selected: List<SourceBookSummary>): RemoteLibraryCopyResult? {
+        val copyOwner = mountedCopyOwner ?: return null
         val packageInfo = packageProvider()?.takeIf { info -> selected.all { it.identity.sourceId == info.manifest.sourceId.value } }
-        val result = packageInfo?.let { flow.copyRemoteLibraryToLocal(it, selected, mountedCopyOwner) } ?: run {
-            if (mountedMirrorOwner?.invoke() == false) {
-                books = emptyList()
-                targets = emptyList()
-                clearSelection()
-            }
+        fun current() = mountedCopyOwner === copyOwner && copyOwner()
+        val result = packageInfo?.let { flow.copyRemoteLibraryToLocal(it, selected, ::current) } ?: run {
+            if (!hasCurrentMirror()) clearMirror()
             status = RemoteLibraryRouteStatus.Failure("mirror-owner-unavailable")
             return null
         }
+        if (!current()) return null
         status = RemoteLibraryRouteStatus.Copied(result.total, result.added)
         clearSelection()
         return result
@@ -2251,6 +2310,7 @@ internal class SourceRemoteLibraryRouteOwner(
     }
 
     suspend fun requestRemove(book: SourceBookSummary) {
+        if (!canMutateMirror() || book !in books) return
         val packageInfo = packageProvider() ?: return
         val policy = packageInfo.manifest.capabilities.remoteLibrary.policies[RemoteOperation.REMOVE]
         if (policy == null) return
@@ -2262,20 +2322,24 @@ internal class SourceRemoteLibraryRouteOwner(
     }
 
     suspend fun confirmRemove(book: SourceBookSummary): RemoteMutationUiResult {
-        if (removeConfirmationBook != book) return RemoteMutationUiResult.Failure("remove-confirmation-retired")
+        if (!canMutateMirror() || removeConfirmationBook != book) return RemoteMutationUiResult.Failure("remove-confirmation-retired")
         removeConfirmationBook = null
+        val mounted = mountedMirrorOwner
         val result = flow.removeBookFromWebsite(book)
+        if (mounted?.invoke() != true || mountedMirrorOwner !== mounted) return result
         if (result is RemoteMutationUiResult.Confirmed) {
             books = books.filterNot { it.identity == book.identity }
             selectedIds = selectedIds - remoteLibrarySelectionId(book)
             persistSelection()
         }
-        reloadUnresolved(book.identity.sourceId)
+        reloadUnresolved()
+        if (mounted?.invoke() != true || mountedMirrorOwner !== mounted) return result
         status = RemoteLibraryRouteStatus.Mutation("remove", result)
         return result
     }
 
     suspend fun requestMove(book: SourceBookSummary) {
+        if (!canMutateMirror() || book !in books) return
         val packageInfo = packageProvider() ?: return
         val policy = packageInfo.manifest.capabilities.remoteLibrary.policies[RemoteOperation.MOVE]
         if (policy == null) return
@@ -2287,21 +2351,39 @@ internal class SourceRemoteLibraryRouteOwner(
     }
 
     suspend fun confirmMove(book: SourceBookSummary, targetId: String, targetName: String): RemoteMutationUiResult {
+        if (!canMutateMirror() || moveTargetSelectionBook != book || targets.none { it.targetId == targetId }) {
+            return RemoteMutationUiResult.Failure("move-confirmation-retired")
+        }
         moveTargetSelectionBook = null
+        val mounted = mountedMirrorOwner
         val result = flow.moveBookOnWebsite(book, targetId, targetName)
+        if (mounted?.invoke() != true || mountedMirrorOwner !== mounted) return result
         if (result is RemoteMutationUiResult.Confirmed) {
             books = books.map { if (it.identity == book.identity) it.copy(remoteTargetId = targetId) else it }
         }
-        reloadUnresolved(book.identity.sourceId)
+        reloadUnresolved()
+        if (mounted?.invoke() != true || mountedMirrorOwner !== mounted) return result
         status = RemoteLibraryRouteStatus.Mutation("move", result, targetName)
         return result
     }
 
 
-    private suspend fun reloadUnresolved(sourceId: String) {
-        unresolvedBookOperations = flow.unresolvedReconciliations()
-            .asSequence()
-            .filter { it.sourceId == sourceId }
+    private suspend fun reloadUnresolved() {
+        val mounted = mountedMirrorOwner ?: return
+        val packageInfo = packageProvider() ?: return
+        val generation = ownerGeneration(packageInfo) ?: return
+        val unresolved = unresolvedForOwner(packageInfo, generation)
+        if (mounted() && mountedMirrorOwner === mounted) unresolvedBookOperations = unresolved
+    }
+
+    private suspend fun unresolvedForOwner(packageInfo: VerifiedHxpPackage, generation: String): Map<String, String> {
+        if (!hasOwner(packageInfo, generation)) return emptyMap()
+        val sourceId = packageInfo.manifest.sourceId.value
+        val owner = try { SourceGatewayFactory.durableOwner(flow.applicationContext, packageInfo) }
+        catch (_: org.tsuyomi.core.security.CredentialStorageException) { return emptyMap() }
+        val records = flow.unresolvedReconciliations(sourceId, owner)
+        if (!hasOwner(packageInfo, generation)) return emptyMap()
+        return records
             .associate { it.remoteBookId to it.operation }
     }
 
@@ -2311,6 +2393,7 @@ internal class SourceRemoteLibraryRouteOwner(
 
     companion object {
         const val SelectedIdsKey = "source.remote-library.selected"
+        private const val SelectionOwnerKey = "source.remote-library.selection-owner"
     }
 }
 
@@ -2337,8 +2420,9 @@ internal fun rememberSourceRemoteLibraryRouteOwner(
     flow: SourceFlowController,
     source: VerifiedHxpPackage?,
     credentialGeneration: Long,
+    handoverGeneration: String?,
     packageProvider: () -> VerifiedHxpPackage?,
-): SourceRemoteLibraryRouteOwner = remember(entry, flow, source, credentialGeneration) {
+): SourceRemoteLibraryRouteOwner = remember(entry, flow, source, credentialGeneration, handoverGeneration) {
     SourceRemoteLibraryRouteOwner(flow, packageProvider, entry.savedStateHandle)
 }
 

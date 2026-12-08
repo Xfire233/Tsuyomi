@@ -84,8 +84,6 @@ class LibraryUpdatesProductionJourneyInstrumentedTest {
     private lateinit var originalDisplayPreferences: DisplayPreferences
     private var mirrorBindingExisted = false
     private lateinit var fixtureMirrorOwner: String
-    private var previousMirrorOwner: String? = null
-    private var mirrorOwnerSeeded = false
     private lateinit var fixtureArchive: File
     private var fixtureSetupStarted = false
 
@@ -98,18 +96,14 @@ class LibraryUpdatesProductionJourneyInstrumentedTest {
         preexistingSessionIds = updateSessionIds()
         originalSourceAvailability = application.libraryRepository.sourceAvailability(SOURCE_ID)
         sourceWasExcluded = sourceIsExcluded()
-        mirrorBindingExisted = application.libraryRepository.remoteMirrorBindings()
-            .any { it.sourceId == SOURCE_ID }
         fixtureSetupStarted = true
         application.libraryPreferencesRepository.updateShowUpdatesOnly(false)
         deleteFixtureUpdateRows()
         if (sourceWasExcluded) deleteSourceExclusion()
         deleteFixtureReaderState()
-        application.libraryRepository.removeRemoteMirrorBook(identity)
         application.libraryRepository.removeFromLibrary(identity)
         installSignedFixture()
-        // Approval creates the binding; the update scan also requires its durable owner on first refresh.
-        seedFixtureMirrorOwner()
+        application.libraryRepository.removeRemoteMirrorBook(identity, fixtureMirrorOwner)
         fixtureBook = LibraryBook(
             identity = identity,
             title = "雾港纪事",
@@ -144,14 +138,13 @@ class LibraryUpdatesProductionJourneyInstrumentedTest {
         // Opt-in only: retain this signed-fixture run for host-side Android CLI visual inspection.
         if (InstrumentationRegistry.getArguments().getString("keep_p4c_review_state") == "true") return@runBlocking
         Phase2SourceGateway.resetOperationCounts()
-        application.libraryRepository.removeRemoteMirrorBook(identity)
+        if (::fixtureMirrorOwner.isInitialized) application.libraryRepository.removeRemoteMirrorBook(identity, fixtureMirrorOwner)
         application.libraryRepository.removeFromLibrary(identity)
         deleteFixtureReaderState()
         deleteFixtureUpdateRows()
         deleteSessionsCreatedByThisJourney()
         if (sourceWasExcluded) restoreSourceExclusion()
-        if (mirrorOwnerSeeded) restoreFixtureMirrorOwner()
-        if (!mirrorBindingExisted) deleteMirrorBinding(SOURCE_ID)
+        if (!mirrorBindingExisted && ::fixtureMirrorOwner.isInitialized) deleteMirrorBinding(SOURCE_ID, fixtureMirrorOwner)
         if (::originalLibraryPreferences.isInitialized) {
             application.libraryPreferencesRepository.updateRootNodes(originalLibraryPreferences.rootNodes)
             application.libraryPreferencesRepository.updateShowUpdatesOnly(originalLibraryPreferences.showUpdatesOnly)
@@ -173,19 +166,10 @@ class LibraryUpdatesProductionJourneyInstrumentedTest {
         waitForText("书架")
         composeRule.onNodeWithTag("library-update-filter").assertIsDisplayed()
 
-        val baseline = runBlocking {
-            check(application.libraryRepository.remoteMirrorBindings().none { it.sourceId == UNINSTALLED_MIRROR })
-            application.libraryRepository.ensureRemoteMirrorBinding(UNINSTALLED_MIRROR, "未安装的测试来源")
-            try {
-                Phase2SourceGateway.useShortUpdateBaselineDirectory()
-                refreshAndAwaitTerminalSession("baseline")
-            } finally {
-                deleteMirrorBinding(UNINSTALLED_MIRROR)
-            }
-        }
-        assertEquals(UpdateSessionStates.PARTIAL, baseline.session?.state)
-        assertEquals(listOf("source-not-installed"), baseline.session?.unavailableMirrorReasons)
-        assertTrue(baseline.sessionItems.none { it.identity.sourceId == UNINSTALLED_MIRROR })
+        Phase2SourceGateway.useShortUpdateBaselineDirectory()
+        val baseline = refreshAndAwaitTerminalSession("baseline")
+        assertEquals(UpdateSessionStates.COMPLETED, baseline.session?.state)
+        assertTrue(baseline.session?.unavailableMirrorReasons.orEmpty().isEmpty())
         assertTrue(baseline.updates.none { it.identity == identity })
         val baselineItem = baseline.sessionItems.single { it.identity == identity }
         assertEquals("UNCHANGED", baselineItem.state)
@@ -221,7 +205,7 @@ class LibraryUpdatesProductionJourneyInstrumentedTest {
         waitUntil { currentUpdate() != null }
         waitForTag(updateRowTag)
         runBlocking {
-            application.libraryRepository.upsertRemoteMirrorBook(fixtureBook, targetId = null)
+            application.libraryRepository.upsertRemoteMirrorBook(fixtureBook, targetId = null, durableOwner = fixtureMirrorOwner)
             application.libraryRepository.removeFromLibrary(identity)
         }
         composeRule.activityRule.scenario.recreate()
@@ -264,10 +248,12 @@ class LibraryUpdatesProductionJourneyInstrumentedTest {
 
     private fun completeChapter(chapterId: String) {
         runBlocking {
+            val authority = requireNotNull(application.updateReadAuthority(identity.sourceId))
             application.libraryRepository.markChapterCompleted(identity, chapterId)
             application.updateCoordinator.reconcileCompleted(
                 identity,
-                application.libraryRepository.completedChapterIds(identity),
+                setOf(chapterId),
+                authority,
             )
         }
     }
@@ -384,6 +370,7 @@ class LibraryUpdatesProductionJourneyInstrumentedTest {
         }
         check(packageInfo.packageSha256 == FIXTURE_SHA256) { "Unexpected signed fixture digest" }
         fixtureMirrorOwner = SourceGatewayFactory.durableOwner(application, packageInfo)
+        mirrorBindingExisted = application.libraryRepository.remoteMirrorSnapshot(SOURCE_ID, fixtureMirrorOwner) != null
         val availability = application.libraryRepository.sourceAvailability(SOURCE_ID)
         application.libraryRepository.setSourceAvailability(
             sourceId = SOURCE_ID,
@@ -391,7 +378,7 @@ class LibraryUpdatesProductionJourneyInstrumentedTest {
             available = true,
             generation = (availability?.generation ?: 0L) + 1L,
         )
-        application.libraryRepository.ensureRemoteMirrorBinding(SOURCE_ID, packageInfo.manifest.displayName)
+        application.libraryRepository.ensureRemoteMirrorBinding(SOURCE_ID, packageInfo.manifest.displayName, fixtureMirrorOwner)
     }
 
     private suspend fun deleteFixtureUpdateRows() {
@@ -488,53 +475,16 @@ class LibraryUpdatesProductionJourneyInstrumentedTest {
     }
 
 
-    private suspend fun deleteMirrorBinding(sourceId: String) = application.databaseForTesting.withTransaction {
+    private suspend fun deleteMirrorBinding(sourceId: String, owner: String) = application.databaseForTesting.withTransaction {
         application.databaseForTesting.openHelper.writableDatabase.execSQL(
-            "DELETE FROM remote_mirror_bindings WHERE source_id = ?", arrayOf(sourceId),
+            "DELETE FROM remote_mirror_bindings WHERE source_id = ? AND durable_owner = ?", arrayOf(sourceId, owner),
         )
     }
 
-    private suspend fun seedFixtureMirrorOwner() = application.databaseForTesting.withTransaction {
-        val database = application.databaseForTesting.openHelper.writableDatabase
-        previousMirrorOwner = database.query(
-            "SELECT normalized_json FROM protected_source_observations WHERE source_id = ? AND kind = 'legacy-mirror-owner'",
-            arrayOf(SOURCE_ID),
-        ).use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
-        // Seed only this fixture's legacy owner, without replacing the shelf or touching credentials.
-        database.execSQL(
-            "INSERT OR IGNORE INTO protected_source_observations " +
-                "(source_id, kind, package_sha256, effective_grant, credential_hmac, credential_revision, " +
-                "owner_generation, normalized_json, observed_at_epoch_milli) VALUES (?, 'legacy-mirror-owner', '', '', '', '', 0, ?, 0)",
-            arrayOf(SOURCE_ID, fixtureMirrorOwner),
-        )
-        setFixtureMirrorOwner(previousMirrorOwner, fixtureMirrorOwner)
-        mirrorOwnerSeeded = true
-    }
-
-    private suspend fun restoreFixtureMirrorOwner() = application.databaseForTesting.withTransaction {
-        setFixtureMirrorOwner(fixtureMirrorOwner, previousMirrorOwner)
-    }
-
-    private fun setFixtureMirrorOwner(expected: String?, owner: String?) {
-        val database = application.databaseForTesting.openHelper.writableDatabase
-        if (expected == null) return
-        if (owner == null) {
-            database.execSQL(
-                "DELETE FROM protected_source_observations WHERE source_id = ? AND kind = 'legacy-mirror-owner' AND normalized_json = ?",
-                arrayOf(SOURCE_ID, expected),
-            )
-        } else {
-            database.execSQL(
-                "UPDATE protected_source_observations SET normalized_json = ? WHERE source_id = ? AND kind = 'legacy-mirror-owner' AND normalized_json = ?",
-                arrayOf(owner, SOURCE_ID, expected),
-            )
-        }
-    }
 
 
     private companion object {
         const val SOURCE_ID = "org.tsuyomi.wenku8"
-        const val UNINSTALLED_MIRROR = "fixture.update.uninstalled-mirror"
         const val REMOTE_BOOK_ID = "1234"
         const val FIXTURE_SHA256 = "36db147337636ddc1b5bb00a979e42bb82e97f419ab374c6a5cb62ce852d6af6"
         const val SESSION_TIMEOUT_MILLIS = 45_000L

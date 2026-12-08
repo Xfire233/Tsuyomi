@@ -77,7 +77,7 @@ import org.tsuyomi.core.database.room.UpdateUndoEntity
         UpdateSourceExclusionEntity::class,
         UpdateUndoEntity::class,
     ],
-    version = 20,
+    version = 21,
     exportSchema = true,
 )
 @TypeConverters(RoomConverters::class)
@@ -360,5 +360,13 @@ val MIGRATION_19_20 = object : Migration(19, 20) {
     override fun migrate(db: SupportSQLiteDatabase) {
         db.execSQL("ALTER TABLE remote_library_reconciliation ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
         db.execSQL("ALTER TABLE remote_library_reconciliation ADD COLUMN durable_owner TEXT")
+    }
+}
+
+/** Historical rows are attributed solely from v20 evidence, never from a currently installed session. */
+val MIGRATION_20_21 = object : Migration(20, 21) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        migrateUpdates20To21(db)
+        migrateMirrorOwnersToV21(db)
     }
 }

@@ -74,6 +74,7 @@ internal class SourceCoverCache(
         val sourceId: String,
         val packageRevision: String,
         val credentialRevision: String,
+        val nativeCredentialRevision: String,
     )
 
     private val directActionTokens = DirectActionTokenRegistry()
@@ -99,18 +100,25 @@ internal class SourceCoverCache(
     /** Resolves only an admitted active archive; absence is a real authority boundary. */
     fun resolve(packageInfo: VerifiedHxpPackage?, capturedCredentialPartition: String? = null,
         ownerGeneration: Long = 0L, retirement: Long = 0L): SourceCoverCacheState {
-        if (packageInfo == null || !isPackageTrusted(packageInfo)) {
+        if (packageInfo == null || !isPackageTrusted(packageInfo) || !SourceGatewayFactory.canUseOwner(context, packageInfo)) {
             clear()
             return activeState
         }
-        val durableOwner = SourceGatewayFactory.durableOwner(context, packageInfo)
-        val nativeCredentialRevision = if (packageInfo.sourcePolicy != null)
-            SourceGatewayFactory.credentialStorageRevision(context, packageInfo) else null
+        val durableOwner: String
+        val nativeCredentialRevision: String
+        try {
+            durableOwner = SourceGatewayFactory.durableOwner(context, packageInfo)
+            nativeCredentialRevision = SourceGatewayFactory.credentialStorageRevision(context, packageInfo)
+        } catch (_: org.tsuyomi.core.security.CredentialStorageException) {
+            clear()
+            return activeState
+        }
         val credentialRevision = capturedCredentialPartition ?: durableOwner
         val partition = Partition(
             sourceId = packageInfo.manifest.sourceId.value,
             packageRevision = packageInfo.packageSha256,
             credentialRevision = credentialRevision,
+            nativeCredentialRevision = nativeCredentialRevision,
         )
         val capturedSession = sourceSession(packageInfo)
         val capturedClient = capturedSession?.projections
@@ -118,7 +126,12 @@ internal class SourceCoverCache(
             activeOwnerGeneration == ownerGeneration && activeRetirement == retirement) return activeState
         val current = sourceCurrent?.invoke(packageInfo, capturedSession)
         val capturedGeneration = ++generation
-        val gateway = Phase2SourceGateway.create(context, packageInfo, directActionTokens)
+        val gateway = try {
+            Phase2SourceGateway.create(context, packageInfo, directActionTokens)
+        } catch (_: org.tsuyomi.core.security.CredentialStorageException) {
+            clear()
+            return activeState
+        }
         val grant = SourceGatewayFactory.networkGrant(packageInfo)
         fun requireCurrentOwner() {
             if (activePartition !== partition || generation != capturedGeneration || current?.invoke() == false)
@@ -127,7 +140,13 @@ internal class SourceCoverCache(
         fun requireCurrentAuthority() {
             requireCurrentOwner()
             if (!isPackageTrusted(packageInfo)) throw CancellationException("Source media trust retired")
-            if (nativeCredentialRevision != null && SourceGatewayFactory.credentialStorageRevision(context, packageInfo) != nativeCredentialRevision)
+            val currentNativeRevision = try {
+                SourceGatewayFactory.credentialStorageRevision(context, packageInfo)
+            } catch (_: org.tsuyomi.core.security.CredentialStorageException) {
+                throw CancellationException("Source media credentials retired")
+            }
+            if (!SourceGatewayFactory.canUseOwner(context, packageInfo) ||
+                currentNativeRevision != nativeCredentialRevision)
                 throw CancellationException("Source media credentials retired")
         }
         suspend fun admitOwner() {
@@ -149,7 +168,11 @@ internal class SourceCoverCache(
             val lease = (if (capturedClient != null) sourceLease?.invoke(packageInfo, capturedSession) else null) ?: SourceReadLease(partition.sourceId,
                 partition.packageRevision, requireNotNull(packageInfo.effectiveGrantFingerprint),
                 capturedGeneration, capturedGeneration,
-                SourceGatewayFactory.searchCredentialAuthority(context, packageInfo), ::admitOwner)
+                try {
+                    SourceGatewayFactory.searchCredentialAuthority(context, packageInfo)
+                } catch (_: org.tsuyomi.core.security.CredentialStorageException) {
+                    throw CancellationException("Source media credentials retired")
+                }, ::admitOwner)
             return capturedClient?.mediaOwner(lease) ?: SourceMediaOwner.capture(packageInfo, gateway, grant, lease)
         }
         val fetcher = object : CoverMediaFetcher, java.io.Closeable {

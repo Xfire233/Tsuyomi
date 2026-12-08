@@ -74,13 +74,40 @@ import org.tsuyomi.core.ui.icons.TsuyomiIcons
 import org.tsuyomi.core.ui.theme.TsuyomiSpacing
 import org.tsuyomi.core.webview.CapturedVerifiedPage
 import org.tsuyomi.core.webview.ControlledWebLoginSession
+import org.tsuyomi.core.webview.CookieMetadataCompletionFailure
+import org.tsuyomi.core.webview.VerifiedPageCaptureException
+import org.tsuyomi.core.webview.VerifiedPageCaptureFailure
 import org.tsuyomi.shared.sourcecontract.SourceDiagnostic
+import org.tsuyomi.shared.sourcecontract.SourceErrorCode
+import org.tsuyomi.shared.sourcecontract.SourceException
+import org.tsuyomi.source.extensionmanager.SourceFailureCodeV1
+import org.tsuyomi.source.extensionmanager.SourceProjectionException
 import org.tsuyomi.source.extensionmanager.VerifiedHxpPackage
 
 private enum class VerifiedPageFailure {
     NONE,
+    NOT_READY,
     UNBOUND,
+    WRONG_TARGET,
+    SIGN_IN_REQUIRED,
+    VERIFICATION_REQUIRED,
+    RESPONSE_LIMIT,
     REJECTED,
+}
+
+private fun VerifiedPageCaptureException.feedback(): VerifiedPageFailure = when (reason) {
+    VerifiedPageCaptureFailure.RESPONSE_LIMIT -> VerifiedPageFailure.RESPONSE_LIMIT
+    VerifiedPageCaptureFailure.MALFORMED -> VerifiedPageFailure.REJECTED
+}
+
+private fun SourceDiagnostic?.verifiedPageRejection(): VerifiedPageFailure = when (this?.safeCode) {
+    "session-required", "login-required", "session-expired" -> VerifiedPageFailure.SIGN_IN_REQUIRED
+    "verification-required" -> VerifiedPageFailure.VERIFICATION_REQUIRED
+    "response_limit" -> VerifiedPageFailure.RESPONSE_LIMIT
+    "wrong-book-identity", "wrong-chapter-identity" -> VerifiedPageFailure.WRONG_TARGET
+    // Search reports both an unrecognized page and its explicit parse-error as wrong-page.
+    "wrong-page" -> if (this.stage == "search-v1-classify") VerifiedPageFailure.REJECTED else VerifiedPageFailure.WRONG_TARGET
+    else -> VerifiedPageFailure.REJECTED
 }
 
 private enum class VerificationRouteFailure {
@@ -97,9 +124,10 @@ internal var verificationFixtureOnWebViewCreated: ((WebView) -> Unit)? = null
 @Composable
 fun ManualVerificationRoute(
     packageInfo: VerifiedHxpPackage,
-    onCompleted: suspend (suspend () -> Unit) -> Boolean,
+    credentialOwnerCurrent: () -> Boolean,
+    onCompleted: suspend (renewal: Boolean, saveSession: suspend () -> Unit) -> Boolean,
     onCancel: () -> Unit,
-    onVerifiedPageCompleted: suspend (sessionSaved: Boolean) -> Unit,
+    onVerifiedPageCompleted: suspend (explicitPageReturn: Boolean) -> Unit,
     modifier: Modifier = Modifier,
     verifiedPageRequestUrl: String? = null,
     verifiedPageRequestResolved: Boolean = true,
@@ -108,7 +136,6 @@ fun ManualVerificationRoute(
     requireCookieMetadata: Boolean = false,
     readPreview: Boolean = false,
     onSaveFavoritePreview: (suspend (String, () -> Boolean) -> Boolean)? = null,
-    cookieMetadataOwnerCurrent: () -> Boolean = { true },
     onAutomaticRenewalAborted: () -> Unit = {},
     classifyRenewalPage: (suspend (CapturedVerifiedPage) -> Boolean)? = null,
     classifyForegroundPage: (suspend (CapturedVerifiedPage) -> Boolean)? = null,
@@ -128,7 +155,6 @@ fun ManualVerificationRoute(
     var blockedNavigation by remember(packageInfo.packageSha256, packageInfo.effectiveGrantFingerprint) { mutableStateOf(false) }
     var snapshotWorking by remember(packageInfo.packageSha256, packageInfo.effectiveGrantFingerprint) { mutableStateOf(false) }
     var snapshotFailure by remember(packageInfo.packageSha256, packageInfo.effectiveGrantFingerprint) { mutableStateOf(VerifiedPageFailure.NONE) }
-    var snapshotDiagnostic by remember(packageInfo.packageSha256, packageInfo.effectiveGrantFingerprint) { mutableStateOf<SourceDiagnostic?>(null) }
     var verificationWork by remember(packageInfo.packageSha256, packageInfo.effectiveGrantFingerprint) { mutableStateOf<Job?>(null) }
     val origins = packageInfo.manifest.capabilities.webLogin.origins
     var automaticAborted by remember(packageInfo.packageSha256, packageInfo.effectiveGrantFingerprint) { mutableStateOf(false) }
@@ -144,15 +170,24 @@ fun ManualVerificationRoute(
         foregroundPageAborted = true
         abortAutomaticRenewal()
     }
-    val session = remember(packageInfo.packageSha256, packageInfo.effectiveGrantFingerprint, requireCookieMetadata, readPreview) {
+    val credentialOwnerCurrentValue by rememberUpdatedState(credentialOwnerCurrent)
+    var cleanSignIn by remember(packageInfo.packageSha256, packageInfo.effectiveGrantFingerprint) { mutableStateOf(false) }
+    val credentials = remember(context) { SourceCredentialStore(context) }
+    val completion = remember(packageInfo.packageSha256, packageInfo.effectiveGrantFingerprint, cleanSignIn) {
+        InteractiveCredentialCompletion(context, packageInfo, credentials)
+    }
+    val session = remember(completion, requireCookieMetadata, readPreview) {
         ControlledWebLoginSession(
             context = context,
             sourceId = packageInfo.manifest.sourceId.value,
             allowedOrigins = origins,
-            credentials = SourceCredentialStore(context),
+            credentials = credentials,
             onBlockedNavigation = { blockedNavigation = true; onUserInteraction() },
             requireCookieMetadata = requireCookieMetadata,
             restoreIncompleteSession = !readPreview,
+            handoverBinding = completion.binding,
+            credentialOrigins = packageInfo.manifest.capabilities.cookies.origins,
+            restoreSavedCredentials = !cleanSignIn,
             idleBrowser = (context.applicationContext as TsuyomiApplication).verifiedBrowserIdleSlot,
             onRenderProcessGone = {
                 webView = null
@@ -171,6 +206,14 @@ fun ManualVerificationRoute(
     var browserFinished by remember(session) { mutableStateOf(false) }
     var automaticCompleted by remember(session) { mutableStateOf(false) }
     var nextPreviewGeneration by remember(session) { mutableStateOf<Long?>(null) }
+    var credentialPreview by remember(session) { mutableStateOf<CredentialPreviewOnly?>(null) }
+    var previewUrlAtSave by remember(session) { mutableStateOf<String?>(null) }
+    var previewGenerationAtSave by remember(session) { mutableStateOf<Long?>(null) }
+    var pendingUid by remember(session) { mutableStateOf<String?>(null) }
+    var credentialEpoch by remember(session) { mutableLongStateOf(0L) }
+    var routeDisposed by remember(session) { mutableStateOf(false) }
+    var sessionSeeded by remember(session) { mutableStateOf(false) }
+    val requestedPageCurrent by rememberUpdatedState(verifiedPageRequestUrl)
     val classifyRenewalPageCurrent by rememberUpdatedState(classifyRenewalPage)
     val classifyForegroundPageCurrent by rememberUpdatedState(classifyForegroundPage)
     val useVerifiedPageCurrent by rememberUpdatedState(onUseVerifiedPage)
@@ -178,7 +221,6 @@ fun ManualVerificationRoute(
     val recognizeBookUrl by rememberUpdatedState(onRecognizeBookUrl)
     val admitRequestedPageCurrent by rememberUpdatedState(admitRequestedPage)
     val previewRequestCurrentValue by rememberUpdatedState(previewRequestCurrent)
-    val cookieMetadataOwnerCurrentValue by rememberUpdatedState(cookieMetadataOwnerCurrent)
     LaunchedEffect(session, currentBookUrl) {
         recognizedBookUrl = null
         bookFailure = false
@@ -198,35 +240,87 @@ fun ManualVerificationRoute(
         origins.any { url.startsWith(it.canonical) }
     }
     val initialUrl = when {
-        readPreview -> homepageUrl
+        readPreview || cleanSignIn -> homepageUrl
         requireExactRequest -> requestUrl
         else -> requestUrl ?: homepageUrl
     }
     val effectiveVerifiedPageOpenLabel = verifiedPageOpenLabel
         ?: stringResource(R.string.verification_open_requested_page)
     val effectiveVerifiedPageUnboundMessage = verifiedPageUnboundMessage
-        ?: stringResource(R.string.verification_snapshot_unbound)
+        ?: stringResource(R.string.verification_snapshot_wrong_target)
 
+    fun snapshotRouteCurrent() = !leaving && failure == null && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+
+    fun credentialCurrent(epoch: Long): Boolean = !routeDisposed && credentialEpoch == epoch &&
+        lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && webView?.let { it.isShown && it.hasWindowFocus() } == true &&
+        credentialOwnerCurrentValue()
+
+    suspend fun saveBrowserCredentials(
+        renewal: Boolean = false,
+        requireBoundDocument: Boolean = renewal,
+        retryUid: String? = null,
+    ) {
+        val epoch = credentialEpoch
+        if (!credentialCurrent(epoch)) throw CancellationException("Verification retired")
+        try {
+            if (retryUid == null) completion.save(session.captureCredentials(renewal = renewal, requireBoundDocument = requireBoundDocument),
+                checkNotNull(session.openedGeneration), session.openedRevisions, renewal) { credentialCurrent(epoch) }
+            else completion.retry(retryUid) { credentialCurrent(epoch) }
+        } catch (preview: CredentialPreviewOnly) {
+            credentialPreview = preview
+            previewUrlAtSave = session.currentAllowedUrl() ?: webView?.url
+            previewGenerationAtSave = session.documentGeneration()
+            throw preview
+        } finally {
+            pendingUid = completion.pendingGeneration(session.openedGeneration)
+        }
+        if (!credentialCurrent(epoch)) throw CancellationException("Verification retired")
+        try { session.cancel() }
+        finally { browserFinished = true; webView = null }
+    }
     suspend fun consumePage(
         snapshot: CapturedVerifiedPage,
         useVerifiedPage: suspend (CapturedVerifiedPage, foregroundCurrent: (() -> Boolean)?) -> VerifiedPageUseResult,
+        pageCurrent: () -> Boolean,
         foregroundCurrent: (() -> Boolean)? = null,
     ) {
-        if (onSaveFavoritePreview != null && foregroundCurrent?.invoke() == true)
-            session.observeFavoritePreviewSession(snapshot.requestUrl)
+        // `foregroundCurrent` also selects preview/terminal Search mode; explicit legacy recovery
+        // still passes null, but must independently fence its document before and after parsing.
+        if (!pageCurrent()) return
+        if (onSaveFavoritePreview != null && readPreview) session.observeFavoritePreviewSession(snapshot.requestUrl)
         val result = try {
+            if (!readPreview && (credentialPreview != null || !session.pageMatchesOpeningCredentials(snapshot))) {
+                if (pageCurrent()) snapshotFailure = VerifiedPageFailure.SIGN_IN_REQUIRED
+                return
+            }
+            if (!pageCurrent()) return
             useVerifiedPage(snapshot, foregroundCurrent)
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (error: SourceException) {
+            if (pageCurrent()) snapshotFailure = when (error.code) {
+                SourceErrorCode.SESSION_REQUIRED -> VerifiedPageFailure.SIGN_IN_REQUIRED
+                SourceErrorCode.VERIFICATION_REQUIRED -> VerifiedPageFailure.VERIFICATION_REQUIRED
+                SourceErrorCode.NETWORK_RESPONSE_TOO_LARGE -> VerifiedPageFailure.RESPONSE_LIMIT
+                else -> error.diagnostic.verifiedPageRejection()
+            }
+            return
+        } catch (error: SourceProjectionException) {
+            if (pageCurrent()) snapshotFailure = when (error.code) {
+                SourceFailureCodeV1.LOGIN_REQUIRED, SourceFailureCodeV1.SESSION_EXPIRED -> VerifiedPageFailure.SIGN_IN_REQUIRED
+                SourceFailureCodeV1.VERIFICATION_REQUIRED -> VerifiedPageFailure.VERIFICATION_REQUIRED
+                SourceFailureCodeV1.CAPPED -> VerifiedPageFailure.RESPONSE_LIMIT
+                else -> VerifiedPageFailure.REJECTED
+            }
+            return
         } catch (_: Exception) {
-            if (foregroundCurrent?.invoke() != false) snapshotFailure = VerifiedPageFailure.UNBOUND
+            if (pageCurrent()) snapshotFailure = VerifiedPageFailure.REJECTED
             return
         }
-        if (!result.accepted && foregroundCurrent?.invoke() == false) return
-        snapshotDiagnostic = result.diagnostic
-        if (readPreview && foregroundCurrent?.invoke() != true) return
+        currentCoroutineContext().ensureActive()
+        if (!pageCurrent()) return
         if (!result.accepted) {
-            snapshotFailure = VerifiedPageFailure.REJECTED
+            snapshotFailure = result.diagnostic.verifiedPageRejection()
             return
         }
         result.nextPreviewUrl?.let { nextUrl ->
@@ -243,66 +337,65 @@ fun ManualVerificationRoute(
             return
         }
         if (leaving) return
-        leaving = true
+        // snapshotWorking already blocks duplicate actions. Mark leaving only on handoff,
+        // so this accepted operation still passes its own publication checks.
         if (readPreview) {
             if (onSaveFavoritePreview != null && result.positivePreview) {
                 val url = snapshot.requestUrl
-                try {
-                    val existing = session.savedFavoritePreviewRevision(url)
-                    if (existing != null) {
-                        onSaveFavoritePreview(existing) { foregroundCurrent?.invoke() == true }
-                    } else if (session.canSaveFavoritePreview(url) && foregroundCurrent?.invoke() == true) {
-                        val completed = onCompleted {
-                            var revision: String? = null
-                            try { session.finish(favoritePreviewUrl = url, onFavoritePreviewSaved = { revision = it }) }
-                            finally { browserFinished = true; webView = null }
-                            revision?.let { onSaveFavoritePreview(it) { lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) } }
-                        }
-                        if (!completed) {
-                            failure = VerificationRouteFailure.NOT_AUTHORIZED
-                            leaving = false
-                        }
-                        return
-                    }
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (error: org.tsuyomi.core.webview.CookieMetadataCompletionException) {
-                    failure = when (error.reason) {
-                        org.tsuyomi.core.webview.CookieMetadataCompletionFailure.UNSUPPORTED_PROVIDER -> VerificationRouteFailure.COOKIE_METADATA_UNSUPPORTED
-                        org.tsuyomi.core.webview.CookieMetadataCompletionFailure.INCOMPLETE_CAPTURE -> VerificationRouteFailure.COOKIE_METADATA_INCOMPLETE
-                    }
-                    leaving = false
-                    return
-                } catch (_: Exception) {
-                    failure = VerificationRouteFailure.START_FAILED
-                    leaving = false
-                    return
-                }
+                fun previewOwnerCurrent() = snapshotRouteCurrent() && previewRequestCurrentValue?.invoke(url) == true
+                if (!previewOwnerCurrent()) return
+                val revision = session.savedFavoritePreviewRevision(url)
+                if (revision != null) onSaveFavoritePreview(revision) { previewOwnerCurrent() && pageCurrent() }
             }
+            if (!pageCurrent()) return
+            leaving = true
             verifiedPageCompletedCurrent(false)
             return
         }
-        val saveSession = foregroundCurrent == null
-        try {
-            if (saveSession) session.finish(preserveProvenAccount = true) else session.cancel()
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (error: org.tsuyomi.core.webview.CookieMetadataCompletionException) {
-            leaving = false
-            failure = when (error.reason) {
-                org.tsuyomi.core.webview.CookieMetadataCompletionFailure.UNSUPPORTED_PROVIDER -> VerificationRouteFailure.COOKIE_METADATA_UNSUPPORTED
-                org.tsuyomi.core.webview.CookieMetadataCompletionFailure.INCOMPLETE_CAPTURE -> VerificationRouteFailure.COOKIE_METADATA_INCOMPLETE
+        val explicitPageReturn = foregroundCurrent == null
+        if (explicitPageReturn && !cleanSignIn) {
+            val openedGen = session.openedGeneration
+            if (openedGen != null) {
+                val epoch = credentialEpoch
+                val capture = try {
+                    session.captureCredentials(renewal = sessionSeeded, requireBoundDocument = false)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    null
+                }
+                if (capture != null) {
+                    try {
+                        completion.persistSameSessionCookiesIfEligible(
+                            capture = capture,
+                            openedGeneration = openedGen,
+                            openedRevisions = session.openedRevisions,
+                            renewal = sessionSeeded,
+                        ) { credentialCurrent(epoch) }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        // Best-effort same-session cookie refresh never blocks returning an already-parsed page.
+                    }
+                }
             }
-            return
+        }
+        try {
+            session.cancel()
         } catch (_: Exception) {
-            failure = VerificationRouteFailure.START_FAILED
-            leaving = false
+            if (!leaving) failure = VerificationRouteFailure.START_FAILED
             return
         } finally {
             browserFinished = true
             webView = null
         }
-        verifiedPageCompletedCurrent(saveSession)
+        currentCoroutineContext().ensureActive()
+        if (!snapshotRouteCurrent()) {
+            if (!leaving) failure = VerificationRouteFailure.START_FAILED
+            return
+        }
+        leaving = true
+        verifiedPageCompletedCurrent(explicitPageReturn)
     }
 
     LaunchedEffect(session, initialUrl, requestUrl, verifiedPageRequestResolved) {
@@ -314,15 +407,14 @@ fun ManualVerificationRoute(
             failure = VerificationRouteFailure.NOT_AUTHORIZED
         } else {
             try {
-                if (requireCookieMetadata && !cookieMetadataOwnerCurrentValue()) {
+                if (requireExactRequest && !cleanSignIn && admitRequestedPageCurrent?.invoke() != requestUrl) {
                     failure = VerificationRouteFailure.NOT_AUTHORIZED
                     return@LaunchedEffect
                 }
-                if (requireExactRequest && admitRequestedPageCurrent?.invoke() != requestUrl) {
-                    failure = VerificationRouteFailure.NOT_AUTHORIZED
-                    return@LaunchedEffect
-                }
-                webView = session.open(initialUrl, bindAsVerifiedPage = requestUrl != null && !readPreview).also { view ->
+                webView = session.open(initialUrl, bindAsVerifiedPage = requestUrl != null && !readPreview && !cleanSignIn).also { view ->
+                    pendingUid = completion.pendingGeneration(session.openedGeneration)
+                    sessionSeeded = session.hasRestoredCredentials
+                    if (session.openedForReverification) credentialPreview = CredentialPreviewOnly()
                     if (BuildConfig.BUILD_TYPE == "debug") verificationFixtureOnWebViewCreated?.invoke(view)
                 }
             } catch (cancelled: CancellationException) {
@@ -347,7 +439,8 @@ fun ManualVerificationRoute(
         var generation: Long? = null
         fun active() = !foregroundPageAborted && !leaving && !blockedNavigation && failure == null && webView === view
         fun visible() = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && view.isShown && view.hasWindowFocus()
-        fun current() = active() && visible() && generation != null && session.initialRequestedDocumentGeneration() == generation
+        fun current() = active() && visible() && requestedPageCurrent == request &&
+            generation != null && session.initialRequestedDocumentGeneration() == generation
         suspend fun capture() = session.captureCurrentPage(
             packageInfo.manifest.capabilities.network.maxResponseBytes.coerceAtMost(MAX_VERIFIED_PAGE_BYTES),
             requireRequestBinding = true,
@@ -376,6 +469,9 @@ fun ManualVerificationRoute(
         } catch (cancelled: CancellationException) {
             currentCoroutineContext().ensureActive()
             null
+        } catch (error: VerifiedPageCaptureException) {
+            if (current()) snapshotFailure = error.feedback()
+            null
         } catch (_: Exception) {
             null
         } ?: return@LaunchedEffect
@@ -384,7 +480,7 @@ fun ManualVerificationRoute(
         verificationWork = currentCoroutineContext()[Job]
         snapshotWorking = true
         try {
-            consumePage(approvedPage, useVerifiedPage, foregroundCurrent = ::current)
+            consumePage(approvedPage, useVerifiedPage, pageCurrent = ::current, foregroundCurrent = ::current)
         } finally {
             snapshotWorking = false
         }
@@ -427,18 +523,19 @@ fun ManualVerificationRoute(
                 }
             }
             if (finishing) {
-                val completed = onCompleted {
-                    try {
-                        session.automaticFinish()
-                        // Set before navigation/disposal, preserving renewal retry ownership.
-                        automaticCompleted = true
-                    } finally { browserFinished = true }
+                val completed = onCompleted(true) {
+                    saveBrowserCredentials(renewal = true)
+                    // Set before navigation/disposal, preserving renewal retry ownership.
+                    automaticCompleted = true
                 }
                 if (!completed) automaticCompleted = false
             }
         } catch (cancelled: CancellationException) {
             automaticCompleted = false
             currentCoroutineContext().ensureActive()
+        } catch (_: CredentialPreviewOnly) {
+            finishing = false
+            leaving = false
         } catch (_: Exception) {
             automaticCompleted = false
             // A failed or unavailable signed classifier leaves the existing manual browser unchanged.
@@ -460,6 +557,8 @@ fun ManualVerificationRoute(
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP, Lifecycle.Event.ON_DESTROY -> {
+                    credentialEpoch++
+                    verificationWork?.cancel()
                     foregroundPageAborted = true
                     if (!automaticCompleted) abortAutomaticRenewal()
                 }
@@ -468,6 +567,8 @@ fun ManualVerificationRoute(
         }
         lifecycle.addObserver(observer)
         onDispose {
+            routeDisposed = true
+            credentialEpoch++
             lifecycle.removeObserver(observer)
             if (!automaticCompleted) abortAutomaticRenewal()
             leaving = true
@@ -526,7 +627,7 @@ fun ManualVerificationRoute(
             },
             bookWorking = bookWorking,
             bookFailure = bookFailure,
-            onOpenNativeBook = recognizedBookUrl?.takeIf { it == currentBookUrl && !leaving }?.let { url ->
+            onOpenNativeBook = recognizedBookUrl?.takeIf { it == currentBookUrl && !leaving && credentialPreview == null }?.let { url ->
                 onOpenNativeBook?.let { openBook ->
                     {
                         onUserInteraction()
@@ -542,12 +643,11 @@ fun ManualVerificationRoute(
                                         (browserFinished || (currentBookUrl == url && webView?.url == url && webView?.progress == 100))
                                 }
                                 val accepted = current() && openBook(url, current) {
-                                    try {
-                                        session.finish(preserveProvenAccount = false)
-                                    } finally {
-                                        browserFinished = true
-                                        webView = null
-                                    }
+                                    if (sessionSeeded) {
+                                        // This action passes only a URL to the existing native owner, not the browsing jar.
+                                        try { session.cancel() }
+                                        finally { browserFinished = true; webView = null }
+                                    } else saveBrowserCredentials()
                                 }
                                 if (!accepted) {
                                     bookFailure = true
@@ -557,6 +657,10 @@ fun ManualVerificationRoute(
                                 currentCoroutineContext().ensureActive()
                                 bookFailure = true
                                 if (browserFinished) failure = VerificationRouteFailure.BOOK_HANDOFF_FAILED
+                            } catch (_: CredentialPreviewOnly) {
+                                bookFailure = false
+                            } catch (_: CredentialUidPending) {
+                                bookFailure = false
                             } catch (_: Exception) {
                                 bookFailure = true
                                 if (browserFinished) failure = VerificationRouteFailure.BOOK_HANDOFF_FAILED
@@ -567,20 +671,18 @@ fun ManualVerificationRoute(
                     }
                 }
             },
-            snapshotActionAvailable = onUseVerifiedPage != null,
+            snapshotActionAvailable = onUseVerifiedPage != null && !cleanSignIn,
             snapshotWorking = snapshotWorking,
             snapshotFailure = snapshotFailure,
-            snapshotDiagnostic = snapshotDiagnostic,
             verifiedPageOpenLabel = effectiveVerifiedPageOpenLabel,
             verifiedPageUnboundMessage = effectiveVerifiedPageUnboundMessage,
             useCurrentPageLabel = stringResource(if (onSaveFavoritePreview != null) R.string.cookie_favorite_save_preview else R.string.verification_use_current_page),
-            onOpenRequestedPage = verifiedPageRequestUrl?.let { requestUrl ->
+            onOpenRequestedPage = verifiedPageRequestUrl?.takeUnless { cleanSignIn }?.let { requestUrl ->
                 {
                     onUserInteraction()
                     scope.launch(Dispatchers.Main.immediate) {
                         if (leaving || bookWorking || snapshotWorking || failure != null) return@launch
                         snapshotFailure = VerifiedPageFailure.NONE
-                        snapshotDiagnostic = null
                         try {
                             if (requireExactRequest && admitRequestedPageCurrent?.invoke() != requestUrl) {
                                 snapshotFailure = VerifiedPageFailure.UNBOUND
@@ -595,7 +697,7 @@ fun ManualVerificationRoute(
                     }
                 }
             },
-            onUseCurrentPage = onUseVerifiedPage?.let { useVerifiedPage ->
+            onUseCurrentPage = onUseVerifiedPage?.takeUnless { cleanSignIn }?.let { useVerifiedPage ->
                 {
                     onUserInteraction()
                     scope.launch(Dispatchers.Main.immediate) {
@@ -603,31 +705,60 @@ fun ManualVerificationRoute(
                         verificationWork = currentCoroutineContext()[Job]
                         snapshotWorking = true
                         snapshotFailure = VerifiedPageFailure.NONE
-                        snapshotDiagnostic = null
                         try {
-                            val view = webView
-                            val generation = if (readPreview) session.documentGeneration() else null
-                            val previewCurrent: (() -> Boolean)? = if (readPreview) ({
-                                generation != null && (nextPreviewGeneration == null || generation == nextPreviewGeneration) &&
-                                    session.documentGeneration() == generation &&
-                                    view != null && webView === view && view.isShown && view.hasWindowFocus() &&
-                                    lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
-                            }) else null
+                            val view = webView ?: return@launch
+                            val request = requestedPageCurrent
+                            if (request == null) {
+                                snapshotFailure = if (verifiedPageRequestResolved) VerifiedPageFailure.UNBOUND else VerifiedPageFailure.NOT_READY
+                                return@launch
+                            }
+                            fun visible() = snapshotRouteCurrent() && webView === view && view.isShown && view.hasWindowFocus() &&
+                                (readPreview || requestedPageCurrent == request)
+                            if (!visible()) return@launch
+                            val generation = session.boundDocumentGeneration(request)
+                            fun bindingFailure() = if (session.documentGeneration() != null &&
+                                session.boundDocumentGeneration(request) == null) {
+                                VerifiedPageFailure.WRONG_TARGET
+                            } else VerifiedPageFailure.NOT_READY
+                            if (generation == null) {
+                                snapshotFailure = bindingFailure()
+                                return@launch
+                            }
+                            // The preview owner advances its admitted request before this document
+                            // can be handed off to the next one. Fence that request separately.
+                            fun previewAdmitted() = !readPreview ||
+                                (nextPreviewGeneration == null || nextPreviewGeneration == generation) &&
+                                previewRequestCurrentValue?.invoke(request) == true
+                            if (!previewAdmitted()) {
+                                snapshotFailure = VerifiedPageFailure.UNBOUND
+                                return@launch
+                            }
+                            fun current() = visible() && session.boundDocumentGeneration(request) == generation
                             val snapshot = try {
                                 session.captureCurrentPage(
                                     packageInfo.manifest.capabilities.network.maxResponseBytes
                                         .coerceAtMost(MAX_VERIFIED_PAGE_BYTES),
-                                    requireRequestBinding = readPreview,
+                                    requireRequestBinding = true,
                                 )
                             } catch (cancelled: CancellationException) {
                                 throw cancelled
+                            } catch (error: VerifiedPageCaptureException) {
+                                if (current()) snapshotFailure = error.feedback()
+                                return@launch
                             } catch (_: Exception) {
-                                null
+                                if (current()) snapshotFailure = VerifiedPageFailure.REJECTED
+                                return@launch
                             }
-                            if (snapshot == null || snapshot.requestUrl != verifiedPageRequestUrl || previewCurrent?.invoke() == false) {
-                                snapshotFailure = VerifiedPageFailure.UNBOUND
-                            } else {
-                                consumePage(snapshot, useVerifiedPage, foregroundCurrent = previewCurrent)
+                            when {
+                                !visible() -> Unit
+                                !current() || snapshot == null -> snapshotFailure = bindingFailure()
+                                snapshot.requestUrl != request || requireExactRequest && snapshot.pageUrl != request ->
+                                    snapshotFailure = VerifiedPageFailure.WRONG_TARGET
+                                !previewAdmitted() -> snapshotFailure = VerifiedPageFailure.UNBOUND
+                                else -> consumePage(
+                                    snapshot, useVerifiedPage, pageCurrent = ::current,
+                                    foregroundCurrent = if (readPreview) ::current else null,
+                                )
                             }
                         } finally {
                             snapshotWorking = false
@@ -635,46 +766,85 @@ fun ManualVerificationRoute(
                     }
                 }
             },
-            onCancel = { onUserInteraction(); leaving = true; scope.launch(Dispatchers.Main.immediate) { session.cancel(); onCancel() } },
-            onComplete = {
+            onCancel = {
                 onUserInteraction()
-                if (!leaving && !bookWorking && !snapshotWorking && failure == null) {
-                    leaving = true
-                    scope.launch(Dispatchers.Main.immediate) {
-                        verificationWork = currentCoroutineContext()[Job]
-                        try {
-                            if (requireCookieMetadata && !cookieMetadataOwnerCurrentValue() ||
-                                requireExactRequest && admitRequestedPageCurrent?.invoke() != verifiedPageRequestUrl) {
-                                failure = VerificationRouteFailure.NOT_AUTHORIZED
-                                leaving = false
-                            } else {
-                                val completed = onCompleted {
-                                    try { session.finish(preserveProvenAccount = requireExactRequest && !readPreview) }
-                                    finally { browserFinished = true; webView = null }
-                                }
-                                if (!completed) {
+                credentialEpoch++
+                verificationWork?.cancel()
+                leaving = true
+                scope.launch(Dispatchers.Main.immediate) { session.cancel(); onCancel() }
+            },
+            credentialPreviewMessage = credentialPreview?.let { preview ->
+                stringResource(when (preview.metadataFailure) {
+                    CookieMetadataCompletionFailure.UNSUPPORTED_PROVIDER -> R.string.cookie_metadata_provider_unsupported
+                    CookieMetadataCompletionFailure.INCOMPLETE_CAPTURE -> R.string.verification_cookie_preview_metadata
+                    null -> R.string.verification_cookie_preview_only
+                })
+            },
+            pendingUid = pendingUid != null,
+            completing = leaving,
+            onRetryUid = pendingUid?.takeUnless { readPreview }?.let { generation ->
+                {
+                    onUserInteraction()
+                    if (!leaving && !bookWorking && !snapshotWorking && failure == null) {
+                        leaving = true
+                        scope.launch(Dispatchers.Main.immediate) {
+                            verificationWork = currentCoroutineContext()[Job]
+                            try {
+                                if (!onCompleted(false) { saveBrowserCredentials(retryUid = generation) }) {
                                     failure = VerificationRouteFailure.NOT_AUTHORIZED
-                                    leaving = false
                                 }
-                            }
-                        } catch (error: org.tsuyomi.core.webview.CookieMetadataCompletionException) {
-                            browserFinished = true
-                            webView = null
-                            leaving = false
-                            failure = when (error.reason) {
-                                org.tsuyomi.core.webview.CookieMetadataCompletionFailure.UNSUPPORTED_PROVIDER -> VerificationRouteFailure.COOKIE_METADATA_UNSUPPORTED
-                                org.tsuyomi.core.webview.CookieMetadataCompletionFailure.INCOMPLETE_CAPTURE -> VerificationRouteFailure.COOKIE_METADATA_INCOMPLETE
-                            }
-                        } catch (cancelled: CancellationException) {
-                            currentCoroutineContext().ensureActive()
-                            failure = VerificationRouteFailure.START_FAILED
-                            leaving = false
-                        } catch (_: Exception) {
-                            failure = VerificationRouteFailure.START_FAILED
-                            leaving = false
+                            } catch (_: CredentialUidPending) {
+                                // The authenticated pending generation remains available for retry.
+                            } catch (cancelled: CancellationException) {
+                                currentCoroutineContext().ensureActive()
+                            } catch (_: Exception) {
+                                failure = VerificationRouteFailure.START_FAILED
+                            } finally { leaving = false }
                         }
                     }
                 }
+            },
+            completionLabel = stringResource(when {
+                LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK -> R.string.verification_done
+                else -> R.string.verification_complete_action
+            }),
+            onStartNewSignIn = if (readPreview || !sessionSeeded || cleanSignIn) null else ({
+                onUserInteraction()
+                if (!leaving && !bookWorking && !snapshotWorking && failure == null) {
+                    // Never hand a new account a jar preseeded with another account's auxiliary origins.
+                    webView = null
+                    cleanSignIn = true
+                }
+            }),
+            onComplete = run {
+                val currentPageUrl = session.currentAllowedUrl() ?: webView?.url
+                val previewBlocked = credentialPreview != null && previewUrlAtSave != null &&
+                    previewGenerationAtSave == session.documentGeneration() &&
+                    (currentPageUrl == null || previewUrlAtSave == currentPageUrl)
+                if (readPreview || previewBlocked) null else ({
+                    onUserInteraction()
+                    if (!leaving && !bookWorking && !snapshotWorking && failure == null) {
+                        leaving = true
+                        scope.launch(Dispatchers.Main.immediate) {
+                            verificationWork = currentCoroutineContext()[Job]
+                            try {
+                                if (!onCompleted(false) {
+                                        saveBrowserCredentials(renewal = sessionSeeded && !cleanSignIn, requireBoundDocument = false)
+                                    }) {
+                                    failure = VerificationRouteFailure.NOT_AUTHORIZED
+                                }
+                            } catch (_: CredentialPreviewOnly) {
+                                // Unpersistable credentials do not close the live browser.
+                            } catch (_: CredentialUidPending) {
+                                // Keep the pending UID retry available in the foreground.
+                            } catch (cancelled: CancellationException) {
+                                currentCoroutineContext().ensureActive()
+                            } catch (_: Exception) {
+                                failure = VerificationRouteFailure.START_FAILED
+                            } finally { leaving = false }
+                        }
+                    }
+                })
             },
             modifier = routeModifier,
         )
@@ -693,7 +863,6 @@ private fun VerificationContent(
     snapshotActionAvailable: Boolean,
     snapshotWorking: Boolean,
     snapshotFailure: VerifiedPageFailure,
-    snapshotDiagnostic: SourceDiagnostic?,
     verifiedPageOpenLabel: String,
     verifiedPageUnboundMessage: String,
     useCurrentPageLabel: String,
@@ -701,13 +870,19 @@ private fun VerificationContent(
     onUseCurrentPage: (() -> Unit)?,
     onCancel: () -> Unit,
     onUserInteraction: () -> Unit,
-    onComplete: () -> Unit,
+    credentialPreviewMessage: String?,
+    pendingUid: Boolean,
+    completing: Boolean,
+    onRetryUid: (() -> Unit)?,
+    completionLabel: String,
+    onStartNewSignIn: (() -> Unit)?,
+    onComplete: (() -> Unit)?,
     modifier: Modifier,
 ) {
     BackHandler {
         onUserInteraction()
         onCurrentUrlChanged(null)
-        if (webView.canGoBack()) webView.goBack() else onCancel()
+        if (!completing && webView.canGoBack()) webView.goBack() else onCancel()
     }
 
     val eInk = LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK
@@ -838,12 +1013,30 @@ private fun VerificationContent(
                         modifier = Modifier.testTag("verification-use-current-page"),
                     )
                 }
-                TsuyomiVerificationAction(
-                    text = stringResource(if (eInk) R.string.verification_done else R.string.verification_complete_action),
-                    onClick = onComplete,
-                    enabled = !snapshotWorking && !bookWorking,
-                    tonal = snapshotActionAvailable,
-                )
+                if (onRetryUid != null) {
+                    TsuyomiTonalIconButton(
+                        imageVector = TsuyomiIcons.Refresh,
+                        contentDescription = stringResource(R.string.verification_retry_account),
+                        onClick = onRetryUid,
+                        enabled = !snapshotWorking && !bookWorking && !completing,
+                    )
+                }
+                if (onStartNewSignIn != null) {
+                    TsuyomiVerificationAction(
+                        text = stringResource(R.string.verification_start_new_sign_in),
+                        onClick = onStartNewSignIn,
+                        enabled = !snapshotWorking && !bookWorking && !completing,
+                        tonal = true,
+                    )
+                }
+                if (onComplete != null) {
+                    TsuyomiVerificationAction(
+                        text = completionLabel,
+                        onClick = onComplete,
+                        enabled = !snapshotWorking && !bookWorking && !completing,
+                        tonal = snapshotActionAvailable,
+                    )
+                }
             }
 
             AndroidView(
@@ -862,7 +1055,8 @@ private fun VerificationContent(
                     .testTag("verification-webview"),
             )
 
-            if (blockedNavigation || snapshotFailure != VerifiedPageFailure.NONE || bookFailure || bookWorking) {
+            if (blockedNavigation || snapshotFailure != VerifiedPageFailure.NONE || bookFailure || bookWorking ||
+                credentialPreviewMessage != null || pendingUid) {
                 Surface(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
@@ -879,6 +1073,8 @@ private fun VerificationContent(
                     shadowElevation = if (eInk) 0.dp else 2.dp,
                 ) {
                     Column(Modifier.padding(TsuyomiSpacing.Md)) {
+                        if (pendingUid) Text(stringResource(R.string.verification_account_pending), style = MaterialTheme.typography.bodyMedium)
+                        if (credentialPreviewMessage != null) Text(credentialPreviewMessage, style = MaterialTheme.typography.bodyMedium)
                         if (bookWorking || bookFailure) {
                             Text(
                                 text = stringResource(if (bookWorking) R.string.verification_book_working else R.string.verification_book_failed),
@@ -894,7 +1090,12 @@ private fun VerificationContent(
                         if (snapshotFailure != VerifiedPageFailure.NONE) {
                             Text(
                                 text = when (snapshotFailure) {
+                                    VerifiedPageFailure.NOT_READY -> stringResource(R.string.verification_snapshot_loading)
                                     VerifiedPageFailure.UNBOUND -> verifiedPageUnboundMessage
+                                    VerifiedPageFailure.WRONG_TARGET -> stringResource(R.string.verification_snapshot_wrong_target)
+                                    VerifiedPageFailure.SIGN_IN_REQUIRED -> stringResource(R.string.source_book_session_required)
+                                    VerifiedPageFailure.VERIFICATION_REQUIRED -> stringResource(R.string.source_book_verification_required)
+                                    VerifiedPageFailure.RESPONSE_LIMIT -> stringResource(R.string.verification_snapshot_response_limit)
                                     VerifiedPageFailure.REJECTED -> stringResource(R.string.verification_snapshot_rejected)
                                     VerifiedPageFailure.NONE -> error("Snapshot failure is absent")
                                 },

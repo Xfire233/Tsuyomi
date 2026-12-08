@@ -103,6 +103,8 @@ sealed interface BrowseUiState {
         val policyChanged: Boolean = false,
         val requiresSessionChoice: Boolean = false,
         val sessionScope: String = "",
+        val canTransferSession: Boolean = true,
+        val previousSessionPublisher: String? = null,
     ) : BrowseUiState
     data class PublisherKeyRequired(val keyId: String, val problem: String? = null) : BrowseUiState
     data class Installed(
@@ -1522,7 +1524,7 @@ private fun ApprovalSourceCard(
                     7 -> if (state.requiresNonOfficialConsent) TsuyomiCheckboxRow(checked = nonOfficialConfirmed, onCheckedChange = { nonOfficialConfirmed = it }, label = stringResource(R.string.browse_approval_nonofficial), modifier = Modifier.testTag("browse-approval-nonofficial"))
                     8 -> if (unsigned) TsuyomiCheckboxRow(checked = unsignedRiskConfirmed, onCheckedChange = { unsignedRiskConfirmed = it }, label = stringResource(R.string.browse_approval_unsigned_risk), modifier = Modifier.testTag("browse-approval-unsigned-risk"))
                     9 -> if (state.requiresUnsignedIdentityTransition) TsuyomiCheckboxRow(checked = identityTransitionConfirmed, onCheckedChange = { identityTransitionConfirmed = it }, label = stringResource(R.string.browse_approval_unsigned_transition), modifier = Modifier.testTag("browse-approval-unsigned-transition"))
-                    10 -> if (state.requiresSessionChoice) SignerSessionChoice(state.sessionScope, sessionChoice, chooseSession)
+                    10 -> if (state.requiresSessionChoice) SignerSessionChoice(state, sessionChoice, chooseSession)
                     11 -> TsuyomiButton(stringResource(R.string.browse_approval_install_action), {
                         if (unsigned) onApproveUnsigned(downgradeConfirmed, unsignedRiskConfirmed, identityTransitionConfirmed) else onApprove(downgradeConfirmed, legacyMigrationConfirmed, nonOfficialConfirmed)
                     }, enabled = (!state.requiresSessionChoice || sessionChoice != null) && (!state.isDowngrade || downgradeConfirmed) && (!(state.isLegacyMigration || state.requiresSignedIdentityTransition) || legacyMigrationConfirmed) &&
@@ -1655,7 +1657,7 @@ private fun ApprovalSourceCard(
                     )
                 }
             }
-            if (state.requiresSessionChoice) SignerSessionChoice(state.sessionScope, sessionChoice, chooseSession)
+            if (state.requiresSessionChoice) SignerSessionChoice(state, sessionChoice, chooseSession)
             TsuyomiButton(
                 text = stringResource(R.string.browse_approval_install_action),
                 onClick = {
@@ -1681,11 +1683,19 @@ private fun ApprovalSourceCard(
 }
 
 @Composable
-private fun SignerSessionChoice(scope: String, choice: BrowseSessionChoice?, choose: (BrowseSessionChoice) -> Unit) {
+private fun SignerSessionChoice(state: BrowseUiState.Approval, choice: BrowseSessionChoice?, choose: (BrowseSessionChoice) -> Unit) {
     Column {
-        Text(stringResource(R.string.browse_session_scope, scope))
-        org.tsuyomi.core.ui.components.TsuyomiRadioRow(stringResource(R.string.browse_session_transfer),
-            choice == BrowseSessionChoice.TRANSFER, { choose(BrowseSessionChoice.TRANSFER) })
+        Text(stringResource(R.string.browse_session_scope, state.sessionScope))
+        if (state.canTransferSession) {
+            state.previousSessionPublisher?.let { publisher ->
+                val label = if (publisher == "local-unsigned") stringResource(R.string.browse_source_details_unsigned_origin) else publisher
+                Text(stringResource(R.string.browse_session_transfer_publisher, label))
+            }
+            org.tsuyomi.core.ui.components.TsuyomiRadioRow(stringResource(R.string.browse_session_transfer),
+                choice == BrowseSessionChoice.TRANSFER, { choose(BrowseSessionChoice.TRANSFER) })
+        } else {
+            Text(stringResource(R.string.browse_session_transfer_unavailable))
+        }
         org.tsuyomi.core.ui.components.TsuyomiRadioRow(stringResource(R.string.browse_session_clear),
             choice == BrowseSessionChoice.CLEAR, { choose(BrowseSessionChoice.CLEAR) })
     }

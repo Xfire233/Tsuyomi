@@ -6,6 +6,7 @@ package org.tsuyomi.source.extensionmanager
 
 import java.time.OffsetDateTime
 import org.tsuyomi.core.network.SourceReadTrace
+import org.tsuyomi.core.network.responseUtf8Size
 import kotlinx.serialization.json.*
 import org.tsuyomi.shared.sourcecontract.*
 import org.tsuyomi.source.extensionmanager.SourceSearchJsonCodec.exact
@@ -68,9 +69,10 @@ internal object SourceProjectionJsonCodec {
         return response
     }
 
-    fun boundedBody(raw: String): String {
-        if (raw.encodeToByteArray().size > 16 * 1024 * 1024) throw SourceProjectionException(SourceFailureCodeV1.CAPPED)
-        unicode(raw)
+    fun boundedBody(raw: String, maxResponseBytes: Int = 16 * 1024 * 1024): String {
+        val bytes = raw.responseUtf8Size()
+        require(bytes >= 0) { "Response text is not valid Unicode" }
+        if (bytes > minOf(maxResponseBytes, 16 * 1024 * 1024)) throw SourceProjectionException(SourceFailureCodeV1.CAPPED)
         return raw
     }
 

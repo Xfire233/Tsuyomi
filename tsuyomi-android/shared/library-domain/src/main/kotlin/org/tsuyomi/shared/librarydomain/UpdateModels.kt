@@ -9,12 +9,53 @@ import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.sourcecontract.SourceUpdateChapter
 import org.tsuyomi.shared.sourcecontract.SourceUpdateProbeResult
 
+/** Stable ownership of a result; not a live grant and never inferred from book membership. */
+sealed interface UpdateResultScope {
+    data object Public : UpdateResultScope
+    data class Owner(val durableOwner: String) : UpdateResultScope {
+        init { require(durableOwner.isNotBlank()) }
+    }
+}
+
+data class UpdateReadAuthority(val scope: UpdateResultScope, val generation: String) {
+    init { require(generation.isNotBlank()) }
+}
+
+/** An aligned mirror is an eligibility input, not authority to read chapters. */
+data class UpdateMirrorMembership(val durableOwner: String, val alignment: String) {
+    init { require(durableOwner.isNotBlank() && alignment.isNotBlank()) }
+}
+
+data class UpdateSourceAdmission(
+    val read: UpdateReadAuthority?,
+    val mirror: UpdateMirrorMembership? = null,
+    val publicationStamp: String? = null,
+    val unavailableReason: String? = null,
+)
+
+/** The app owns live admission and serializes it with source/credential retirement. */
+interface UpdateAccess {
+    val changes: Flow<Long>
+    suspend fun current(sourceId: String): UpdateSourceAdmission?
+    suspend fun <T> publish(action: suspend () -> T): T
+}
+
+/** null means all sources; an empty explicit set means none, never global. */
+data class UpdateRequest(val sourceIds: Set<String>? = null) {
+    fun includes(sourceId: String): Boolean = sourceIds?.contains(sourceId) ?: true
+    fun covers(other: UpdateRequest): Boolean = sourceIds == null ||
+        (other.sourceIds != null && sourceIds.containsAll(other.sourceIds))
+}
+
 /** A remote book captured at the beginning of an update session. */
 data class UpdateCandidate(
     val identity: BookIdentity.Remote,
     val title: String,
     val eligible: Boolean = true,
     val reason: String? = null,
+    val localPin: Boolean = true,
+    val mirror: UpdateMirrorMembership? = null,
+    val readAuthority: UpdateReadAuthority? = null,
 )
 
 /** Mirror discovery may be unavailable without invalidating independently pinned books. */
@@ -40,6 +81,7 @@ data class UpdatePolicy(
     val unmeteredOnly: Boolean = false,
     val requiresCharging: Boolean = false,
     val batteryNotLow: Boolean = true,
+    val includeRemoteFavorites: Boolean = true,
 )
 
 /** Exact unresolved chapter delta for one current trusted source anchor. */
@@ -51,6 +93,9 @@ data class UnresolvedUpdate(
     val newChapterIds: List<String>,
     val lastUpdatedDate: String?,
     val detectedAt: Long,
+    val scope: UpdateResultScope = UpdateResultScope.Public,
+    val revision: Long = 0L,
+    val readGeneration: String = "",
 )
 
 data class UpdateSessionSummary(
@@ -63,6 +108,8 @@ data class UpdateSessionSummary(
     val finishedAt: Long?,
     val reason: String? = null,
     val unavailableMirrorReasons: List<String> = emptyList(),
+    /** All contributing sources, not just the currently loaded report page. */
+    val reportSourceIds: Set<String> = emptySet(),
 )
 data class UpdateSessionItemSummary(
     val identity: BookIdentity.Remote,
@@ -100,6 +147,7 @@ data class UpdateSnapshot(
     val sessionItems: List<UpdateSessionItemSummary> = emptyList(),
     val totalSessionItems: Int = sessionItems.size,
     val hasMoreSessionItems: Boolean = false,
+    val sourcePublicationStamps: Map<String, String> = emptyMap(),
 )
 private val SAFE_UPDATE_REASON = Regex("^[a-z][a-z0-9._-]{0,127}$")
 
@@ -122,6 +170,7 @@ class UpdatePublicationLease(
     val packageSha256: String,
     val sourceGeneration: Long,
     val capabilitySetFingerprint: String,
+    val readAuthority: UpdateReadAuthority,
     private val publication: suspend (suspend () -> Boolean) -> Boolean,
     private val admission: suspend () -> Boolean,
 ) {
@@ -172,12 +221,14 @@ interface UpdateStore {
         now: Long,
         leaseExpiresAt: Long,
         unavailableMirrors: Map<String, String> = emptyMap(),
+        request: UpdateRequest = UpdateRequest(),
     ): UpdateSessionLease?
-    /** Claims only pending work from an expired/recovered session without re-enumerating candidates. */
-    suspend fun claimQueuedSession(now: Long, leaseExpiresAt: Long): UpdateSessionLease?
+    /** Claims only related pending work after current eligibility and scope admission. */
+    suspend fun claimQueuedSession(now: Long, leaseExpiresAt: Long, request: UpdateRequest = UpdateRequest()): UpdateSessionLease?
+    suspend fun coversActiveSession(now: Long, request: UpdateRequest): Boolean
 
 
-    suspend fun previousAnchor(identity: BookIdentity.Remote): String?
+    suspend fun previousAnchor(candidate: UpdateCandidate): String?
     suspend fun renewLease(lease: UpdateSessionLease, now: Long, leaseExpiresAt: Long): Boolean
     suspend fun canProbe(lease: UpdateSessionLease, candidate: UpdateCandidate, now: Long): Boolean
     suspend fun pendingCandidates(lease: UpdateSessionLease, limit: Int): List<UpdateCandidate>
@@ -216,9 +267,14 @@ interface UpdateStore {
     suspend fun relinquishLease(lease: UpdateSessionLease, now: Long): Boolean
     /** Atomically cancels only the running or queued session with the advertised identifier. */
     suspend fun cancelSession(expectedSessionId: String, now: Long): Boolean
-    suspend fun ignore(identity: BookIdentity.Remote, anchor: String): UpdateUndo?
+    suspend fun ignore(update: UnresolvedUpdate): UpdateUndo?
     suspend fun undo(token: UpdateUndo): Boolean
-    suspend fun reconcileCompleted(identity: BookIdentity.Remote, chapterIds: Set<String>)
+    suspend fun reconcileCompleted(
+        identity: BookIdentity.Remote,
+        chapterIds: Set<String>,
+        authority: UpdateReadAuthority,
+        isCurrent: () -> Boolean = { true },
+    )
 
     suspend fun setPolicy(policy: UpdatePolicy)
     suspend fun excludeBook(identity: BookIdentity.Remote, excluded: Boolean)

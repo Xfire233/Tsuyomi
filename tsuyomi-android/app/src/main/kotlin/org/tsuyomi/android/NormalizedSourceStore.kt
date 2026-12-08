@@ -71,16 +71,36 @@ internal open class NormalizedSourceStore(context: Context) {
     fun bindAuthority(owner: String, previous: String) {
         require(owner.matches(Regex("[a-f0-9]{64}")) && previous.matches(Regex("[a-f0-9]{64}")))
         if (owner == previous) return
-        val aliases = (authorityCandidates(owner) + authorityCandidates(previous)).distinct().filterNot { it == owner }
+        val aliases = (ordinaryAuthorities(owner) + ordinaryAuthorities(previous)).distinct().filterNot { it == owner }
         files.write("owners/$owner.json", JsonArray(aliases.map(::JsonPrimitive)).toString().encodeToByteArray())
     }
 
-    private fun authorityCandidates(owner: String?): List<String?> {
-        if (owner == null) return listOf(null)
+    private fun ordinaryAuthorities(owner: String): List<String> {
         val aliases = files.read("owners/$owner.json")?.let {
             Json.parseToJsonElement(it.decodeToString()).jsonArray.map { item -> item.jsonPrimitive.content }
         }.orEmpty()
         return listOf(owner) + aliases
+    }
+
+    // Signer-transfer grants direct access to the approved owner's bytes, never that owner's aliases.
+    private fun transferredAuthority(owner: String): Pair<String, String>? = files.read("signer-owners/$owner.json")?.let {
+        val binding = Json.parseToJsonElement(it.decodeToString()).jsonObject
+        binding.getValue("owner").jsonPrimitive.content to binding.getValue("package").jsonPrimitive.content
+    }
+
+    private fun authorityCandidates(owner: String?): List<String?> = if (owner == null) listOf(null) else
+        (ordinaryAuthorities(owner) + listOfNotNull(transferredAuthority(owner)?.first)).distinct()
+
+    fun transferSignerOwner(sourceId: String, oldPackage: String, oldGrant: String, oldOwner: String, newOwner: String) {
+        require(listOf(oldPackage, oldOwner, newOwner).all { it.matches(Regex("[a-f0-9]{64}")) } && oldOwner != newOwner)
+        val existing = transferredAuthority(newOwner)
+        if (existing != null && existing != (oldOwner to oldPackage)) return
+        migrateForumOwner(sourceId, newOwner, previousOwner = oldOwner, transferPackage = oldPackage, transferGrant = oldGrant)
+        if (existing == null) {
+            files.write("signer-owners/$newOwner.json", buildJsonObject {
+                put("owner", JsonPrimitive(oldOwner)); put("package", JsonPrimitive(oldPackage))
+            }.toString().encodeToByteArray())
+        }
     }
 
     fun bindHomeOwner(sourceId: String, packageRevision: String, credentialRevision: String, owner: String) {
@@ -94,52 +114,85 @@ internal open class NormalizedSourceStore(context: Context) {
     }
 
     /** Forum migration enumerates records only after their complete stored lease proves custody. */
-    internal fun forumRecords(): List<Pair<String, ByteArray>> = files.entries().filter {
+    private fun forumRecords(): Sequence<Pair<String, ByteArray>> = files.entries().asSequence().filter {
         it.relativePath.startsWith("forum/") && it.relativePath.endsWith(".json")
     }.mapNotNull { entry -> files.read(entry.relativePath)?.let { entry.relativePath.removePrefix("forum/").removeSuffix(".json") to it } }
 
     /** Rekeys pages, indexes, catalogues, spans and boundaries only after proven owner admission. */
     fun migrateForumOwner(sourceId: String, owner: String, previousOwner: String = owner,
-        legacyPackage: String? = null, legacyGrant: String? = null, legacyCredential: String? = null) {
-        val marker = "forum-migrations/${SourceSearchStore.digest("$owner\u0000$previousOwner\u0000$legacyPackage\u0000$legacyGrant\u0000$legacyCredential")}.json"
+        legacyPackage: String? = null, legacyGrant: String? = null, legacyCredential: String? = null,
+        transferPackage: String? = null, transferGrant: String? = null) {
+        val transferKey = if (transferPackage == null) "" else "\u0000$transferPackage\u0000$transferGrant"
+        val marker = "forum-migrations/${SourceSearchStore.digest("$owner\u0000$previousOwner\u0000$legacyPackage\u0000$legacyGrant\u0000$legacyCredential$transferKey")}.json"
         if (files.read(marker) != null) return
         val priorFingerprint = SourceSearchStore.digest("$sourceId\u0000$previousOwner")
         val nextFingerprint = SourceSearchStore.digest("$sourceId\u0000$owner")
         val legacyFingerprint = if (legacyPackage == null || legacyGrant == null || legacyCredential == null) null else
             SourceSearchStore.digest("$sourceId\u0000$legacyPackage\u0000$legacyGrant\u0000$legacyCredential")
-        data class Record(val lease: org.tsuyomi.shared.sourcecontract.ForumSourceLease, val value: JsonObject, val initial: Boolean)
-        val admitted = forumRecords().mapNotNull { (_, bytes) ->
+        data class Record(val key: String, val lease: org.tsuyomi.shared.sourcecontract.ForumSourceLease,
+            val value: JsonObject, val initial: Boolean)
+        val records = forumRecords().mapNotNull { (key, bytes) ->
             runCatching {
                 val value = Json.parseToJsonElement(bytes.decodeToString()).jsonObject
                 val initial = value["lease"] == null
                 val lease = ForumCacheCodec.decodeLease(if (initial) value else value.getValue("lease").jsonObject)
-                require(lease.book.sourceId == sourceId)
-                require(lease.credentialRevision == previousOwner && lease.sourceFingerprint == priorFingerprint ||
-                    legacyFingerprint != null && lease.packageRevision == legacyPackage && lease.grantRevision == legacyGrant &&
-                    lease.credentialRevision == legacyCredential && lease.sourceFingerprint == legacyFingerprint)
-                Record(lease, value, initial)
+                require(lease.book.sourceId == sourceId && (lease.credentialRevision == previousOwner ||
+                    lease.credentialRevision == owner || lease.credentialRevision == legacyCredential))
+                Record(key, lease, value, initial)
             }.getOrNull()
+        }.toList()
+        val admitted = records.filter { (key, lease, value, initial) ->
+            val durableOwned = lease.credentialRevision == previousOwner && lease.sourceFingerprint == priorFingerprint &&
+                (transferPackage == null || lease.packageRevision == transferPackage && lease.grantRevision == transferGrant)
+            val legacyOwned = legacyFingerprint != null && lease.packageRevision == legacyPackage && lease.grantRevision == legacyGrant &&
+                lease.credentialRevision == legacyCredential && lease.sourceFingerprint == legacyFingerprint
+            if (!durableOwned && !legacyOwned) return@filter false
+            if (legacyOwned && !initial) return@filter true
+            val expectedKey = if (initial) ForumCacheCodec.initialKey(lease.book, lease.sourceFingerprint) else {
+                val suffix = when (val kind = (value["kind"] as? JsonPrimitive)?.content) {
+                    "page" -> "page:${(value["page"] as? JsonPrimitive)?.content}"
+                    "span" -> "span:${(value["fingerprint"] as? JsonPrimitive)?.content}:${(value["entry"] as? JsonPrimitive)?.content}"
+                    "catalogue", "post-index", "story-boundary" -> kind
+                    else -> null
+                }
+                suffix?.let { ForumCacheCodec.key(lease, it) }
+            }
+            key == expectedKey
         }
         fun rebind(lease: org.tsuyomi.shared.sourcecontract.ForumSourceLease) = lease.copy(credentialRevision = owner, sourceFingerprint = nextFingerprint)
         fun dependencyKey(lease: org.tsuyomi.shared.sourcecontract.ForumSourceLease, page: Int) =
             "${lease.book.storageKey}\u0000${lease.navigationRevision}\u0000${lease.ownerId}\u0000$page"
-        val dependencies = admitted.filter { !it.initial && it.value["kind"]?.jsonPrimitive?.content == "page" }.associate { record ->
+        val dependencies = if (transferPackage != null) emptyMap() else admitted.filter { !it.initial && it.value["kind"]?.jsonPrimitive?.content == "page" }.associate { record ->
             val page = ForumCacheCodec.decodePage(record.value, record.lease)
             dependencyKey(record.lease, page.physicalPage) to org.tsuyomi.reader.engine.forumPageDependency(page)
         }
         fun reboundDependencies(lease: org.tsuyomi.shared.sourcecontract.ForumSourceLease, values: List<org.tsuyomi.reader.engine.ForumPageDependency>) =
-            values.map { dependencies[dependencyKey(lease, it.physicalPage)] ?: it }
-        val catalogues = admitted.filter { !it.initial && it.value["kind"]?.jsonPrimitive?.content == "catalogue" }.associate { record ->
-            val old = ForumCacheCodec.decodeCatalogue(record.value, record.lease)
-            val lease = rebind(record.lease)
-            val deps = reboundDependencies(record.lease, old.dependencies).filter { it.physicalPage == 1 }
-            val fingerprint = org.tsuyomi.reader.engine.forumCatalogueFingerprint(lease, old.entries, deps)
-            "${record.lease.book.storageKey}\u0000${record.value.getValue("fingerprint").jsonPrimitive.content}" to old.copy(lease = lease, dependencies = deps, fingerprint = fingerprint)
+            if (transferPackage != null) values else values.map { dependencies[dependencyKey(lease, it.physicalPage)] ?: it }
+        val catalogues = admitted.filter { !it.initial && it.value["kind"]?.jsonPrimitive?.content == "catalogue" }.mapNotNull { record ->
+            runCatching {
+                val old = ForumCacheCodec.decodeCatalogue(record.value, record.lease)
+                val lease = rebind(record.lease)
+                val deps = reboundDependencies(record.lease, old.dependencies).filter { it.physicalPage == 1 }
+                val fingerprint = org.tsuyomi.reader.engine.forumCatalogueFingerprint(lease, old.entries, deps)
+                (record.lease to record.value.getValue("fingerprint").jsonPrimitive.content) to
+                    old.copy(lease = lease, dependencies = deps, fingerprint = fingerprint)
+            }.getOrNull()
+        }.toMap()
+        val transfers = mutableMapOf<BookIdentity.Remote, MutableMap<String, JsonObject>>()
+        val conflicts = mutableSetOf<BookIdentity.Remote>()
+        fun persist(lease: org.tsuyomi.shared.sourcecontract.ForumSourceLease, key: String, value: JsonObject) {
+            val path = "forum/$key.json"
+            if (transferPackage == null) {
+                if (files.read(path) == null) files.write(path, value.toString().encodeToByteArray())
+            } else {
+                val previousValue = transfers.getOrPut(lease.book) { linkedMapOf() }.putIfAbsent(key, value)
+                if (previousValue != null && previousValue != value) conflicts += lease.book
+            }
         }
         for (record in admitted) {
             val lease = rebind(record.lease)
             if (record.initial) {
-                files.write("forum/${ForumCacheCodec.initialKey(lease.book, nextFingerprint)}.json", ForumCacheCodec.lease(lease).toString().encodeToByteArray())
+                persist(lease, ForumCacheCodec.initialKey(lease.book, nextFingerprint), ForumCacheCodec.lease(lease))
                 continue
             }
             val kind = record.value.getValue("kind").jsonPrimitive.content
@@ -147,12 +200,12 @@ internal open class NormalizedSourceStore(context: Context) {
             val suffix: String
             when (kind) {
                 "catalogue" -> {
-                    val current = catalogues.getValue("${record.lease.book.storageKey}\u0000${record.value.getValue("fingerprint").jsonPrimitive.content}")
+                    val current = catalogues[record.lease to record.value.getValue("fingerprint").jsonPrimitive.content] ?: continue
                     value = ForumCacheCodec.catalogue(current); suffix = "catalogue"
                 }
                 "span" -> {
-                    val old = ForumCacheCodec.decodeSpan(record.value, record.lease)
-                    val catalogue = catalogues["${record.lease.book.storageKey}\u0000${old.catalogueFingerprint}"] ?: continue
+                    val old = runCatching { ForumCacheCodec.decodeSpan(record.value, record.lease) }.getOrNull() ?: continue
+                    val catalogue = catalogues[record.lease to old.catalogueFingerprint] ?: continue
                     val current = old.copy(lease = lease, catalogueFingerprint = catalogue.fingerprint,
                         dependencies = reboundDependencies(record.lease, old.dependencies))
                     value = ForumCacheCodec.span(current); suffix = "span:${catalogue.fingerprint}:${current.entryId}"
@@ -163,7 +216,21 @@ internal open class NormalizedSourceStore(context: Context) {
                 }
                 else -> continue
             }
-            files.write("forum/${ForumCacheCodec.key(lease, suffix)}.json", value.toString().encodeToByteArray())
+            persist(lease, ForumCacheCodec.key(lease, suffix), value)
+        }
+        if (transferPackage != null) {
+            // A forum cache is a dependency graph, not independently mergeable page facts.
+            val destination = records.filter { it.lease.credentialRevision == owner && it.lease.sourceFingerprint == nextFingerprint }
+                .groupBy { it.lease.book }
+            for ((book, batch) in transfers) {
+                if (book in conflicts || destination[book].orEmpty().any { batch[it.key] != it.value }) continue
+                // Also reject a corrupt/unknown file at a destination key; do not mix two graphs.
+                val missing = batch.filterKeys { key -> files.read("forum/$key.json") == null }
+                if (batch.keys.any { key -> key !in missing && destination[book].orEmpty().none { it.key == key } }) continue
+                missing.forEach { (key, value) ->
+                    files.write("forum/$key.json", value.toString().encodeToByteArray())
+                }
+            }
         }
         files.write(marker, byteArrayOf(1))
     }
@@ -323,7 +390,7 @@ internal open class NormalizedSourceStore(context: Context) {
             section.items.all { item -> item.identity.sourceId == sourceId }
         }) { "Source Home page contains a foreign source identity" }
         files.writeSuspending(
-            homePaths(sourceId, packageRevision, credentialRevision, selectedFilters, cursor).first(),
+            homePaths(sourceId, packageRevision, credentialRevision, selectedFilters, cursor, forWrite = true).single(),
             SourceValueCodec.encodeHome(page, missingMediaPurpose),
             commit,
         )
@@ -355,7 +422,7 @@ internal open class NormalizedSourceStore(context: Context) {
 
 
     private fun homePaths(sourceId: String, packageRevision: String, credentialRevision: String,
-        selectedFilters: Map<String, String>, cursor: String?): List<String> {
+        selectedFilters: Map<String, String>, cursor: String?, forWrite: Boolean = false): List<String> {
         val identity = "$sourceId\u0000$packageRevision\u0000$credentialRevision"
         val owner = files.read("home-owners/${SourceSearchStore.digest(identity)}.json")?.decodeToString()
         val query = buildString {
@@ -363,16 +430,24 @@ internal open class NormalizedSourceStore(context: Context) {
                 append(key.length).append(':').append(key).append(value.length).append(':').append(value)
             }
         }
-        fun path(key: String) = "home/${SourceSearchStore.digest("$key\u0000$query\u0000${cursor.orEmpty()}")}.json"
+        fun path(key: String, page: String? = cursor) = "home/${SourceSearchStore.digest("$key\u0000$query\u0000${page.orEmpty()}")}.json"
         if (owner == null) return listOf(path(identity))
-        val identities = authorityCandidates(owner).filterNotNull().flatMap { alias ->
-            files.read("home-aliases/$alias.json")?.let {
-                Json.parseToJsonElement(it.decodeToString()).jsonArray.map { v -> v.jsonPrimitive.content }
-            }.orEmpty()
-        }
-        return (listOf(path("$sourceId\u0000owner:$owner")) +
-            authorityCandidates(owner).filterNotNull().map { path("$sourceId\u0000owner:$it") } +
-            identities.map(::path)).distinct()
+        if (forWrite) return listOf(path("$sourceId\u0000owner:$owner"))
+        fun legacyIdentities(alias: String) = files.read("home-aliases/$alias.json")?.let {
+            Json.parseToJsonElement(it.decodeToString()).jsonArray.map { v -> v.jsonPrimitive.content }
+        }.orEmpty()
+        val current = ordinaryAuthorities(owner).map { "$sourceId\u0000owner:$it" } + ordinaryAuthorities(owner).flatMap(::legacyIdentities)
+        val currentPaths = current.map { path(it) }.distinct()
+        val (old, pkg) = transferredAuthority(owner) ?: return currentPaths
+        val oldNamespaces = listOf("$sourceId\u0000owner:$old") +
+            legacyIdentities(old).filter {
+                it.startsWith("$sourceId\u0000$pkg\u0000") &&
+                    files.read("home-owners/${SourceSearchStore.digest(it)}.json")?.decodeToString() == old
+            }
+        if (cursor == null) return (currentPaths + oldNamespaces.map { path(it) }).distinct()
+        // Every cursor follows the namespace that supplied the head, never another snapshot.
+        val head = (current + oldNamespaces).firstOrNull { files.readStream(path(it, null)) { true } == true }
+        return if (head == null) currentPaths else listOf(path(head))
     }
 
     /** A book decoration belongs to the actor, not one Home filter/cursor alias. */

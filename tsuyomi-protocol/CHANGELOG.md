@@ -7,6 +7,7 @@
 
 ### Changed
 
+- Clarify Host API response limits for decoded text: apply the ceiling to UTF-8 bytes, including cache replay. An admitted browser document retains its Unicode text; legacy charset selection still applies to original HTTP bytes. No new schema, permission or Host API version.
 - Document the executable `globalThis.tsuyomiExtension` builder/parser ABI, Search V2 negotiation, and the revision-2 trusted raw-body boundary; these clarifications do not change wire formats or grants.
 - Ordinary `parseDirectory` results can report optional inclusive ranges for explicitly listed chapters without readable targets. Valid hints coexist with readable chapter rows or describe a directory with no readable rows; malformed hints do not invalidate usable chapter rows. No schema, request or reading-authority change.
 - Add optional `membershipComplete?: boolean` to unreleased `source-favorites-v1` pages so producers skipping malformed rows signal partial membership without wiping confirmed per-book favorite pointers or fabricating absence, and reconcile nominated co-translator chapter provenance in `source-projections-v1` forum spans while keeping non-catalogue owner-only mode strictly filtered to `ownerId`.

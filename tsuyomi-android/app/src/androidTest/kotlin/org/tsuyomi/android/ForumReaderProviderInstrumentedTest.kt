@@ -3477,7 +3477,16 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
                     android.webkit.CookieManager.getInstance().setCookie(partition.origin.canonical,
                         "fixture_session=$value; Path=/; Secure") { continuation.resume(it) }
                 })
-                return complete { session.finish() }
+                return complete {
+                    val capture = session.captureCredentials()
+                    val store = org.tsuyomi.core.security.VerifiedBrowserSessionStore(context)
+                    require(capture.metadataFailure == null)
+                    capture.sessions.forEach { (origin, saved) ->
+                        if (saved != null) store.put(org.tsuyomi.core.security.SourceCredentialPartition(sourceId,
+                            org.tsuyomi.shared.sourcecontract.HttpsOrigin(origin)), saved)
+                    }
+                    session.cancel()
+                }
             } finally { session.cancel() }
         }
         fun main(block: suspend () -> Unit) = runBlocking { withContext(Dispatchers.Main.immediate) { block() } }
@@ -4021,6 +4030,39 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
                 assertNull(flow.modern.home)
                 assertEquals(1, requests.size) // No default fallback GET for a malformed saved preference.
                 assertEquals(malformed, preferences.getString(sourceId, null))
+            } finally {
+                flow.close()
+                preferences.edit().apply { if (original == null) remove(sourceId) else putString(sourceId, original) }.commit()
+            }
+        }
+    }
+
+    @Test
+    fun coldSavedLoginGatedHomeFallsBackOnceToPublicDefaultWithoutTrappingGuest() = runBlocking {
+        val input = externalProvider(needHome = true)
+        withContext(Dispatchers.Main.immediate) {
+            val installed = install(input)
+            val requests = CopyOnWriteArrayList<HostHttpRequest>()
+            val preferences = context.getSharedPreferences("source-home-v2", android.content.Context.MODE_PRIVATE)
+            val sourceId = installed.manifest.sourceId.value
+            val original = preferences.getString(sourceId, null)
+            val saved = "{\"board\":\"60\",\"type\":\"121\"}"
+            preferences.edit().putString(sourceId, saved).commit()
+            val flow = homeFlow(input, requests, loginRequiredRequests = setOf(1, 3)) {}
+            try {
+                flow.open(installed)
+                flow.modern.loadHome()
+                assertNull(flow.modern.failure)
+                val page = requireNotNull(flow.modern.home)
+                assertEquals(emptyMap<String, String>(), page.selectedFilters)
+                assertEquals(listOf("60", "49"), requests.map { query(it.url)["fid"] })
+                assertEquals(page.selectedFilters, JSONObject(requireNotNull(preferences.getString(sourceId, null))).let { persisted ->
+                    persisted.keys().asSequence().associateWith { persisted.getString(it) }
+                })
+                // An explicit request for a login-gated board still reports login-required without silently falling back.
+                flow.modern.loadHome(selected = mapOf("board" to "60", "type" to "all"))
+                assertEquals("login-required", flow.modern.failure)
+                assertEquals(listOf("60", "49", "60"), requests.map { query(it.url)["fid"] })
             } finally {
                 flow.close()
                 preferences.edit().apply { if (original == null) remove(sourceId) else putString(sourceId, original) }.commit()
@@ -4960,7 +5002,7 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
         var rejectedModule: String? = null
         var entered = CompletableDeferred<Unit>()
         var release = CompletableDeferred<Unit>()
-        val updates = RoomUpdateStore(database)
+        val updates = RoomUpdateStore(database, fixtureUpdateAccess)
         val updatePolicy = UpdatePolicy(UpdateCadence.HOURS_12, unmeteredOnly = true, requiresCharging = true)
         var listedTimestamp = "1761600000"
         val wire = FixtureTransport { request ->
@@ -5196,7 +5238,7 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
                 assertEquals("The admitted new owner's marker must restore from the persisted mirror",
                     setOf(book), restored.modern.favoriteMetadataChanged)
                 assertTrue("Listed metadata changes are not signed appended-chapter updates", updates.snapshots.first().updates.isEmpty())
-                assertNull(updates.previousAnchor(book))
+                assertNull(updates.previousAnchor(org.tsuyomi.shared.librarydomain.UpdateCandidate(book, book.remoteBookId, readAuthority = fixtureUpdateAuthority)))
                 restored.configureCoverRepository(SourceCoverCacheState(repository, book.sourceId, installed.packageSha256, "signed-fixture"))
                 mounted.value = true
             }
@@ -5229,7 +5271,7 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
                                 sourceRoutes(navController = nav, owner = owner, libraryFlow = libraryFlow,
                                     readerPreferences = PortableReaderPreferences(), onReaderPreferencesChanged = {},
                                     detailChrome = { detail, _, _, _, _ -> detailReference.set(detail) },
-                                    onExactChapterCompleted = {}, onRequestRemoveFromLibrary = {},
+                                    onExactChapterCompleted = { _, _, _ -> }, onRequestRemoveFromLibrary = {},
                                     localBook = localBook, publicationImports = publicationImports, sourceHomeList = false)
                             }
                         }
@@ -5291,7 +5333,7 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
                 assertEquals(updatePolicy, updates.snapshots.first().policy)
                 assertEquals(setOf(book.sourceId), updates.snapshots.first().excludedSources)
                 assertTrue(updates.snapshots.first().updates.isEmpty())
-                assertNull(updates.previousAnchor(book))
+                assertNull(updates.previousAnchor(org.tsuyomi.shared.librarydomain.UpdateCandidate(book, book.remoteBookId, readAuthority = fixtureUpdateAuthority)))
             }
             composeRule.onNodeWithContentDescription("退出选择").performClick()
             detailTitle = detailCoverTitle
@@ -5345,7 +5387,7 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
                 assertEquals(updatePolicy, updates.snapshots.first().policy)
                 assertEquals(setOf(book.sourceId), updates.snapshots.first().excludedSources)
                 assertTrue("No metadata operation may manufacture append-only update items", updates.snapshots.first().updates.isEmpty())
-                assertNull(updates.previousAnchor(book))
+                assertNull(updates.previousAnchor(org.tsuyomi.shared.librarydomain.UpdateCandidate(book, book.remoteBookId, readAuthority = fixtureUpdateAuthority)))
                 assertEquals(listOf(book), library.libraryEntries().map { it.book.identity })
                 assertEquals("Only the explicit visible Refresh starts another website-favorites pull", 5,
                     requests.count { query(it.url)["module"] == "myfavthread" })

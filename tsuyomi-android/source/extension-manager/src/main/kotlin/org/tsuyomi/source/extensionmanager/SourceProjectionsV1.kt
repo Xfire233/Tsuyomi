@@ -284,10 +284,10 @@ class SourceReadVerification internal constructor(
         text: String, maxResponseBytes: Int, policyExecution: SourcePolicyReadExecution,
         classify: suspend (String, String, String?, String?) -> Unit): Boolean {
         if (homeContinuation != null) synchronized(this) { homeRenewalApproved = false }
-        require(text.isNotBlank() && text.encodeToByteArray().size <= maxResponseBytes)
+        require(text.isNotBlank())
         if (requestUrl(sourceId, packageSha256, grantFingerprint) != pageUrl) return false
         if (!automaticResumeAllowed) return false
-        classify(SourceProjectionJsonCodec.boundedBody(text), context.rule.operation.removeSuffix(".read"), remoteBookId, chapterId)
+        classify(SourceProjectionJsonCodec.boundedBody(text, maxResponseBytes), context.rule.operation.removeSuffix(".read"), remoteBookId, chapterId)
         admit()
         synchronized(this) { classifiedApproved = true }
         if (homeContinuation != null) synchronized(this) { if (!homeRenewalConsumed) homeRenewalApproved = true }

@@ -133,15 +133,27 @@ class RemoteLibraryTraversalTest {
     }
 
     @Test
-    fun emptyIncompleteFirstPageIsNoProgress() {
-        assertFailure("no-progress", traversal().accept(RemoteLibraryPage(emptyList(), "next", complete = false)))
+    fun emptyIntermediatePageWithDistinctCursorIsNotExhaustion() {
+        val traversal = traversal()
+        assertEquals(RemoteLibraryTraversal.Decision.Continue("next"), traversal.accept(RemoteLibraryPage(emptyList(), "next", complete = false)))
+        assertEquals(RemoteLibraryTraversal.Decision.Complete(listOf(book("1"))),
+            traversal.accept(RemoteLibraryPage(listOf(book("1")), null, complete = true)))
     }
 
     @Test
-    fun duplicateOnlyIncompletePageIsNoProgressBeforeRepeatedCursor() {
+    fun duplicateOnlyPageCannotReuseACursor() {
         val traversal = traversal()
         assertEquals(RemoteLibraryTraversal.Decision.Continue("same"), traversal.accept(page("1", "same")))
-        assertFailure("no-progress", traversal.accept(page("1", "same")))
+        assertFailure("duplicate-cursor", traversal.accept(page("1", "same")))
+    }
+
+    @Test
+    fun terminalPageCannotUpgradeEarlierWeakMembershipEvidence() {
+        val traversal = traversal()
+        assertEquals(RemoteLibraryTraversal.Decision.Continue("next"),
+            traversal.accept(RemoteLibraryPage(listOf(book("1")), "next", complete = false, membershipComplete = false)))
+        assertEquals(RemoteLibraryTraversal.Decision.Complete(listOf(book("1"), book("2")), membershipComplete = false),
+            traversal.accept(RemoteLibraryPage(listOf(book("2")), null, complete = true)))
     }
 
     @Test

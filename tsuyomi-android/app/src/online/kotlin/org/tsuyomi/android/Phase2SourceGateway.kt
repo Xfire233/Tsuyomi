@@ -14,6 +14,9 @@ import org.tsuyomi.source.extensionmanager.VerifiedHxpPackage
 
 /** Debuggable production-like build: every source request uses the real network transport. */
 internal object Phase2SourceGateway {
+    @Suppress("UNUSED_PARAMETER")
+    fun nativeTransport(context: Context, packageInfo: VerifiedHxpPackage) = OkHttpHostHttpTransport()
+
     fun create(
         context: Context,
         packageInfo: VerifiedHxpPackage,
@@ -21,7 +24,7 @@ internal object Phase2SourceGateway {
     ): HostNetworkGateway = SourceGatewayFactory.create(
         context = context,
         packageInfo = packageInfo,
-        transport = OkHttpHostHttpTransport(),
+        transport = nativeTransport(context, packageInfo),
         directActionTokens = directActionTokens,
     )
 
@@ -35,12 +38,13 @@ internal object Phase2SourceGateway {
         return SourceGatewayFactory.createSessionGateways(
             context = context,
             packageInfo = packageInfo,
-            nativeTransport = OkHttpHostHttpTransport(),
-            verifiedGetTransport = if (SourceGatewayFactory.automaticVerifiedGetAllowed(packageInfo)) VerifiedBrowserGetTransport(
+            nativeTransport = nativeTransport(context, packageInfo),
+            verifiedGetTransport = if (SourceGatewayFactory.verifiedGetAllowed(context, packageInfo)) VerifiedBrowserGetTransport(
                 context = context,
                 sourceId = packageInfo.manifest.sourceId.value,
                 allowedOrigins = origins,
                 idleBrowser = (context.applicationContext as TsuyomiApplication).verifiedBrowserIdleSlot,
+                onChallengeDetected = { SourceGatewayFactory.revokeExplicitForegroundVerification(context, packageInfo) },
             ) else null,
             directActionTokens = directActionTokens,
         )

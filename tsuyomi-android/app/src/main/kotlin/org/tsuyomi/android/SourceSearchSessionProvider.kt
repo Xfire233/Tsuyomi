@@ -12,6 +12,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.withContext
 import org.tsuyomi.core.database.RoomLibraryRepository
 import org.tsuyomi.core.network.DirectActionTokenRegistry
@@ -31,6 +33,9 @@ import org.tsuyomi.source.extensionmanager.VerifiedHxpPackage
 
 /** Injectable production seam: no foreground session is borrowed or closed by aggregate search. */
 internal interface SourceSearchSessionProvider {
+    val handoverChanges: Flow<Long> get() = emptyFlow()
+    fun handoverCurrent(source: UpdateSource): Boolean = true
+    fun handoverStamp(sourceId: String): String? = null
     suspend fun installed(): List<VerifiedHxpPackage>
     suspend fun evidence(sourceId: String): UpdateSource?
     suspend fun retainedEvidence(sourceId: String): UpdateSource? = evidence(sourceId)
@@ -39,6 +44,13 @@ internal interface SourceSearchSessionProvider {
     /** Final authority for in-memory admission, independent of any disk write. */
     suspend fun publishPage(source: UpdateSource, publish: () -> Unit) {
         if (!isCurrent(source)) throw CancellationException("Search page source retired")
+        currentCoroutineContext().ensureActive()
+        publish()
+    }
+    /** Saved admitted pages may be displayed for a currently disabled source, but not a retired owner. */
+    suspend fun publishRetainedPage(source: UpdateSource, publish: () -> Unit) {
+        if (retainedEvidence(source.lease.sourceId)?.lease != source.lease || !handoverCurrent(source))
+            throw CancellationException("Saved search owner retired")
         currentCoroutineContext().ensureActive()
         publish()
     }
@@ -71,13 +83,18 @@ internal class InstalledSourceSearchSessionProvider(
     private val runtime by lazy { UpdateSourceRuntime(this.context, library, SourceGatewayFactory::searchCredentialAuthority) }
     private val sessionGeneration = AtomicLong()
     private val normalizedStore by lazy { openSearchStorage { NormalizedSourceStore(this.context) } }
+    override val handoverChanges get() = (context as TsuyomiApplication).sourceCredentials.handoverChanges
+    override fun handoverStamp(sourceId: String): String = (context as TsuyomiApplication).sourceCredentials.handoverState(sourceId).generation
+    override fun handoverCurrent(source: UpdateSource): Boolean =
+        source.lease.handoverGeneration != null &&
+            SourceGatewayFactory.ownerGeneration(context, source.packageInfo) == source.lease.handoverGeneration
 
     override suspend fun installed(): List<VerifiedHxpPackage> = installer.trustedInstalledSources()
     override fun decorateSummaries(
         source: UpdateSource,
         items: List<org.tsuyomi.shared.sourcecontract.SourceBookSummary>,
     ): List<org.tsuyomi.shared.sourcecontract.SourceBookSummary> {
-        if (items.isEmpty()) return items
+        if (items.isEmpty() || !handoverCurrent(source)) return items
         return searchStorageOrNull {
             val owner = try { SourceGatewayFactory.durableOwner(context, source.packageInfo) }
             catch (_: CredentialStorageException) { return items }
@@ -95,7 +112,11 @@ internal class InstalledSourceSearchSessionProvider(
     override suspend fun unavailableReason(sourceId: String): String? = withContext(Dispatchers.IO) {
         when (val status = runtime.sourceStatus(sourceId)) {
             is UpdateSourceStatus.Ready -> null
-            is UpdateSourceStatus.Unavailable -> if (status.reason == "source-disabled") "来源已停用，请在已安装来源中启用" else "来源不可用或未受信任"
+            is UpdateSourceStatus.Unavailable -> when (status.reason) {
+                "source-disabled" -> "来源已停用，请在已安装来源中启用"
+                "source-reverification-required" -> "来源登录状态需要重新验证"
+                else -> "来源不可用或未受信任"
+            }
         }
     }
     override suspend fun isCurrent(source: UpdateSource): Boolean {
@@ -120,6 +141,15 @@ internal class InstalledSourceSearchSessionProvider(
     }
 
     override suspend fun publishPage(source: UpdateSource, publish: () -> Unit) = withCurrentSource(source) {
+        publishCredentialPage(source, publish)
+    }
+
+    override suspend fun publishRetainedPage(source: UpdateSource, publish: () -> Unit) = SourceGatewayFactory.withSourcePublication(context) {
+        if (retainedEvidence(source.lease.sourceId)?.lease != source.lease) throw CancellationException("Saved search source retired")
+        publishCredentialPage(source, publish)
+    }
+
+    private suspend fun publishCredentialPage(source: UpdateSource, publish: () -> Unit) {
         withContext(Dispatchers.Main.immediate) {
             val operation = currentCoroutineContext()
             SourceGatewayFactory.withSourceCredentialPublication(context) {
@@ -141,13 +171,22 @@ internal class InstalledSourceSearchSessionProvider(
     override suspend fun covers(source: UpdateSource): Pair<SourceCoverCache, SourceCoverCacheState>? = withContext(Dispatchers.IO) {
         suspend fun current(): Boolean {
             val retained = retainedEvidence(source.lease.sourceId) ?: return false
-            return retained.lease.copy(sourceEnabledRevision = source.lease.sourceEnabledRevision) == source.lease &&
+            return retained.lease.copy(
+                sourceEnabledRevision = source.lease.sourceEnabledRevision,
+                updateReadAuthority = source.lease.updateReadAuthority,
+            ) == source.lease &&
+                retained.lease.updateReadAuthority?.scope == source.lease.updateReadAuthority?.scope &&
                 retained.packageInfo.packageSha256 == source.packageInfo.packageSha256 &&
                 retained.packageInfo.effectiveGrantFingerprint == source.packageInfo.effectiveGrantFingerprint
         }
         if (!current()) return@withContext null
-        val storageRevision = SourceGatewayFactory.credentialStorageRevision(context, source.packageInfo)
-        val storageCurrent = { SourceGatewayFactory.credentialStorageRevision(context, source.packageInfo) == storageRevision }
+        val storageRevision = try {
+            SourceGatewayFactory.credentialStorageRevision(context, source.packageInfo)
+        } catch (_: CredentialStorageException) { return@withContext null }
+        val storageCurrent = {
+            try { SourceGatewayFactory.credentialStorageRevision(context, source.packageInfo) == storageRevision }
+            catch (_: CredentialStorageException) { false }
+        }
         val mediaPartition = if (source.packageInfo.sourcePolicy == null) source.lease.credentialRevision else
             SourceSearchStore.digest("${source.lease.credentialRevision}\u0000$storageRevision")
         val cache = SourceCoverCache(context, library = library, credentialAuthority = mediaPartition, admission = {
@@ -171,12 +210,21 @@ internal class InstalledSourceSearchSessionProvider(
                 if (!isCurrent(source)) throw CancellationException("Search source lease retired")
                 val closed = AtomicBoolean(false)
                 val generation = sessionGeneration.incrementAndGet()
-                val credentialStorageRevision = SourceGatewayFactory.credentialStorageRevision(context, source.packageInfo)
+                val credentialStorageRevision = try {
+                    SourceGatewayFactory.credentialStorageRevision(context, source.packageInfo)
+                } catch (_: CredentialStorageException) {
+                    throw CancellationException("Search source lease retired")
+                }
                 val admitAuthority: suspend () -> Unit = {
                     withContext(Dispatchers.IO) {
                         currentCoroutineContext().ensureActive()
+                        val currentRevision = try {
+                            SourceGatewayFactory.credentialStorageRevision(context, source.packageInfo)
+                        } catch (_: CredentialStorageException) {
+                            throw CancellationException("Search source lease retired")
+                        }
                         if (closed.get() || !isCurrent(source) ||
-                            SourceGatewayFactory.credentialStorageRevision(context, source.packageInfo) != credentialStorageRevision || closed.get()
+                            currentRevision != credentialStorageRevision || closed.get()
                         ) throw CancellationException("Search source lease retired")
                     }
                 }
@@ -184,10 +232,20 @@ internal class InstalledSourceSearchSessionProvider(
                 val grant = source.packageInfo.effectiveGrantFingerprint
                 var nativeLease: SourceReadLease? = null
                 val tokens = DirectActionTokenRegistry()
-                val (native, verifiedGet) = Phase2SourceGateway.createSession(context, source.packageInfo, tokens)
-                val client = SourceExtensionClient.open(source.packageInfo, native, verifiedGet, searchAdmission = { request ->
-                    if (request.sourceId != source.lease.sourceId) throw CancellationException("Search source lease retired")
-                    admitAuthority()
+                val (native, verifiedGet) = try {
+                    Phase2SourceGateway.createSession(context, source.packageInfo, tokens)
+                } catch (_: CredentialStorageException) {
+                    throw CancellationException("Search source lease retired")
+                }
+                val client = SourceExtensionClient.open(
+                    source.packageInfo,
+                    native,
+                    verifiedGet,
+                    verifiedGetAllowed = { SourceGatewayFactory.verifiedGetAllowed(context, source.packageInfo) },
+                    onVerifiedGetChallenge = { SourceGatewayFactory.revokeExplicitForegroundVerification(context, source.packageInfo) },
+                    searchAdmission = { request ->
+                        if (request.sourceId != source.lease.sourceId) throw CancellationException("Search source lease retired")
+                        admitAuthority()
                     admission(request)
                     admitAuthority()
                 }, nativeReadLease = { operation, bookId, chapter ->

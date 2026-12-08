@@ -16,6 +16,7 @@ import org.tsuyomi.shared.smartshelf.SmartRuleNode
 
 internal object SmartShelfQueryCompiler {
     private const val MAX_SQL_ARGUMENTS = 900
+    const val UPDATE_SCOPES_TABLE = "smart_shelf_update_scopes"
 
     fun compile(rule: SmartRule, now: Instant): SupportSQLiteQuery {
         requireWithinArgumentLimit(rule)
@@ -65,7 +66,7 @@ internal object SmartShelfQueryCompiler {
     }
 
     private fun compilePredicate(predicate: SmartPredicate, arguments: MutableList<Any>, now: Long): String = when (predicate) {
-        is SmartPredicate.SourceIn -> "(b.origin = 'remote' AND ${inClause("le.source_id", predicate.sourceIds, arguments)})"
+        is SmartPredicate.SourceIn -> "(b.origin = 'remote' AND le.source_id IS NOT NULL AND ${inClause("le.source_id", predicate.sourceIds, arguments)})"
         is SmartPredicate.InManualCollection -> {
             arguments.addAll(predicate.collectionIds)
             "EXISTS (SELECT 1 FROM manual_collection_memberships m WHERE m.identity_key = le.identity_key AND m.collection_id IN (${placeholders(predicate.collectionIds.size)}))"
@@ -74,13 +75,14 @@ internal object SmartShelfQueryCompiler {
         is SmartPredicate.FacetIn -> {
             arguments += predicate.sourceId
             val facets = predicate.facetIds.joinToString(" OR ", "(", ")") { facet -> remoteTagClause(facet, arguments) }
-            "(b.origin = 'remote' AND le.source_id = ? AND $facets)"
+            "(b.origin = 'remote' AND le.source_id IS NOT NULL AND le.source_id = ? AND $facets)"
         }
         is SmartPredicate.TitleContains -> combine(MatchMode.ANY, predicate.terms) { term -> likeClause("b.title", term, arguments) }
         is SmartPredicate.AuthorContains -> combine(MatchMode.ANY, predicate.terms) { term -> jsonArrayValueClause("b.authors_json", term, arguments) }
         is SmartPredicate.StatusIn -> inClause("LOWER(COALESCE(b.status, 'unknown'))", predicate.statuses.map { it.name.lowercase() }, arguments)
         is SmartPredicate.RatingBetween -> {
-            val clauses = ArrayList<String>(2)
+            val clauses = ArrayList<String>(3)
+            clauses += "le.rating IS NOT NULL"
             predicate.minimum?.let { arguments += it; clauses += "le.rating >= ?" }
             predicate.maximum?.let { arguments += it; clauses += "le.rating <= ?" }
             clauses.joinToString(" AND ", "(", ")")
@@ -92,8 +94,15 @@ internal object SmartShelfQueryCompiler {
         }
         is SmartPredicate.MetadataUpdatedWithinDays -> withinDays("b.metadata_updated_at_epoch_second", predicate.days, arguments, now)
         is SmartPredicate.ProgressIn -> progressClause(predicate.states)
-        SmartPredicate.HasUnresolvedUpdate -> "EXISTS (SELECT 1 FROM unresolved_updates u WHERE b.origin = 'remote' AND u.source_id = b.source_id AND u.remote_book_id = b.remote_book_id)"
-        SmartPredicate.IsDormantSource -> "le.source_id IS NOT NULL AND sa.available IS NOT 1"
+        SmartPredicate.HasUnresolvedUpdate -> """
+            EXISTS (
+                SELECT 1 FROM unresolved_updates u
+                JOIN temp.$UPDATE_SCOPES_TABLE scope
+                  ON scope.source_id = u.source_id AND scope.result_scope = u.result_scope
+                WHERE b.origin = 'remote' AND u.source_id = b.source_id AND u.remote_book_id = b.remote_book_id
+            )
+        """.trimIndent()
+        SmartPredicate.IsDormantSource -> "(le.source_id IS NOT NULL AND sa.available IS NOT 1)"
     }
 
     private fun progressClause(states: Set<ProgressState>): String =
@@ -153,7 +162,7 @@ internal object SmartShelfQueryCompiler {
 
     private fun withinDays(column: String, days: Long, arguments: MutableList<Any>, now: Long): String {
         arguments += now - days * 86_400L
-        return "$column >= ?"
+        return "($column IS NOT NULL AND $column >= ?)"
     }
 
     private fun inClause(column: String, values: Collection<String>, arguments: MutableList<Any>): String {

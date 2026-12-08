@@ -242,7 +242,7 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
                             sourceRoutes(navController = nav, owner = owner, libraryFlow = libraryFlow,
                                 readerPreferences = PortableReaderPreferences(), onReaderPreferencesChanged = {},
                                 detailChrome = { detail, _, _, _, _ -> detailReference.set(detail) },
-                                onExactChapterCompleted = {}, onRequestRemoveFromLibrary = {},
+                                onExactChapterCompleted = { _, _, _ -> }, onRequestRemoveFromLibrary = {},
                                 localBook = localBook, publicationImports = imports, sourceHomeList = false)
                         }
                     }
@@ -465,7 +465,7 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
             )
         }
         try {
-            flow.copyRemoteLibraryToLocal(disabledPackage, listOf(retained))
+            library.addToLibrary(LibraryBook(retained.identity, retained.title, SOURCE_FLOW_TEST_TIME, SOURCE_FLOW_TEST_TIME))
             val siblingPolicy = requireNotNull(library.sourceRemotePolicy(siblingId))
             flow.open(sibling)
             val refresh = async { flow.refreshRemoteLibrarySnapshot(sibling) }
@@ -648,7 +648,8 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
         putCredential(sourceId)
         val controller = controller()
         try {
-            val pull = controller.pullRemoteLibrary(packageInfo) as RemoteLibraryPullResult.Success
+            controller.open(packageInfo)
+            val pull = controller.refreshRemoteLibrarySnapshot(packageInfo) as RemoteLibrarySnapshotRefreshResult.Success
             assertEquals(setOf("1234", "5678"), pull.books.map { it.identity.remoteBookId }.toSet())
             assertTrue(library.libraryEntries().isEmpty())
             assertEquals(RemoteLibraryCopyResult(total = 2, added = 2), controller.copyRemoteLibraryToLocal(packageInfo, pull.books))
@@ -659,10 +660,10 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
             val selected = summary(sourceId, "9999", "远程直加测试")
             controller.selectBook(selected)
 
-            assertEquals(RemoteAddUiResult.Confirmed, controller.addSelectedBookToWebsite(SOURCE_FLOW_TEST_TIME.plusSeconds(1)))
+            assertEquals(RemoteAddUiResult.Unresolved, controller.addSelectedBookToWebsite(SOURCE_FLOW_TEST_TIME.plusSeconds(1)))
             val entry = requireNotNull(library.libraryEntries().firstOrNull { it.book.identity == selected.identity })
             assertTrue(entry.localMembership)
-            assertEquals(RemoteReconciliationState.CONFIRMED, library.bookReconciliation(sourceId, selected.identity.remoteBookId,
+            assertEquals(RemoteReconciliationState.UNRESOLVED, library.bookReconciliation(sourceId, selected.identity.remoteBookId,
                 SourceGatewayFactory.durableOwner(context, packageInfo))?.state)
         } finally {
             controller.close()
@@ -826,13 +827,16 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
         val packageInfo = installFixture()
         val sourceId = packageInfo.manifest.sourceId.value
         val retained = summary(sourceId, "retained-before-rejection", "保留的网站收藏")
+        val positive = summary(sourceId, "positive-after-rejection", "本次观察到的收藏")
         putCredential(sourceId)
         var rejectSnapshot = false
+        var partial = false
         var page = 0
         val controller = controller {
             FakeSession(
                 listRemote = {
-                    if (!rejectSnapshot) RemoteLibraryPage(listOf(retained), null, true) else {
+                    if (partial) RemoteLibraryPage(listOf(positive), null, true, membershipComplete = false)
+                    else if (!rejectSnapshot) RemoteLibraryPage(listOf(retained), null, true) else {
                         page++
                         RemoteLibraryPage(listOf(summary(sourceId, "$page", "收藏 $page")), "duplicate", false)
                     }
@@ -862,6 +866,15 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
             assertEquals("Rejected partial pages cannot replace a prior complete Room mirror", mirrorBefore, controller.remoteMirrorSnapshot(packageInfo))
             assertEquals("Rejected traversal cannot reconcile the earlier write", reconciliationBefore,
                 library.bookReconciliation(sourceId, retained.identity.remoteBookId, durableOwner))
+            partial = true
+            val route = SourceRemoteLibraryRouteOwner(controller, { packageInfo }, SavedStateHandle())
+            route.restore(sourceId)
+            route.refresh()
+            assertEquals(setOf(retained.identity, positive.identity), route.books.map { it.identity }.toSet())
+            assertFalse(route.canCopyMirror())
+            assertNull(route.requestCopy())
+            assertFalse(requireNotNull(controller.remoteMirrorSnapshot(packageInfo)).membershipComplete)
+            assertEquals(reconciliationBefore, library.bookReconciliation(sourceId, retained.identity.remoteBookId, durableOwner))
             assertTrue(library.libraryEntries().isEmpty())
         } finally {
             controller.close()
@@ -869,7 +882,7 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
     }
 
     @Test
-    fun aSourceThatNeverAddsABookIsStoppedWithoutLocalWrites() = runBlocking {
+    fun endlesslyEmptyContinuationIsBoundedWithoutLocalWrites() = runBlocking {
         val packageInfo = installFixture()
         var page = 0
         val controller = controller {
@@ -877,8 +890,8 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
         }
         try {
             controller.open(packageInfo)
-            assertEquals(RemoteLibraryPullResult.Failure("no-progress"), controller.pullRemoteLibrary(packageInfo))
-            assertEquals(1, page)
+            assertEquals(RemoteLibraryPullResult.Failure("page-limit"), controller.pullRemoteLibrary(packageInfo))
+            assertEquals(5_000, page)
             assertTrue(library.libraryEntries().isEmpty())
         } finally {
             controller.close()
@@ -943,17 +956,15 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
                 installed.publisherFingerprint != null)
             assertTrue("Fixture must exercise native history custody, not the legacy fake session",
                 installed.sourcePolicy?.history != null && installed.sourcePolicy?.favorites?.writeIdentity?.mode == "credential-bound")
-            // Installation exposes the eligible mirror root; history must not populate or mutate it.
-            val installedBindings = library.remoteMirrorBindings()
-            assertEquals(listOf(sourceId), installedBindings.map { it.sourceId })
-            val installedMirror = requireNotNull(library.remoteMirrorSnapshot(sourceId))
-            assertTrue(installedMirror.books.isEmpty() && installedMirror.targets.isEmpty())
+            // The installed shortcut is structural; history must not create account membership.
+            assertTrue(library.remoteMirrorSourceRoots().isEmpty())
             val importedCookie = "fixture_session=history-account"
             VerifiedBrowserSessionStore(context).put(
                 SourceCredentialPartition(sourceId, HttpsOrigin("https://www.esjzone.one")),
                 VerifiedBrowserSession(importedCookie, "fixture-webview-agent/1",
                     cookieInfo = listOf("fixture_session=history-account; Domain=www.esjzone.one; Path=/; Secure; HttpOnly")),
             )
+            val historyOwner = SourceGatewayFactory.durableOwner(context, installed)
             val matching = BookIdentity.Remote(sourceId, "24680")
             val changed = BookIdentity.Remote(sourceId, "13579")
             val missing = BookIdentity.Remote(sourceId, "97531")
@@ -1075,8 +1086,8 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
                     SourceGatewayFactory.searchCredentialAuthority(context, pkg), SourceGatewayFactory.credentialStorageRevision(context, pkg))
             }
             fun savedObservation(): Pair<String, Long> = database.openHelper.readableDatabase.query(
-                "SELECT normalized_json, observed_at_epoch_milli FROM protected_source_observations WHERE source_id = ? AND kind = 'history'",
-                arrayOf(sourceId),
+                "SELECT normalized_json, observed_at_epoch_milli FROM protected_source_observations WHERE source_id = ? AND durable_owner = ? AND kind = 'history'",
+                arrayOf(sourceId, historyOwner),
             ).use { cursor ->
                 check(cursor.moveToFirst())
                 cursor.getString(0) to cursor.getLong(1)
@@ -1589,11 +1600,11 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
                     assertTrue(library.libraryEntries().isEmpty())
                     assertTrue(library.readLaterEntries().isEmpty())
                     assertTrue(library.collections().isEmpty())
-                    assertEquals("History cannot change installation-owned mirror roots", installedBindings, library.remoteMirrorBindings())
-                    assertEquals("History cannot populate the empty installed mirror", installedMirror, library.remoteMirrorSnapshot(sourceId))
+                    assertTrue("History cannot create mirror roots", library.remoteMirrorSourceRoots().isEmpty())
+                    assertNull("History cannot infer membership", library.remoteMirrorSnapshot(sourceId, historyOwner))
                     database.openHelper.readableDatabase.query(
-                        "SELECT COUNT(*) FROM protected_source_observations WHERE source_id = ? AND kind = 'favorites'",
-                        arrayOf(sourceId),
+                        "SELECT COUNT(*) FROM protected_source_observations WHERE source_id = ? AND durable_owner = ? AND kind = 'favorites'",
+                        arrayOf(sourceId, historyOwner),
                     ).use { cursor ->
                         check(cursor.moveToFirst())
                         assertEquals("History cannot publish a website favorites snapshot", 0L, cursor.getLong(0))
@@ -2269,6 +2280,11 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
         withContext(Dispatchers.Main.immediate) {
             val sourceId = installed.manifest.sourceId.value
             val book = summary(sourceId, "24680", "Controlled favorite").copy(canonicalUrl = "https://www.esjzone.one/detail/24680.html")
+            val previewBook = summary(sourceId, "24681", "Preview favorite")
+            val knownPreviewBook = summary(sourceId, "24682", "Preview title, not authoritative")
+            val previewRows = listOf(previewBook, knownPreviewBook).joinToString("") { item ->
+                """<tr><td><div class="product-info"><div class="product-title"><a href="/detail/${item.identity.remoteBookId}.html">${item.title}</a></div></div></td></tr>"""
+            }
             val origin = HttpsOrigin("https://www.esjzone.one")
             val partition = SourceCredentialPartition(sourceId, origin)
             val sessions = VerifiedBrowserSessionStore(context)
@@ -2410,7 +2426,7 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
                             val accepted = request.isForMainFrame && request.method == "GET"
                             val html = if (!accepted) null else when (request.url.toString()) {
                                 loginUrl -> """<html><body><button id="login" onclick="document.cookie='preview_session=fixture; Path=/; Secure'">Fixture login</button></body></html>"""
-                                url -> """<!doctype html><html><head><link rel="canonical" href="$url"></head><body><nav class="navbar"><a class="dropdown-toggle" href="/my/view">ControlledDetail<span>3104 EXP</span></a></nav><div class="table-responsive"><table><tbody><tr><td><div class="product-info"><div class="product-title"><a href="/detail/24680.html">Controlled favorite</a></div></div></td></tr></tbody></table></div><ul class="pagination"><li class="active"><a href="/my/favorite/udate/1">1</a></li><li class="disabled"><span>下一頁</span></li></ul><script>if (!document.cookie.includes('preview_session=fixture')) document.body.innerHTML = 'Signed out';</script></body></html>"""
+                                url -> """<!doctype html><html><head><link rel="canonical" href="$url"></head><body><nav class="navbar"><a class="dropdown-toggle" href="/my/view">ControlledDetail<span>3104 EXP</span></a></nav><div class="table-responsive"><table><tbody>$previewRows</tbody></table></div><ul class="pagination"><li class="active"><a href="/my/favorite/udate/1">1</a></li><li class="disabled"><span>下一頁</span></li></ul><script>if (!document.cookie.includes('preview_session=fixture')) document.body.innerHTML = 'Signed out';</script></body></html>"""
                                 else -> null
                             }
                             return android.webkit.WebResourceResponse("text/html", "utf-8", if (html != null) 200 else 404,
@@ -2473,38 +2489,56 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
                     assertNull("A preview signed in as a different actor cannot claim the prior saved session",
                         readBrowser.savedFavoritePreviewRevision(url))
                     assertNull(flow.modern.libraryMirrorSnapshot(sourceId))
-                    assertTrue(routes.completeVerification(preview.id, current = { nav.currentBackStackEntry === preview }) {
-                        var savedRevision: String? = null
-                        readBrowser.finish(favoritePreviewUrl = url, onFavoritePreviewSaved = { savedRevision = it })
-                        assertTrue(routes.saveFavoriteCookiePreview(preview.id, requireNotNull(savedRevision)) {
-                            nav.currentBackStackEntry === preview
-                        })
-                    })
+                    routes.completeCookieReadPreview(preview.id)
                 } finally {
                     readBrowser.cancel()
                 }
                 assertEquals(home.id, nav.currentBackStackEntry?.id)
-                assertNull("Saved positives use the regular shelf rather than the preview display", routes.cookieReadPreviewDisplay(home.id))
+                assertEquals(setOf(previewBook.identity, knownPreviewBook.identity),
+                    routes.cookieReadPreviewDisplay(home.id)?.books?.map { it.identity }?.toSet())
                 assertFalse(flow.modern.authenticated)
                 flow.modern.restoreFavorites()
-                assertEquals(listOf(book.identity), flow.modern.favorites.map { it.identity })
+                assertTrue(flow.modern.favorites.isEmpty())
                 val cold = controller { throw AssertionError("Library root must not open a source producer") }
                 try {
-                    assertEquals(listOf(book.identity), requireNotNull(cold.remoteMirrorSnapshot(installed)).books.map { it.book.identity })
+                    assertNull(cold.remoteMirrorSnapshot(installed))
                     assertFalse(cold.modern.authenticated)
-                    sessions.put(partition, saved)
-                    assertNull("Another saved session cannot see the browser observation", cold.remoteMirrorSnapshot(installed))
                 } finally { cold.close() }
                 assertNull(flow.modern.captureFavoriteAction(installed, book, true, options))
                 assertEquals(retainedLocalContent, library.libraryEntries())
                 assertEquals(saved, requireNotNull(sessions.getSnapshot(partition)).session)
+                val visiblePreview = requireNotNull(routes.cookieReadPreviewDisplay(home.id))
+                val fresh = visiblePreview.books.single { it.identity == previewBook.identity }
+                val known = visiblePreview.books.single { it.identity == knownPreviewBook.identity }
+                assertNull(library.book(fresh.identity))
+                assertTrue(routes.keepFavoritePreviewBook(home.id, visiblePreview, fresh))
+                assertTrue(library.libraryEntry(fresh.identity)?.localMembership == true)
+                assertNull(library.book(fresh.identity)?.coverUrl)
+
+                library.saveBook(LibraryBook(known.identity, "Retained authoritative book", SOURCE_FLOW_TEST_TIME, SOURCE_FLOW_TEST_TIME,
+                    author = "Known author", coverUrl = "https://www.esjzone.one/cover/24682.jpg",
+                    canonicalUrl = "https://www.esjzone.one/detail/24682.html", status = "ongoing", remoteTags = setOf("known-tag")))
+                val retainedMetadata = requireNotNull(library.book(known.identity))
+                assertFalse(library.libraryEntry(known.identity)?.localMembership == true)
+                assertTrue(routes.keepFavoritePreviewBook(home.id, visiblePreview, known))
+                assertTrue(library.libraryEntry(known.identity)?.localMembership == true)
+                assertEquals(retainedMetadata, library.book(known.identity))
+                assertNull("Local retention must not publish website membership", flow.remoteMirrorSnapshot(installed))
+                assertFalse(flow.modern.authenticated)
+                assertNull(flow.modern.captureFavoriteAction(installed, fresh, true, options))
+                assertEquals(saved, requireNotNull(sessions.getSnapshot(partition)).session)
+                routes.clearCookieReadPreviewDisplay(home.id)
+                assertFalse(routes.keepFavoritePreviewBook(home.id, visiblePreview, fresh))
 
                 // A real old provider saves ordinary name/value login, but never replaces full records.
                 val exact = "fixture_session=full-login"
                 val full = VerifiedBrowserSession(exact, saved.userAgent, listOf("$exact; Domain=www.esjzone.one; Path=/; Secure; HttpOnly"))
                 for (before in listOf(saved, full)) {
                     sessions.put(partition, before)
-                    val login = ControlledWebLoginSession(context, sourceId, installed.manifest.capabilities.webLogin.origins, SourceCredentialStore(context))
+                    val credentialStore = SourceCredentialStore(context)
+                    val completion = InteractiveCredentialCompletion(context, installed, credentialStore)
+                    val login = ControlledWebLoginSession(context, sourceId, installed.manifest.capabilities.webLogin.origins,
+                        credentialStore, handoverBinding = completion.binding, restoreSavedCredentials = false)
                     try {
                         val view = login.open(origin.canonical)
                         view.settings.blockNetworkLoads = true
@@ -2514,18 +2548,26 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
                                 continuation.resumeWith(if (accepted) Result.success(Unit) else Result.failure(AssertionError("Fixture cookie rejected")))
                             }
                         }
+                        suspend fun complete() = completion.save(login.captureCredentials(), requireNotNull(login.openedGeneration),
+                            login.openedRevisions, renewal = false) { true }
                         if (before.cookieInfo == null) {
-                            login.finish()
+                            complete()
                             val updated = requireNotNull(sessions.getSnapshot(partition)).session
                             assertEquals(entered, updated.requestCookies)
-                            assertEquals(saved.userAgent, updated.userAgent)
+                            assertEquals(view.settings.userAgentString, updated.userAgent)
                             assertNull(updated.cookieInfo)
                         } else {
-                            val failure = runCatching { login.finish() }.exceptionOrNull() as? org.tsuyomi.core.webview.CookieMetadataCompletionException
-                            assertEquals(org.tsuyomi.core.webview.CookieMetadataCompletionFailure.UNSUPPORTED_PROVIDER, failure?.reason)
-                            assertEquals(before, requireNotNull(sessions.getSnapshot(partition)).session)
+                            val failure = runCatching { complete() }.exceptionOrNull() as? CredentialPreviewOnly
+                            assertEquals(org.tsuyomi.core.webview.CookieMetadataCompletionFailure.INCOMPLETE_CAPTURE, failure?.metadataFailure)
+                            assertNull(sessions.getSnapshot(partition))
+                            assertEquals(org.tsuyomi.core.security.SourceCredentialHandoverKind.REVERIFICATION_REQUIRED,
+                                credentialStore.handoverState(sourceId).kind)
                         }
-                    } finally { login.cancel() }
+                    } finally {
+                        login.cancel()
+                        // Independent synthetic cases above seed legacy records deliberately.
+                        credentialStore.restoreHandoverActivationSnapshot(sourceId, null)
+                    }
                 }
             } finally { models.clear(); flow.close(); covers.clear() }
         }

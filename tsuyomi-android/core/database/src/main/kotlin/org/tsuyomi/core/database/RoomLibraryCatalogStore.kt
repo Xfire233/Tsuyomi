@@ -25,7 +25,6 @@ import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.librarydomain.LibraryBook
 import org.tsuyomi.shared.librarydomain.LibraryEntry
 import org.tsuyomi.shared.librarydomain.ReadingProgress
-import org.tsuyomi.shared.librarydomain.RemoteReconciliationState
 import org.tsuyomi.shared.librarydomain.LocalPublicationFormat
 import org.tsuyomi.shared.librarydomain.LocalPublicationMetadata
 import org.tsuyomi.shared.librarydomain.LocalTextHeading
@@ -155,10 +154,6 @@ internal class RoomLibraryCatalogStore(
         val remote = identity as? BookIdentity.Remote
         val availability = remote?.let { dao.sourceAvailability(it.sourceId)?.available == true } ?: false
         val tags = dao.localTagsByIdentityKey(identity.storageKey).mapTo(linkedSetOf()) { it.displayTag }
-        val currentReconciliation = remote?.let {
-            dao.activeReconciliation(it.sourceId, it.remoteBookId) ?: dao.latestReconciliation(it.sourceId, it.remoteBookId)
-        }
-        val reconciliation = currentReconciliation?.state?.let { runCatching { RemoteReconciliationState.valueOf(it) }.getOrNull() }
         return LibraryEntry(
             book = domainBook,
             libraryAddedAt = entry?.let { Instant.ofEpochSecond(it.addedAtEpochSecond, it.addedAtNano.toLong()) } ?: domainBook.addedAt,
@@ -167,8 +162,7 @@ internal class RoomLibraryCatalogStore(
             progress = knownProgress ?: dao.progressByIdentityKey(identity.storageKey)?.toDomainOrNull(identity),
             localTags = tags,
             sourceAvailable = availability,
-            reconciliation = reconciliation,
-            reconciliationOperation = currentReconciliation?.operation,
+            reconciliation = null,
             readerVisitedAt = readerVisitedAt,
             localMembership = entry?.locallyPinned ?: false,
         )
@@ -176,18 +170,31 @@ internal class RoomLibraryCatalogStore(
 
     suspend fun addToLibrary(book: LibraryBook): Boolean = database.withTransaction {
         saveBook(book)
-        val identity = book.identity
+        pinLibraryEntry(book.identity, book.addedAt)
+    }
+
+    suspend fun pinPreviewBook(identity: BookIdentity.Remote, title: String, author: String?, canonicalUrl: String?,
+        now: Instant, admission: suspend () -> Unit): Boolean = database.withTransaction {
+        admission()
+        // INSERT OR IGNORE preserves authoritative metadata already known for this book.
+        dao.insertBook(LibraryBook(identity, title, now, now, author = author, canonicalUrl = canonicalUrl).toEntity())
+        val added = pinLibraryEntry(identity, now)
+        admission()
+        added
+    }
+
+    private suspend fun pinLibraryEntry(identity: BookIdentity, addedAt: Instant): Boolean {
         val inserted = dao.insertLibraryEntry(
             LibraryEntryEntity(
                 identityKey = identity.storageKey,
                 sourceId = (identity as? BookIdentity.Remote)?.sourceId,
                 remoteBookId = (identity as? BookIdentity.Remote)?.remoteBookId,
-                addedAtEpochSecond = book.addedAt.epochSecond,
-                addedAtNano = book.addedAt.nano,
+                addedAtEpochSecond = addedAt.epochSecond,
+                addedAtNano = addedAt.nano,
                 rating = null,
             ),
         )
-        inserted != -1L || dao.pinLibraryEntryByIdentityKey(identity.storageKey) != 0
+        return inserted != -1L || dao.pinLibraryEntryByIdentityKey(identity.storageKey) != 0
     }
 
     suspend fun removeFromLibrary(identity: BookIdentity): Boolean = database.withTransaction {

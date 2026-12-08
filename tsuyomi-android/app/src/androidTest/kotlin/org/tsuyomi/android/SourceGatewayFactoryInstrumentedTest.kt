@@ -12,6 +12,8 @@ import java.nio.file.Files
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -19,6 +21,9 @@ import org.tsuyomi.core.network.HostHttpRequest
 import org.tsuyomi.core.network.HostHttpResponse
 import org.tsuyomi.core.network.HostHttpTransport
 import org.tsuyomi.core.network.HostResponseHeaders
+import org.tsuyomi.core.security.SourceCredentialPartition
+import org.tsuyomi.core.security.VerifiedBrowserSession
+import org.tsuyomi.core.security.VerifiedBrowserSessionStore
 import org.tsuyomi.shared.sourcecontract.DecodeMode
 import org.tsuyomi.shared.sourcecontract.NetworkCacheMode
 import org.tsuyomi.shared.sourcecontract.NetworkCacheState
@@ -77,6 +82,83 @@ internal class SourceGatewayFactoryInstrumentedTest : SourceFlowInstrumentedTest
             assertTrue(verifiedWire.closed)
         } finally {
             isolatedRoot.deleteRecursively()
+        }
+    }
+    @Test
+    fun wenku8_native_http_preserves_cookies_without_spoofing_webview_chrome_user_agent() = runBlocking {
+        val pkg = installFixture()
+        putCredential(
+            sourceId = pkg.manifest.sourceId.value,
+            cookieHeader = "jieqiUserInfo=uid123",
+            userAgent = "Mozilla/5.0 (Linux; Android 16; V2425A) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36",
+        )
+        val grant = SourceGatewayFactory.networkGrant(pkg)
+        val request = SourceNetworkRequest(
+            url = "https://www.wenku8.net/book/1973.htm",
+            method = NetworkMethod.GET,
+            decode = DecodeMode.UTF8,
+            cache = NetworkCacheMode.NETWORK_ONLY,
+        )
+        var capturedRequest: HostHttpRequest? = null
+        val probeWire = object : HostHttpTransport, Closeable {
+            override suspend fun execute(request: HostHttpRequest): HostHttpResponse {
+                capturedRequest = request
+                return HostHttpResponse(200, request.url, HostResponseHeaders.of("content-type" to "text/plain"), "ok".encodeToByteArray())
+            }
+            override fun close() = Unit
+        }
+        SourceGatewayFactory.create(context, pkg, probeWire, directActionTokens, persistRawResponses = false).use { gateway ->
+            assertEquals("ok", gateway.request(grant, request).text)
+        }
+        val sent = requireNotNull(capturedRequest)
+        assertEquals("jieqiUserInfo=uid123", sent.headers["cookie"])
+        assertNull(
+            "Wenku8 native HTTP must not inject captured WebView Chrome User-Agent onto OkHttp TLS",
+            sent.headers["User-Agent"],
+        )
+        assertFalse(SourceGatewayFactory.replayCapturedUserAgentOnNativeTransport(pkg))
+    }
+
+    @Test
+    fun wenku8_verified_get_admits_saved_session_or_explicit_grant_without_wall_clock_expiry_until_challenged() = runBlocking {
+        val pkg = installFixture()
+        val sourceId = pkg.manifest.sourceId.value
+        val origin = pkg.manifest.capabilities.cookies.origins.first()
+        val sessions = VerifiedBrowserSessionStore(context)
+        val partition = SourceCredentialPartition(sourceId, origin)
+        SourceGatewayFactory.resetVerificationFallbackState(sourceId)
+        try {
+            // Unprompted visible verification route auto-open remains disabled for Wenku8.
+            assertFalse(SourceGatewayFactory.automaticVerifiedGetAllowed(pkg))
+            // Anonymous cold start (no saved session and no explicit grant) stays disabled.
+            assertFalse(SourceGatewayFactory.verifiedGetAllowed(context, pkg))
+
+            // Saved encrypted session enables foreground fallback across restarts until challenged.
+            sessions.put(partition, VerifiedBrowserSession("jieqiUserInfo=uid123; cf_clearance=tok1", "Mozilla/5.0 Chrome/120"))
+            assertTrue(SourceGatewayFactory.verifiedGetAllowed(context, pkg))
+
+            // Challenge revokes fallback for the current credential revision.
+            SourceGatewayFactory.revokeExplicitForegroundVerification(context, pkg)
+            assertFalse(SourceGatewayFactory.verifiedGetAllowed(context, pkg))
+
+            // Explicit foreground verification restores fallback with no fixed 30-minute cutoff.
+            SourceGatewayFactory.recordExplicitForegroundVerification(context, pkg)
+            assertTrue(SourceGatewayFactory.verifiedGetAllowed(context, pkg))
+            assertTrue(SourceGatewayFactory.hasExplicitForegroundVerification(context, pkg))
+
+            // Source-wide revocation clears the grant immediately.
+            SourceGatewayFactory.revokeExplicitForegroundVerification(sourceId)
+            assertFalse(SourceGatewayFactory.verifiedGetAllowed(context, pkg))
+
+            // Fresh revision after a scoped revocation re-enables saved-session fallback.
+            SourceGatewayFactory.resetVerificationFallbackState(sourceId)
+            SourceGatewayFactory.revokeExplicitForegroundVerification(context, pkg)
+            assertFalse(SourceGatewayFactory.verifiedGetAllowed(context, pkg))
+            sessions.put(partition, VerifiedBrowserSession("jieqiUserInfo=uid123; cf_clearance=tok2", "Mozilla/5.0 Chrome/120"))
+            assertTrue(SourceGatewayFactory.verifiedGetAllowed(context, pkg))
+        } finally {
+            SourceGatewayFactory.resetVerificationFallbackState(sourceId)
+            sessions.delete(partition)
         }
     }
 

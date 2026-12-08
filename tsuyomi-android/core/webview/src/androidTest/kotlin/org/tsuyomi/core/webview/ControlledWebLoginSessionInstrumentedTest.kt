@@ -5,9 +5,7 @@
 package org.tsuyomi.core.webview
 
 import android.net.Uri
-import java.net.URI
 import android.webkit.CookieManager
-import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -25,6 +23,8 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.tsuyomi.core.security.SourceCredentialHandoverBinding
+import org.tsuyomi.core.security.SourceCredentialHandoverKind
 import org.tsuyomi.core.security.SourceCredentialPartition
 import org.tsuyomi.core.security.SourceCredentialStore
 import org.tsuyomi.core.security.VerifiedBrowserSession
@@ -38,11 +38,15 @@ class ControlledWebLoginSessionInstrumentedTest {
     private val origin = HttpsOrigin("https://allowed.example")
     private val partition = SourceCredentialPartition("fixture.source", origin)
     private val otherPartition = SourceCredentialPartition("other.source", origin)
+    private val auxiliary = SourceCredentialPartition(partition.sourceId, HttpsOrigin("https://auxiliary.example"))
     private val credentials = SourceCredentialStore(context)
+    private val binding = SourceCredentialHandoverBinding(partition.sourceId, "publisher", "package", "grant", setOf(origin.canonical))
 
     @After
     fun cleanUp() = runBlocking(Dispatchers.Main) {
+        credentials.restoreHandoverActivationSnapshot(partition.sourceId, null)
         credentials.delete(partition)
+        credentials.delete(auxiliary)
         credentials.delete(otherPartition)
         clearCookies()
     }
@@ -148,7 +152,10 @@ class ControlledWebLoginSessionInstrumentedTest {
         val expectedUserAgent = view.settings.userAgentString
         setCookie(origin.canonical, "session=fixture; Secure")
 
-        session.finish()
+        val capture = session.captureCredentials()
+        assertTrue(capture.current())
+        assertNull(VerifiedBrowserSessionStore(credentials).getSnapshot(partition))
+        saveFixture(session, capture)
 
         val stored = requireNotNull(VerifiedBrowserSessionStore(credentials).getSnapshot(partition)).session
         assertEquals("session=fixture", stored.requestCookies)
@@ -156,43 +163,68 @@ class ControlledWebLoginSessionInstrumentedTest {
     }
 
     @Test
-    fun interactive_completion_retires_proven_owner_and_legacy_private_partition() = runBlocking(Dispatchers.Main) {
+    fun interactive_completion_retires_old_origins_and_stages_explicit_absence() = runBlocking(Dispatchers.Main) {
         val sessions = VerifiedBrowserSessionStore(credentials)
         sessions.put(partition, VerifiedBrowserSession("session=account-a", "fixture-agent"))
+        sessions.put(auxiliary, VerifiedBrowserSession("session=old-auxiliary", "fixture-agent"))
         sessions.observeDurableAccount(partition, "publisher", "account-a")
         val previous = sessions.privatePartition(partition.sourceId)
         val previousCachePartition = requireNotNull(sessions.getSnapshot(partition)).cachePartitionId
-        val session = ControlledWebLoginSession(context, partition.sourceId, setOf(origin), credentials)
+        val origins = setOf(origin, auxiliary.origin)
+        val twoOriginBinding = binding.copy(origins = origins.mapTo(mutableSetOf()) { it.canonical })
+        val session = ControlledWebLoginSession(context, partition.sourceId, origins, credentials, restoreSavedCredentials = false)
         session.open("${origin.canonical}/login")
         try {
             setCookie(origin.canonical, "session=account-b; Secure")
-            assertTrue(session.finish())
+            val capture = session.captureCredentials()
+            assertTrue(capture.sessions.containsKey(auxiliary.origin.canonical))
+            assertNull(capture.sessions[auxiliary.origin.canonical])
+            val pending = requireNotNull(credentials.beginHandover(twoOriginBinding, requireNotNull(session.openedGeneration)))
+            assertNull(sessions.getSnapshot(partition))
+            assertNull(sessions.getSnapshot(auxiliary))
+            assertTrue(sessions.completeHandover(twoOriginBinding, pending, capture.sessions, requiresStableUid = false))
         } finally { session.cancel() }
         assertNull(sessions.durableAccount(partition, "publisher"))
         assertNotEquals(previous, sessions.privatePartition(partition.sourceId))
         assertTrue(requireNotNull(sessions.getSnapshot(partition)).session.requestCookies.contains("account-b"))
+        assertNull(sessions.getSnapshot(auxiliary))
         assertNotEquals(previousCachePartition, requireNotNull(sessions.getSnapshot(partition)).cachePartitionId)
     }
 
     @Test
-    fun interactive_logout_with_no_cookies_retires_owner_partition_and_saved_jar() = runBlocking(Dispatchers.Main) {
+    fun empty_root_preserves_visible_path_preview_and_prevents_restart_replay() = runBlocking(Dispatchers.Main) {
         val sessions = VerifiedBrowserSessionStore(credentials)
         sessions.put(partition, VerifiedBrowserSession("session=account-a", "fixture-agent"))
         sessions.observeDurableAccount(partition, "publisher", "account-a")
         val previous = sessions.privatePartition(partition.sourceId)
-        val session = ControlledWebLoginSession(context, partition.sourceId, setOf(origin), credentials)
+        val session = ControlledWebLoginSession(context, partition.sourceId, setOf(origin), credentials, restoreSavedCredentials = false)
         session.open("${origin.canonical}/login")
         try {
-            clearCookies()
-            assertTrue(session.finish())
+            setCookie("${origin.canonical}/private/", "session=path-only; Path=/private/; Secure")
+            val capture = session.captureCredentials()
+            assertEquals(mapOf(origin.canonical to null), capture.sessions)
+            assertTrue(credentials.requireReverification(binding, requireNotNull(session.openedGeneration)))
+            assertEquals("session=path-only", CookieManager.getInstance().getCookie("${origin.canonical}/private/"))
         } finally { session.cancel() }
         assertNull(sessions.durableAccount(partition, "publisher"))
         assertNull(sessions.getSnapshot(partition))
-        assertNotEquals(previous, sessions.privatePartition(partition.sourceId))
+        val reopened = SourceCredentialStore(context)
+        val state = reopened.handoverState(partition.sourceId)
+        assertEquals(SourceCredentialHandoverKind.REVERIFICATION_REQUIRED, state.kind)
+        assertNull(state.privatePartition)
+        val second = ControlledWebLoginSession(context, partition.sourceId, setOf(origin), reopened, handoverBinding = binding)
+        second.open("${origin.canonical}/private/")
+        try {
+            assertNull(CookieManager.getInstance().getCookie("${origin.canonical}/private/"))
+        } finally { second.cancel() }
+        assertTrue(reopened.clearHandover(binding, state.generation))
+        val cleared = reopened.handoverState(partition.sourceId)
+        assertEquals(SourceCredentialHandoverKind.READY, cleared.kind)
+        assertNotEquals(previous, cleared.privatePartition)
     }
 
     @Test
-    fun automatic_completion_preserves_proven_owner_and_private_partition() = runBlocking(Dispatchers.Main) {
+    fun preserving_completion_keeps_proven_owner_and_private_partition() = runBlocking(Dispatchers.Main) {
         val sessions = VerifiedBrowserSessionStore(credentials)
         sessions.put(partition, VerifiedBrowserSession("session=account-a", "fixture-agent"))
         sessions.observeDurableAccount(partition, "publisher", "account-a")
@@ -202,7 +234,8 @@ class ControlledWebLoginSessionInstrumentedTest {
         session.open("${origin.canonical}/login")
         try {
             setCookie(origin.canonical, "challenge=renewed; Secure")
-            session.automaticFinish()
+            val capture = session.captureCredentials()
+            assertTrue(sessions.refreshReady(binding, requireNotNull(session.openedGeneration), capture.sessions))
         } finally { session.cancel() }
         assertEquals("account-a", sessions.durableAccount(partition, "publisher"))
         assertEquals(previous, sessions.privatePartition(partition.sourceId))
@@ -223,7 +256,7 @@ class ControlledWebLoginSessionInstrumentedTest {
                 } finally { super.destroy() }
             }
         }
-        idleBrowser.retain(VerifiedBrowserGetTransport.WarmBrowser(transport, partition.sourceId, setOf(origin), emptyList(), idleView))
+        idleBrowser.retain(VerifiedBrowserGetTransport.WarmBrowser(transport, partition.sourceId, setOf(origin), emptyList(), idleView, null))
         val session = ControlledWebLoginSession(context, partition.sourceId, setOf(origin), credentials, idleBrowser = idleBrowser)
         try {
             setCookie(origin.canonical, "idle=old-source; Secure")
@@ -260,17 +293,28 @@ class ControlledWebLoginSessionInstrumentedTest {
     }
 
     @Test
-    fun browser_read_returns_settled_allowed_page_url_and_waits_for_localized_titles() = runBlocking(Dispatchers.Main) {
+    fun browser_read_requires_exact_readable_document_and_recognizes_localized_challenges() = runBlocking(Dispatchers.Main) {
         val view = WebView(context)
-        val fallback = URI("${origin.canonical}/reader.php?aid=42")
+        val requestUrl = "${origin.canonical}/reader.php?aid=42"
         val redirected = "${origin.canonical}/novel/0/42/index.htm"
+        suspend fun read(script: String): String = suspendCancellableCoroutine { continuation ->
+            view.evaluateJavascript(script) { value -> if (continuation.isActive) continuation.resume(value ?: "null") }
+        }
         try {
+            view.settings.javaScriptEnabled = true
             view.loadDataWithBaseURL(redirected, "<html><body>Settled directory</body></html>", "text/html", "utf-8", redirected)
-            withTimeout(5_000) { awaitProgress100(view) }
-            assertEquals(URI(redirected), settledAllowedUrl(view.url, fallback, setOf(origin)))
-            assertEquals(fallback, settledAllowedUrl("about:blank", fallback, setOf(origin)))
-            assertEquals(fallback, settledAllowedUrl("https://other.example/", fallback, setOf(origin)))
-            assertEquals(fallback, settledAllowedUrl("not a URI", fallback, setOf(origin)))
+            val rendererId = withTimeout(5_000) {
+                var id = read(browserDocumentScript(redirected, requireReady = true))
+                while (!id.isBrowserDocumentId()) {
+                    delay(10)
+                    id = read(browserDocumentScript(redirected, requireReady = true))
+                }
+                id
+            }
+            val document = CommittedBrowserDocument(redirected, rendererId)
+            assertTrue(read(captureBrowserDocumentScript(4_096, false, document)).contains("Settled directory"))
+            assertEquals("null", read(browserDocumentScript(requestUrl, requireReady = true)))
+            assertEquals("null", read(browserDocumentScript("https://other.example/", requireReady = true)))
             listOf("Just a moment", "ATTENTION REQUIRED", "Checking your browser", "Security check", "请稍候", "安全检查", "正在验证", "DDoS-Guard")
                 .forEach { assertTrue(isChallengeTitle(it)) }
             assertFalse(isChallengeTitle("A normal chapter"))
@@ -285,7 +329,7 @@ class ControlledWebLoginSessionInstrumentedTest {
         setCookie(origin.canonical, "session=fixture; Secure")
         setCookie(origin.canonical, "preference=compact; Secure")
 
-        first.finish()
+        saveFixture(first, first.captureCredentials())
 
         assertNull(CookieManager.getInstance().getCookie(origin.canonical))
         val second = ControlledWebLoginSession(context, "fixture.source", setOf(origin), credentials)
@@ -304,6 +348,13 @@ class ControlledWebLoginSessionInstrumentedTest {
         assertTrue(stored.requestCookies.contains("session=fixture"))
         assertTrue(stored.requestCookies.contains("preference=compact"))
         assertEquals(expectedUserAgent, stored.userAgent)
+    }
+
+    private suspend fun saveFixture(session: ControlledWebLoginSession, capture: BrowserCredentialCapture) {
+        val store = VerifiedBrowserSessionStore(credentials)
+        store.put(partition, requireNotNull(capture.sessions[origin.canonical]))
+        session.cancel()
+        assertFalse(capture.current())
     }
 
     @Test
@@ -380,7 +431,8 @@ class ControlledWebLoginSessionInstrumentedTest {
             assertEquals(pageUrl, snapshot.requestUrl)
             assertEquals(pageUrl, snapshot.pageUrl)
             assertTrue(snapshot.html.contains("Fixture result"))
-            assertTrue(runCatching { session.captureCurrentPage(maxBytes = 16) }.exceptionOrNull() is IllegalArgumentException)
+            val oversized = runCatching { session.captureCurrentPage(maxBytes = 16) }.exceptionOrNull() as? VerifiedPageCaptureException
+            assertEquals(VerifiedPageCaptureFailure.RESPONSE_LIMIT, oversized?.reason)
 
             // Reopening the exact same URL retires the old visible DOM before the GET starts.
             session.openVerifiedPage(snapshot.requestUrl)
@@ -398,6 +450,9 @@ class ControlledWebLoginSessionInstrumentedTest {
         tracker.start(requestUrl)
         tracker.onPageStarted(requestUrl)
         tracker.onMainFrameNavigation(redirectedPageUrl, isRedirect = true, hasGesture = false)
+        tracker.onPageStarted(requestUrl)
+        tracker.onPageCommitted(requestUrl)
+        assertNull(tracker.bindingFor(requestUrl))
         tracker.onPageStarted(redirectedPageUrl)
         tracker.onPageCommitted(redirectedPageUrl)
 
@@ -422,12 +477,18 @@ class ControlledWebLoginSessionInstrumentedTest {
         tracker.start(requestUrl)
         tracker.onPageStarted(requestUrl)
         tracker.onPageStarted(redirectedPageUrl)
-        tracker.onPageCommitted(redirectedPageUrl)
+        tracker.onPageCommitted(redirectedPageUrl, originalUrl = requestUrl)
 
         assertEquals(
             VerifiedPageNavigationBinding(requestUrl, redirectedPageUrl),
             tracker.bindingFor(redirectedPageUrl),
         )
+
+        tracker.start(requestUrl)
+        tracker.onPageStarted(requestUrl)
+        tracker.onPageStarted(redirectedPageUrl)
+        tracker.onPageCommitted(redirectedPageUrl, originalUrl = redirectedPageUrl)
+        assertNull(tracker.bindingFor(redirectedPageUrl))
     }
 
     @Test
@@ -537,6 +598,64 @@ class ControlledWebLoginSessionInstrumentedTest {
     }
 
     @Test
+    fun explicit_verified_page_binding_survives_same_target_cloudflare_challenge_hops_and_gesture() {
+        val tracker = VerifiedPageNavigationTracker()
+        val requestUrl = "https://www.wenku8.net/modules/article/reader.php?aid=1234&cid=10001"
+        val tokenUrl = "$requestUrl&__cf_chl_f_tk=abc.123-0&__cf_chl_rt_tk=xyz"
+        tracker.start(requestUrl)
+        tracker.onPageStarted(requestUrl)
+        tracker.onPageCommitted(requestUrl)
+        // Turnstile submission with gesture + __cf_chl_* token query after challenge settled.
+        assertTrue(tracker.onMainFrameNavigation(tokenUrl, isRedirect = false, hasGesture = true, allowChallenge = true))
+        tracker.onPageStarted(tokenUrl, allowChallenge = true)
+        tracker.onPageCommitted(tokenUrl)
+        assertEquals(VerifiedPageNavigationBinding(requestUrl, tokenUrl), tracker.bindingFor(tokenUrl))
+        // Second hop stripping token back to canonical chapter URL.
+        assertTrue(tracker.onMainFrameNavigation(requestUrl, isRedirect = true, hasGesture = false, allowChallenge = true))
+        tracker.onPageStarted(requestUrl, allowChallenge = true)
+        tracker.onPageCommitted(requestUrl)
+        assertEquals(VerifiedPageNavigationBinding(requestUrl, requestUrl), tracker.bindingFor(requestUrl))
+        // Leaving for login.php or another chapter still clears binding even with allowChallenge=true.
+        assertFalse(
+            tracker.onMainFrameNavigation(
+                "https://www.wenku8.net/login.php",
+                isRedirect = false,
+                hasGesture = true,
+                allowChallenge = true,
+            ),
+        )
+        assertNull(tracker.bindingFor(requestUrl))
+    }
+
+    @Test
+    fun exact_verified_page_binding_still_rejects_cloudflare_challenge_query_params() {
+        val tracker = VerifiedPageNavigationTracker()
+        val requestUrl = "https://www.wenku8.net/modules/article/reader.php?aid=1234&cid=10001"
+        val tokenUrl = "$requestUrl&__cf_chl_tk=abc"
+        tracker.start(requestUrl, exact = true)
+        tracker.onPageStarted(requestUrl)
+        tracker.onPageCommitted(requestUrl)
+        assertFalse(tracker.onMainFrameNavigation(tokenUrl, isRedirect = false, hasGesture = false, allowChallenge = true))
+        assertNull(tracker.bindingFor(tokenUrl))
+    }
+
+    @Test
+    fun strip_cloudflare_challenge_query_preserves_other_parameters() {
+        assertEquals(
+            "https://www.wenku8.net/modules/article/reader.php?aid=1234&cid=10001",
+            stripCloudflareChallengeQuery("https://www.wenku8.net/modules/article/reader.php?__cf_chl_tk=1&aid=1234&cid=10001&__cf_chl_rt_tk=2#top"),
+        )
+        assertEquals(
+            "https://www.wenku8.net/novel/1/1234/10001.htm",
+            stripCloudflareChallengeQuery("https://www.wenku8.net/novel/1/1234/10001.htm?__cf_chl_f_tk=tok"),
+        )
+        assertEquals(
+            "https://www.wenku8.net/modules/article/reader.php?aid=1234&cid=10001&keep=yes",
+            stripCloudflareChallengeQuery("https://www.wenku8.net/modules/article/reader.php?aid=1234&cid=10001&keep=yes&__cf_chl_tk=1"),
+        )
+    }
+
+    @Test
     fun cancel_discards_webview_cookie() = runBlocking(Dispatchers.Main) {
         val session = ControlledWebLoginSession(context, "fixture.source", setOf(origin), credentials)
         session.open("https://allowed.example/login")
@@ -565,23 +684,4 @@ class ControlledWebLoginSessionInstrumentedTest {
         CookieManager.getInstance().flush()
     }
 
-    private suspend fun awaitProgress100(view: WebView) = suspendCancellableCoroutine { continuation ->
-        if (view.progress >= 100) {
-            continuation.resume(Unit)
-            return@suspendCancellableCoroutine
-        }
-        val previousClient = view.webChromeClient
-        view.webChromeClient = object : WebChromeClient() {
-            override fun onProgressChanged(v: WebView?, newProgress: Int) {
-                super.onProgressChanged(v, newProgress)
-                if (newProgress >= 100 && continuation.isActive) {
-                    view.webChromeClient = previousClient
-                    continuation.resume(Unit)
-                }
-            }
-        }
-        continuation.invokeOnCancellation {
-            view.webChromeClient = previousClient
-        }
-    }
 }

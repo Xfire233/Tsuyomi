@@ -23,9 +23,8 @@ encryption artifact rather than to the credential identity that actually matters
 
 ## Constraints
 
-- The revision must remain non-secret and must not reveal cookie bytes or values.
-- It must stay inside the authenticated record, so a tampered revision fails decryption rather than
-  silently redirecting a cache partition.
+- Live revision and durable partition ID must not reveal Cookie bytes or values. The partition ID
+  stays bound to the authenticated record so tampering cannot redirect cache lookup.
 - An existing record written by an earlier version must remain readable, and an upgrade to the new
   layout must not require the user to sign in again.
 - Isolation between identities must be preserved: a different login must not observe the previous
@@ -38,29 +37,30 @@ plaintext field of the record. The identifier is bound into the AEAD associated 
 existing schema version, key version, source ID and origin, so it cannot be altered without failing
 authentication.
 
-- A write reuses the identifier already present in the record, and mints one only when no v2 record
-  exists, when the caller requests a renewal, or after the partition was deleted.
-- Cookie names and values are request state, not evidence of server account identity. Ordinary owned
-  Cookie/UA evolution retains the partition even when the name set changes. Explicit deletion or
-  renewal retires it; a proven authenticated account ID, scoped by publisher, selects the real account.
-- A schema version 1 record stays readable and keeps its previous revision until its next write, which
-  upgrades it to version 2 in place.
-- The derived revision is the identifier itself for version 2 records and the previous digest for
-  version 1 records, so no existing cache entry is addressed by a changed key mid-upgrade.
+- A same-session write reuses the authenticated partition ID, including normal owned Cookie/UA
+  evolution and admitted automatic renewal. A record without an authenticated v2 ID receives one
+  on upgrade. Renewing private access must not reuse a retired login's private owner. For a source
+  without a stable UID, an interactive login without provable continuity is such a renewal.
+- A schema v1 credential record stays readable under its historical cache identity until the next
+  write upgrades it. The v2 ID is a cache key, not the live revision. Use the complete encrypted
+  record fingerprint for live change detection; it is not independent authentication or identity.
 
 ## Consequences
 
-Credential-bound caches survive credential refreshes, so a rotated challenge cookie no longer discards
-fetched content, and the identity that scopes a cache is the credential identity rather than an
-encryption artifact. Deletion or an explicit renewal still starts a fresh partition, so identity
-isolation and logout semantics are unchanged.
+Keep the existing `source-owner-v1` durable owner: source + publisher + proven website UID, or
+source + publisher + the current host-owned private partition. It is not an encrypted-record
+fingerprint, package digest, grant, Cookie value, nickname or route/request generation. Compatible
+offline data survives normal same-session refresh, but cache continuity never defeats live fences.
 
-The 2026-11 architecture reform separates durable saved-content ownership from live credential change
-detection. The durable owner is source + publisher + proven real account or owned private partition;
-package digest, grant, encrypted-record storage revision and request generation are not that owner.
-An authenticated account observation binds separate encrypted ownership metadata; Cookie-name equality
-does not. Compatible ordinary/Home/forum/media caches migrate all readers and actual bytes under that
-owner. Unknown legacy provenance remains unknown. An explicit signer transfer can rebind compatible
-offline content; clear retires that access. Neither choice admits an old live lease or grants code
-authority. The whole authenticated-record fingerprint still detects live Cookie/UA/scope rewrites and
-fences outstanding work; durable cache continuity never suppresses that retirement.
+Only the credential store's [handover state](../architecture/SOURCES.md#account-handover-and-source-admission)
+can select the active owner. A stable-UID switch may select only the verified UID's partition and
+requires a complete same-owner sync before the mirror is current. Equal Cookies, nicknames or
+favorite lists cannot merge an unproved new login into a retained owner. Unverified or retired
+owners stay isolated; neither old private fallback nor a native cache hit proves account continuity.
+
+Only same-identity promotion or committed explicit signer transfer can migrate proven owner data.
+Migrate compatible actual normalized/Home/forum/media bytes and all relevant readers, preserve
+provenance, and leave unknown or conflicting records isolated. Interactive switching must never
+give the new UID an alias to the retired private owner's cache. Neither promotion nor transfer
+revives an old lease or authorizes execution/write. [ADR 0018](0018-keystore-aead-source-credentials.md)
+owns credential recovery; [ADR 0006](0006-signed-extension-distribution.md) owns signer-transfer commit.

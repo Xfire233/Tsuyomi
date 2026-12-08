@@ -4,8 +4,12 @@
  */
 package org.tsuyomi.core.database
 
+import androidx.room.withTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import java.time.Instant
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -16,6 +20,7 @@ import org.junit.runner.RunWith
 import org.tsuyomi.shared.locator.DocumentIdentity
 import org.tsuyomi.shared.locator.ReaderLocator
 import org.tsuyomi.core.database.room.ReadingProgressEntity
+import org.tsuyomi.core.database.room.UnresolvedUpdateEntity
 import org.tsuyomi.shared.librarydomain.CollectionKind
 import org.tsuyomi.shared.librarydomain.LibraryBook
 import org.tsuyomi.shared.librarydomain.LibraryCollection
@@ -23,6 +28,7 @@ import org.tsuyomi.shared.librarydomain.ReadingProgress
 import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.librarydomain.LocalPublicationFormat
 import org.tsuyomi.shared.librarydomain.LocalPublicationMetadata
+import org.tsuyomi.shared.librarydomain.UpdateResultScope
 import org.tsuyomi.shared.smartshelf.MatchMode
 import org.tsuyomi.shared.smartshelf.ProgressState
 import org.tsuyomi.shared.smartshelf.SmartPredicate
@@ -226,6 +232,70 @@ class RoomCollectionInstrumentedTest {
             }.isFailure,
         )
         assertEquals(null, database.libraryDao().collection("over-budget"))
+    }
+
+    @Test
+    fun smartUpdateRulesUseOnlyAdmittedSourceScopesWithoutSpendingRuleBinds() = runBlocking {
+        val a = UpdateResultScope.Owner("owner-a")
+        val b = UpdateResultScope.Owner("owner-b")
+        val public = UpdateResultScope.Public
+        val own = BookIdentity.Remote("private.source", "own")
+        val other = BookIdentity.Remote("private.source", "other")
+        val open = BookIdentity.Remote("public.source", "open")
+        val crossed = BookIdentity.Remote("public.source", "own")
+        val quarantined = BookIdentity.Remote("public.source", "quarantined")
+        val spoofedPublic = BookIdentity.Remote("private.source", "wrong-public")
+        val unpinned = BookIdentity.Remote("private.source", "unpinned")
+        val pinned = setOf(own, other, open, crossed, quarantined, spoofedPublic)
+        pinned.forEach { repository.addToLibrary(LibraryBook(it, it.remoteBookId, Instant.EPOCH, Instant.EPOCH)) }
+        repository.saveBook(LibraryBook(unpinned, "Unpinned", Instant.EPOCH, Instant.EPOCH))
+        listOf(own to a.key, other to b.key, open to public.key, crossed to a.key,
+            quarantined to "LEGACY_UNOWNED", spoofedPublic to public.key, unpinned to a.key,
+        ).forEach { (book, scope) ->
+            database.updateDao().upsertUnresolved(UnresolvedUpdateEntity(
+                book.sourceId, book.remoteBookId, scope, book.remoteBookId, "anchor",
+                """[{"id":"new","title":"New"}]""", """["new"]""", "[]", null, 1, 0,
+            ))
+        }
+
+        val atom = SmartRuleNode.Predicate(SmartPredicate.HasUnresolvedUpdate)
+        val bothSources = setOf(own.sourceId, open.sourceId)
+        val filters = List(14) {
+            SmartRuleNode.Predicate(SmartPredicate.SourceIn(bothSources + (1..62).map { "unused-$it" }))
+        } + SmartRuleNode.Predicate(SmartPredicate.SourceIn(bothSources + setOf("unused-a", "unused-b")))
+        val positive = SmartRule(root = SmartRuleNode.All(filters + atom))
+        val negative = SmartRule(root = SmartRuleNode.All(filters + SmartRuleNode.Not(atom)))
+        for ((id, rule) in listOf("updates" to positive, "not-updates" to negative)) {
+            assertEquals(900, SmartShelfQueryCompiler.compile(rule, Instant.EPOCH).argCount)
+            repository.createSmartCollection(LibraryCollection(id, CollectionKind.SMART, id, null, 0), rule)
+        }
+        suspend fun members(id: String, scopes: Map<String, UpdateResultScope> = emptyMap()) =
+            repository.collectionEntries(id, updateScopes = scopes).map { it.book.identity }.toSet()
+
+        val ownerA = (1..120).associate { "extra-$it" to a } + mapOf(own.sourceId to a, open.sourceId to public)
+        val ownerB = mapOf(own.sourceId to b, open.sourceId to public)
+        assertEquals(setOf(own, open), members("updates", ownerA))
+        assertEquals(pinned - setOf(own, open), members("not-updates", ownerA))
+        assertEquals(setOf(other, open), members("updates", ownerB))
+        assertEquals(pinned - setOf(other, open), members("not-updates", ownerB))
+        assertEquals(emptySet<BookIdentity>(), members("updates"))
+        assertEquals(pinned, members("not-updates"))
+
+        val concurrentA = async(Dispatchers.Default) { members("updates", ownerA) }
+        val concurrentB = async(Dispatchers.Default) { members("updates", ownerB) }
+        assertEquals(setOf(own, open), concurrentA.await())
+        assertEquals(setOf(other, open), concurrentB.await())
+
+        // Roll back after consuming a scoped query, then reuse the writer with no admitted scopes.
+        val aborted = runCatching {
+            database.withTransaction {
+                assertEquals(setOf(own, open), members("updates", ownerA))
+                throw CancellationException("abort scoped query transaction")
+            }
+        }
+        assertTrue(aborted.exceptionOrNull() is CancellationException)
+        assertEquals(emptySet<BookIdentity>(), members("updates"))
+        assertEquals(setOf(other, open), members("updates", ownerB))
     }
 
     @Test

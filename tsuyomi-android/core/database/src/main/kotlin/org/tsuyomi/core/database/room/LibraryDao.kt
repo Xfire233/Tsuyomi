@@ -7,11 +7,16 @@ package org.tsuyomi.core.database.room
 import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
-import androidx.room.RawQuery
-import androidx.sqlite.db.SupportSQLiteQuery
 import androidx.room.Query
 import androidx.room.Update
-import kotlinx.coroutines.flow.Flow
+import androidx.room.Upsert
+import org.tsuyomi.core.database.LEGACY_UNOWNED_MIRROR_OWNER
+
+private const val QUERYABLE_MIRROR_OWNER =
+    "trim(durable_owner) <> '' AND durable_owner <> '$LEGACY_UNOWNED_MIRROR_OWNER' " +
+        "AND durable_owner NOT GLOB '$LEGACY_UNOWNED_MIRROR_OWNER:*'"
+private const val EXACT_MIRROR_OWNER = "source_id = :sourceId AND durable_owner = :durableOwner AND $QUERYABLE_MIRROR_OWNER"
+private const val OBSERVATION_PREFIX = "substr(kind, 1, length(:prefix)) = :prefix"
 
 internal data class BookIdentityRow(
     @androidx.room.ColumnInfo(name = "identity_key") val identityKey: String,
@@ -45,14 +50,21 @@ internal interface LibraryDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertProtectedObservation(entity: org.tsuyomi.core.database.ProtectedSourceObservationEntity)
 
-    @Query("SELECT * FROM protected_source_observations WHERE source_id = :sourceId AND kind = :kind")
-    suspend fun protectedObservation(sourceId: String, kind: String): org.tsuyomi.core.database.ProtectedSourceObservationEntity?
+    @Query("SELECT * FROM protected_source_observations WHERE $EXACT_MIRROR_OWNER AND kind = :kind")
+    suspend fun protectedObservation(sourceId: String, durableOwner: String, kind: String): org.tsuyomi.core.database.ProtectedSourceObservationEntity?
 
-    @Query("DELETE FROM protected_source_observations WHERE source_id = :sourceId AND kind LIKE :prefix || '%'")
-    suspend fun deleteProtectedObservationPrefix(sourceId: String, prefix: String)
+    @Query("SELECT * FROM protected_source_observations WHERE $EXACT_MIRROR_OWNER AND $OBSERVATION_PREFIX ORDER BY kind")
+    suspend fun protectedObservationsWithPrefix(sourceId: String, durableOwner: String, prefix: String): List<org.tsuyomi.core.database.ProtectedSourceObservationEntity>
 
-    @Query("DELETE FROM protected_source_observations WHERE source_id = :sourceId")
-    suspend fun deleteProtectedObservations(sourceId: String)
+    @Query("DELETE FROM protected_source_observations WHERE $EXACT_MIRROR_OWNER AND kind = :kind")
+    suspend fun deleteProtectedObservation(sourceId: String, durableOwner: String, kind: String)
+
+    @Query("DELETE FROM protected_source_observations WHERE $EXACT_MIRROR_OWNER AND $OBSERVATION_PREFIX")
+    suspend fun deleteProtectedObservationPrefix(sourceId: String, durableOwner: String, prefix: String)
+
+    @Query("DELETE FROM protected_source_observations WHERE $EXACT_MIRROR_OWNER")
+    suspend fun deleteProtectedObservations(sourceId: String, durableOwner: String)
+
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertBook(entity: BookEntity): Long
 
@@ -81,9 +93,6 @@ internal interface LibraryDao {
 
     @Query("SELECT m.collection_id FROM manual_collection_memberships m INNER JOIN library_entries le USING(identity_key) WHERE m.identity_key = :identityKey AND le.local_pin = 1 ORDER BY m.collection_id")
     suspend fun manualCollectionIdsByIdentity(identityKey: String): List<String>
-
-    @RawQuery
-    suspend fun smartCollectionIdentities(query: SupportSQLiteQuery): List<BookIdentityRow>
 
     @Query("SELECT * FROM manual_collection_memberships ORDER BY collection_id, display_order, identity_key")
     suspend fun allManualMemberships(): List<ManualCollectionMembershipEntity>
@@ -123,44 +132,64 @@ internal interface LibraryDao {
     suspend fun setFavoritesPullEnabled(sourceId: String, enabled: Boolean): Int
 
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    // REPLACE would delete the binding and cascade to its targets and members.
+    @Upsert
     suspend fun upsertRemoteMirrorBinding(entity: RemoteMirrorBindingEntity)
 
-    @Query("SELECT * FROM remote_mirror_bindings ORDER BY source_id")
-    suspend fun remoteMirrorBindings(): List<RemoteMirrorBindingEntity>
+    @Query("SELECT * FROM remote_mirror_bindings WHERE $EXACT_MIRROR_OWNER")
+    suspend fun remoteMirrorBinding(sourceId: String, durableOwner: String): RemoteMirrorBindingEntity?
 
-    @Query("SELECT * FROM remote_mirror_bindings WHERE source_id = :sourceId")
-    suspend fun remoteMirrorBinding(sourceId: String): RemoteMirrorBindingEntity?
+    // Structural identity only: no owner, membership, freshness, or alignment escapes this projection.
+    @Query("SELECT source_id, MIN(display_name) AS display_name FROM remote_mirror_bindings WHERE $QUERYABLE_MIRROR_OWNER GROUP BY source_id ORDER BY source_id")
+    suspend fun remoteMirrorSourceRoots(): List<RemoteMirrorSourceRootRow>
+
+    @Query("DELETE FROM remote_mirror_bindings WHERE $EXACT_MIRROR_OWNER")
+    suspend fun deleteRemoteMirrorBinding(sourceId: String, durableOwner: String)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertRemoteMirrorTargets(entities: List<RemoteMirrorTargetEntity>)
 
-    @Query("UPDATE remote_mirror_targets SET frozen = 1 WHERE source_id = :sourceId")
-    suspend fun freezeRemoteMirrorTargets(sourceId: String)
+    @Query("UPDATE remote_mirror_targets SET frozen = 1 WHERE $EXACT_MIRROR_OWNER")
+    suspend fun freezeRemoteMirrorTargets(sourceId: String, durableOwner: String)
 
-    @Query("SELECT * FROM remote_mirror_targets WHERE source_id = :sourceId ORDER BY frozen, target_id")
-    suspend fun remoteMirrorTargets(sourceId: String): List<RemoteMirrorTargetEntity>
+    @Query("SELECT * FROM remote_mirror_targets WHERE $EXACT_MIRROR_OWNER ORDER BY frozen, target_id")
+    suspend fun remoteMirrorTargets(sourceId: String, durableOwner: String): List<RemoteMirrorTargetEntity>
 
-    @Query("DELETE FROM remote_mirror_items WHERE source_id = :sourceId")
-    suspend fun deleteRemoteMirrorItems(sourceId: String)
+    @Query("DELETE FROM remote_mirror_targets WHERE $EXACT_MIRROR_OWNER")
+    suspend fun deleteRemoteMirrorTargets(sourceId: String, durableOwner: String)
+
+    @Query("DELETE FROM remote_mirror_items WHERE $EXACT_MIRROR_OWNER")
+    suspend fun deleteRemoteMirrorItems(sourceId: String, durableOwner: String)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertRemoteMirrorItems(entities: List<RemoteMirrorItemEntity>)
 
-    @Query("SELECT b.*, i.target_id AS mirror_target_id FROM books b INNER JOIN remote_mirror_items i ON i.source_id = b.source_id AND i.remote_book_id = b.remote_book_id WHERE b.origin = 'remote' AND i.source_id = :sourceId ORDER BY b.title COLLATE NOCASE, b.remote_book_id")
-    suspend fun remoteMirrorBooks(sourceId: String): List<RemoteMirrorBookRow>
+    @Query("SELECT * FROM remote_mirror_items WHERE $EXACT_MIRROR_OWNER")
+    suspend fun remoteMirrorItems(sourceId: String, durableOwner: String): List<RemoteMirrorItemEntity>
 
-    @Query("UPDATE remote_mirror_items SET target_id = :targetId, updated_at_epoch_second = :updatedAt WHERE source_id = :sourceId AND remote_book_id = :remoteBookId")
-    suspend fun updateRemoteMirrorBookTarget(sourceId: String, remoteBookId: String, targetId: String?, updatedAt: Long): Int
+    @Query("SELECT * FROM remote_mirror_items WHERE $EXACT_MIRROR_OWNER AND remote_book_id = :remoteBookId")
+    suspend fun remoteMirrorItem(sourceId: String, durableOwner: String, remoteBookId: String): RemoteMirrorItemEntity?
 
-    @Query("DELETE FROM remote_mirror_items WHERE source_id = :sourceId AND remote_book_id = :remoteBookId")
-    suspend fun deleteRemoteMirrorBook(sourceId: String, remoteBookId: String): Int
+    @Query("""
+        SELECT b.*, i.target_id AS mirror_target_id, i.first_observed_at_epoch_second FROM books b
+        INNER JOIN remote_mirror_items i ON i.source_id = b.source_id AND i.remote_book_id = b.remote_book_id
+        WHERE b.origin = 'remote' AND i.source_id = :sourceId AND i.durable_owner = :durableOwner
+            AND $QUERYABLE_MIRROR_OWNER
+        ORDER BY b.title COLLATE NOCASE, b.remote_book_id
+    """)
+    suspend fun remoteMirrorBooks(sourceId: String, durableOwner: String): List<RemoteMirrorBookRow>
 
-    @Query("SELECT EXISTS(SELECT 1 FROM remote_mirror_items WHERE source_id = :sourceId AND remote_book_id = :remoteBookId)")
-    suspend fun remoteMirrorContains(sourceId: String, remoteBookId: String): Boolean
+    @Query("UPDATE remote_mirror_items SET target_id = :targetId, updated_at_epoch_second = :updatedAt WHERE $EXACT_MIRROR_OWNER AND remote_book_id = :remoteBookId")
+    suspend fun updateRemoteMirrorBookTarget(sourceId: String, durableOwner: String, remoteBookId: String, targetId: String?, updatedAt: Long): Int
 
-    @Query("SELECT COUNT(*) FROM remote_mirror_items WHERE source_id = :sourceId AND target_id = :targetId")
-    suspend fun remoteMirrorTargetCount(sourceId: String, targetId: String): Int
+    @Query("DELETE FROM remote_mirror_items WHERE $EXACT_MIRROR_OWNER AND remote_book_id = :remoteBookId")
+    suspend fun deleteRemoteMirrorBook(sourceId: String, durableOwner: String, remoteBookId: String): Int
+
+    @Query("SELECT EXISTS(SELECT 1 FROM remote_mirror_items WHERE $EXACT_MIRROR_OWNER AND remote_book_id = :remoteBookId)")
+    suspend fun remoteMirrorContains(sourceId: String, durableOwner: String, remoteBookId: String): Boolean
+
+    @Query("SELECT COUNT(*) FROM remote_mirror_items WHERE $EXACT_MIRROR_OWNER AND target_id = :targetId")
+    suspend fun remoteMirrorTargetCount(sourceId: String, durableOwner: String, targetId: String): Int
 
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertReconciliation(entity: RemoteLibraryReconciliationEntity)
@@ -171,20 +200,18 @@ internal interface LibraryDao {
     @Query("SELECT * FROM remote_library_reconciliation WHERE source_id = :sourceId AND remote_book_id = :remoteBookId AND durable_owner IS :owner ORDER BY rowid DESC LIMIT 1")
     suspend fun latestReconciliation(sourceId: String, remoteBookId: String, owner: String? = null): RemoteLibraryReconciliationEntity?
 
-    @Query("SELECT * FROM remote_library_reconciliation WHERE source_id = :sourceId AND remote_book_id = :remoteBookId AND durable_owner IS :owner AND state = 'CONFIRMED' AND UPPER(operation) IN ('ADD','REMOVE') ORDER BY rowid DESC LIMIT 1")
-    suspend fun latestConfirmedFavorite(sourceId: String, remoteBookId: String, owner: String): RemoteLibraryReconciliationEntity?
-
     @Query("UPDATE remote_library_reconciliation SET state = :nextState, revision = revision + 1, updated_at_epoch_second = :updatedAt, diagnostic_id = :diagnosticId WHERE id = :id AND durable_owner IS :owner AND revision = :revision AND state = :expectedState")
     suspend fun transitionReconciliation(id: String, expectedState: String, nextState: String, updatedAt: Long, diagnosticId: String?, owner: String?, revision: Long): Int
-
-    @Query("UPDATE remote_library_reconciliation SET state = 'CURRENT_STATE_OBSERVED', revision = revision + 1, updated_at_epoch_second = :updatedAt, diagnostic_id = 'prior-outcome-unknown' WHERE source_id = :sourceId AND remote_book_id = :remoteBookId AND durable_owner IS :owner AND UPPER(operation) = UPPER(:operation) AND state = 'UNRESOLVED'")
-    suspend fun confirmUnresolvedMutations(sourceId: String, remoteBookId: String, operation: String, updatedAt: Long, owner: String?): Int
 
     @Query("SELECT * FROM remote_library_reconciliation WHERE id = :id")
     suspend fun reconciliation(id: String): RemoteLibraryReconciliationEntity?
 
-    @Query("SELECT * FROM remote_library_reconciliation WHERE state = 'UNRESOLVED'")
-    suspend fun unresolvedReconciliations(): List<RemoteLibraryReconciliationEntity>
+    @Query("SELECT * FROM remote_library_reconciliation WHERE source_id = :sourceId AND durable_owner = :owner ORDER BY rowid")
+    suspend fun reconciliationsForOwner(sourceId: String, owner: String): List<RemoteLibraryReconciliationEntity>
+
+    @Query("UPDATE remote_library_reconciliation SET durable_owner = :destination, state = :nextState, revision = revision + 1, diagnostic_id = :diagnosticId WHERE id = :id AND source_id = :sourceId AND durable_owner = :owner AND state = :state AND revision = :revision")
+    suspend fun moveRetiredReconciliation(id: String, sourceId: String, owner: String, state: String, revision: Long,
+        destination: String, nextState: String, diagnosticId: String?): Int
 
     @Query("SELECT * FROM remote_library_reconciliation WHERE source_id = :sourceId AND durable_owner IS :owner AND state = 'UNRESOLVED'")
     suspend fun unresolvedReconciliationsForSource(sourceId: String, owner: String? = null): List<RemoteLibraryReconciliationEntity>

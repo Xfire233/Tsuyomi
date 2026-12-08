@@ -72,6 +72,7 @@ internal class SourceFlowController(
         val packageRevision: String,
         val credentialRevision: String,
         val packageInfo: VerifiedHxpPackage,
+        val handoverGeneration: String,
     )
     private data class SourceSessionLease(
         val active: ActiveSourceSession,
@@ -147,10 +148,19 @@ internal class SourceFlowController(
     private fun hasCurrentSourceSessionMemory(lease: SourceSessionLease): Boolean =
         sessionOwner.clientFor(lease.active) === lease.client
 
-    private fun hasCurrentSourceSession(lease: SourceSessionLease): Boolean =
-        hasCurrentSourceSessionMemory(lease) &&
-            (lease.active.packageInfo.sourcePolicy == null || runCatching { modern.normalizedAuthority(lease.active) }.isSuccess)
-
+    private fun hasCurrentSourceSession(lease: SourceSessionLease): Boolean {
+        if (!hasCurrentSourceSessionMemory(lease)) return false
+        val capturedRevision = lease.client.credentialStorageRevision
+        if (capturedRevision != null) {
+            val currentRevision = try {
+                SourceGatewayFactory.credentialStorageRevision(applicationContext, lease.active.packageInfo)
+            } catch (_: org.tsuyomi.core.security.CredentialStorageException) {
+                return false
+            }
+            if (currentRevision != capturedRevision) return false
+        }
+        return lease.active.packageInfo.sourcePolicy == null || runCatching { modern.normalizedAuthority(lease.active) }.isSuccess
+    }
     private fun requireCurrentSourceSessionMemory(lease: SourceSessionLease) {
         // Suspend macro scopes use memory ownership; innermost moves also take the credential gate.
         if (!hasCurrentSourceSessionMemory(lease)) throw sessionSupersededException()
@@ -221,7 +231,7 @@ internal class SourceFlowController(
         return current() && recognized.sourceId == packageInfo.manifest.sourceId.value && recognized.canonicalUrl == url
     }
 
-    /** Explicitly saves/reopens the same session and reads one exact native book, never browser DOM. */
+    /** Saves via interactive custody before opening the exact native book under the resulting owner. */
     internal suspend fun openControlledBrowserBook(
         packageInfo: VerifiedHxpPackage,
         url: String,
@@ -230,16 +240,15 @@ internal class SourceFlowController(
         navigate: () -> Unit,
     ): Boolean {
         if (!current()) return false
-        val initial = captureSourceSessionLease(packageInfo.manifest.sourceId.value) ?: return false
-        val retirement = modern.readRetirement
-        if (initial.active.packageInfo.packageSha256 != packageInfo.packageSha256 ||
-            initial.active.packageInfo.effectiveGrantFingerprint != packageInfo.effectiveGrantFingerprint) return false
-        val recognized = modern.recognizedBookUrlV1(packageInfo, url) ?: return false
-        if (!current() || !hasCurrentSourceSession(initial) || recognized.sourceId != packageInfo.manifest.sourceId.value || recognized.canonicalUrl != url) return false
         saveSession()
-        // Saving intentionally changes credential authority, but not the captured source lifetime.
-        if (!current() || modern.readRetirement != retirement || sessionOwner.clientFor(initial.active) !== initial.client) return false
-        if (!reopenWithStoredCredentials() || !current() || modern.readRetirement != retirement) return false
+        if (!current() || !SourceGatewayFactory.canUseOwner(applicationContext, packageInfo)) return false
+        val oldSession = captureSourceSessionLease(packageInfo.manifest.sourceId.value)
+        if (oldSession != null && oldSession.active.packageInfo == packageInfo && !hasCurrentSourceSession(oldSession)) {
+            if (!reopenWithStoredCredentials()) return false
+        } else if (open(packageInfo) in setOf(SourceSessionOpenResult.UNAVAILABLE, SourceSessionOpenResult.SUPERSEDED)) return false
+        val recognized = modern.recognizedBookUrlV1(packageInfo, url) ?: return false
+        if (!current() || recognized.sourceId != packageInfo.manifest.sourceId.value || recognized.canonicalUrl != url) return false
+        val retirement = modern.readRetirement
         val captured = captureSourceNetworkLease(recognized.sourceId) ?: return false
         if (captured.active.packageInfo.packageSha256 != packageInfo.packageSha256 ||
             captured.active.packageInfo.effectiveGrantFingerprint != packageInfo.effectiveGrantFingerprint) return false
@@ -277,12 +286,21 @@ internal class SourceFlowController(
         val client = captured.client.projections ?: throw sourceNotOpenException()
         val retirement = modern.readRetirement
         // Stable private credential partition survives process restoration; session generation is admission-only.
-        val credentialPartition = SourceGatewayFactory.durableOwner(applicationContext, packageInfo)
+        val credentialPartition = try {
+            SourceGatewayFactory.durableOwner(applicationContext, packageInfo)
+        } catch (_: org.tsuyomi.core.security.CredentialStorageException) {
+            throw sessionSupersededException()
+        }
         val authority = modern.normalizedAuthority(captured.active)
         withContext(Dispatchers.IO) {
+            val legacyCredential = try {
+                SourceGatewayFactory.legacyMediaCredentialRevision(applicationContext, packageInfo)
+            } catch (_: org.tsuyomi.core.security.CredentialStorageException) {
+                throw sessionSupersededException()
+            }
             normalizedStore.migrateForumOwner(book.sourceId, credentialPartition,
                 legacyPackage = packageInfo.packageSha256, legacyGrant = packageInfo.effectiveGrantFingerprint,
-                legacyCredential = SourceGatewayFactory.legacyMediaCredentialRevision(applicationContext, packageInfo))
+                legacyCredential = legacyCredential)
         }
         val current = {
             ownerCurrent() && modern.readRetirement == retirement && selectedBook?.identity == book &&
@@ -448,7 +466,11 @@ internal class SourceFlowController(
         sourceOwner: () -> Boolean,
     ): (CoverRepository, String, String) -> Boolean {
         val credentialPartition = lease?.takeIf { it.active.packageInfo.sourcePolicy != null }?.let {
-            SourceGatewayFactory.durableOwner(applicationContext, it.active.packageInfo)
+            try {
+                SourceGatewayFactory.durableOwner(applicationContext, it.active.packageInfo)
+            } catch (_: org.tsuyomi.core.security.CredentialStorageException) {
+                null
+            }
         }
         return { repository, packageRevision, credentialRevision ->
             val media = readerMedia
@@ -472,6 +494,7 @@ internal class SourceFlowController(
 
     var selectedBook: SourceBookSummary? = null
         private set
+    private var readingHandoverGeneration: String? = null
     var selectedChapter: SourceChapter? = null
         private set
     var completedChapterIds: Set<String> by mutableStateOf(emptySet())
@@ -677,6 +700,7 @@ internal class SourceFlowController(
         requestGeneration: Long,
     ): SourceSessionOpenResult {
         if (!isCurrentSourceOpenRequest(requestGeneration)) return SourceSessionOpenResult.SUPERSEDED
+        if (!SourceGatewayFactory.canUseOwner(applicationContext, packageInfo)) return SourceSessionOpenResult.UNAVAILABLE
         val result = sessionOwner.open(packageInfo, onPackageChanged = {
             modern.retire()
             resetReadingState()
@@ -706,20 +730,27 @@ internal class SourceFlowController(
     suspend fun openHome(packageInfo: VerifiedHxpPackage): SourceSessionOpenResult {
         val requestGeneration = beginSourceOpenRequest(packageInfo)
         val sourceId = packageInfo.manifest.sourceId.value
-        withContext(Dispatchers.IO) {
-            val owner = SourceGatewayFactory.durableOwner(applicationContext, packageInfo)
-            normalizedStore.bindHomeOwner(sourceId, packageInfo.packageSha256,
-                SourceGatewayFactory.mediaCredentialRevision(applicationContext, packageInfo), owner)
+        val handover = SourceGatewayFactory.ownerGeneration(applicationContext, packageInfo) ?: return SourceSessionOpenResult.UNAVAILABLE
+        fun custodyCurrent() = SourceGatewayFactory.ownerGeneration(applicationContext, packageInfo) == handover
+        val partition = try {
+            val mediaRevision = withContext(Dispatchers.IO) {
+                val owner = SourceGatewayFactory.durableOwner(applicationContext, packageInfo)
+                val revision = SourceGatewayFactory.mediaCredentialRevision(applicationContext, packageInfo)
+                normalizedStore.bindHomeOwner(sourceId, packageInfo.packageSha256, revision, owner)
+                revision
+            }
+            HomeCachePartition(
+                sourceId = sourceId,
+                packageRevision = packageInfo.packageSha256,
+                credentialRevision = mediaRevision,
+                packageInfo = packageInfo,
+                handoverGeneration = handover,
+            )
+        } catch (_: org.tsuyomi.core.security.CredentialStorageException) {
+            return SourceSessionOpenResult.UNAVAILABLE
         }
-        val partition = HomeCachePartition(
-            sourceId = sourceId,
-            packageRevision = packageInfo.packageSha256,
-            credentialRevision = withContext(Dispatchers.IO) {
-                SourceGatewayFactory.mediaCredentialRevision(applicationContext, packageInfo)
-            },
-            packageInfo = packageInfo,
-        )
         if (!isCurrentSourceOpenRequest(requestGeneration)) return SourceSessionOpenResult.SUPERSEDED
+        if (!custodyCurrent()) return SourceSessionOpenResult.UNAVAILABLE
         if (homeCachePartition != partition) {
             home.invalidateSession()
             homeCachePartition = partition
@@ -738,6 +769,7 @@ internal class SourceFlowController(
                 )
             }
             if (!isCurrentSourceOpenRequest(requestGeneration)) return SourceSessionOpenResult.SUPERSEDED
+            if (!custodyCurrent()) return SourceSessionOpenResult.UNAVAILABLE
             cachedPage?.let { page ->
                 if (missingMediaPurpose) home.markCachedMediaPurposeMissing(page, requestedFilters = emptyMap())
                 home.acceptVerifiedPage(page)
@@ -748,8 +780,12 @@ internal class SourceFlowController(
             result == SourceSessionOpenResult.OPENED ||
             result == SourceSessionOpenResult.PACKAGE_CHANGED
         ) {
-            val activeCredentialRevision = withContext(Dispatchers.IO) {
-                SourceGatewayFactory.mediaCredentialRevision(applicationContext, packageInfo)
+            val activeCredentialRevision = try {
+                withContext(Dispatchers.IO) {
+                    SourceGatewayFactory.mediaCredentialRevision(applicationContext, packageInfo)
+                }
+            } catch (_: org.tsuyomi.core.security.CredentialStorageException) {
+                return SourceSessionOpenResult.UNAVAILABLE
             }
             if (!isCurrentSourceOpenRequest(requestGeneration)) return SourceSessionOpenResult.SUPERSEDED
             sessionOwner.performWhenReady(packageInfo) {
@@ -786,13 +822,20 @@ internal class SourceFlowController(
     }
 
     suspend fun prepareSourceSession(packageInfo: VerifiedHxpPackage): PreparedSourceSession? =
-        sessionOwner.prepare(packageInfo)
+        if (SourceGatewayFactory.canUseOwner(applicationContext, packageInfo)) sessionOwner.prepare(packageInfo) else null
 
     fun commitPreparedSourceSession(prepared: PreparedSourceSession): Boolean {
         val packageInfo = prepared.packageInfo
-        if (packageInfo.sourcePolicy != null && prepared.client.projections != null &&
-            (prepared.client.credentialAuthority != SourceGatewayFactory.searchCredentialAuthority(applicationContext, packageInfo) ||
-                prepared.client.credentialStorageRevision != SourceGatewayFactory.credentialStorageRevision(applicationContext, packageInfo))) return false
+        if (!SourceGatewayFactory.canUseOwner(applicationContext, packageInfo)) return false
+        if (packageInfo.sourcePolicy != null && prepared.client.projections != null) {
+            val credentialsMatch = try {
+                prepared.client.credentialAuthority == SourceGatewayFactory.searchCredentialAuthority(applicationContext, packageInfo) &&
+                    prepared.client.credentialStorageRevision == SourceGatewayFactory.credentialStorageRevision(applicationContext, packageInfo)
+            } catch (_: org.tsuyomi.core.security.CredentialStorageException) {
+                false
+            }
+            if (!credentialsMatch) return false
+        }
         return sessionOwner.commitPrepared(prepared)
     }
 
@@ -819,11 +862,11 @@ internal class SourceFlowController(
         val sourceId = packageInfo.manifest.sourceId.value
         if (books.any { it.identity.sourceId != sourceId }) return null
         if (expectedOwner?.invoke() == false) return null
-        if (packageInfo.sourcePolicy == null) return remoteLibrary.copyToLocal(books)
+        val selected = books.mapTo(linkedSetOf()) { it.identity }
+        if (packageInfo.sourcePolicy == null) return remoteLibrary.copyToLocal(packageInfo, selected, expectedOwner)
         val retainedOwner = expectedOwner ?: return null
         val current = controlledBrowserOwner(packageInfo)
         if (!current() || !retainedOwner()) return null
-        val selected = books.mapTo(linkedSetOf()) { it.identity }
         val snapshot = modern.libraryMirrorSnapshot(sourceId) ?: return null
         if (!current() || !retainedOwner() || snapshot.books.count { it.book.identity in selected } != selected.size) return null
         val added = modern.copyFavorites(selected, additionalAdmission = {
@@ -888,16 +931,17 @@ internal class SourceFlowController(
 
     suspend fun listRemoteTargets(): RemoteTargetReadResult = remoteLibrary.listRemoteTargets()
 
-    suspend fun refreshRemoteLibrarySnapshot(packageInfo: VerifiedHxpPackage): RemoteLibrarySnapshotRefreshResult {
-        if (packageInfo.sourcePolicy == null) return remoteLibrary.refreshRemoteLibrarySnapshot(packageInfo)
+    suspend fun refreshRemoteLibrarySnapshot(packageInfo: VerifiedHxpPackage, routeCurrent: (() -> Boolean)? = null): RemoteLibrarySnapshotRefreshResult {
+        if (packageInfo.sourcePolicy == null) return remoteLibrary.refreshRemoteLibrarySnapshot(packageInfo, routeCurrent)
         val current = controlledBrowserOwner(packageInfo)
         if (!current()) return RemoteLibrarySnapshotRefreshResult.Failure("source-changed")
-        modern.pullFavorites()
+        val refreshed = modern.pullFavorites(routeCurrent = routeCurrent)
         if (!current()) return RemoteLibrarySnapshotRefreshResult.Failure("source-changed")
         val books = modern.favorites
         val failure = modern.failure ?: modern.favoriteSnapshotUnavailableReason
-        return if (failure == null) RemoteLibrarySnapshotRefreshResult.Success(books, emptyList())
-            else RemoteLibrarySnapshotRefreshResult.Failure(failure)
+        return if (refreshed && failure == null && (books.isNotEmpty() || modern.favoritesKnownEmpty))
+            RemoteLibrarySnapshotRefreshResult.Success(books, emptyList(), membershipComplete = modern.favoritesCompleteForDisplay)
+        else RemoteLibrarySnapshotRefreshResult.Failure(failure ?: "incomplete")
     }
 
 
@@ -934,13 +978,14 @@ internal class SourceFlowController(
     }
 
     suspend fun remoteReconciliation(identity: BookIdentity.Remote): org.tsuyomi.shared.librarydomain.RemoteReconciliationRecord? {
-        val packageInfo = sessionOwner.active()?.packageInfo?.takeIf { it.manifest.sourceId.value == identity.sourceId } ?: return null
-        return library.bookReconciliation(identity.sourceId, identity.remoteBookId, SourceGatewayFactory.durableOwner(applicationContext, packageInfo))
+        val active = sessionOwner.active() ?: return null
+        return remoteLibrary.reconciliation(active.packageInfo, identity).takeIf { sessionOwner.active() == active }
     }
 
 
 
-    suspend fun unresolvedReconciliations() = library.unresolvedReconciliations()
+    suspend fun unresolvedReconciliations(sourceId: String, durableOwner: String) =
+        library.unresolvedReconciliationsForSource(sourceId, durableOwner)
 
     suspend fun reopenWithStoredCredentials(): Boolean {
         val expectedPackage = sessionOwner.active()?.packageInfo ?: return false
@@ -1035,6 +1080,7 @@ internal class SourceFlowController(
         val lease = captureSourceSessionLease(packageInfo.manifest.sourceId.value) ?: return
         if (lease.active.packageInfo.packageSha256 != packageInfo.packageSha256) return
         val snapshot = routeSelection ?: snapshotStore.read(packageInfo.manifest.sourceId.value) ?: return
+        if (!SourceGatewayFactory.admitsSavedNavigation(applicationContext, packageInfo, snapshot.handoverGeneration)) return
         if (selectionGeneration != generation || !hasCurrentSourceSession(lease)) return
         when (target) {
             SourceRestorationTarget.SESSION -> Unit
@@ -1275,6 +1321,7 @@ internal class SourceFlowController(
         val context = currentCoroutineContext()
         val active = sessionOwner.active()
         val lease = captureSourceSessionLease(book.identity.sourceId)
+        val custody = lease?.let { SourceGatewayFactory.savedNavigationGeneration(applicationContext, it.active.packageInfo) }
         val retirement = modern.readRetirement
         if (selectedBook?.identity != book.identity) {
             selectionGeneration += 1
@@ -1286,6 +1333,7 @@ internal class SourceFlowController(
             selectedReadingProgress = null
         }
         selectedBook = book
+        readingHandoverGeneration = lease?.let { SourceGatewayFactory.ownerGeneration(applicationContext, it.active.packageInfo) }
         val generation = selectionGeneration
         fun admit() {
             context.ensureActive()
@@ -1295,7 +1343,7 @@ internal class SourceFlowController(
                 throw CancellationException("Book selection retired")
         }
         remoteLibrary.beginSelection(book.identity)
-        snapshotStore.saveBook(book)
+        snapshotStore.saveBook(book, custody)
         admit()
         remoteLibrary.refreshSelection(book)
         admit()
@@ -1592,7 +1640,7 @@ internal class SourceFlowController(
             if (selectedChapter == null) {
                 selectedChapter = progress?.locator?.document?.contentId
                     ?.let { contentId -> directory.chapters.firstOrNull { it.chapterId == contentId } }
-                selectedChapter?.let { snapshotStore.saveChapter(it); admit() }
+                selectedChapter?.let { saveChapterSelection(it); admit() }
             }
         }
         return true
@@ -1691,7 +1739,14 @@ internal class SourceFlowController(
         }
         selectedChapter = chapter
         onSelected?.invoke()
-        snapshotStore.saveChapter(chapter)
+        saveChapterSelection(chapter)
+    }
+
+    private suspend fun saveChapterSelection(chapter: SourceChapter) {
+        val book = selectedBook?.identity ?: return
+        val packageInfo = operationPackage?.takeIf { it.manifest.sourceId.value == book.sourceId }
+        val custody = packageInfo?.let { SourceGatewayFactory.savedNavigationGeneration(applicationContext, it) }
+        snapshotStore.saveChapter(chapter, book, custody)
     }
 
     /** Counts only readable normalized documents whose entire remote image set is present on disk. */
@@ -2250,6 +2305,7 @@ internal class SourceFlowController(
         admit()
         detailContentOwner = operationPackage?.let(::controlledBrowserOwner)
         selectedBook = summary
+        readingHandoverGeneration = lease?.let { SourceGatewayFactory.ownerGeneration(applicationContext, it.active.packageInfo) } ?: readingHandoverGeneration
         home.adoptCover(summary)
         modern.adoptCover(summary)
         val homePartition = homeCachePartition
@@ -2265,7 +2321,8 @@ internal class SourceFlowController(
                 }
             }
         }
-        snapshotStore.saveBook(summary)
+        val custody = lease?.let { SourceGatewayFactory.savedNavigationGeneration(applicationContext, it.active.packageInfo) }
+        snapshotStore.saveBook(summary, custody)
         admit()
         persistCatalogDetail(detail, authoritative = true, admission = ::admit)
         if (selectedBook?.identity == summary.identity) {
@@ -2588,6 +2645,26 @@ internal class SourceFlowController(
         if (sessionOwner.hasUntrustedActivePackage()) sourceBecameUnavailable()
     }
 
+    /** Dropping a retired mount is separate from package trust and never disables another source. */
+    fun retireHandoverDisplay(packageInfo: VerifiedHxpPackage) {
+        val sourceId = packageInfo.manifest.sourceId.value
+        val generation = SourceGatewayFactory.ownerGeneration(applicationContext, packageInfo)
+        val homeRetired = homeCachePartition?.let { it.sourceId == sourceId && it.handoverGeneration != generation } == true
+        val readingRetired = selectedBook?.identity?.sourceId == sourceId && (generation == null || readingHandoverGeneration != generation)
+        if (generation != null && !homeRetired && !readingRetired && !sessionOwner.hasRetiredHandover(sourceId)) return
+        if (homeRetired) {
+            homeCachePartition = null
+            home.reset()
+        }
+        sessionOwner.removeSource(sourceId) {
+            modern.retire()
+            resetReadingState()
+            remoteLibrary.reset()
+            home.reset()
+        }
+        if (readingRetired || selectedBook?.identity?.sourceId == sourceId) resetReadingState()
+    }
+
     private suspend fun <T> sourceOrNull(block: suspend () -> T): T? = try {
         block()
     } catch (_: SourceException) {
@@ -2598,12 +2675,17 @@ internal class SourceFlowController(
         expected: HomeCachePartition,
         admission: (() -> Boolean)? = null,
     ): HomeCachePartition? {
+        if (SourceGatewayFactory.ownerGeneration(applicationContext, expected.packageInfo) != expected.handoverGeneration) return null
         if (homeCachePartition != expected || admission?.invoke() == false) return null
-        val updated = expected.copy(
-            credentialRevision = withContext(Dispatchers.IO) {
-                SourceGatewayFactory.mediaCredentialRevision(applicationContext, expected.packageInfo)
-            },
-        )
+        val updated = try {
+            expected.copy(
+                credentialRevision = withContext(Dispatchers.IO) {
+                    SourceGatewayFactory.mediaCredentialRevision(applicationContext, expected.packageInfo)
+                },
+            )
+        } catch (_: org.tsuyomi.core.security.CredentialStorageException) {
+            return null
+        }
         if (homeCachePartition != expected || admission?.invoke() == false) return null
         homeCachePartition = updated
         return updated
@@ -2667,6 +2749,7 @@ internal class SourceFlowController(
     }
 
     suspend fun removeSource(sourceId: String) {
+        SourceGatewayFactory.revokeExplicitForegroundVerification(sourceId)
         if (homeCachePartition?.sourceId == sourceId) homeCachePartition = null
         try {
             sessionOwner.removeSource(sourceId) {
@@ -2687,6 +2770,7 @@ internal class SourceFlowController(
         detailState = SourceBookState.Loading
         directoryState = SourceBookState.Loading
         selectedBook = null
+        readingHandoverGeneration = null
         selectedChapter = null
         completedChapterIds = emptySet()
         selectedReadingProgress = null

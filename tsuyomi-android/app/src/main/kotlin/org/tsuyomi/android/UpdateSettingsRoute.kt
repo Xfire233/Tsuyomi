@@ -17,14 +17,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavGraphBuilder
 import org.tsuyomi.core.ui.components.StateView
 import org.tsuyomi.core.ui.components.TsuyomiStateKind
@@ -36,6 +34,7 @@ import org.tsuyomi.shared.model.BookIdentity
 internal fun NavGraphBuilder.updateSettingsRoute(
     application: TsuyomiApplication,
     libraryFlow: LibraryFlowController,
+    admittedSnapshot: () -> UpdateSnapshot?,
 ) {
     appDestination(Routes.UpdateSettings) {
         val context = LocalContext.current
@@ -64,7 +63,7 @@ internal fun NavGraphBuilder.updateSettingsRoute(
             }
             null -> null
         }
-        val snapshot by rememberUpdateSnapshot(application)
+        val snapshot = admittedSnapshot()
         if (snapshot == null) {
             StateView(kind = TsuyomiStateKind.LOADING, title = androidx.compose.ui.res.stringResource(R.string.updates_loading_settings))
         } else {
@@ -99,13 +98,6 @@ internal fun NavGraphBuilder.updateSettingsRoute(
     }
 }
 
-@Composable
-private fun rememberUpdateSnapshot(application: TsuyomiApplication) = produceState<UpdateSnapshot?>(
-    initialValue = null,
-    application.updateCoordinator,
-) {
-    application.updateCoordinator.snapshots.collect { value = it }
-}
 
 private enum class UpdateNotificationControlKind {
     REQUEST_PERMISSION,

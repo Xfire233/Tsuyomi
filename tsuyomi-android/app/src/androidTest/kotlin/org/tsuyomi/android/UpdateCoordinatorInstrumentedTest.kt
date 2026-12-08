@@ -14,6 +14,7 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.Dispatchers
@@ -38,6 +39,10 @@ import org.tsuyomi.shared.librarydomain.UpdateProbe
 import org.tsuyomi.shared.librarydomain.UpdateProbeResult
 import org.tsuyomi.shared.librarydomain.UpdateRunOutcome
 import org.tsuyomi.shared.librarydomain.UpdateSessionStates
+import org.tsuyomi.shared.librarydomain.UpdateAccess
+import org.tsuyomi.shared.librarydomain.UpdateReadAuthority
+import org.tsuyomi.shared.librarydomain.UpdateResultScope
+import org.tsuyomi.shared.librarydomain.UpdateSourceAdmission
 import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.sourcecontract.SourceUpdateChapter
 import org.tsuyomi.shared.sourcecontract.SourceUpdateOutcome
@@ -54,7 +59,7 @@ class UpdateCoordinatorInstrumentedTest {
     fun stale_source_result_terminalizes_once_without_baseline_or_reprobe() = runBlocking {
         val database = database()
         try {
-            val store = RoomUpdateStore(database)
+            val store = RoomUpdateStore(database, fixtureUpdateAccess)
             val candidate = candidate("stale")
             addLibraryBooks(database, candidate)
             var checks = 0
@@ -68,7 +73,7 @@ class UpdateCoordinatorInstrumentedTest {
             withTimeout(10_000) { coordinator.run() }
 
             assertEquals(1, checks)
-            assertNull(store.previousAnchor(candidate.identity))
+            assertNull(store.previousAnchor(candidate))
             val snapshot = store.snapshots.first()
             assertEquals(UpdateSessionStates.FAILED, snapshot.session?.state)
             assertEquals(1, snapshot.session?.completed)
@@ -84,7 +89,7 @@ class UpdateCoordinatorInstrumentedTest {
         for (retirement in listOf("package", "credentials", "generation", "grant")) {
             val database = database()
             try {
-                val store = RoomUpdateStore(database)
+                val store = RoomUpdateStore(database, fixtureUpdateAccess)
                 val candidate = candidate("publication-$retirement")
                 addLibraryBooks(database, candidate)
                 val old = baseline(candidate.identity, null) as UpdateProbeResult.Checked
@@ -133,7 +138,7 @@ class UpdateCoordinatorInstrumentedTest {
                 withTimeout(10_000) { run.await() }
                 assertEquals(1, checks)
                 assertEquals(if (retirement in listOf("package", "credentials")) 1 else 0, commitAdmissions)
-                assertEquals(old.evidence.anchor, store.previousAnchor(candidate.identity))
+                assertEquals(old.evidence.anchor, store.previousAnchor(candidate))
                 val snapshot = store.snapshots.first()
                 assertTrue(snapshot.updates.isEmpty())
                 assertEquals(UpdateSessionStates.FAILED, snapshot.session?.state)
@@ -148,7 +153,7 @@ class UpdateCoordinatorInstrumentedTest {
     fun interrupted_run_resumes_only_pending_items_and_keeps_original_capture() = runBlocking {
         val database = database()
         try {
-            val store = RoomUpdateStore(database)
+            val store = RoomUpdateStore(database, fixtureUpdateAccess)
             val first = candidate("first")
             val second = candidate("second")
             addLibraryBooks(database, first, second)
@@ -195,7 +200,7 @@ class UpdateCoordinatorInstrumentedTest {
     fun concurrent_manual_and_scheduled_runs_do_not_queue_a_second_scan() = runBlocking {
         val database = database()
         try {
-            val store = RoomUpdateStore(database)
+            val store = RoomUpdateStore(database, fixtureUpdateAccess)
             val entered = CompletableDeferred<Unit>()
             val release = CompletableDeferred<Unit>()
             val candidate = candidate("deduplicated")
@@ -215,7 +220,7 @@ class UpdateCoordinatorInstrumentedTest {
             try {
                 withTimeout(10_000) { entered.await() }
                 assertEquals(UpdateRunOutcome.COALESCED, first.runDetailed("scheduled"))
-                assertEquals(UpdateRunOutcome.BUSY, second.runDetailed("scheduled"))
+                assertEquals(UpdateRunOutcome.COALESCED, second.runDetailed("scheduled"))
             } finally {
                 release.complete(Unit)
                 withTimeout(10_000) { running.await() }
@@ -231,7 +236,7 @@ class UpdateCoordinatorInstrumentedTest {
     fun long_probe_keeps_durable_lease_until_commit() = runBlocking {
         val database = database()
         try {
-            val store = RoomUpdateStore(database)
+            val store = RoomUpdateStore(database, fixtureUpdateAccess)
             val entered = CompletableDeferred<Unit>()
             val release = CompletableDeferred<Unit>()
             val candidate = candidate("long-probe")
@@ -259,7 +264,7 @@ class UpdateCoordinatorInstrumentedTest {
             try {
                 withTimeout(10_000) { entered.await() }
                 delay(250L)
-                assertEquals(UpdateRunOutcome.BUSY, coordinator().runDetailed("scheduled"))
+                assertEquals(UpdateRunOutcome.COALESCED, coordinator().runDetailed("scheduled"))
             } finally {
                 release.complete(Unit)
                 withTimeout(10_000) { running.await() }
@@ -275,7 +280,7 @@ class UpdateCoordinatorInstrumentedTest {
     fun execution_prerequisite_deferral_keeps_pending_and_fatal_failure_is_not_user_cancel() = runBlocking {
         val database = database()
         try {
-            val store = RoomUpdateStore(database)
+            val store = RoomUpdateStore(database, fixtureUpdateAccess)
             val candidate = candidate("foreground")
             addLibraryBooks(database, candidate)
             var checks = 0
@@ -301,7 +306,7 @@ class UpdateCoordinatorInstrumentedTest {
             assertEquals(UpdateSessionStates.FAILED, failed.session?.state)
             assertEquals("foreground-security-blocked", failed.sessionItems.single().reason)
             assertEquals(0, checks)
-            assertNull(store.previousAnchor(candidate.identity))
+            assertNull(store.previousAnchor(candidate))
         } finally {
             database.close()
         }
@@ -324,12 +329,12 @@ class UpdateCoordinatorInstrumentedTest {
                 browser.put(partition, VerifiedBrowserSession("session=old", "fixture-agent"))
                 val capturedRevision = requireNotNull(browser.getSnapshot(partition)).storageRevision
                 val runtime = UpdateSourceRuntime(context, RoomLibraryRepository(database))
-                val store = RoomUpdateStore(database)
+                val store = RoomUpdateStore(database, fixtureUpdateAccess)
                 val now = System.currentTimeMillis()
                 val session = requireNotNull(store.startSession("credential-$mutation", "manual", listOf(candidate), now, now + 60_000))
                 var admissions = 0
                 val publication = UpdatePublicationLease(candidate.identity, "1.0.0", "a".repeat(64), 1L, "fixture-grant",
-                    runtime::publishUpdate) {
+                    fixtureUpdateAuthority, runtime::publish) {
                     val current = browser.getSnapshot(partition)?.storageRevision == capturedRevision
                     if (++admissions == 3) { finalAdmission.complete(Unit); release.await() }
                     current
@@ -352,7 +357,7 @@ class UpdateCoordinatorInstrumentedTest {
                 release.complete(Unit)
                 assertTrue(withTimeout(5_000) { requireNotNull(work).await() })
                 withTimeout(5_000) { requireNotNull(writer).await() }
-                assertEquals(evidence.anchor, store.previousAnchor(candidate.identity))
+                assertEquals(evidence.anchor, store.previousAnchor(candidate))
                 assertEquals(UpdateSessionStates.COMPLETED, store.snapshots.first().session?.state)
                 assertTrue(browser.getSnapshot(partition)?.storageRevision != capturedRevision)
             } finally {
@@ -384,7 +389,7 @@ class UpdateCoordinatorInstrumentedTest {
         TsuyomiDatabase::class.java,
     ).build()
 
-    private fun candidate(id: String) = UpdateCandidate(BookIdentity.Remote("fixture.update.coordinator", id), id)
+    private fun candidate(id: String) = UpdateCandidate(BookIdentity.Remote("fixture.update.coordinator", id), id, readAuthority = fixtureUpdateAuthority)
 
     private fun baseline(identity: BookIdentity.Remote, previousAnchor: String?, admission: suspend () -> Boolean = { true }): UpdateProbeResult =
         UpdateProbeResult.Checked(
@@ -401,6 +406,13 @@ class UpdateCoordinatorInstrumentedTest {
                 lastUpdatedDate = null,
                 reason = null,
             ),
-            UpdatePublicationLease(identity, "1.0.0", "a".repeat(64), 1L, "fixture-grant", { commit -> commit() }, admission),
+            UpdatePublicationLease(identity, "1.0.0", "a".repeat(64), 1L, "fixture-grant", fixtureUpdateAuthority, { commit -> commit() }, admission),
         )
+}
+
+internal val fixtureUpdateAuthority = UpdateReadAuthority(UpdateResultScope.Public, "fixture-generation")
+internal val fixtureUpdateAccess = object : UpdateAccess {
+    override val changes = flowOf(0L)
+    override suspend fun current(sourceId: String) = UpdateSourceAdmission(fixtureUpdateAuthority)
+    override suspend fun <T> publish(action: suspend () -> T): T = action()
 }

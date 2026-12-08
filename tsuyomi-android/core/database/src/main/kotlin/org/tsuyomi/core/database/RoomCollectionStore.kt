@@ -7,6 +7,8 @@ package org.tsuyomi.core.database
 
 import androidx.room.withTransaction
 import java.time.Instant
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import org.tsuyomi.core.database.room.BookIdentityRow
 import org.tsuyomi.core.database.room.CollectionEntity
 import org.tsuyomi.core.database.room.LibraryDao
@@ -18,6 +20,7 @@ import org.tsuyomi.shared.smartshelf.SmartRuleCodec
 import org.tsuyomi.shared.librarydomain.CollectionKind
 import org.tsuyomi.shared.librarydomain.LibraryCollection
 import org.tsuyomi.shared.librarydomain.LibraryEntry
+import org.tsuyomi.shared.librarydomain.UpdateResultScope
 
 enum class CollectionDeletionPolicy { REPARENT_CHILDREN, DELETE_SUBTREES }
 
@@ -45,13 +48,17 @@ internal class RoomCollectionStore(
         )
     }
 
-    suspend fun collectionEntries(collectionId: String, now: Instant = Instant.now()): List<LibraryEntry> {
+    suspend fun collectionEntries(
+        collectionId: String,
+        now: Instant,
+        updateScopes: Map<String, UpdateResultScope>,
+    ): List<LibraryEntry> {
         val collection = requireNotNull(dao.collection(collectionId)) { "Unknown collection" }
         val identities = when (collection.kind) {
             CollectionKind.MANUAL -> dao.manualCollectionIdentities(collectionId)
             CollectionKind.SMART -> {
                 val rule = requireNotNull(dao.smartRule(collectionId)) { "Smart collection has no rule" }
-                entriesForSmartRule(rule.astJson, now)
+                entriesForSmartRule(rule.astJson, now, updateScopes)
             }
             CollectionKind.SUBSCRIPTION -> emptyList()
         }
@@ -288,9 +295,52 @@ internal class RoomCollectionStore(
 
     suspend fun removeManualMembership(collectionId: String, identity: BookIdentity): Boolean =
         dao.deleteManualMembershipByIdentityKey(collectionId, identity.storageKey) != 0
-    private suspend fun entriesForSmartRule(astJson: String, now: Instant): List<BookIdentityRow> {
-        val rule = SmartRuleCodec.decode(astJson).getOrThrow()
-        return dao.smartCollectionIdentities(SmartShelfQueryCompiler.compile(rule, now))
+
+    private suspend fun entriesForSmartRule(
+        astJson: String,
+        now: Instant,
+        updateScopes: Map<String, UpdateResultScope>,
+    ): List<BookIdentityRow> {
+        val query = SmartShelfQueryCompiler.compile(SmartRuleCodec.decode(astJson).getOrThrow(), now)
+        val context = currentCoroutineContext()
+        // SupportSQLite reserves the writer for the transaction. No suspension or DAO query may
+        // move TEMP setup, SELECT consumption or cleanup off that connection.
+        return database.withTransaction {
+            context.ensureActive()
+            val db = database.openHelper.writableDatabase
+            val table = "temp.${SmartShelfQueryCompiler.UPDATE_SCOPES_TABLE}"
+            db.execSQL("CREATE TEMP TABLE IF NOT EXISTS $table (source_id TEXT PRIMARY KEY NOT NULL, result_scope TEXT NOT NULL)")
+            db.execSQL("DELETE FROM $table") // Never trust contents restored by a rollback on this connection.
+            try {
+                if (updateScopes.isNotEmpty()) {
+                    db.compileStatement("INSERT INTO $table (source_id, result_scope) VALUES (?, ?)").use { insert ->
+                        updateScopes.forEach { (sourceId, scope) ->
+                            context.ensureActive()
+                            insert.bindString(1, sourceId)
+                            insert.bindString(2, scope.key)
+                            insert.executeInsert()
+                        }
+                    }
+                }
+                context.ensureActive()
+                db.query(query).use { cursor ->
+                    buildList {
+                        while (cursor.moveToNext()) {
+                            context.ensureActive()
+                            add(BookIdentityRow(
+                                cursor.getString(0),
+                                cursor.getString(1),
+                                if (cursor.isNull(2)) null else cursor.getString(2),
+                                if (cursor.isNull(3)) null else cursor.getString(3),
+                            ))
+                        }
+                        context.ensureActive()
+                    }
+                }
+            } finally {
+                db.execSQL("DELETE FROM $table")
+            }
+        }
     }
 
     private suspend fun wouldCreateCycle(collectionId: String, prospectiveParentId: String): Boolean {

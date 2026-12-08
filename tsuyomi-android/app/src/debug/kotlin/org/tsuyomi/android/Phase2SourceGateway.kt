@@ -138,7 +138,9 @@ internal object Phase2SourceGateway {
         context: Context,
         packageInfo: VerifiedHxpPackage,
         directActionTokens: DirectActionTokenRegistry,
-    ): HostNetworkGateway {
+    ): HostNetworkGateway = SourceGatewayFactory.create(context, packageInfo, nativeTransport(context, packageInfo), directActionTokens)
+
+    fun nativeTransport(context: Context, packageInfo: VerifiedHxpPackage): HostHttpTransport {
         val liveTransport = OkHttpHostHttpTransport()
         val transport = HostHttpTransport { request ->
             sourceRequests.incrementAndGet()
@@ -245,7 +247,11 @@ internal object Phase2SourceGateway {
                 request.url.rawQuery.orEmpty().contains("searchkey=login") -> "login.html"
                 request.url.rawQuery.orEmpty().contains("searchkey=challenge") &&
                     (request.headers["cookie"].isNullOrBlank() ||
-                        request.headers["User-Agent"] != WebSettings.getDefaultUserAgent(context)) -> "challenge.html"
+                        if (SourceGatewayFactory.replayCapturedUserAgentOnNativeTransport(packageInfo)) {
+                            request.headers["User-Agent"] != WebSettings.getDefaultUserAgent(context)
+                        } else {
+                            request.headers["User-Agent"] != null
+                        }) -> "challenge.html"
                 request.url.path == "/index.php" -> "home-index.html"
                 request.url.path == "/zt/sugoi/2026.php" -> "home-sugoi-2026.html"
                 request.url.path in setOf("/modules/article/toplist.php", "/modules/article/tags.php") -> "home.html"
@@ -268,7 +274,7 @@ internal object Phase2SourceGateway {
             }
             fixtureResponse(context, request.url, fixture)
         }
-        val sessionTransport = object : HostHttpTransport, HostNativeSingleHandoffTransport, HostPublicResourceTransport {
+        return object : HostHttpTransport, HostNativeSingleHandoffTransport, HostPublicResourceTransport {
             override suspend fun execute(request: HostHttpRequest): HostHttpResponse = transport.execute(request)
             override suspend fun executeSingleHandoff(request: HostHttpRequest): HostHttpResponse {
                 if (!liveTransportMarker(context).isFile) requireNotNull(request.nativeAcceptance).invoke()
@@ -281,7 +287,6 @@ internal object Phase2SourceGateway {
                     else transport.execute(request)
             }
         }
-        return SourceGatewayFactory.create(context, packageInfo, sessionTransport, directActionTokens)
     }
 
     fun createSession(

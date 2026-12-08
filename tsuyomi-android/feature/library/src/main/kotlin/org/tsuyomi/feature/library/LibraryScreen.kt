@@ -78,7 +78,7 @@ data class LibraryMirrorShortcut(
     val sourceId: String,
     val targetId: String?,
     val label: String,
-    val count: Int,
+    val count: Int?,
     val frozen: Boolean,
     val dropUnavailableReason: String? = null,
 )

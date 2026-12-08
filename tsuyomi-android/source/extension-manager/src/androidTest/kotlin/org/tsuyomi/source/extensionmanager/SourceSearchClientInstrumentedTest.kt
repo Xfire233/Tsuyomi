@@ -289,6 +289,30 @@ class SourceSearchClientInstrumentedTest {
         }
     }
 
+    @Test fun verifiedGetFallbackSurfacesVerifiedClassificationFailureInsteadOfStaleChallenge() = runBlocking {
+        val mutation = """
+            api.classifyPage=html=>html==='verification'?'verification-required':html==='malformed'?'malformed':html==='login'?'session-required':'ok';
+        """.trimIndent()
+        for ((verifiedBody, expectedError) in listOf(
+            "malformed" to SourceErrorCode.MALFORMED_SOURCE_RESPONSE,
+            "login" to SourceErrorCode.SESSION_REQUIRED,
+        )) {
+            var verifiedCalls = 0
+            val verified = gateway { request -> verifiedCalls++; response(request, verifiedBody) }
+            fixture(
+                source = "org.tsuyomi.wenku8",
+                origin = "https://www.wenku8.net",
+                mutation = mutation,
+                ordinaryReads = true,
+                verifiedGet = verified,
+                native = { request -> response(request, "verification") },
+            ).use { fixture ->
+                expect(expectedError) { fixture.client.listRemoteLibrary(null) }
+                assertEquals(1, verifiedCalls)
+            }
+        }
+    }
+
     @Test fun directoryCompletenessAcceptsOnlyABooleanOrLegacyOmission() = runBlocking {
         var body = "omitted"
         fixture(source = "org.tsuyomi.wenku8", origin = "https://www.wenku8.net", native = { response(it, body) },
@@ -663,7 +687,7 @@ class SourceSearchClientInstrumentedTest {
         val urls = mutableListOf<String>()
         val transport = HostHttpTransport { request -> urls += request.url.toString(); native(request) }
         val nativeGateway = if (cache == null) HostNetworkGateway(transport) else HostNetworkGateway(transport, cache)
-        return Fixture(SourceExtensionClient.open(verified, nativeGateway, verifiedGet, admission), urls)
+        return Fixture(SourceExtensionClient.open(verified, nativeGateway, verifiedGet, searchAdmission = admission), urls)
     }
 
     private fun gateway(action: suspend (HostHttpRequest) -> HostHttpResponse) = HostNetworkGateway(HostHttpTransport { action(it) })

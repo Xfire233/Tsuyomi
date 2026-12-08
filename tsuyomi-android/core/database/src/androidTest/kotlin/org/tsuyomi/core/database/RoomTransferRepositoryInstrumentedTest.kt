@@ -192,6 +192,43 @@ class RoomTransferRepositoryInstrumentedTest {
     }
 
     @Test
+    fun mirrorMembershipDoesNotChangeTransferV6Selection() = runBlocking {
+        val database = inMemoryDatabase()
+        try {
+            val library = RoomLibraryRepository(database)
+            val source = "fixture.source"
+            fun book(id: String) = LibraryBook(BookIdentity.Remote(source, id), id, Instant.EPOCH, Instant.EPOCH)
+            val untouched = book("untouched")
+            val pinned = book("pinned")
+            val readLater = book("read-later")
+            val bookmarked = book("bookmarked")
+            val request = RemoteMirrorReplaceRequest(source, "Source",
+                listOf(untouched, pinned, readLater, bookmarked).map { RemoteMirrorBookSnapshot(it, null) },
+                emptyList(), Instant.EPOCH, "mirror-owner-a")
+            library.saveRemoteMirrorSnapshot(request)
+            library.saveRemoteMirrorSnapshot(request.copy(durableOwner = "mirror-owner-b"))
+            assertTrue(library.libraryEntries().isEmpty())
+            library.addToLibrary(pinned)
+            library.setReadLater(readLater, true)
+            library.toggleBookmark(bookmark(bookmarked.identity as BookIdentity.Remote, "chapter", 12, Instant.EPOCH))
+
+            val transfer = RoomTransferRepository(database)
+            val before = transfer.exportSnapshot(Instant.EPOCH, null)
+            val entries = before.library.associateBy { it.identity }
+            assertEquals(setOf(pinned.identity, readLater.identity, bookmarked.identity), entries.keys)
+            assertTrue(entries.getValue(pinned.identity).localPin)
+            assertTrue(entries.getValue(readLater.identity).readLater)
+            assertFalse(entries.getValue(readLater.identity).localPin)
+            assertFalse(entries.getValue(bookmarked.identity).localPin)
+            assertEquals(1, entries.getValue(bookmarked.identity).bookmarks.size)
+            assertTrue(before.shelves.isEmpty())
+            assertFalse(TransferCodec.encode(before).decodeToString().contains("mirror-owner"))
+            library.saveRemoteMirrorSnapshot(request.copy(books = emptyList()))
+            assertEquals(before, transfer.exportSnapshot(Instant.EPOCH, null))
+        } finally { database.close() }
+    }
+
+    @Test
     fun incomingUnpinnedRecordDoesNotClearAnExistingLocalPin() = runBlocking {
         val database = inMemoryDatabase()
         try {
@@ -365,20 +402,20 @@ class RoomTransferRepositoryInstrumentedTest {
                 localPublication = LocalPublicationMetadata(LocalPublicationFormat.EPUB, "a".repeat(64), 1234, true))
             library.addToLibrary(book)
             library.setSourceAvailability("fixture.source", "1", true, 1)
-            library.ensureRemoteMirrorBinding("fixture.source", "来源")
-            assertTrue(runCatching { library.upsertRemoteMirrorBook(book, null) }.exceptionOrNull() is IllegalArgumentException)
+            val owner = "fixture-owner"
+            library.ensureRemoteMirrorBinding("fixture.source", "来源", owner)
+            assertTrue(runCatching { library.upsertRemoteMirrorBook(book, null, owner) }.exceptionOrNull() is IllegalArgumentException)
             assertTrue(runCatching { RemoteMirrorBookSnapshot(book, null) }.exceptionOrNull() is IllegalArgumentException)
-            assertTrue(runCatching { RemoteLibraryMergeRequest("fixture.source", listOf(book), "1", "capability", 1, Instant.EPOCH) }.exceptionOrNull() is IllegalArgumentException)
-            assertTrue(runCatching { RemoteMutationRequest(book, packageDigest = "package", packageVersion = "1", capabilitySetFingerprint = "capability", registryGeneration = 1, startedAt = Instant.EPOCH) }.exceptionOrNull() is IllegalArgumentException)
-            assertTrue(library.unresolvedReconciliations().isEmpty())
-            assertTrue(requireNotNull(library.remoteMirrorSnapshot("fixture.source")).books.isEmpty())
-            assertFalse(database.updateDao().isBookInUpdateScope("fixture.source", identity.publicationId))
+            assertTrue(runCatching { RemoteMutationRequest(book, packageDigest = "package", packageVersion = "1", capabilitySetFingerprint = "capability", registryGeneration = 1, startedAt = Instant.EPOCH, durableOwner = owner) }.exceptionOrNull() is IllegalArgumentException)
+            assertTrue(library.unresolvedReconciliationsForSource("fixture.source", owner).isEmpty())
+            assertTrue(requireNotNull(library.remoteMirrorSnapshot("fixture.source", owner)).books.isEmpty())
+            assertFalse(database.updateDao().isLocallyPinned("fixture.source", identity.publicationId))
             val remote = BookIdentity.Remote("fixture.source", identity.publicationId)
             library.addToLibrary(LibraryBook(remote, "Remote", Instant.EPOCH, Instant.EPOCH))
-            assertTrue(database.updateDao().isBookInUpdateScope(remote.sourceId, remote.remoteBookId))
+            assertTrue(database.updateDao().isLocallyPinned(remote.sourceId, remote.remoteBookId))
             assertTrue(library.deleteLocalPublication(identity))
             assertEquals(remote, library.libraryEntries().single().book.identity)
-            assertTrue(database.updateDao().isBookInUpdateScope(remote.sourceId, remote.remoteBookId))
+            assertTrue(database.updateDao().isLocallyPinned(remote.sourceId, remote.remoteBookId))
             database.openHelper.writableDatabase.query("PRAGMA foreign_key_check").use { assertEquals(0, it.count) }
         } finally {
             database.close()

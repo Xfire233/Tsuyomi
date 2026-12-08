@@ -50,6 +50,8 @@ The host follows at most five redirects. Each redirect must resolve to a declare
 
 `decode: auto` chooses BOM, then a syntactically valid HTTP charset, then UTF-8. Explicit decode is for legacy sources and is included in cache identity. A host must use a deterministic decoder and reject unsupported/malformed sequences according to its documented replacement policy.
 
+These modes decode original HTTP bytes. If an authorized browser read supplies document text, it has already been decoded: preserve its Unicode content rather than encoding it into a legacy charset and decoding it again. For such text `decodeUsed` is `utf-8`, the returned text representation, not a claim about the site's original byte encoding. This does not authorize a browser transport for native-only operations.
+
 ## Response
 
 ```ts
@@ -69,6 +71,8 @@ type NetworkResponse = {
 ```
 
 The response never exposes raw response headers, cookies, peer/TLS data, an OkHttp response, a stream, a WebView, Android objects, or another extension's cache. A host may return `NETWORK_RESPONSE_LIMIT` before allocating a body beyond its limit.
+
+Apply the applicable response ceiling to both the original bounded HTTP body (when present) and the UTF-8 byte length of text delivered to the caller, including cached text. A character count is not a byte count. Oversize text is not a complete response for protected operations or credential custody, even if there is no backing HTTP byte array.
 
 `offline-only` returns a `stale-offline` response only when a permitted cached record exists. The extension/parser must preserve that state when deciding whether metadata is current. A raw response enters only host-private transport cache; a normalized document cache entry is admitted only after its parsed protocol DTO validates.
 

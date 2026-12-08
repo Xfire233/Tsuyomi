@@ -9,7 +9,7 @@
 
 已发布的搜索提案为 [#66](https://github.com/Xfire233/Tsuyomi/issues/66)，仅带 `ready-for-agent` 标签；#65 已同步搜索归属。提案发布不等于实现、集成或运行授权。
 
-- 可见行为唯一归属：[UI Constitution §6.3a](../design/UI_CONSTITUTION.md#63a-library-and-browse-search-boundaries-binding-aggregate-expansion-accepted-2026-10-12)。
+- 可见行为唯一归属：[UI Constitution §6.3a](../design/UI_CONSTITUTION.md#63a-on-device-and-source-search-account-and-website-reads)。
 - 会话、能力、调度与信任边界：[SOURCES — Aggregate search ownership](../architecture/SOURCES.md#aggregate-search-ownership--accepted-2026-10-12)。本文件维护实施顺序、功能映射和验收出口，不复制另一套产品规则。
 - 协议 owner：`tsuyomi-protocol`；插件 owner：独立 `Chachaanteng/tsuyomi-extensions`；Android 的 `feature:search` 提供唯一搜索界面，`app` 组合依赖，`source:extension-manager` 管理来源执行，`shared:source-contract` 承载平台中立数据。
 - 在线 Browse 搜索不调用本地 Library 搜索，也不包含 Reader 正文查找。搜索只有读操作；安装、登录、网站写入、设备和 Git/发布授权保持原边界。

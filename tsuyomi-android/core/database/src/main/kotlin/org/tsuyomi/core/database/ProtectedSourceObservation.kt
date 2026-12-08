@@ -6,6 +6,7 @@ package org.tsuyomi.core.database
 
 import androidx.room.ColumnInfo
 import androidx.room.Entity
+import org.tsuyomi.core.database.room.RemoteLibraryReconciliationEntity
 import org.tsuyomi.shared.librarydomain.LibraryBook
 import org.tsuyomi.shared.locator.ReaderLocator
 import org.tsuyomi.shared.model.BookIdentity
@@ -18,12 +19,15 @@ data class ProtectedSourceAuthority(
     val credentialAuthorityHmac: String,
     val credentialRevision: String,
     val ownerGeneration: Long,
+    val durableOwner: String,
     val accountId: String? = null,
+    val mirrorAlignment: String? = null,
 ) {
     init {
         require(sourceId.isNotBlank() && packageSha256.matches(Regex("[a-f0-9]{64}")))
         require(effectiveGrantFingerprint.isNotBlank() && credentialAuthorityHmac.matches(Regex("[a-f0-9]{64}")))
         require(credentialRevision.isNotBlank() && ownerGeneration >= 0)
+        require(isQueryableMirrorOwner(durableOwner))
     }
     override fun toString(): String = "ProtectedSourceAuthority(redacted)"
 }
@@ -39,9 +43,10 @@ data class ProtectedHistoryImportResult(
     val changed: Boolean,
 )
 
-@Entity(tableName = "protected_source_observations", primaryKeys = ["source_id", "kind"])
+@Entity(tableName = "protected_source_observations", primaryKeys = ["source_id", "durable_owner", "kind"])
 internal data class ProtectedSourceObservationEntity(
     @ColumnInfo(name = "source_id") val sourceId: String,
+    @ColumnInfo(name = "durable_owner") val durableOwner: String,
     val kind: String,
     @ColumnInfo(name = "package_sha256") val packageSha256: String,
     @ColumnInfo(name = "effective_grant") val effectiveGrant: String,
@@ -61,10 +66,20 @@ internal data class ProtectedSourceObservationEntity(
 
     /** Stable custody proof only; does not establish a live account or process owner. */
     fun sameCredentialCustody(authority: ProtectedSourceAuthority): Boolean = sourceId == authority.sourceId &&
+        durableOwner == authority.durableOwner &&
         packageSha256 == authority.packageSha256 && effectiveGrant == authority.effectiveGrantFingerprint &&
         credentialHmac == authority.credentialAuthorityHmac && credentialRevision == authority.credentialRevision
 }
 
 internal fun ProtectedSourceAuthority.observation(kind: String, json: String, observedAt: Long) =
-    ProtectedSourceObservationEntity(sourceId, kind, packageSha256, effectiveGrantFingerprint,
+    ProtectedSourceObservationEntity(sourceId, durableOwner, kind, packageSha256, effectiveGrantFingerprint,
         credentialAuthorityHmac, credentialRevision, ownerGeneration, accountId, json, observedAt)
+
+private val favoriteCredentialDigest = Regex("[a-f0-9]{64}")
+
+/** Only the Modern writer captures this identity and native custody before the operation. */
+internal fun RemoteLibraryReconciliationEntity.hasNativeFavoriteWriteProof(): Boolean =
+    (operation.equals("ADD", true) || operation.equals("REMOVE", true)) &&
+        capturedOwnerGeneration == registryGeneration && registryGeneration >= 0 &&
+        credentialAuthority?.matches(favoriteCredentialDigest) == true && !credentialStorageRevision.isNullOrBlank() &&
+        (writeIdentityMode == "credential-bound" || writeIdentityMode == "stable-site-account" && !accountId.isNullOrBlank())

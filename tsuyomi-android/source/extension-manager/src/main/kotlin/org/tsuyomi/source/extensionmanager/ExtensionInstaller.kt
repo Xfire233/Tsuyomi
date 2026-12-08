@@ -208,10 +208,7 @@ class ExtensionInstaller(
         throw error
     }
 
-    fun remoteCapabilitySetFingerprint(packageInfo: VerifiedHxpPackage): String =
-        packageInfo.effectiveGrantFingerprint ?: remoteCapabilitySetFingerprint(
-            packageInfo.manifest, packageInfo.publisherFingerprint ?: "local-unsigned:${packageInfo.packageSha256}",
-        )
+    fun remoteCapabilitySetFingerprint(packageInfo: VerifiedHxpPackage): String = installedRemoteCapabilityFingerprint(packageInfo)
 
     private fun changedOperationScopes(candidate: VerifiedHxpPackage, active: VerifiedHxpPackage?): List<String> {
         if (candidate.sourcePolicy == null && active?.sourcePolicy == null) return emptyList()
@@ -325,7 +322,30 @@ class ExtensionInstaller(
         ).filter { it.candidateValue > it.activeValue }
     }
 
-    private fun remoteCapabilitySetFingerprint(manifest: HxpManifest, publisherFingerprint: String): String = sha256(
+    private fun capabilityGrantFingerprint(
+        candidate: VerifiedHxpPackage,
+        addedCapabilities: Set<String>,
+        resourceLimitIncreases: List<ResourceLimitIncrease>,
+    ): String = sha256(
+        buildString {
+            append(candidate.packageSha256)
+            append('\u0000')
+            candidate.effectiveGrantFingerprint?.let { append("effective-grant:").append(it).append('\n') }
+            addedCapabilities.sorted().forEach { append("capability:").append(it).append('\n') }
+            resourceLimitIncreases.forEach { increase ->
+                append("resource:").append(increase.limit.name).append(':').append(increase.activeValue).append(':').append(increase.candidateValue).append('\n')
+            }
+        }.toByteArray(StandardCharsets.UTF_8),
+    )
+}
+
+/** The same exact capability identity used by the installed package's remote policy. */
+fun installedRemoteCapabilityFingerprint(packageInfo: VerifiedHxpPackage): String =
+    packageInfo.effectiveGrantFingerprint ?: legacyRemoteCapabilityFingerprint(
+        packageInfo.manifest, packageInfo.publisherFingerprint ?: "local-unsigned:${packageInfo.packageSha256}",
+    )
+
+private fun legacyRemoteCapabilityFingerprint(manifest: HxpManifest, publisherFingerprint: String): String = sha256(
         buildString {
             fun field(name: String, value: String) {
                 append(name).append(':').append(value.length).append(':').append(value).append('\n')
@@ -371,22 +391,6 @@ class ExtensionInstaller(
             }
         }.toByteArray(StandardCharsets.UTF_8),
     )
-    private fun capabilityGrantFingerprint(
-        candidate: VerifiedHxpPackage,
-        addedCapabilities: Set<String>,
-        resourceLimitIncreases: List<ResourceLimitIncrease>,
-    ): String = sha256(
-        buildString {
-            append(candidate.packageSha256)
-            append('\u0000')
-            candidate.effectiveGrantFingerprint?.let { append("effective-grant:").append(it).append('\n') }
-            addedCapabilities.sorted().forEach { append("capability:").append(it).append('\n') }
-            resourceLimitIncreases.forEach { increase ->
-                append("resource:").append(increase.limit.name).append(':').append(increase.activeValue).append(':').append(increase.candidateValue).append('\n')
-            }
-        }.toByteArray(StandardCharsets.UTF_8),
-    )
-}
 
 private fun HxpRemoteParameter.canonicalKind(): String = when (this) {
     is HxpRemoteParameter.Fixed -> "fixed"

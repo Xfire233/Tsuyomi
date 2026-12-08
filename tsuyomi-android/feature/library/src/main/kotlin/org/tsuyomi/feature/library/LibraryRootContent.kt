@@ -472,7 +472,11 @@ private fun LibraryRootItem.nodeModel(): RootNodeModel? = when (this) {
     )
     is LibraryRootItem.Mirror -> RootNodeModel(
         title = mirror.label,
-        supporting = if (mirror.frozen) "网站收藏 · 来源不可用" else "网站收藏 · ${mirror.count} 本",
+        supporting = when {
+            mirror.frozen -> "网站收藏 · 来源不可用"
+            mirror.count == null -> "网站收藏 · 状态未确认"
+            else -> "网站收藏 · ${mirror.count} 本"
+        },
         icon = TsuyomiIcons.Mirror,
         mirror = true,
     )

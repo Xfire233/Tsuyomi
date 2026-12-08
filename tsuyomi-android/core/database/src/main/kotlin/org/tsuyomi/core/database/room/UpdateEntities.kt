@@ -16,6 +16,9 @@ import androidx.room.PrimaryKey
 internal data class UpdateSessionEntity(
     @PrimaryKey @ColumnInfo(name = "session_id") val id: String,
     val trigger: String,
+    @ColumnInfo(name = "requested_sources_json") val requestedSourcesJson: String?,
+    @ColumnInfo(name = "source_bindings_json") val sourceBindingsJson: String,
+    @ColumnInfo(name = "mirror_reasons_json") val mirrorReasonsJson: String,
     val state: String,
     val total: Int,
     val completed: Int,
@@ -39,15 +42,21 @@ internal data class UpdateSessionItemEntity(
     @ColumnInfo(name = "source_id") val sourceId: String,
     @ColumnInfo(name = "remote_book_id") val remoteBookId: String,
     @ColumnInfo(name = "captured_title") val capturedTitle: String,
+    @ColumnInfo(name = "local_pin") val localPin: Boolean,
+    @ColumnInfo(name = "mirror_owner") val mirrorOwner: String?,
+    @ColumnInfo(name = "mirror_alignment") val mirrorAlignment: String?,
+    @ColumnInfo(name = "result_scope") val resultScope: String?,
+    @ColumnInfo(name = "read_generation") val readGeneration: String?,
     val state: String,
     val reason: String?,
     val anchor: String?,
 )
 
-@Entity(tableName = "update_baselines", primaryKeys = ["source_id", "remote_book_id"])
+@Entity(tableName = "update_baselines", primaryKeys = ["source_id", "remote_book_id", "result_scope"])
 internal data class UpdateBaselineEntity(
     @ColumnInfo(name = "source_id") val sourceId: String,
     @ColumnInfo(name = "remote_book_id") val remoteBookId: String,
+    @ColumnInfo(name = "result_scope") val resultScope: String,
     val anchor: String,
     @ColumnInfo(name = "chapters_json") val chaptersJson: String,
     @ColumnInfo(name = "last_updated_date") val lastUpdatedDate: String?,
@@ -56,16 +65,18 @@ internal data class UpdateBaselineEntity(
 
 @Entity(
     tableName = "unresolved_updates",
-    primaryKeys = ["source_id", "remote_book_id"],
+    primaryKeys = ["source_id", "remote_book_id", "result_scope"],
     indices = [Index(value = ["detected_at_millis"])],
 )
 internal data class UnresolvedUpdateEntity(
     @ColumnInfo(name = "source_id") val sourceId: String,
     @ColumnInfo(name = "remote_book_id") val remoteBookId: String,
+    @ColumnInfo(name = "result_scope") val resultScope: String,
     val title: String,
     val anchor: String,
     @ColumnInfo(name = "chapters_json") val chaptersJson: String,
     @ColumnInfo(name = "new_chapter_ids_json") val newChapterIdsJson: String,
+    @ColumnInfo(name = "completed_ids_json") val completedIdsJson: String,
     @ColumnInfo(name = "last_updated_date") val lastUpdatedDate: String?,
     @ColumnInfo(name = "detected_at_millis") val detectedAt: Long,
     val revision: Long,
@@ -78,6 +89,7 @@ internal data class UpdatePolicyEntity(
     @ColumnInfo(name = "unmetered_only") val unmeteredOnly: Boolean,
     @ColumnInfo(name = "requires_charging") val requiresCharging: Boolean,
     @ColumnInfo(name = "battery_not_low") val batteryNotLow: Boolean,
+    @ColumnInfo(name = "include_remote_favorites", defaultValue = "1") val includeRemoteFavorites: Boolean,
 )
 
 @Entity(tableName = "update_book_exclusions", primaryKeys = ["source_id", "remote_book_id"])
@@ -99,10 +111,13 @@ internal data class UpdateUndoEntity(
     @PrimaryKey @ColumnInfo(name = "token_id") val tokenId: String,
     @ColumnInfo(name = "source_id") val sourceId: String,
     @ColumnInfo(name = "remote_book_id") val remoteBookId: String,
+    @ColumnInfo(name = "result_scope") val resultScope: String,
+    @ColumnInfo(name = "read_generation") val readGeneration: String,
     val title: String,
     val anchor: String,
     @ColumnInfo(name = "chapters_json") val chaptersJson: String,
     @ColumnInfo(name = "new_chapter_ids_json") val newChapterIdsJson: String,
+    @ColumnInfo(name = "completed_ids_json") val completedIdsJson: String,
     @ColumnInfo(name = "last_updated_date") val lastUpdatedDate: String?,
     @ColumnInfo(name = "detected_at_millis") val detectedAt: Long,
     val revision: Long,

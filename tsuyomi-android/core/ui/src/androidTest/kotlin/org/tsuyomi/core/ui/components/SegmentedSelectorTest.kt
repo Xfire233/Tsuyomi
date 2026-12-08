@@ -37,7 +37,10 @@ import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.input.InputModeManager
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.performScrollTo
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -218,6 +221,7 @@ class SegmentedSelectorTest {
     fun wrappedRadioRowKeepsTheCompleteLabelAndOneSelectedAction() {
         val label = "完整选项名称，不得截断：按发布时间由新到旧排列"
         var activated = 0
+        lateinit var inputModeManager: InputModeManager
         val environment = DisplayEnvironment(
             preferences = DisplayPreferences(displayPreference = DisplayPreference.STANDARD),
             effectiveProfile = DisplayProfile.STANDARD,
@@ -227,6 +231,7 @@ class SegmentedSelectorTest {
             motionPolicy = MotionPolicy.STANDARD, redrawEpoch = 0L,
         )
         composeRule.setContent {
+            inputModeManager = LocalInputModeManager.current
             val density = LocalDensity.current
             CompositionLocalProvider(LocalDensity provides Density(density.density, 2f)) {
                 DisplayEnvironmentProvider(environment) {
@@ -241,6 +246,7 @@ class SegmentedSelectorTest {
         }
         val option = composeRule.onNodeWithText(label)
         option.assertIsSelected().performClick()
+        composeRule.runOnIdle { assertTrue(inputModeManager.requestInputMode(InputMode.Keyboard)) }
         option.performSemanticsAction(SemanticsActions.RequestFocus) { it() }
         option.assertIsFocused().performKeyInput { pressKey(Key.DirectionCenter) }
         val node = option.fetchSemanticsNode()

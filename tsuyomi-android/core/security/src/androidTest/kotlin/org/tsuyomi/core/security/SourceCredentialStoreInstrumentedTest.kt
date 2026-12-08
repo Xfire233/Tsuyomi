@@ -9,6 +9,9 @@ import java.io.IOException
 import java.util.concurrent.atomic.AtomicInteger
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -24,6 +27,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -349,6 +353,67 @@ class SourceCredentialStoreInstrumentedTest {
     }
 
     @Test
+    fun legacy_owner_upgrades_only_after_authenticated_publisher_match_and_survives_rollback() {
+        store.put(first, "session=legacy-owner".encodeToByteArray())
+        val custody = requireNotNull(store.getSnapshot(first)).cachePartitionId
+        val delegate = AndroidKeyStoreAesGcm()
+        val legacyPayload = ByteArrayOutputStream().let { bytes ->
+            DataOutputStream(bytes).use { it.writeUTF("publisher-a"); it.writeUTF("42") }
+            bytes.toByteArray()
+        }
+        val encrypted = delegate.encrypt(legacyPayload, first.aad() + "durable-owner:$custody".encodeToByteArray())
+        val record = requireNotNull(store.noBackupDirectory().listFiles()).single { it.name.endsWith(".record") }
+        val owner = File(record.parentFile, record.name + ".owner")
+        DataOutputStream(FileOutputStream(owner)).use { output ->
+            output.writeInt(0x54534352) // Historical TSCR owner envelope.
+            output.writeShort(1)
+            output.writeShort(1)
+            output.writeByte(encrypted.iv.size)
+            output.writeInt(encrypted.ciphertext.size)
+            output.write(encrypted.iv)
+            output.write(encrypted.ciphertext)
+        }
+        val legacy = owner.readBytes()
+        val rollback = store.activationSnapshot(first)
+        assertNull(store.durableAccount(first, "publisher-b"))
+        store.transferDurableAccount(first, "publisher-b", "publisher-c")
+        store.observeDurableAccount(first, "publisher-b", "99")
+        assertArrayEquals(legacy, owner.readBytes())
+
+        val unreadable = SourceCredentialStore(context, delegate, SourceCredentialStore.ReadPort { file ->
+            if (file == owner) throw IOException("fixture unavailable")
+            file.readBytes()
+        })
+        assertEquals(CredentialStorageError.UNAVAILABLE, assertStorageFailure {
+            unreadable.durableAccount(first, "publisher-a")
+        }.error)
+        val upgradeFailure = SourceCredentialStore(context, object : AeadPort by delegate {
+            override fun encrypt(plaintext: ByteArray, aad: ByteArray): AeadCiphertext =
+                throw CredentialStorageException(CredentialStorageError.UNAVAILABLE)
+        })
+        assertEquals(CredentialStorageError.UNAVAILABLE, assertStorageFailure {
+            upgradeFailure.durableAccount(first, "publisher-a")
+        }.error)
+        assertArrayEquals(legacy, owner.readBytes())
+
+        assertEquals("42", store.durableAccount(first, "publisher-a"))
+        val upgraded = owner.readBytes()
+        DataInputStream(ByteArrayInputStream(upgraded)).use {
+            assertEquals(0x54534F57, it.readInt())
+            assertEquals(2, it.readUnsignedShort())
+        }
+        assertNull(store.durableAccount(first, "publisher-b"))
+        assertArrayEquals(upgraded, owner.readBytes())
+
+        store.restoreActivationSnapshot(first, rollback)
+        assertArrayEquals(legacy, owner.readBytes())
+        store.transferDurableAccount(first, "publisher-a", "publisher-b")
+        assertEquals("42", store.durableAccount(first, "publisher-b"))
+        assertNull(store.durableAccount(first, "publisher-a"))
+        assertEquals("session=legacy-owner", store.get(first)?.decodeToString())
+    }
+
+    @Test
     fun record_revision_read_failure_is_not_missing_or_corrupt_cleanup() {
         store.put(first, "session=one".encodeToByteArray())
         val record = requireNotNull(store.noBackupDirectory().listFiles())
@@ -558,10 +623,15 @@ class SourceCredentialStoreInstrumentedTest {
         assertEquals("account-one", store.durableAccount(first, "publisher"))
         val owner = requireNotNull(store.noBackupDirectory().listFiles()).single { it.name.endsWith(".owner") }
         store.withExclusiveAccess {
-            owner.writeBytes(byteArrayOf(1, 2, 3))
+            val tampered = owner.readBytes()
+            // Change only the nonsecret publisher header; the old tag must not authenticate it.
+            val publisherOffset = 4 + 2 + 2 + 2
+            assertEquals('p'.code.toByte(), tampered[publisherOffset])
+            tampered[publisherOffset] = 'P'.code.toByte()
+            owner.writeBytes(tampered)
             store.invalidateMemoryCache(first)
         }
-        assertNull(store.durableAccount(first, "publisher"))
+        assertNull(store.durableAccount(first, "Publisher"))
         assertFalse(owner.exists())
         assertNull(store.durableAccount(first, "publisher"))
         assertEquals("session=valid", store.get(first)?.decodeToString())
@@ -586,15 +656,18 @@ class SourceCredentialStoreInstrumentedTest {
         val delegate = AndroidKeyStoreAesGcm()
         var replacement: ByteArray? = null
         val aead = object : AeadPort by delegate {
-            override fun decrypt(ciphertext: AeadCiphertext, aad: ByteArray): ByteArray =
-                replacement?.takeIf { aad.decodeToString().contains("durable-owner:") }?.copyOf()
-                    ?: delegate.decrypt(ciphertext, aad)
+            override fun decrypt(ciphertext: AeadCiphertext, aad: ByteArray): ByteArray {
+                val plaintext = delegate.decrypt(ciphertext, aad)
+                val domain = DataInputStream(ByteArrayInputStream(aad)).use { it.readUTF() }
+                val malformed = replacement?.takeIf { domain == "tsuyomi-durable-owner" } ?: return plaintext
+                plaintext.fill(0)
+                return malformed.copyOf()
+            }
         }
         val credentials = SourceCredentialStore(context, aead)
         credentials.put(first, "session=valid".encodeToByteArray())
         val malformed = java.io.ByteArrayOutputStream().use { bytes ->
             DataOutputStream(bytes).use { output ->
-                output.writeUTF("publisher")
                 output.writeShort(1)
                 output.writeByte(0xff)
             }
@@ -602,7 +675,7 @@ class SourceCredentialStoreInstrumentedTest {
         }
         val payloads = listOf("", " ", "bad\u0001owner", "\uD800").map { account ->
             java.io.ByteArrayOutputStream().use { bytes ->
-                DataOutputStream(bytes).use { it.writeUTF("publisher"); it.writeUTF(account) }
+                DataOutputStream(bytes).use { it.writeUTF(account) }
                 bytes.toByteArray()
             }
         } + listOf(malformed)
@@ -621,6 +694,65 @@ class SourceCredentialStoreInstrumentedTest {
             assertFalse(owner.exists())
             assertEquals("session=valid", credentials.get(first)?.decodeToString())
         }
+    }
+
+    @Test
+    fun transportRefreshOverlayPersistsWithoutChangingRecordRevisionAndInvalidatesOnMutationOrHandover() {
+        val sessions = VerifiedBrowserSessionStore(store)
+        val base = VerifiedBrowserSession("jieqiUserInfo=uid1", "Mozilla/5.0 Chrome/120")
+        sessions.put(first, base)
+        val initialSnapshot = requireNotNull(sessions.getSnapshot(first))
+        val initialGeneration = store.handoverState(first.sourceId).generation
+
+        // Wrong generation or base revision is rejected.
+        val rotated = VerifiedBrowserSession("jieqiUserInfo=uid1; cf_clearance=fresh", "Mozilla/5.0 Chrome/120")
+        assertFalse(sessions.putTransportRefresh(first, "wrong-gen", initialSnapshot.storageRevision, rotated))
+        assertFalse(sessions.putTransportRefresh(first, initialGeneration, "wrong-rev", rotated))
+        assertEquals(base, sessions.getEffectiveSession(first))
+
+        // Valid same-session refresh writes encrypted `.refresh` without altering `.record` revision or cache partition.
+        assertTrue(sessions.putTransportRefresh(first, initialGeneration, initialSnapshot.storageRevision, rotated))
+        val afterRefresh = requireNotNull(sessions.getSnapshot(first))
+        assertEquals(initialSnapshot.storageRevision, afterRefresh.storageRevision)
+        assertEquals(initialSnapshot.cachePartitionId, afterRefresh.cachePartitionId)
+        assertEquals(base, afterRefresh.session)
+        assertEquals(rotated, sessions.getEffectiveSession(first))
+
+        // Mismatched user agent on refresh falls back to the base record.
+        val wrongUa = VerifiedBrowserSession("jieqiUserInfo=uid1; cf_clearance=other", "OtherAgent/1.0")
+        assertTrue(sessions.putTransportRefresh(first, initialGeneration, initialSnapshot.storageRevision, wrongUa))
+        assertEquals(base, sessions.getEffectiveSession(first))
+
+        // Tampered `.refresh` fails AEAD authentication, self-deletes, and leaves base `.record` intact.
+        assertTrue(sessions.putTransportRefresh(first, initialGeneration, initialSnapshot.storageRevision, rotated))
+        val refreshFile = requireNotNull(store.noBackupDirectory().listFiles()).single { it.name.endsWith(".refresh") }
+        val bytes = refreshFile.readBytes()
+        bytes[bytes.lastIndex] = (bytes[bytes.lastIndex].toInt() xor 0xFF).toByte()
+        refreshFile.writeBytes(bytes)
+        assertEquals(base, sessions.getEffectiveSession(first))
+        assertFalse(refreshFile.exists())
+        assertEquals(base, sessions.getSnapshot(first)?.session)
+
+        // Updating the base record deletes the old `.refresh` sidecar.
+        assertTrue(sessions.putTransportRefresh(first, initialGeneration, initialSnapshot.storageRevision, rotated))
+        assertTrue(requireNotNull(store.noBackupDirectory().listFiles()).any { it.name.endsWith(".refresh") })
+        val updated = VerifiedBrowserSession("jieqiUserInfo=uid2", "Mozilla/5.0 Chrome/120")
+        sessions.put(first, updated)
+        assertFalse(requireNotNull(store.noBackupDirectory().listFiles()).any { it.name.endsWith(".refresh") })
+        assertEquals(updated, sessions.getEffectiveSession(first))
+
+        // Journaled handover also isolates and clears `.refresh` on beginHandover.
+        val binding = SourceCredentialHandoverBinding(first.sourceId, "pub", "pkg", "grant", setOf(first.origin.canonical))
+        val pending = requireNotNull(store.beginHandover(binding, store.handoverState(first.sourceId).generation))
+        assertTrue(sessions.completeHandover(binding, pending, mapOf(first.origin.canonical to base), requiresStableUid = false))
+        val jState = store.handoverState(first.sourceId)
+        val jBase = requireNotNull(sessions.getSnapshot(first))
+        assertTrue(sessions.putTransportRefresh(first, jState.generation, jBase.storageRevision, rotated))
+        assertEquals(rotated, sessions.getEffectiveSession(first))
+        assertEquals(jBase.storageRevision, store.recordRevision(first))
+        assertNotNull(store.beginHandover(binding, jState.generation))
+        assertFalse(requireNotNull(store.noBackupDirectory().listFiles()).any { it.name.endsWith(".refresh") })
+        store.restoreHandoverActivationSnapshot(first.sourceId, null)
     }
 
 }

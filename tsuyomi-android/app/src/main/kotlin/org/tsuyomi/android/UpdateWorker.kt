@@ -22,6 +22,7 @@ import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
 import org.tsuyomi.core.network.withBackgroundSourceRequests
+import org.tsuyomi.shared.librarydomain.UpdateRequest
 import org.tsuyomi.shared.librarydomain.UpdateRunOutcome
 import org.tsuyomi.shared.librarydomain.UpdateSessionLease
 
@@ -41,7 +42,9 @@ internal class UpdateWorker(
             setProgress(workDataOf(ProgressStateKey to ProgressStarting))
             val trigger = inputData.getString(TriggerKey).takeIf { it in setOf(TriggerManual, TriggerScheduled) }
                 ?: TriggerScheduled
-            suspend fun runUpdate(): UpdateRunOutcome = application.updateCoordinator.runDetailed(trigger) { lease ->
+            val sourceId = inputData.getString(SourceIdKey)
+            val request = UpdateRequest(sourceId?.let { setOf(it) })
+            suspend fun runUpdate(): UpdateRunOutcome = application.updateCoordinator.runDetailed(trigger, request) { lease ->
                 val failure = promoteForeground(lease)
                 if (failure == null) {
                     true
@@ -153,6 +156,7 @@ internal class UpdateWorker(
 
     internal companion object {
         const val TriggerKey = "update-trigger"
+        const val SourceIdKey = "update-source-id"
         const val TriggerManual = "manual"
         const val TriggerScheduled = "scheduled"
         const val ProgressStateKey = "update-progress-state"

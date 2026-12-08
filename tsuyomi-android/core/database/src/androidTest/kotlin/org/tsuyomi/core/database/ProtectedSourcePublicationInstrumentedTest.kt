@@ -35,10 +35,10 @@ class ProtectedSourcePublicationInstrumentedTest {
     private val fixture = RoomLibraryRepositoryInstrumentedTestFixture()
     private val repository get() = fixture.repository
     private val sourceId = "org.tsuyomi.test.modern"
-    private val authority = ProtectedSourceAuthority(sourceId, "a".repeat(64), "grant", "b".repeat(64), "revision", 4)
+    private val authority = ProtectedSourceAuthority(sourceId, "a".repeat(64), "grant", "b".repeat(64), "revision", 4, "owner-a")
     private fun book(id: String) = LibraryBook(BookIdentity.Remote(sourceId, id), id, Instant.EPOCH, Instant.EPOCH)
     private fun mirror(vararg books: LibraryBook) = RemoteMirrorReplaceRequest(sourceId, "Modern source",
-        books.map { RemoteMirrorBookSnapshot(it, null) }, emptyList(), Instant.ofEpochSecond(30))
+        books.map { RemoteMirrorBookSnapshot(it, null) }, emptyList(), Instant.ofEpochSecond(30), authority.durableOwner)
     @After fun close() = fixture.close()
 
     @Test fun sourceRevisionGuardPreservesDefaultAdmissionAndRejectsDisabledAndAbaPublication() = runBlocking {
@@ -142,9 +142,9 @@ class ProtectedSourcePublicationInstrumentedTest {
         val legacySourceId = "$sourceId.legacy"
         val legacy = book("legacy").copy(identity = BookIdentity.Remote(legacySourceId, "legacy"))
         repository.saveRemoteMirrorSnapshot(RemoteMirrorReplaceRequest(legacySourceId, "Legacy source",
-            listOf(RemoteMirrorBookSnapshot(legacy, null)), emptyList(), Instant.ofEpochSecond(30)))
+            listOf(RemoteMirrorBookSnapshot(legacy, null)), emptyList(), Instant.ofEpochSecond(30), expected.durableOwner))
         assertNull(repository.retainedProtectedFavoritesSnapshot(expected.copy(sourceId = legacySourceId)) {})
-        assertEquals(listOf(legacy.identity), repository.remoteMirrorSnapshot(legacySourceId)?.books?.map { it.book.identity })
+        assertEquals(listOf(legacy.identity), repository.remoteMirrorSnapshot(legacySourceId, expected.durableOwner)?.books?.map { it.book.identity })
         assertEquals(listOf(book("protected").identity), repository.protectedMirrorSnapshot(storedAuthority) {}?.books?.map { it.book.identity })
     }
 
@@ -189,7 +189,7 @@ class ProtectedSourcePublicationInstrumentedTest {
         val initial = requireNotNull(repository.protectedFavoritesSnapshot(authority) {})
         assertEquals(listOf(first.identity), initial.first.books.map { it.book.identity })
         assertEquals(firstObservation, initial.second)
-        assertNull(repository.remoteMirrorSnapshot(sourceId))
+        assertNull(repository.remoteMirrorSnapshot(sourceId, authority.durableOwner))
         listOf(authority.copy(packageSha256 = "c".repeat(64)), authority.copy(effectiveGrantFingerprint = "changed"),
             authority.copy(credentialAuthorityHmac = "d".repeat(64)), authority.copy(credentialRevision = "rotated"),
             authority.copy(ownerGeneration = 5), authority.copy(accountId = "different-site-account")).forEach { changed ->
@@ -206,10 +206,10 @@ class ProtectedSourcePublicationInstrumentedTest {
         assertEquals(listOf(first.identity), afterCancellation.first.books.map { it.book.identity })
         assertEquals(firstObservation, afterCancellation.second)
         assertNull(repository.book(book("late").identity))
-        val replacement = authority.copy(accountId = "replacement-site-account")
+        val replacement = authority.copy(accountId = "replacement-site-account", durableOwner = "owner-b")
         val replacementObservation = ProtectedSourceObservation("{\"replacement\":\"新账户独立观察\"}", 30_000)
-        repository.publishProtectedMirror(mirror(book("replacement")), replacement, replacementObservation) {}
-        assertNull(repository.protectedFavoritesSnapshot(authority) {})
+        repository.publishProtectedMirror(mirror(book("replacement")).copy(durableOwner = replacement.durableOwner), replacement, replacementObservation) {}
+        assertEquals(initial, repository.protectedFavoritesSnapshot(authority) {})
         val replaced = requireNotNull(repository.protectedFavoritesSnapshot(replacement) {})
         assertEquals(listOf(book("replacement").identity), replaced.first.books.map { it.book.identity })
         assertEquals(replacementObservation, replaced.second)
@@ -300,6 +300,18 @@ class ProtectedSourcePublicationInstrumentedTest {
         assertTrue(adopted.changed)
         assertEquals(start, repository.progress(identity)?.locator)
         assertEquals(refreshed, repository.book(identity))
+    }
+
+    @Test fun protectedHistoryNeverUsesAnotherOwnersPublication() = runBlocking {
+        val ownerB = authority.copy(durableOwner = "owner-b")
+        val a = ProtectedSourceObservation("a", 30_000)
+        val b = ProtectedSourceObservation("b", 30_000)
+        repository.publishProtectedHistory(authority, a) {}
+        assertNull(repository.protectedHistory(ownerB) {})
+        assertTrue(runCatching { repository.importProtectedHistory(ownerB, emptyList()) {} }.isFailure)
+        repository.publishProtectedHistory(ownerB, b) {}
+        assertEquals(a, repository.protectedHistory(authority) {})
+        assertEquals(b, repository.protectedHistory(ownerB) {})
     }
 
     @Test fun historyAdoptionReportsPreservedWhenProgressIsKeptButMetadataCommits() = runBlocking {

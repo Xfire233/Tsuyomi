@@ -156,19 +156,68 @@ class HostResponseHeaders private constructor(
     }
 }
 
+/** Host-only transport result. Browser text is never represented by placeholder HTTP bytes. */
+sealed interface HostTransportResponse {
+    val status: Int
+    val finalUrl: URI
+    val headers: HostResponseHeaders
+}
+
 data class HostHttpResponse(
-    val status: Int,
-    val finalUrl: URI,
-    val headers: HostResponseHeaders,
+    override val status: Int,
+    override val finalUrl: URI,
+    override val headers: HostResponseHeaders,
     val bytes: ByteArray,
-)
+) : HostTransportResponse
+
+class HostBrowserTextResponse(
+    override val status: Int,
+    override val finalUrl: URI,
+    override val headers: HostResponseHeaders,
+    val text: String,
+) : HostTransportResponse {
+    internal val utf8Bytes: Long = text.responseUtf8Size()
+
+    /** Check before a browser transport can retain the page or renew credentials. */
+    fun requireWithin(maxBytes: Int) = requireResponseTextSize(utf8Bytes, maxBytes)
+}
+
+/** Actual UTF-8 size without re-encoding; -1 means malformed UTF-16. */
+fun String.responseUtf8Size(): Long {
+    var bytes = 0L
+    var index = 0
+    while (index < length) {
+        val char = this[index++]
+        bytes += when {
+            char.code <= 0x7f -> 1
+            char.code <= 0x7ff -> 2
+            char.isHighSurrogate() -> {
+                if (index == length || !this[index++].isLowSurrogate()) return -1
+                4
+            }
+            char.isLowSurrogate() -> return -1
+            else -> 3
+        }
+    }
+    return bytes
+}
+
+private fun requireResponseTextSize(bytes: Long, maxBytes: Int) {
+    if (bytes < 0) throw HostNetworkException(HostNetworkError.DECODE)
+    if (bytes > maxBytes) throw HostNetworkException(HostNetworkError.RESPONSE_LIMIT)
+}
 
 /** Opaque image response for host-owned media display; never exposed to extension code. */
 data class HostMediaResponse(val bytes: ByteArray, val contentType: String)
 
 /** Host-only transport. It never exposes an HTTP response, cookies, or streams to extension code. */
-fun interface HostHttpTransport {
-    suspend fun execute(request: HostHttpRequest): HostHttpResponse
+fun interface HostSourceTransport {
+    suspend fun execute(request: HostHttpRequest): HostTransportResponse
+}
+
+/** Byte-first HTTP transport for ordinary native requests. */
+fun interface HostHttpTransport : HostSourceTransport {
+    override suspend fun execute(request: HostHttpRequest): HostHttpResponse
 }
 /**
  * Explicit native-only dependency. Implementations MUST make exactly one physical handoff per call,
@@ -255,8 +304,8 @@ class HostNativeReadResponseSlot internal constructor(private val owner: HostNet
  * version; no request headers or raw bytes leave this class through [SourceNetworkResponse].
  */
 class HostNetworkGateway(
-    private val transport: HostHttpTransport,
-    private val cache: HostNetworkCache = InMemoryHostNetworkCache(),
+    private val transport: HostSourceTransport,
+    private val cache: HostNetworkCache? = InMemoryHostNetworkCache(),
     private val directActionTokens: DirectActionTokenRegistry = DirectActionTokenRegistry(),
     private val nativeSingleHandoff: HostNativeSingleHandoffTransport? = null,
     private val nativeCookieAuthorityKey: javax.crypto.SecretKey? = null,
@@ -417,7 +466,7 @@ class HostNetworkGateway(
                         timeoutMs = grant.requestTimeoutMs,
                         maxResponseBytes = grant.maxResponseBytes,
                     ),
-                )
+                ) as? HostHttpResponse ?: throw HostNetworkException(HostNetworkError.DECODE)
             } catch (error: HostNetworkException) {
                 throw error
             } catch (error: Throwable) {
@@ -555,11 +604,13 @@ class HostNetworkGateway(
                         else cookieCustody.storeResponse(url, response.headers, acceptedCookieRevision, complete = false)
                         throw error
                     }
-                    if (cookieCustody == null) cookieJar.store(grant, url, response.headers)
-                    else cookieCustody.storeResponse(url, response.headers, acceptedCookieRevision,
-                        complete = response.bytes.size <= responseLimit)
-                    if (response.bytes.size > responseLimit) throw HostNetworkException(HostNetworkError.RESPONSE_LIMIT)
-                    if (response.status in 300..399) {
+                    val isRedirect = response.status in 300..399
+                    val decoded = storeBoundedResponse(grant, response, cookieCustody, acceptedCookieRevision) {
+                        if (response.status !in 100..599) throw HostNetworkException(HostNetworkError.TRANSPORT)
+                        boundedResponseText(response, decodeMode, responseLimit, readNativeText = !isRedirect,
+                            strictDeclaredCharset = !isRedirect)
+                    }
+                    if (isRedirect) {
                         // A mutation redirect is uncertainty; never follow/replay it.
                         val location = response.headers.first("location") ?: throw HostNetworkException(HostNetworkError.REDIRECT_DISALLOWED)
                         val next = parseAllowedUri(url.resolve(location).toString(), grant)
@@ -569,12 +620,7 @@ class HostNetworkGateway(
                         }
                         url = next; method = NetworkMethod.GET; currentBody = null
                     } else {
-                        if (response.status !in 100..599) throw HostNetworkException(HostNetworkError.TRANSPORT)
-                        val media = response.headers.first("content-type")
-                        if (decodeMode == DecodeMode.AUTO && media != null && NATIVE_CHARSET_PARAMETER.containsMatchIn(media) && charsetFromContentType(media) == null) {
-                            throw HostNetworkException(HostNetworkError.DECODE)
-                        }
-                        val decoded = decode(response.bytes, decodeMode, media)
+                        checkNotNull(decoded)
                         result = SourceNetworkResponse(response.status, url.toString(), response.headers.exposedTo(EXPOSED_RESPONSE_HEADERS),
                             decoded.text, null, decoded.mode, NetworkCacheState.BYPASSED, UUID.randomUUID().toString())
                         break
@@ -613,17 +659,15 @@ class HostNetworkGateway(
         val uri = parseAllowedUri(request.url, grant)
         val referrer = request.referrerUrl?.let { parseAllowedUri(it, grant) }
         val body = requestBody(request)
-        val cacheKey = if (request.cache == NetworkCacheMode.NETWORK_ONLY) null else cacheKey(grant, request, uri)
+        val cacheKey = if (cache == null || request.cache == NetworkCacheMode.NETWORK_ONLY) null else cacheKey(grant, request, uri)
         trace?.pass(SourceReadTrace.Stage.REQUEST_POLICY)
         if (request.cache == NetworkCacheMode.OFFLINE_ONLY) {
-            val cached = cacheKey?.let(cache::get) ?: throw HostNetworkException(HostNetworkError.OFFLINE_MISS)
-            denyProtectedSurface(grant, parseAllowedUri(cached.finalUrl, grant))
+            val cached = cacheKey?.let { replay(grant, it) } ?: throw HostNetworkException(HostNetworkError.OFFLINE_MISS)
             return cached.copy(cacheState = NetworkCacheState.STALE_OFFLINE)
         }
         val replayKey = cacheKey.takeIf { request.cache == NetworkCacheMode.DEFAULT }
-        val cached = replayKey?.let(cache::get)
+        val cached = replayKey?.let { replay(grant, it) }
         if (cached != null) {
-            denyProtectedSurface(grant, parseAllowedUri(cached.finalUrl, grant))
             return cached.copy(cacheState = NetworkCacheState.FRESH)
         }
         trace?.begin(SourceReadTrace.Stage.LANE_WAIT)
@@ -642,16 +686,15 @@ class HostNetworkGateway(
                 reusable.take(this, grant.sourceId, request, requireNotNull(cookieRevision?.value))?.let { accepted ->
                     admission()
                     kotlinx.coroutines.currentCoroutineContext().ensureActive()
-                    if (cookieRevision?.value == cookieJar.revision(grant)) return@run accepted
+                    if (cookieRevision?.value == cookieJar.revision(grant) && fitsResponseText(grant, accepted)) return@run accepted
                     reusable.clear()
                 }
             } else responseSlot?.clear()
-            val current = replayKey?.let(cache::get)
+            val current = replayKey?.let { replay(grant, it) }
             if (current != null) {
-                denyProtectedSurface(grant, parseAllowedUri(current.finalUrl, grant))
                 return@run current.copy(cacheState = NetworkCacheState.FRESH)
             }
-            val response = executeFollowingRedirects(
+            val value = executeFollowingRedirects(
                 grant = grant,
                 initialUrl = uri,
                 request = request,
@@ -664,39 +707,15 @@ class HostNetworkGateway(
                 admission = admission,
                 responseCookieRevision = cookieRevision,
             )
-            if (response.status !in 100..599) throw HostNetworkException(HostNetworkError.TRANSPORT)
-            if (response.bytes.size > grant.maxResponseBytes) throw HostNetworkException(HostNetworkError.RESPONSE_LIMIT)
-            val finalUrl = parseAllowedUri(response.finalUrl.toString(), grant)
-            trace?.begin(SourceReadTrace.Stage.DECODE)
-            val decoded = decode(response.bytes, request.decode, response.headers.first("content-type"))
-            trace?.pass(SourceReadTrace.Stage.DECODE)
-            val value = SourceNetworkResponse(
-                status = response.status,
-                finalUrl = finalUrl.toString(),
-                headers = response.headers.exposedTo(EXPOSED_RESPONSE_HEADERS),
-                text = decoded.text,
-                bytes = null,
-                decodeUsed = decoded.mode,
-                cacheState = when (request.cache) {
-                    NetworkCacheMode.NETWORK_ONLY -> NetworkCacheState.BYPASSED
-                    NetworkCacheMode.VALIDATE -> NetworkCacheState.VALIDATED
-                    else -> NetworkCacheState.MISS
-                },
-                diagnosticId = UUID.randomUUID().toString(),
-                observedRedirect = if (protectedContext?.rule?.observeRedirect == true && response.status in REDIRECT_STATUSES) {
-                    response.headers.first("location")?.let { finalUrl.resolve(it).toString() }
-                } else null,
-                isChallengePage = response.headers.first("cf-mitigated")?.trim()?.equals("challenge", ignoreCase = true) == true,
-            )
             admission()
             val storedCookieRevision = cookieRevision?.value
-            if (reusable != null && !value.isChallengePage && response.status == 200 && value.finalUrl == request.url &&
+            if (reusable != null && !value.isChallengePage && value.status == 200 && value.finalUrl == request.url &&
                 storedCookieRevision != null && storedCookieRevision == cookieJar.revision(grant)) {
                 // Own Set-Cookie storage advances this proof; unrelated writes never do.
                 reusable.stage(this, grant.sourceId, request, storedCookieRevision, value)
             } else responseSlot?.clear()
             if (cacheKey != null && !value.isChallengePage && request.method != NetworkMethod.POST && request.cache == NetworkCacheMode.DEFAULT) {
-                cache.put(cacheKey, value)
+                cache?.put(cacheKey, value)
             }
             value
         } } catch (error: Throwable) {
@@ -707,18 +726,31 @@ class HostNetworkGateway(
     }
 
     fun rememberLastGood(grant: SourceNetworkGrant, request: SourceNetworkRequest, response: SourceNetworkResponse) {
-        if (request.method == NetworkMethod.POST || response.isChallengePage || response.text.isNullOrEmpty()) return
+        val backing = cache ?: return
+        if (request.method == NetworkMethod.POST || response.isChallengePage || response.text.isNullOrEmpty() ||
+            !fitsResponseText(grant, response)) return
         val uri = parseAllowedUri(request.url, grant)
         denyProtectedSurface(grant, uri)
         val key = cacheKey(grant, request, uri) ?: return
         denyProtectedSurface(grant, parseAllowedUri(response.finalUrl, grant))
-        cache.put(key, response)
+        backing.put(key, response)
     }
 
     fun forgetLastGood(grant: SourceNetworkGrant, request: SourceNetworkRequest) {
         val uri = runCatching { parseAllowedUri(request.url, grant) }.getOrNull() ?: return
         val key = cacheKey(grant, request, uri) ?: return
-        cache.remove(key)
+        cache?.remove(key)
+    }
+
+    private fun fitsResponseText(grant: SourceNetworkGrant, response: SourceNetworkResponse): Boolean {
+        val text = response.text ?: return false
+        return response.bytes == null && text.responseUtf8Size() in 0L..grant.maxResponseBytes.toLong()
+    }
+
+    private fun replay(grant: SourceNetworkGrant, key: HostNetworkCacheKey): SourceNetworkResponse? {
+        val response = cache?.get(key) ?: return null
+        denyProtectedSurface(grant, parseAllowedUri(response.finalUrl, grant))
+        return response.takeIf { fitsResponseText(grant, it) }
     }
 
     private fun parseAllowedUri(value: String, grant: SourceNetworkGrant): URI {
@@ -746,7 +778,7 @@ class HostNetworkGateway(
         cookieCustody: ProtectedSourceCookieCustody?,
         admission: suspend () -> Unit,
         responseCookieRevision: SourceCookieJar.ResponseRevision? = null,
-    ): HostHttpResponse {
+    ): SourceNetworkResponse {
         val trace = SourceReadTrace.current()
         val nativeUpdate = protectedContext?.rule?.operation == "update.check"
         val nativeReadTransport = if (protectedContext != null)
@@ -859,6 +891,9 @@ class HostNetworkGateway(
                 throw HostNetworkException(if (nativeReadTransport != null && !physicallyAccepted)
                     HostNetworkError.INVALID_REQUEST else HostNetworkError.REDIRECT_DISALLOWED)
             }
+            val location = if (response.status in REDIRECT_STATUSES) response.headers.first("location") else null
+            val observeRedirect = protectedContext?.rule?.observeRedirect == true
+            val returnsBody = location == null || observeRedirect
             trace?.begin(SourceReadTrace.Stage.RESPONSE_COOKIE_CUSTODY)
             try {
                 admission()
@@ -867,29 +902,48 @@ class HostNetworkGateway(
                 else cookieCustody.storeResponse(url, response.headers, acceptedCookieRevision, complete = false)
                 throw error
             }
-            if (cookieCustody == null) cookieJar.store(grant, url, response.headers, responseCookieRevision)
-            else cookieCustody.storeResponse(url, response.headers, acceptedCookieRevision,
-                complete = response.bytes.size <= grant.maxResponseBytes)
-            if (response.bytes.size > grant.maxResponseBytes) throw HostNetworkException(HostNetworkError.RESPONSE_LIMIT)
+            val readNativeText = returnsBody
+            val decoded = storeBoundedResponse(grant, response, cookieCustody, acceptedCookieRevision, responseCookieRevision) {
+                if (response.status !in 100..599) throw HostNetworkException(HostNetworkError.TRANSPORT)
+                if (readNativeText) trace?.begin(SourceReadTrace.Stage.DECODE)
+                boundedResponseText(response, request.decode, grant.maxResponseBytes, readNativeText)
+                    .also { if (readNativeText) trace?.pass(SourceReadTrace.Stage.DECODE) }
+            }
             trace?.pass(SourceReadTrace.Stage.RESPONSE_COOKIE_CUSTODY)
-            if (response.status !in 300..399) return response
-            if (response.status !in REDIRECT_STATUSES) return response
-            val location = response.headers.first("location")
-                ?: return response
-            if (protectedContext?.rule?.observeRedirect == true) {
+            val finalUrl = if (returnsBody) parseAllowedUri(response.finalUrl.toString(), grant) else url
+            val observedRedirect = if (observeRedirect && location != null) {
                 // Never followed: the single same-origin Location is returned only as evidence.
                 var locations = 0
                 response.headers.forEachValue("location") { locations++ }
-                val observed = runCatching { url.resolve(location) }.getOrNull()
+                val observed = runCatching { finalUrl.resolve(location) }.getOrNull()
                 if (locations != 1 || observed == null || observed.userInfo != null || !observed.scheme.equals("https", true) ||
                     observed.host == null || observed.port !in -1..65535 || observed.port == 0 ||
                     observed.asHttpsOrigin().canonical != url.asHttpsOrigin().canonical) {
                     throw HostNetworkException(HostNetworkError.REDIRECT_DISALLOWED)
                 }
-                return response
+                observed.toString()
+            } else null
+            if (returnsBody) {
+                checkNotNull(decoded)
+                return SourceNetworkResponse(
+                    status = response.status,
+                    finalUrl = finalUrl.toString(),
+                    headers = response.headers.exposedTo(EXPOSED_RESPONSE_HEADERS),
+                    text = decoded.text,
+                    bytes = null,
+                    decodeUsed = decoded.mode,
+                    cacheState = when (request.cache) {
+                        NetworkCacheMode.NETWORK_ONLY -> NetworkCacheState.BYPASSED
+                        NetworkCacheMode.VALIDATE -> NetworkCacheState.VALIDATED
+                        else -> NetworkCacheState.MISS
+                    },
+                    diagnosticId = UUID.randomUUID().toString(),
+                    observedRedirect = observedRedirect,
+                    isChallengePage = response.headers.first("cf-mitigated")?.trim()?.equals("challenge", ignoreCase = true) == true,
+                )
             }
             if (++redirects > MAX_REDIRECTS) throw HostNetworkException(HostNetworkError.REDIRECT_LIMIT)
-            val redirectTarget = runCatching { url.resolve(location) }
+            val redirectTarget = runCatching { url.resolve(checkNotNull(location)) }
                 .getOrElse { throw HostNetworkException(HostNetworkError.REDIRECT_DISALLOWED) }
             url = try {
                 parseAllowedUri(redirectTarget.toString(), grant)
@@ -1116,6 +1170,54 @@ class HostNetworkGateway(
             identity = request.semanticCacheKey ?: "${request.method.name}:${uri}",
             decode = request.decode,
         )
+    }
+
+    private inline fun <T> storeBoundedResponse(
+        grant: SourceNetworkGrant,
+        response: HostTransportResponse,
+        custody: ProtectedSourceCookieCustody?,
+        acceptedCookieRevision: Long,
+        responseCookieRevision: SourceCookieJar.ResponseRevision? = null,
+        admitBody: () -> T,
+    ): T {
+        val url = response.finalUrl
+        if (custody == null) {
+            cookieJar.store(grant, url, response.headers, responseCookieRevision)
+            return admitBody()
+        }
+        var complete = false
+        try {
+            return admitBody().also { complete = true }
+        } finally {
+            custody.storeResponse(url, response.headers, acceptedCookieRevision, complete)
+        }
+    }
+
+    private fun boundedResponseText(
+        response: HostTransportResponse,
+        requested: DecodeMode,
+        limit: Int,
+        readNativeText: Boolean,
+        strictDeclaredCharset: Boolean = false,
+    ): DecodedText? = when (response) {
+        is HostBrowserTextResponse -> {
+            response.requireWithin(limit)
+            DecodedText(response.text, DecodeMode.UTF8)
+        }
+        is HostHttpResponse -> {
+            if (response.bytes.size > limit) throw HostNetworkException(HostNetworkError.RESPONSE_LIMIT)
+            if (!readNativeText) null else {
+                val media = response.headers.first("content-type")
+                if (strictDeclaredCharset && requested == DecodeMode.AUTO && media != null &&
+                    NATIVE_CHARSET_PARAMETER.containsMatchIn(media) && charsetFromContentType(media) == null) {
+                    throw HostNetworkException(HostNetworkError.DECODE)
+                }
+                decode(response.bytes, requested, media).also {
+                    // Strict UTF-8 decoding cannot grow its input; legacy charsets can.
+                    if (it.mode != DecodeMode.UTF8) requireResponseTextSize(it.text.responseUtf8Size(), limit)
+                }
+            }
+        }
     }
 
     private fun decode(bytes: ByteArray, requested: DecodeMode, contentType: String?): DecodedText {

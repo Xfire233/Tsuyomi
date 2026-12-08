@@ -191,6 +191,7 @@ data class RemoteMirrorTargetSnapshot(
 data class RemoteMirrorBookSnapshot(
     val book: LibraryBook,
     val targetId: String?,
+    val firstObservedAtEpochSecond: Long? = null,
 ) {
     init {
         require(book.identity is BookIdentity.Remote) { "Remote mirrors cannot contain local publications" }
@@ -201,6 +202,7 @@ data class RemoteMirrorSnapshot(
     val binding: RemoteMirrorBinding,
     val targets: List<RemoteMirrorTargetSnapshot>,
     val books: List<RemoteMirrorBookSnapshot>,
+    val membershipComplete: Boolean = false,
 )
 data class SourceAvailability(
     val sourceId: String,

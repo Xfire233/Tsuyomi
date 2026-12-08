@@ -103,6 +103,7 @@ import org.tsuyomi.source.extensionmanager.VerifiedHxpPackage
 import org.tsuyomi.feature.search.SearchTopBar
 import org.tsuyomi.shared.backup.PortableReaderPreferences
 import org.tsuyomi.source.extensionmanager.RemoteOperation
+import org.tsuyomi.shared.librarydomain.CollectionKind
 import org.tsuyomi.shared.librarydomain.UpdateSnapshot
 
 class MainActivity : ComponentActivity() {
@@ -148,9 +149,10 @@ internal fun TsuyomiApp(
     val resources = LocalResources.current
     val scope = rememberCoroutineScope()
     val application = context.applicationContext as TsuyomiApplication
-    val updateSnapshot by produceState<UpdateSnapshot?>(initialValue = null, application.updateCoordinator) {
+    val rawUpdateSnapshot by produceState<UpdateSnapshot?>(initialValue = null, application.updateCoordinator) {
         application.updateCoordinator.snapshots.collect { value = it }
     }
+    val handoverRevision by application.sourceCredentials.handoverChanges.collectAsStateWithLifecycle()
     val readerPreferences by application.readerPreferencesRepository.preferences.collectAsStateWithLifecycle(
         PortableReaderPreferences(flow = "scroll", fontScale = 1.0, lineHeight = 1.5, theme = "paper"),
     )
@@ -180,6 +182,7 @@ internal fun TsuyomiApp(
         application.libraryPreferencesRepository,
         environment.effectiveProfile.name,
     )
+    libraryFlow.configureUpdateAccess(application)
     suspend fun reloadLibrary() {
         libraryFlow.reload(resources.getString(R.string.library_read_failure_safe))
     }
@@ -214,8 +217,18 @@ internal fun TsuyomiApp(
     fun requestManualUpdate() {
         application.updateScheduler.enqueueManual()
     }
+    val updateSnapshot = remember(rawUpdateSnapshot, handoverRevision) {
+        rawUpdateSnapshot?.admittedDuringHandover(application)
+    }
+    val currentUpdateSnapshot = androidx.compose.runtime.rememberUpdatedState(updateSnapshot)
     LaunchedEffect(updateSnapshot) {
         libraryFlow.updateUnresolved(updateSnapshot?.updates.orEmpty(), updateSnapshot?.session)
+    }
+    val smartUpdateIdentities = remember(updateSnapshot?.updates) {
+        updateSnapshot?.updates.orEmpty().mapTo(hashSetOf()) { it.identity }
+    }
+    LaunchedEffect(smartUpdateIdentities) {
+        if (libraryFlow.collections.any { it.kind == CollectionKind.SMART }) reloadLibrary()
     }
     LaunchedEffect(updateNavigationSignal) {
         if (updateNavigationSignal > 0) {
@@ -261,6 +274,23 @@ internal fun TsuyomiApp(
         onLibraryChanged = { scope.launch { reloadLibrary() } },
     )
     val trustedSourcePackages = sourceOwner.installer.trustedInstalledPackages
+    val handoverGenerations = remember(trustedSourcePackages, handoverRevision) {
+        trustedSourcePackages.associate { it.manifest.sourceId.value to SourceGatewayFactory.ownerGeneration(application, it) }
+    }
+    val previousHandoverGenerations = remember(sourceOwner) { mutableMapOf<String, String?>() }
+    LaunchedEffect(sourceOwner, handoverGenerations) {
+        val retired = (handoverGenerations.keys + previousHandoverGenerations.keys).filterTo(linkedSetOf()) { sourceId ->
+            handoverGenerations[sourceId] == null ||
+                (sourceId in previousHandoverGenerations && handoverGenerations[sourceId] != previousHandoverGenerations[sourceId])
+        }
+        previousHandoverGenerations.clear()
+        previousHandoverGenerations.putAll(handoverGenerations)
+        if (retired.isNotEmpty()) {
+            trustedSourcePackages.filter { it.manifest.sourceId.value in retired }.forEach(sourceOwner.flow::retireHandoverDisplay)
+            libraryFlow.retireSourceDisplay(retired)
+            reloadLibrary()
+        }
+    }
     val sourceTagLabels = remember(trustedSourcePackages) {
         trustedSourcePackages.associate { source ->
             source.manifest.sourceId.value to source.manifest.displayName
@@ -292,7 +322,10 @@ internal fun TsuyomiApp(
     val ledgerOwnerProvider = remember<suspend (String) -> String?>(sourceOwner, application) {
         { sourceId ->
             sourceOwner.installer.trustedInstalledPackages.firstOrNull { it.manifest.sourceId.value == sourceId }?.let { installed ->
-                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { SourceGatewayFactory.durableOwner(application, installed) }
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    try { SourceGatewayFactory.durableOwner(application, installed) }
+                    catch (_: org.tsuyomi.core.security.CredentialStorageException) { null }
+                }
             }
         }
     }
@@ -341,10 +374,12 @@ internal fun TsuyomiApp(
             else -> activeSourcePackage?.manifest?.sourceId?.value
         }
         val coverSourcePackage = trustedSourcePackages.firstOrNull {
-            it.manifest.sourceId.value == coverSourceId && sourceOwner.installer.isSourceEnabled(it.manifest.sourceId.value)
+            it.manifest.sourceId.value == coverSourceId && sourceOwner.installer.isSourceEnabled(it.manifest.sourceId.value) &&
+                handoverGenerations[it.manifest.sourceId.value] != null
         }
         val mediaSession = coverSourcePackage?.let(sourceOwner.flow::sourceMediaSession)
-        LaunchedEffect(sourceOwner, coverSourcePackage?.packageSha256, credentialGeneration,
+        val coverHandoverGeneration = coverSourceId?.let(handoverGenerations::get)
+        LaunchedEffect(sourceOwner, coverSourcePackage?.packageSha256, credentialGeneration, coverHandoverGeneration,
             mediaSession, sourceOwner.flow.mediaOwnerGeneration, sourceOwner.flow.mediaRetirement) {
             sourceOwner.coverCacheState(coverSourcePackage)
         }
@@ -352,7 +387,7 @@ internal fun TsuyomiApp(
     val libraryMediaSession = trustedSourcePackages.firstNotNullOfOrNull(sourceOwner.flow::sourceMediaSession)
     val libraryCoverProvider = remember<(String) -> LibraryCoverLease?>(
         sourceOwner, trustedSourcePackages, sourceOwner.installer.sourcePolicies,
-        sourceOwner.installer.managementRevision, credentialGeneration, libraryMediaSession,
+        sourceOwner.installer.managementRevision, credentialGeneration, handoverGenerations, libraryMediaSession,
         sourceOwner.flow.mediaOwnerGeneration, sourceOwner.flow.mediaRetirement,
     ) {
         val trusted = OfficialRepositoryConfiguration.admission(application)
@@ -373,7 +408,12 @@ internal fun TsuyomiApp(
                                     it.manifest.sourceId == candidate.manifest.sourceId &&
                                         it.packageSha256 == candidate.packageSha256 &&
                                         it.effectiveGrantFingerprint == candidate.effectiveGrantFingerprint
-                                } && SourceGatewayFactory.credentialStorageRevision(application, candidate) == storageRevision
+                                } && try {
+                                    SourceGatewayFactory.canUseOwner(application, candidate) &&
+                                        SourceGatewayFactory.credentialStorageRevision(application, candidate) == storageRevision
+                                } catch (_: org.tsuyomi.core.security.CredentialStorageException) {
+                                    false
+                                }
                         },
                         credentialAuthority = SourceSearchStore.digest(
                             "${SourceGatewayFactory.searchCredentialAuthority(application, packageInfo)}\u0000$storageRevision"),
@@ -928,12 +968,10 @@ internal fun TsuyomiApp(
                         onManualUpdate = { application.updateScheduler.enqueueManual() },
                         onCancelUpdate = { scope.launch { application.updateScheduler.cancel() } },
                         onOpenUpdateSettings = { navController.navigate(Routes.UpdateSettings) },
-                        onIgnoreUpdate = { update ->
-                            application.updateCoordinator.ignore(update.identity, update.anchor)
-                        },
+                        onIgnoreUpdate = application.updateCoordinator::ignore,
                         onUndoUpdate = application.updateCoordinator::undo,
                     )
-                    updateSettingsRoute(application, libraryFlow)
+                    updateSettingsRoute(application, libraryFlow) { currentUpdateSnapshot.value }
                     sourceRoutes(
                         navController = navController,
                         owner = sourceOwner,
@@ -947,11 +985,11 @@ internal fun TsuyomiApp(
                         },
                         onRequestRemoveFromLibrary = { detailRemoveConfirmationVisible = true },
                         detailChrome = detailChrome,
-                        onExactChapterCompleted = { identity ->
-                            application.updateCoordinator.reconcileCompleted(
-                                identity,
-                                application.libraryRepository.completedChapterIds(identity),
-                            )
+                        onExactChapterCompleted = { identity, chapterId, current ->
+                            val authority = application.updateReadAuthority(identity.sourceId)
+                            if (authority != null && current()) {
+                                application.updateCoordinator.reconcileCompleted(identity, setOf(chapterId), authority, current)
+                            }
                         },
                     )
                     settingsRoutes(

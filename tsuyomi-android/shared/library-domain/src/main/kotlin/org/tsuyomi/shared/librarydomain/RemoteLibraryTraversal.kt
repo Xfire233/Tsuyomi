@@ -16,16 +16,17 @@ class RemoteLibraryTraversal(
 ) {
     sealed interface Decision {
         data class Continue(val cursor: String) : Decision
-        data class Complete(val books: List<SourceBookSummary>) : Decision
+        data class Complete(val books: List<SourceBookSummary>, val membershipComplete: Boolean = true) : Decision
         data class Failure(val safeCode: String) : Decision
     }
 
     private val seenCursors = hashSetOf<String>()
     private val summaries = linkedMapOf<BookIdentity.Remote, SourceBookSummary>()
     private var aggregateBytes = 0L
+    private var membershipComplete = true
 
     fun accept(page: RemoteLibraryPage): Decision {
-        val known = summaries.size
+        membershipComplete = membershipComplete && page.membershipComplete
         for (item in page.items) {
             if (item.identity.sourceId != sourceId) return Decision.Failure("source-identity-mismatch")
             // Every received summary consumes bytes, including identities already retained.
@@ -36,11 +37,12 @@ class RemoteLibraryTraversal(
         }
         if (page.complete) {
             if (page.nextCursor != null) return Decision.Failure("complete-with-cursor")
-            return Decision.Complete(summaries.values.toList())
+            return Decision.Complete(summaries.values.toList(), membershipComplete)
         }
-        if (summaries.size == known) return Decision.Failure("no-progress")
         val next = page.nextCursor ?: return Decision.Failure("incomplete-page")
         if (!seenCursors.add(next)) return Decision.Failure("duplicate-cursor")
+        // A new cursor is progress even when this page lists no new books. Bound empty traversals too.
+        if (seenCursors.size >= recordLimit.coerceAtLeast(1_000)) return Decision.Failure("page-limit")
         return Decision.Continue(next)
     }
 

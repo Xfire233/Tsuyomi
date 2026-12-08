@@ -34,7 +34,9 @@
     <string name="browse_source_uninstall_title">卸载此来源？</string>
     <string name="browse_source_uninstall_message">卸载“%1$s”后，书架中的书籍与阅读进度会保留；该来源的在线内容将暂时不可用。</string>
     <string name="browse_session_scope">该来源的签名发布者已变更（%1$s）。请选择如何处理旧版保存的登录状态；书籍与阅读进度均会保留。</string>
+    <string name="browse_session_transfer_publisher">旧版发布者：%1$s。仅迁移该来源当前保存的登录账号或私有会话。</string>
     <string name="browse_session_transfer">保留并迁移当前登录状态（Cookie 与离线缓存）</string>
+    <string name="browse_session_transfer_unavailable">无法确认旧版登录状态的归属。请清除旧登录状态后安装，或取消安装。</string>
     <string name="browse_session_clear">清除旧登录状态并重新登录（更安全）</string>
     <string name="browse_source_unavailable">此来源当前不可用</string>
     <string name="browse_source_removed_cleanup_failed">来源“%1$s”已卸载；后续清理未完成。书籍、阅读进度与已保存的登录凭据仍保留。</string>
