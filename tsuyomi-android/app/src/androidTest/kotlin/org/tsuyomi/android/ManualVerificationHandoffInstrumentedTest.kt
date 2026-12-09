@@ -380,13 +380,24 @@ class ManualVerificationHandoffInstrumentedTest {
         composeRule.onNodeWithText("开源许可证").assertIsDisplayed()
         pressBack()
         composeRule.onNodeWithText("帮助").performClick()
-        composeRule.onNodeWithText("网站收藏与本地书架").performScrollTo().performClick()
-        waitForText("知道了")
+        waitForText("搜索帮助")
+        assertTrue(composeRule.onAllNodesWithText("知道了").fetchSemanticsNodes().isEmpty())
+        composeRule.onNodeWithText("更新检查如何工作？").performScrollTo().performClick()
+        composeRule.waitUntil(timeoutMillis = 15_000) {
+            composeRule.onAllNodesWithText("读完本批新章或“忽略当前更新”后会清除标记", substring = true)
+                .fetchSemanticsNodes().isNotEmpty()
+        }
         composeRule.activityRule.scenario.recreate()
-        waitForText("知道了")
-        composeRule.onNodeWithText("知道了").performClick()
-        waitForTextGone("知道了")
-        composeRule.onNodeWithText("网站收藏与本地书架").assertIsDisplayed()
+        composeRule.waitUntil(timeoutMillis = 15_000) {
+            composeRule.onAllNodesWithText("读完本批新章或“忽略当前更新”后会清除标记", substring = true)
+                .fetchSemanticsNodes().isNotEmpty()
+        }
+        assertTrue(composeRule.onAllNodesWithText("知道了").fetchSemanticsNodes().isEmpty())
+        composeRule.onNodeWithText("更新检查如何工作？").performClick()
+        composeRule.waitUntil(timeoutMillis = 15_000) {
+            composeRule.onAllNodesWithText("读完本批新章或“忽略当前更新”后会清除标记", substring = true)
+                .fetchSemanticsNodes().isEmpty()
+        }
         composeRule.onNodeWithText("搜索帮助").assertExists()
     }
 
