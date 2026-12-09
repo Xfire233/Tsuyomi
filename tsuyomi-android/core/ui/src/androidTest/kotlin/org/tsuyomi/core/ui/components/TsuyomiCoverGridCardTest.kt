@@ -8,10 +8,16 @@ import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.Text
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
@@ -24,6 +30,7 @@ import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.FontScale
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -512,6 +519,51 @@ class TsuyomiCoverGridCardTest {
         val pixels = composeRule.onNodeWithTag("eink-square-fallback").captureToImage().toPixelMap()
         assertFalse("E-Ink cover corner must not expose rounded clip background", pixels[0, 0] == Color.Red)
         assertEquals(TsuyomiEInkPalette.Ink, pixels[0, 0])
+    }
+
+    @Test
+    fun fallbackCoverImagesSupportParentIntrinsicMeasurements() {
+        composeRule.setContent {
+            DisplayEnvironmentProvider(standardEnvironment) {
+                TsuyomiTheme {
+                    androidx.compose.foundation.layout.Column {
+                        ListItem(
+                            headlineContent = { Text("列表无图条目") },
+                            leadingContent = {
+                                CoverImage(
+                                    state = CoverUiState.Absent(FallbackSpec("列表无图条目", null)),
+                                    modifier = Modifier
+                                        .height(112.dp)
+                                        .aspectRatio(5f / 7f)
+                                        .testTag("compact-list-fallback"),
+                                )
+                            },
+                        )
+                        Row(Modifier.width(IntrinsicSize.Min)) {
+                            CompositionLocalProvider(
+                                LocalEditorialCoverSlot provides EditorialCoverSlot(
+                                    title = "内禀宽度文库本",
+                                    supportingText = null,
+                                    metadataModifier = Modifier,
+                                ),
+                            ) {
+                                CoverImage(
+                                    state = CoverUiState.Absent(FallbackSpec("内禀宽度文库本", null)),
+                                    modifier = Modifier
+                                        .height(112.dp)
+                                        .aspectRatio(5f / 7f)
+                                        .testTag("editorial-intrinsic-fallback"),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        val compactBounds = composeRule.onNodeWithTag("compact-list-fallback", useUnmergedTree = true).getUnclippedBoundsInRoot()
+        assertTrue(compactBounds.right - compactBounds.left >= 78.dp)
+        assertTrue(compactBounds.bottom - compactBounds.top >= 110.dp)
+        composeRule.onNodeWithTag("editorial-intrinsic-fallback", useUnmergedTree = true).assertExists()
     }
 
     private companion object {

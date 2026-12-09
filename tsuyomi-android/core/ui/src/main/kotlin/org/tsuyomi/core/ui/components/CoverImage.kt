@@ -44,6 +44,13 @@ import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.IntrinsicMeasurable
+import androidx.compose.ui.layout.IntrinsicMeasureScope
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.Measurable
+import androidx.compose.ui.layout.MeasurePolicy
+import androidx.compose.ui.layout.MeasureResult
+import androidx.compose.ui.layout.MeasureScope
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
@@ -55,6 +62,9 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.constrainHeight
+import androidx.compose.ui.unit.constrainWidth
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -255,28 +265,38 @@ fun CoverImage(
                 val loading = state is CoverUiState.Loading
                 if (loading && !showLoadingFallback) {
                     Box(modifier = Modifier.fillMaxSize().background(resolvedSwatch.background))
-                } else if (editorialSlot != null) {
-                    val effectiveSlot = if (unresolvedBadge) {
-                        editorialSlot.copy(topOverlayInset = maxOf(editorialSlot.topOverlayInset, 26.dp))
-                    } else {
-                        editorialSlot
-                    }
-                    EditorialFallbackCover(
-                        slot = effectiveSlot,
-                        swatch = resolvedSwatch,
-                        loading = loading,
-                        eInk = eInk,
-                        dark = dark,
-                        modifier = Modifier.fillMaxSize(),
-                    )
                 } else {
-                    CompactFallbackCover(
-                        title = spec.title,
-                        swatch = resolvedSwatch,
-                        loading = loading,
-                        eInk = eInk,
-                        dark = dark,
+                    // Fallback jackets adapt strictly to incoming constraints via BoxWithConstraints
+                    // (SubcomposeLayout), so shield them from parent intrinsic queries such as ListItem.
+                    Layout(
                         modifier = Modifier.fillMaxSize(),
+                        measurePolicy = ZeroIntrinsicsMeasurePolicy,
+                        content = {
+                        if (editorialSlot != null) {
+                            val effectiveSlot = if (unresolvedBadge) {
+                                editorialSlot.copy(topOverlayInset = maxOf(editorialSlot.topOverlayInset, 26.dp))
+                            } else {
+                                editorialSlot
+                            }
+                            EditorialFallbackCover(
+                                slot = effectiveSlot,
+                                swatch = resolvedSwatch,
+                                loading = loading,
+                                eInk = eInk,
+                                dark = dark,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        } else {
+                            CompactFallbackCover(
+                                title = spec.title,
+                                swatch = resolvedSwatch,
+                                loading = loading,
+                                eInk = eInk,
+                                dark = dark,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
+                        },
                     )
                 }
             }
@@ -536,6 +556,19 @@ private fun TsuyomiFrontMark(
             )
         }
     }
+}
+private val ZeroIntrinsicsMeasurePolicy = object : MeasurePolicy {
+    override fun MeasureScope.measure(measurables: List<Measurable>, constraints: Constraints): MeasureResult {
+        val placeables = measurables.map { it.measure(constraints) }
+        val width = constraints.constrainWidth(placeables.maxOfOrNull { it.width } ?: 0)
+        val height = constraints.constrainHeight(placeables.maxOfOrNull { it.height } ?: 0)
+        return layout(width, height) { placeables.forEach { it.placeRelative(0, 0) } }
+    }
+
+    override fun IntrinsicMeasureScope.minIntrinsicWidth(measurables: List<IntrinsicMeasurable>, height: Int): Int = 0
+    override fun IntrinsicMeasureScope.maxIntrinsicWidth(measurables: List<IntrinsicMeasurable>, height: Int): Int = 0
+    override fun IntrinsicMeasureScope.minIntrinsicHeight(measurables: List<IntrinsicMeasurable>, width: Int): Int = 0
+    override fun IntrinsicMeasureScope.maxIntrinsicHeight(measurables: List<IntrinsicMeasurable>, width: Int): Int = 0
 }
 
 private fun CoverUiState.fallbackSpec(): FallbackSpec = when (this) {
