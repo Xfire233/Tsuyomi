@@ -802,7 +802,7 @@ private fun UnresolvedReconciliationBanner(
     val operationLabel = when (operationKey) {
         "ADD" -> "加入网站收藏"
         "MOVE" -> "移动网站收藏"
-        "REMOVE" -> "从网站收藏移除"
+        "REMOVE" -> "从网站取消收藏"
         else -> "网站收藏操作"
     }
     Card(

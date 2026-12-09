@@ -33,7 +33,13 @@ data class ProtectedSourceAuthority(
 }
 
 data class ProtectedSourceObservation(val normalizedJson: String, val observedAtEpochMilli: Long)
-data class ProtectedHistoryImport(val book: LibraryBook, val locator: ReaderLocator, val adopt: Boolean = false)
+data class ProtectedHistoryImport(
+    val book: LibraryBook,
+    val locator: ReaderLocator,
+    val adopt: Boolean = false,
+    val strictlyLaterDirectoryOrder: List<String>? = null,
+    val autoAdoptOnlyIfStrictlyLaterOrMissing: Boolean = false,
+)
 
 enum class ProtectedHistoryImportOutcome { IMPORTED, PRESERVED }
 
@@ -41,6 +47,7 @@ data class ProtectedHistoryImportResult(
     val outcomes: Map<BookIdentity.Remote, ProtectedHistoryImportOutcome>,
     /** Committed metadata or progress writes, including metadata-only updates for preserved progress. */
     val changed: Boolean,
+    val skippedDueToLocalProgress: Int = 0,
 )
 
 @Entity(tableName = "protected_source_observations", primaryKeys = ["source_id", "durable_owner", "kind"])

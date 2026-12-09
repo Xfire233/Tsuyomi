@@ -27,6 +27,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.last
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
@@ -788,6 +789,87 @@ internal class SourceCoverCacheInstrumentedTest : SourceFlowInstrumentedTestFixt
         }
     }
 
+    @Test
+    fun presenter_returns_memory_cached_cover_synchronously_after_retained_state_trim() = runBlocking {
+        val bitmap = Bitmap.createBitmap(4, 6, Bitmap.Config.ARGB_8888)
+        val cachedUrls = hashSetOf<String>()
+        val repository = object : CoverRepository {
+            override fun cached(request: CoverRequest): CoverUiState.Ready? =
+                if (request.transportUrl in cachedUrls) CoverUiState.Ready(bitmap) else null
+            override fun observe(request: CoverRequest): kotlinx.coroutines.flow.Flow<CoverUiState> =
+                kotlinx.coroutines.flow.flow {
+                    cachedUrls += request.transportUrl
+                    emit(CoverUiState.Ready(bitmap))
+                }
+            override suspend fun cacheForOffline(request: CoverRequest, commit: suspend (suspend () -> Unit) -> Unit) =
+                error("unused")
+            override suspend fun readOffline(request: CoverRequest, admission: () -> Unit): CoverUiState.Ready? = null
+        }
+        val presenter = SourceCoverPresenter()
+        fun sample(index: Int) = org.tsuyomi.shared.sourcecontract.SourceBookSummary(
+            identity = BookIdentity.Remote("fixture.cover", "b-$index"),
+            title = "Book $index",
+            author = null,
+            coverUrl = "https://example.com/c-$index.jpg",
+            canonicalUrl = "https://example.com/b/$index",
+        )
+        try {
+            presenter.configure(repository, "fixture.cover", "package", "credential")
+            val first = sample(0)
+            presenter.setVisible(first, true)
+            withTimeout(5_000) {
+                while (presenter.state(first) !is CoverUiState.Ready) kotlinx.coroutines.yield()
+            }
+            presenter.setVisible(first, false)
+            // Load >48 distinct covers so `first` is evicted from presenter's retained state map while still warm in memory LRU.
+            for (i in 1..55) {
+                val next = sample(i)
+                presenter.setVisible(next, true)
+                withTimeout(5_000) {
+                    while ("https://example.com/c-$i.jpg" !in cachedUrls) kotlinx.coroutines.yield()
+                }
+                presenter.setVisible(next, false)
+            }
+            val instant = presenter.state(first)
+            assertTrue("Expected synchronous Ready from repository.cached() without placeholder flash, got $instant", instant is CoverUiState.Ready)
+            assertSame(bitmap, (instant as CoverUiState.Ready).bitmap)
+        } finally {
+            presenter.close()
+            bitmap.recycle()
+        }
+    }
+
+    @Test
+    fun shared_memory_cache_survives_cover_cache_recreation_and_evicts_on_source_retirement() = runBlocking {
+        clearCoverCaches()
+        val pkg = installFixture()
+        val sourceId = pkg.manifest.sourceId.value
+        putCredential(sourceId)
+        val cache = SourceCoverCache(context, library = library)
+        Phase2SourceGateway.useCredentialCoverFixture(encodedCover())
+        try {
+            val firstState = cache.resolve(pkg)
+            val request = optionMediaRequest(firstState, "shared-recreation", MediaKind.COVER)
+            val firstRepo = requireNotNull(firstState.repository)
+            val ready = firstRepo.observe(request).last() as CoverUiState.Ready
+            assertEquals(1, Phase2SourceGateway.acceptedCredentialCoverCount())
+            // Simulates cross-source Detail switch or route disposal closing the per-route repository.
+            cache.clear()
+            assertNull(firstRepo.cached(request))
+            val reopened = cache.resolve(pkg)
+            val secondRepo = requireNotNull(reopened.repository)
+            val cached = secondRepo.cached(request.copy(credentialRevision = requireNotNull(reopened.credentialRevision)))
+            assertTrue("Expected synchronous Ready from shared cover memory pool after cache.clear()", cached is CoverUiState.Ready)
+            assertSame(ready.bitmap, (cached as CoverUiState.Ready).bitmap)
+            assertEquals(1, Phase2SourceGateway.acceptedCredentialCoverCount())
+            org.tsuyomi.core.media.api.CoverRepositoryFactory.evictSourceMemory(sourceId)
+            assertNull(secondRepo.cached(request.copy(credentialRevision = requireNotNull(reopened.credentialRevision))))
+        } finally {
+            cache.clear()
+            Phase2SourceGateway.clearCredentialCoverFixture()
+            clearCoverCaches()
+        }
+    }
     private fun encodedCover(): ByteArray = ByteArrayOutputStream().use { output ->
         val bitmap = Bitmap.createBitmap(4, 6, Bitmap.Config.ARGB_8888)
         bitmap.eraseColor(android.graphics.Color.rgb(20, 40, 60))
@@ -797,6 +879,7 @@ internal class SourceCoverCacheInstrumentedTest : SourceFlowInstrumentedTestFixt
     }
 
     private fun clearCoverCaches() {
+        org.tsuyomi.core.media.api.CoverRepositoryFactory.evictAllMemory()
         context.cacheDir.listFiles()
             ?.filter { file -> file.name.startsWith("cover-") }
             ?.forEach(java.io.File::deleteRecursively)

@@ -90,6 +90,7 @@ internal class InteractiveCredentialCompletion(
                 // These are two separate durable transitions. Cancellation or crash after the first
                 // can leave the source pending, never authorise an old or partial origin set.
                 SourceGatewayFactory.revokeExplicitForegroundVerification(sourceId)
+                org.tsuyomi.core.media.api.CoverRepositoryFactory.evictSourceMemory(sourceId)
                 val pending = credentials.beginHandover(binding, expected)
                     ?: throw CancellationException("Credential generation retired")
                 ownGeneration = pending

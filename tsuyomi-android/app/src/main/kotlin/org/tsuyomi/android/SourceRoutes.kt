@@ -17,6 +17,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.runtime.DisposableEffect
 import org.tsuyomi.core.ui.components.TsuyomiDialog
 import androidx.compose.material3.Text
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
+import org.tsuyomi.core.ui.components.TsuyomiCheckboxRow
+import org.tsuyomi.core.ui.components.TsuyomiMeasuredTextPager
+import org.tsuyomi.core.ui.components.TsuyomiMenuItem
+import org.tsuyomi.core.ui.components.rememberTsuyomiMeasuredPagerState
 import org.tsuyomi.core.ui.components.TsuyomiButton
 import org.tsuyomi.core.ui.components.TsuyomiButtonStyle
 import org.tsuyomi.core.ui.components.TsuyomiMeasuredPager
@@ -379,13 +388,14 @@ private fun NavGraphBuilder.remoteLibraryRoute(
     owner: SourceRouteOwner,
     libraryFlow: LibraryFlowController,
 ) {
-    listOf(Routes.RemoteLibrary, Routes.LibraryMirror, Routes.LibraryMirrorFolder).forEach { routePattern ->
+    listOf(Routes.LibraryMirror, Routes.LibraryMirrorFolder).forEach { routePattern ->
         appDestination(routePattern) { entry ->
         val scope = rememberCoroutineScope()
         val mirrorBindingId = entry.arguments?.getString("bindingId")
         val mirrorTargetId = entry.arguments?.getString("targetId")
-        fun currentMirrorPackage() = if (mirrorBindingId == null) owner.installer.activePackage
-            else owner.installer.trustedInstalledPackages.firstOrNull { it.manifest.sourceId.value == mirrorBindingId }
+        fun currentMirrorPackage() = mirrorBindingId?.let { sourceId ->
+            owner.installer.trustedInstalledPackages.firstOrNull { it.manifest.sourceId.value == sourceId }
+        }
         val mirrorPackage = currentMirrorPackage()
         val application = owner.flow.applicationContext as TsuyomiApplication
         val handoverRevision by application.sourceCredentials.handoverChanges.collectAsState()
@@ -406,14 +416,21 @@ private fun NavGraphBuilder.remoteLibraryRoute(
         )
         val visibleTargetId = mirrorTargetId
         val groupingEnabled = visibleTargetId != null || mirrorBindingId?.let(libraryFlow::isWebsiteGroupingEnabled) == true
-        val legacyPullDisabled = mirrorDisabledReason(owner, mirrorBindingId ?: mirrorPackage?.manifest?.sourceId?.value)
+        val legacyPullDisabled = mirrorDisabledReason(owner, mirrorBindingId)
         val currentMirrorEntry by navController.currentBackStackEntryAsState()
-        LaunchedEffect(remote, visibleTargetId, mirrorPackage, currentMirrorEntry === entry) {
+        LaunchedEffect(remote, visibleTargetId, mirrorPackage, currentMirrorEntry === entry, handoverGeneration, legacyPullDisabled) {
             if (currentMirrorEntry !== entry) return@LaunchedEffect
-            mirrorPackage?.let {
-                owner.flow.open(it)
-                remote.restore(it.manifest.sourceId.value)
+            mirrorPackage?.let { pkg ->
+                owner.flow.open(pkg)
+                remote.restore(pkg.manifest.sourceId.value)
                 remote.selectTarget(visibleTargetId)
+                val hasRetainedCache = remote.hasCurrentMirror() && (remote.books.isNotEmpty() || remote.status == RemoteLibraryRouteStatus.Empty)
+                if (hasRetainedCache && legacyPullDisabled == null && handoverGeneration != null &&
+                    owner.flow.shouldAutoRefreshLegacyMirror(pkg)
+                ) {
+                    remote.refresh(intent = SourceRequestIntent.FOLDER_PULL) { navController.currentBackStackEntry === entry }
+                    owner.notifyLibraryChanged()
+                }
             }
         }
         val mirrorMounted = remote.hasCurrentMirror()
@@ -469,7 +486,8 @@ private fun NavGraphBuilder.remoteLibraryRoute(
                 status.added,
             )
             is RemoteLibraryRouteStatus.Mutation -> {
-                val operation = if (status.operation == "remove") "从网站收藏移除" else "移动网站收藏"
+                val siteLabel = mirrorPackage?.manifest?.displayName?.takeIf(String::isNotBlank) ?: mirrorBindingId.orEmpty()
+                val operation = if (status.operation == "remove") stringResource(R.string.source_mirror_unfavorite_site, siteLabel) else "移动网站收藏"
                 when (val result = status.result) {
                     RemoteMutationUiResult.Confirmed -> status.targetName?.let { "已${operation}至「$it」" } ?: "已完成：$operation"
                     RemoteMutationUiResult.CurrentStateObserved -> "已刷新当前状态；请核对后继续操作"
@@ -483,18 +501,24 @@ private fun NavGraphBuilder.remoteLibraryRoute(
         }
         val pinFailureMessage = stringResource(R.string.library_read_failure_safe)
         val artwork = remember(mirrorPackage, owner.credentialGeneration, owner.flow.mediaRetirement, handoverGeneration) { FavoriteMirrorArtwork() }
-        var refreshingBooks by remember(mirrorPackage, owner.credentialGeneration, handoverGeneration) { mutableStateOf(false) }
-        var bookRefreshMessage by remember(mirrorPackage, owner.credentialGeneration, handoverGeneration) { mutableStateOf<String?>(null) }
+        var statusNotice by remember(mirrorPackage, owner.credentialGeneration, handoverGeneration) { mutableStateOf<String?>(null) }
         val canRefreshBooks = mirrorPackage?.manifest?.sourceId?.value?.let(owner.installer::isSourceEnabled) == true
+        val deviceOnline = owner.flow.isDeviceOnline()
         val resources = LocalResources.current
+        val resolvedSourceId = mirrorBindingId.orEmpty()
+        val resolvedSourceName = mirrorPackage?.manifest?.displayName.orEmpty()
+        val selectedMirrorIds = if (mirrorMounted) remote.selectedIds else emptySet()
+        BackHandler(enabled = currentMirrorEntry?.id == entry.id && selectedMirrorIds.isNotEmpty()) {
+            remote.clearSelection()
+        }
         RemoteLibraryScreen(
-            sourceId = mirrorBindingId ?: mirrorPackage?.manifest?.sourceId?.value.orEmpty(),
-            sourceName = mirrorPackage?.manifest?.displayName.orEmpty(),
+            sourceId = resolvedSourceId,
+            sourceName = resolvedSourceName,
             books = visibleBooks,
-            selectedIds = if (mirrorMounted) remote.selectedIds else emptySet(),
+            selectedIds = selectedMirrorIds,
             state = viewState,
-            message = if (refreshingBooks) stringResource(R.string.modern_source_loading)
-                else bookRefreshMessage ?: legacyPullDisabled?.let { modernFailureMessage(it) } ?: message,
+            message = statusNotice ?: legacyPullDisabled?.let { modernFailureMessage(it) } ?: message
+                ?: if (!deviceOnline && visibleBooks.isNotEmpty()) stringResource(R.string.source_mirror_offline_cache_notice) else null,
             refreshFailure = status is RemoteLibraryRouteStatus.Failure && visibleBooks.isNotEmpty(),
             onNavigateUp = { navController.navigateUp() },
             onRefresh = if (refreshUnavailable || handoverGeneration == null || remote.loading) null else ({ scope.launch(Dispatchers.Main.immediate) {
@@ -502,8 +526,8 @@ private fun NavGraphBuilder.remoteLibraryRoute(
                 if (navController.currentBackStackEntry !== entry ||
                     SourceGatewayFactory.ownerGeneration(application, expected) != handoverGeneration ||
                     !owner.flow.controlledBrowserOwner(expected)()) return@launch
-                bookRefreshMessage = null
-                remote.refresh { navController.currentBackStackEntry === entry }
+                statusNotice = null
+                remote.refresh(intent = SourceRequestIntent.FOLDER_PULL) { navController.currentBackStackEntry === entry }
                 libraryFlow.reload(pinFailureMessage)
             } }),
             onToggleSelection = remote::toggleSelection,
@@ -522,8 +546,8 @@ private fun NavGraphBuilder.remoteLibraryRoute(
                 }
             },
             onOpenTarget = { targetId ->
-                if (groupingEnabled && mounted() && targets.any { it.targetId == targetId }) {
-                    navController.navigate(Routes.libraryMirrorFolder(mirrorBindingId.orEmpty(), targetId))
+                if (mirrorBindingId != null && groupingEnabled && mounted() && targets.any { it.targetId == targetId }) {
+                    navController.navigate(Routes.libraryMirrorFolder(mirrorBindingId, targetId))
                 }
             },
             groupingEnabled = groupingEnabled,
@@ -560,26 +584,12 @@ private fun NavGraphBuilder.remoteLibraryRoute(
                     owner.notifyLibraryChanged()
                 }
             },
-            onRefreshSelectedBooks = if (!canRefreshBooks || refreshingBooks || remote.loading) null else ({ books ->
-                scope.launch(Dispatchers.Main.immediate) {
-                    val expected = mirrorPackage ?: return@launch
-                    val captured = owner.flow.controlledBrowserOwner(expected)
-                    fun current() = navController.currentBackStackEntry === entry && captured()
-                    if (refreshingBooks || !current() || !mounted()) return@launch
-                    refreshingBooks = true
-                    bookRefreshMessage = null
-                    try {
-                        val count = owner.flow.refreshFavoriteBooks(expected, books) { current() && mounted() }
-                        if (!current()) return@launch
-                        remote.restore(expected.manifest.sourceId.value)
-                        if (!current()) return@launch
-                        owner.notifyLibraryChanged()
-                        bookRefreshMessage = resources.getString(R.string.source_favorite_books_refreshed, count, books.size - count)
-                    } finally { refreshingBooks = false }
-                }
+            onCheckUpdates = if (!canRefreshBooks || handoverGeneration == null || resolvedSourceId.isBlank()) null else ({
+                application.updateScheduler.enqueueManual(resolvedSourceId)
+                statusNotice = resources.getString(R.string.source_mirror_updates_enqueued, resolvedSourceName.ifBlank { resolvedSourceId })
             }),
             coverState = { book -> artwork.coverState(owner.flow, book, mirrorPackage, navController, entry,
-                foreground = currentMirrorEntry === entry, resolveMissing = canRefreshBooks && !refreshingBooks && !remote.loading,
+                foreground = currentMirrorEntry === entry, resolveMissing = canRefreshBooks && !remote.loading && deviceOnline,
                 mounted = ::mounted) },
         )
         }
@@ -998,9 +1008,14 @@ internal fun NavGraphBuilder.detailRoute(
             } else {
                 defaultRemoteTarget(destinationTargets)
             }
+        val detailResources = LocalResources.current
+        var pendingWebsiteAdd by remember(summary?.identity, packageInfo?.packageSha256, owner.credentialGeneration) {
+            mutableStateOf<PendingWebsiteAdd?>(null)
+        }
         suspend fun applyWebsiteDestination(
             book: org.tsuyomi.shared.sourcecontract.SourceBookSummary,
             targetId: String?,
+            pinLocally: Boolean,
         ) {
             partialMoveTargetName = null
             val target = selectedWebsiteTarget(targetId)
@@ -1014,20 +1029,47 @@ internal fun NavGraphBuilder.detailRoute(
                 target.targetId,
                 target.displayName,
                 defaultTarget.targetId,
+                pinLocally = pinLocally,
             )) {
+                RemoteTargetedAddResult.PinnedPendingRemoteVerify -> {
+                    showDestinationMessage(detailResources.getString(R.string.website_add_pinned_pending_verify))
+                }
                 RemoteTargetedAddResult.Unresolved -> showDestinationMessage("网站结果待确认")
                 RemoteTargetedAddResult.Cancelled -> showDestinationMessage("操作已取消")
                 is RemoteTargetedAddResult.Failure -> showDestinationFailure(result.safeCode)
             }
             owner.notifyLibraryChanged()
         }
-        suspend fun applyFlatFavorite(book: org.tsuyomi.shared.sourcecontract.SourceBookSummary,
-            lease: org.tsuyomi.source.extensionmanager.SourceFavoriteWriteLease) {
-            detail.addBookToWebsite(book, lease)
+        fun requestLegacyWebsiteAdd(
+            book: org.tsuyomi.shared.sourcecontract.SourceBookSummary,
+            targetId: String?,
+        ) {
+            if (detail.localState.inLibrary) {
+                scope.launch { applyWebsiteDestination(book, targetId, pinLocally = false) }
+            } else {
+                val target = selectedWebsiteTarget(targetId)
+                pendingWebsiteAdd = PendingWebsiteAdd.Legacy(
+                    book = book,
+                    targetId = targetId,
+                    targetName = target?.displayName?.takeIf { websiteGroupingEnabled },
+                )
+            }
+        }
+        suspend fun applyFlatFavorite(
+            book: org.tsuyomi.shared.sourcecontract.SourceBookSummary,
+            lease: org.tsuyomi.source.extensionmanager.SourceFavoriteWriteLease,
+            pinLocally: Boolean,
+        ) {
+            detail.addBookToWebsite(book, lease, pinLocalBook = pinLocally)
             if (detail.selectedBook?.identity == book.identity && modern.canPublishFavoriteResult(book.identity) &&
                 detail.mutation?.operation == org.tsuyomi.feature.book.DetailMutationOperation.ADD_TO_REMOTE &&
-                detail.mutation?.phase == org.tsuyomi.feature.book.DetailMutationPhase.SUCCESS)
+                detail.mutation?.phase == org.tsuyomi.feature.book.DetailMutationPhase.SUCCESS) {
                 entry.savedStateHandle[RemoteBookMembershipKey] = true
+                if (pinLocally) {
+                    owner.notifyLibraryChanged()
+                    showDestinationMessage(detailResources.getString(R.string.website_add_confirmed_and_pinned))
+                }
+            }
         }
         fun requestFlatFavorite(capturedLease: org.tsuyomi.source.extensionmanager.SourceFavoriteWriteLease? = null) {
             val book = summary ?: return
@@ -1039,8 +1081,12 @@ internal fun NavGraphBuilder.detailRoute(
                 return
             }
             modernActionLease = lease
-            val selection = owner.flow.favoriteSelectionOwner(book)
-            scope.launch { if (selection() && navController.currentBackStackEntry === entry) applyFlatFavorite(book, lease) }
+            if (detail.localState.inLibrary) {
+                val selection = owner.flow.favoriteSelectionOwner(book)
+                scope.launch { if (selection() && navController.currentBackStackEntry === entry) applyFlatFavorite(book, lease, pinLocally = false) }
+            } else {
+                pendingWebsiteAdd = PendingWebsiteAdd.Modern(book = book, lease = lease)
+            }
         }
         LaunchedEffect(remoteDestinationRequest, requestedPackage.first, packageInfo?.packageSha256) {
             if (remoteDestinationRequest <= 0L || !requestedPackage.first) return@LaunchedEffect
@@ -1275,11 +1321,7 @@ internal fun NavGraphBuilder.detailRoute(
                     },
                     onApplyWebsite = if (modernFavorites) null else { targetId ->
                         selectedWebsiteTargetId = targetId
-                        summary?.let { book ->
-                            scope.launch {
-                                applyWebsiteDestination(book, targetId)
-                            }
-                        }
+                        summary?.let { book -> requestLegacyWebsiteAdd(book, targetId) }
                     },
                     onDismiss = dismissMenu,
                     onApplyFlatWebsite = if (modernFavorites) ({ requestFlatFavorite() }) else null,
@@ -1317,7 +1359,7 @@ internal fun NavGraphBuilder.detailRoute(
             },
             onRequestRemoveFromLibrary = onRequestRemoveFromLibrary,
             onRetry = { owner.flow.retryFailedVisibleCovers(); scope.launch { packageInfo?.let { detail.restore(it) } ?: detail.sourceUnavailable() } },
-            onRetryDirectory = { owner.flow.retryFailedVisibleCovers(); scope.launch { detail.loadDirectory() } },
+            onRetryDirectory = { owner.flow.retryFailedVisibleCovers(); scope.launch { detail.loadDirectory(manualRefresh = true) } },
             onOpenDirectoryVerification = { openDetailVerification(detailFailed = false) },
             onUseOfflineCache = { scope.launch { detail.loadAll(offlineOnly = true) } },
             onOpenVerification = { openDetailVerification(detailFailed = detail.state is SourceBookState.Failure) },
@@ -1362,41 +1404,151 @@ internal fun NavGraphBuilder.detailRoute(
         }
         if (noticeDirectory != null) DirectoryUnavailableNotice(entry, navController, noticeDirectory)
         }
-        if (remoteMoveTargetSelectionVisible && summary != null) {
+        val detailSiteName = packageInfo?.manifest?.displayName?.takeIf(String::isNotBlank)
+            ?: summary?.identity?.sourceId.orEmpty()
+        pendingWebsiteAdd?.let { pending ->
+            val eInk = LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK
+            var alsoPinLocal by rememberSaveable(
+                pending.book.identity.storageKey,
+                (pending as? PendingWebsiteAdd.Legacy)?.targetId,
+            ) { mutableStateOf(true) }
+            val bodyText = when (pending) {
+                is PendingWebsiteAdd.Legacy -> pending.targetName?.let { targetName ->
+                    stringResource(R.string.website_add_confirm_target_message, pending.book.title, detailSiteName, targetName)
+                } ?: stringResource(R.string.website_add_confirm_message, pending.book.title, detailSiteName)
+                is PendingWebsiteAdd.Modern -> stringResource(R.string.website_add_confirm_message, pending.book.title, detailSiteName)
+            }
+            val pinCheckboxRow: @Composable () -> Unit = {
+                val pinLabel = stringResource(R.string.website_add_also_pin_local)
+                val pinHint = stringResource(R.string.website_add_also_pin_local_hint)
+                TsuyomiCheckboxRow(
+                    label = pinLabel,
+                    checked = alsoPinLocal,
+                    onCheckedChange = { alsoPinLocal = it },
+                    modifier = Modifier.fillMaxWidth().testTag("detail-website-add-pin-local-checkbox"),
+                    labelContent = {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(pinLabel, style = MaterialTheme.typography.bodyLarge)
+                            Text(
+                                pinHint,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    },
+                )
+            }
             TsuyomiDialog(
-                onDismissRequest = { remoteMoveTargetSelectionVisible = false },
-                title = "移动网站收藏",
+                onDismissRequest = {
+                    if (pending is PendingWebsiteAdd.Modern && modernActionLease === pending.lease) modernActionLease = null
+                    pendingWebsiteAdd = null
+                },
+                title = stringResource(R.string.website_add_confirm_title, detailSiteName),
+                text = if (eInk) null else bodyText,
                 body = {
-                    val targetButton: @Composable (Int) -> Unit = { index ->
-                        val target = destinationTargets[index]
-                        TsuyomiButton(text = target.displayName, style = TsuyomiButtonStyle.TEXT, onClick = {
-                            remoteMoveTargetSelectionVisible = false
-                            scope.launch {
-                                detail.moveSelectedBookOnWebsite(target.targetId, target.displayName)
-                                owner.notifyLibraryChanged()
-                            }
-                        })
-                    }
-                    if (LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK) {
+                    if (eInk) {
                         TsuyomiMeasuredPager(
-                            itemCount = destinationTargets.size,
-                            itemKey = { destinationTargets[it].targetId },
-                            itemContent = targetButton,
+                            itemCount = 2,
+                            itemKey = { "website-add:$it" },
+                            modifier = Modifier.fillMaxWidth().weight(1f, fill = false).testTag("detail-website-add-pager"),
                             fillViewport = false,
+                            itemContent = { idx ->
+                                if (idx == 0) TsuyomiMeasuredTextPager(bodyText, fillViewport = false, alwaysShowPageControls = false)
+                                else pinCheckboxRow()
+                            },
                         )
                     } else {
-                        Column { destinationTargets.indices.forEach { targetButton(it) } }
+                        pinCheckboxRow()
                     }
                 },
+                confirmLabel = stringResource(R.string.website_add_confirm_action),
+                dismissLabel = "取消",
+                onConfirm = {
+                    val pinChoice = alsoPinLocal
+                    pendingWebsiteAdd = null
+                    when (pending) {
+                        is PendingWebsiteAdd.Legacy -> scope.launch {
+                            applyWebsiteDestination(pending.book, pending.targetId, pinLocally = pinChoice)
+                        }
+                        is PendingWebsiteAdd.Modern -> {
+                            val selection = owner.flow.favoriteSelectionOwner(pending.book)
+                            scope.launch {
+                                if (selection() && navController.currentBackStackEntry === entry) {
+                                    applyFlatFavorite(pending.book, pending.lease, pinLocally = pinChoice)
+                                }
+                            }
+                        }
+                    }
+                },
+            )
+        }
+        if (remoteMoveTargetSelectionVisible && summary != null) {
+            val eInk = LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK
+            var pickedMoveTargetId by rememberSaveable(summary.identity.storageKey) {
+                mutableStateOf(selectedWebsiteTargetId ?: destinationTargets.firstOrNull()?.targetId.orEmpty())
+            }
+            TsuyomiDialog(
+                onDismissRequest = { remoteMoveTargetSelectionVisible = false },
+                title = "移至网站分组",
+                body = {
+                    if (eInk) {
+                        TsuyomiMeasuredPager(
+                            itemCount = destinationTargets.size,
+                            itemKey = { "detail-move:${destinationTargets[it].targetId}" },
+                            modifier = Modifier.fillMaxWidth().weight(1f, fill = false).testTag("detail-move-target-pager"),
+                            fillViewport = false,
+                            state = rememberTsuyomiMeasuredPagerState(pickedMoveTargetId.takeIf(String::isNotEmpty)?.let { "detail-move:$it" }),
+                            itemContent = { index ->
+                                val target = destinationTargets[index]
+                                TsuyomiMenuItem(
+                                    label = target.displayName,
+                                    onClick = { pickedMoveTargetId = target.targetId },
+                                    selected = pickedMoveTargetId == target.targetId,
+                                    modifier = Modifier.testTag("detail-move-target-${target.targetId}"),
+                                )
+                            },
+                        )
+                    } else {
+                        Column {
+                            destinationTargets.forEach { target ->
+                                TsuyomiButton(
+                                    text = target.displayName,
+                                    style = TsuyomiButtonStyle.TEXT,
+                                    modifier = Modifier.fillMaxWidth().testTag("detail-move-target-${target.targetId}"),
+                                    onClick = {
+                                        remoteMoveTargetSelectionVisible = false
+                                        scope.launch {
+                                            detail.moveSelectedBookOnWebsite(target.targetId, target.displayName)
+                                            owner.notifyLibraryChanged()
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                    }
+                },
+                confirmLabel = if (eInk) "确认移动" else null,
+                onConfirm = if (eInk) ({
+                    val picked = destinationTargets.firstOrNull { it.targetId == pickedMoveTargetId }
+                    remoteMoveTargetSelectionVisible = false
+                    if (picked != null) {
+                        scope.launch {
+                            detail.moveSelectedBookOnWebsite(picked.targetId, picked.displayName)
+                            owner.notifyLibraryChanged()
+                        }
+                    }
+                }) else null,
+                confirmEnabled = eInk && pickedMoveTargetId.isNotEmpty(),
                 dismissLabel = "取消",
             )
         }
         if (remoteRemoveConfirmationVisible && summary != null) {
+            val unfavoriteLabel = stringResource(R.string.source_mirror_unfavorite_site, detailSiteName)
             TsuyomiDialog(
                 onDismissRequest = { remoteRemoveConfirmationVisible = false },
-                title = "从网站收藏移除",
-                text = "将从当前网站收藏移除《${summary.title}》。本地书架与本地阅读数据不会被删除。",
-                confirmLabel = "确认移除",
+                title = unfavoriteLabel,
+                text = stringResource(R.string.source_mirror_unfavorite_confirm_message, detailSiteName, summary.title),
+                confirmLabel = unfavoriteLabel,
                 dismissLabel = "取消",
                 destructive = true,
                 onConfirm = {
@@ -1427,6 +1579,21 @@ internal fun NavGraphBuilder.detailRoute(
             )
         }
     }
+}
+
+private sealed interface PendingWebsiteAdd {
+    val book: org.tsuyomi.shared.sourcecontract.SourceBookSummary
+
+    data class Legacy(
+        override val book: org.tsuyomi.shared.sourcecontract.SourceBookSummary,
+        val targetId: String?,
+        val targetName: String?,
+    ) : PendingWebsiteAdd
+
+    data class Modern(
+        override val book: org.tsuyomi.shared.sourcecontract.SourceBookSummary,
+        val lease: org.tsuyomi.source.extensionmanager.SourceFavoriteWriteLease,
+    ) : PendingWebsiteAdd
 }
 
 @Composable

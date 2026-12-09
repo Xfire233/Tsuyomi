@@ -12,6 +12,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import org.tsuyomi.core.database.ReadableMirrorOwner
 import org.tsuyomi.core.database.RoomLibraryRepository
 import org.tsuyomi.core.files.QuotaFileStore
 import org.tsuyomi.core.files.StorageQuota
@@ -22,6 +23,7 @@ import org.tsuyomi.core.network.DirectActionTokenRegistry
 import org.tsuyomi.core.security.CredentialStorageException
 import org.tsuyomi.shared.librarydomain.UpdateAccess
 import org.tsuyomi.shared.librarydomain.UpdateReadAuthority
+import org.tsuyomi.shared.librarydomain.UpdateMirrorMembership
 import org.tsuyomi.shared.librarydomain.UpdateRequest
 import org.tsuyomi.shared.librarydomain.UpdateResultScope
 import org.tsuyomi.shared.librarydomain.UpdateSourceAdmission
@@ -71,36 +73,108 @@ internal class UpdateSourceRuntime(
     override suspend fun current(sourceId: String): UpdateSourceAdmission = when (val status = sourceStatus(sourceId)) {
         is UpdateSourceStatus.Unavailable -> UpdateSourceAdmission(null, unavailableReason = status.reason)
         is UpdateSourceStatus.Ready -> UpdateSourceAdmission(
-            requireNotNull(status.source.lease.updateReadAuthority),
+            read = requireNotNull(status.source.lease.updateReadAuthority),
+            mirror = status.source.lease.let { lease ->
+                val owner = lease.durableOwner
+                val alignment = lease.resultCacheScope
+                if (!owner.isNullOrBlank() && !alignment.isNullOrBlank()) {
+                    UpdateMirrorMembership(owner, alignment)
+                } else {
+                    null
+                }
+            },
             publicationStamp = status.source.lease.handoverGeneration,
-            unavailableReason = "updates-not-supported".takeIf { status.source.packageInfo.manifest.capabilities.updateCheck?.version != 2 },
+            unavailableReason = "updates-not-supported".takeIf {
+                status.source.packageInfo.manifest.capabilities.updateCheck?.version != 2
+            },
         )
     }
-
+    private val extensionStore = InstalledExtensionStore(
+        QuotaFileStore(
+            roots = StorageRoots.from(applicationContext),
+            root = StorageRoot.NO_BACKUP,
+            namespace = "extensions",
+            quota = StorageQuota(maxBytes = 64L * 1024 * 1024, maxEntries = 16),
+        ),
+    )
     private val installer = ExtensionInstaller(
         verifier = HxpArchiveVerifier(OfficialRepositoryConfiguration.publisherKeys(repositoryClient, application)),
-        store = InstalledExtensionStore(
-            QuotaFileStore(
-                roots = StorageRoots.from(applicationContext),
-                root = StorageRoot.NO_BACKUP,
-                namespace = "extensions",
-                quota = StorageQuota(maxBytes = 64L * 1024 * 1024, maxEntries = 16),
-            ),
-        ),
+        store = extensionStore,
         stagingDirectory = File(applicationContext.cacheDir, "hxp-update-staging"),
         packageExecutionTrust = application.packageTrust,
     )
     private val credentialRevisions = mutableMapOf<String, Pair<String, Long>>()
-
-    /** Keep background discovery local until the owner-qualified mirror acceptance is complete. */
-    suspend fun candidates(request: UpdateRequest = UpdateRequest()): UpdateCandidateCapture = UpdateCandidateCapture(
-        libraryRepository.libraryEntries().mapNotNull { entry ->
+    suspend fun candidates(request: UpdateRequest = UpdateRequest()): UpdateCandidateCapture {
+        val pinnedCandidates = libraryRepository.libraryEntries().mapNotNull { entry ->
             val identity = entry.book.identity as? BookIdentity.Remote ?: return@mapNotNull null
             if (!request.includes(identity.sourceId)) return@mapNotNull null
             // Independently pinned local entries keep their local title for update reports.
             UpdateCandidate(identity, entry.book.title)
-        },
-    )
+        }
+        val mirrorRootIds = libraryRepository.remoteMirrorSourceRoots().keys
+        val installedSourceIds = withContext(Dispatchers.IO) {
+            extensionStore.installedSourceIds().map { it.value }
+        }
+        val candidateMirrorSourceIds = (installedSourceIds + mirrorRootIds).distinct().filter(request::includes)
+        val mirrorCandidates = mutableListOf<UpdateCandidate>()
+        val unavailableMirrors = linkedMapOf<String, String>()
+        for (sourceId in candidateMirrorSourceIds) {
+            when (val status = sourceStatus(sourceId)) {
+                is UpdateSourceStatus.Unavailable -> {
+                    if (sourceId in mirrorRootIds) {
+                        unavailableMirrors[sourceId] = status.reason
+                    }
+                }
+                is UpdateSourceStatus.Ready -> {
+                    val packageInfo = status.source.packageInfo
+                    val supportsMirrors = packageInfo.hasWebsiteFavorites ||
+                        packageInfo.sourcePolicy?.favorites != null ||
+                        sourceId in mirrorRootIds
+                    if (!supportsMirrors) continue
+                    val lease = status.source.lease
+                    val owner = lease.durableOwner
+                    val alignment = lease.resultCacheScope
+                    val mirror = if (!owner.isNullOrBlank() && !alignment.isNullOrBlank()) {
+                        UpdateMirrorMembership(owner, alignment)
+                    } else {
+                        null
+                    }
+                    if (mirror == null) {
+                        if (!owner.isNullOrBlank() &&
+                            libraryRepository.activeMirrorEntries(mapOf(sourceId to owner)).isNotEmpty()
+                        ) {
+                            unavailableMirrors[sourceId] = "mirror-reverification-required"
+                        }
+                        continue
+                    }
+                    val alignedBinding = libraryRepository.remoteMirrorBindings(
+                        mapOf(sourceId to ReadableMirrorOwner(mirror.durableOwner, mirror.alignment)),
+                    ).firstOrNull()
+                    if (alignedBinding == null) {
+                        if (libraryRepository.mirrorSnapshotUpdatedAt(sourceId, mirror.durableOwner) != null) {
+                            unavailableMirrors[sourceId] = "mirror-reverification-required"
+                        }
+                        continue
+                    }
+                    if (alignedBinding.frozen) {
+                        unavailableMirrors[sourceId] = "mirror-frozen"
+                        continue
+                    }
+                    for (entry in libraryRepository.activeMirrorEntries(mapOf(sourceId to mirror.durableOwner))) {
+                        val identity = entry.book.identity as? BookIdentity.Remote ?: continue
+                        mirrorCandidates += UpdateCandidate(
+                            identity = identity,
+                            title = entry.book.title,
+                            localPin = false,
+                            mirror = mirror,
+                            readAuthority = lease.updateReadAuthority,
+                        )
+                    }
+                }
+            }
+        }
+        return UpdateCandidateCapture(pinnedCandidates + mirrorCandidates, unavailableMirrors)
+    }
 
     suspend fun currentSource(sourceId: String, requireEnabled: Boolean = true): UpdateSource? = when (val status = sourceStatus(sourceId, requireEnabled)) {
         is UpdateSourceStatus.Ready -> status.source
@@ -128,17 +202,24 @@ internal class UpdateSourceRuntime(
         val credentialRevision: String
         val credentialStorageRevision: String
         val resultCacheScope: String?
+        val durableOwner: String?
         val resultScope: UpdateResultScope
         try {
             credentialRevision = credentialAuthority(applicationContext, packageInfo)
             credentialStorageRevision = SourceGatewayFactory.credentialStorageRevision(applicationContext, packageInfo)
             resultCacheScope = SourceGatewayFactory.mirrorAlignment(applicationContext, packageInfo)
             val capabilities = packageInfo.manifest.capabilities
+            val mirrorCapable = packageInfo.hasWebsiteFavorites || packageInfo.sourcePolicy?.favorites != null
+            durableOwner = if (capabilities.cookies.origins.isNotEmpty() || capabilities.webLogin.enabled || mirrorCapable) {
+                SourceGatewayFactory.durableOwner(applicationContext, packageInfo)
+            } else {
+                null
+            }
             resultScope = if (capabilities.cookies.origins.isEmpty() && !capabilities.webLogin.enabled) {
                 // The signed native gateway cannot attach, import or evolve any site credentials.
                 UpdateResultScope.Public
             } else {
-                val owner = SourceGatewayFactory.durableOwner(applicationContext, packageInfo)
+                val owner = requireNotNull(durableOwner)
                 UpdateResultScope.Owner(if (resultCacheScope != null) owner else {
                     // No authenticated handover lineage: do not reuse an unproven prior login's baseline.
                     SourceSearchStore.digest("legacy-update-owner-v1\u0000$owner\u0000$credentialStorageRevision")
@@ -180,6 +261,7 @@ internal class UpdateSourceRuntime(
                     handoverGeneration = handoverGeneration,
                     resultCacheScope = resultCacheScope,
                     updateReadAuthority = authority,
+                    durableOwner = durableOwner,
                 ),
             ),
         )
@@ -215,6 +297,7 @@ internal data class UpdateSourceLease(
     val handoverGeneration: String? = null,
     val resultCacheScope: String? = null,
     val updateReadAuthority: UpdateReadAuthority? = null,
+    val durableOwner: String? = null,
 )
 
 internal data class UpdateSource(

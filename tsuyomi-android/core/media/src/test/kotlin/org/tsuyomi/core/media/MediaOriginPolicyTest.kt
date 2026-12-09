@@ -41,6 +41,19 @@ class MediaOriginPolicyTest {
         }
     }
 
+    @Test
+    fun coverMemoryBudgetScalesWithHeapClassWithinBounds() {
+        val mib = 1024 * 1024
+        assertEquals(32 * mib, computeCoverMemoryBudgetBytes(0))
+        assertEquals(32 * mib, computeCoverMemoryBudgetBytes(128))
+        assertEquals(32 * mib, computeCoverMemoryBudgetBytes(160))
+        assertEquals((192L * mib * 18L / 100L).toInt(), computeCoverMemoryBudgetBytes(192))
+        assertEquals((256L * mib * 18L / 100L).toInt(), computeCoverMemoryBudgetBytes(256))
+        assertEquals((384L * mib * 18L / 100L).toInt(), computeCoverMemoryBudgetBytes(384))
+        assertEquals((512L * mib * 18L / 100L).toInt(), computeCoverMemoryBudgetBytes(512))
+        assertEquals(96 * mib, computeCoverMemoryBudgetBytes(1024))
+    }
+
     private fun assertFails(expected: MediaFailure, block: () -> Unit) {
         val failure = runCatching(block).exceptionOrNull() as MediaLoadException
         assertEquals(expected, failure.failure)

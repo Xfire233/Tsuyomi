@@ -26,7 +26,8 @@
     <string name="book_unresolved_move_marker_description">网站收藏移动结果待确认</string>
     <string name="book_unresolved_remove_marker_description">网站收藏移除结果待确认</string>
     <string name="book_unresolved_marker_description">网站收藏操作结果待确认</string>
-    <string name="book_remove_from_remote">从网站收藏移除</string>
+    <string name="book_remove_from_remote">从网站取消收藏</string>
+    <string name="book_remove_from_remote_site">从%1$s取消收藏</string>
     <string name="book_continue_reading">继续阅读</string>
     <string name="book_start_reading">开始阅读</string>
     <string name="book_quick_to_bottom">快速到底</string>

@@ -122,6 +122,7 @@ fun BookDetailTopBar(
     onOpenWebsite: (() -> Unit)? = null,
     cacheAvailable: Boolean = directoryAvailable,
     refreshWebsiteFavorites: TsuyomiOverflowAction? = null,
+    sourceDisplayName: String? = null,
 ) {
     val actions = buildList {
         if (cacheAvailable) add(
@@ -147,7 +148,10 @@ fun BookDetailTopBar(
             add(TsuyomiOverflowAction(stringResource(R.string.book_move_remote), onMoveRemote))
         }
         if (remoteRemoveAvailable) {
-            add(TsuyomiOverflowAction(stringResource(R.string.book_remove_from_remote), onRemoveFromRemote, destructive = true))
+            val removeRemoteLabel = sourceDisplayName?.trim()?.takeIf { it.isNotEmpty() }?.let { site ->
+                stringResource(R.string.book_remove_from_remote_site, site)
+            } ?: stringResource(R.string.book_remove_from_remote)
+            add(TsuyomiOverflowAction(removeRemoteLabel, onRemoveFromRemote, destructive = true))
         }
         onOpenWebsite?.let { callback ->
             add(TsuyomiOverflowAction(stringResource(R.string.book_open_source_website), callback))
@@ -1015,7 +1019,7 @@ internal fun mutationMessage(status: DetailMutationStatus): String {
         DetailMutationOperation.ADD_TAG -> stringResource(R.string.book_mutation_tag)
         DetailMutationOperation.TOGGLE_READ_LATER -> stringResource(R.string.book_mutation_read_later)
         DetailMutationOperation.ADD_TO_REMOTE -> "加入网站收藏"
-        DetailMutationOperation.REMOVE_FROM_REMOTE -> "从网站收藏移除"
+        DetailMutationOperation.REMOVE_FROM_REMOTE -> "从网站取消收藏"
         DetailMutationOperation.MOVE_REMOTE -> "移动网站收藏"
         DetailMutationOperation.RECONCILE_RETRY -> "重试网站收藏同步"
     }

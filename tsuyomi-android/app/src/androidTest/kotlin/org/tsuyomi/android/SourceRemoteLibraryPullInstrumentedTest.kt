@@ -189,11 +189,6 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
                 pixels[pixels.width / 2, y] == color
             })
         }
-        fun assertRefreshReceipt(ok: Int, failed: Int) {
-            val message = context.getString(R.string.source_favorite_books_refreshed, ok, failed)
-            composeRule.waitUntil(10_000) { composeRule.onAllNodesWithText(message).fetchSemanticsNodes().isNotEmpty() }
-            composeRule.onNodeWithText(message).assertIsDisplayed()
-        }
         val repository = object : org.tsuyomi.core.media.api.CoverRepository {
             override fun cached(request: org.tsuyomi.core.media.api.CoverRequest): org.tsuyomi.core.media.api.CoverUiState.Ready? = null
             override suspend fun cacheForOffline(request: org.tsuyomi.core.media.api.CoverRequest, commit: suspend (suspend () -> Unit) -> Unit) =
@@ -221,7 +216,7 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
                 assertEquals(farBook.identity, folder.last().book.identity)
                 val authority = SourceGatewayFactory.durableOwner(context, installed)
                 withContext(Dispatchers.IO) { NormalizedSourceStore(context).writeDirectory(
-                    org.tsuyomi.shared.sourcecontract.SourceDirectory(listed.identity, listOf(initialChapter)), authority) }
+                    org.tsuyomi.shared.sourcecontract.SourceDirectory(listed.identity, listOf(initialChapter)), authority, fetchedAtEpochMillis = 0L) }
                 libraryFlow = LibraryFlowController(library, application.libraryPreferencesRepository)
                 libraryFlow.setWebsiteGroupingEnabled(sourceId, true, "fixture grouping failed")
                 localBook = LocalBookFlow(application, SavedStateHandle()).also { models.put("folder-local", it) }
@@ -260,6 +255,17 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
             val firstArt = media.first { (it.sourceReference as? org.tsuyomi.core.media.api.SourceMediaReference.Cover)?.remoteBookId == listed.identity.remoteBookId }
             assertEquals(listed.canonicalUrl, firstArt.referrerUrl)
             assertEquals(MediaPurpose.PUBLIC, firstArt.purpose)
+            main {
+                val authority = SourceGatewayFactory.durableOwner(context, installed)
+                withContext(Dispatchers.IO) {
+                    NormalizedSourceStore(context).writeDetail(
+                        org.tsuyomi.shared.sourcecontract.SourceBookDetail(initialArtwork, "书籍简介", emptyList(), null),
+                        authority,
+                        packageRevision = installed.packageSha256,
+                        fetchedAtEpochMillis = 0L,
+                    )
+                }
+            }
             composeRule.onNodeWithText(listed.title).performClick()
             composeRule.waitUntil(10_000) { enteredRefresh.isCompleted }
             composeRule.onNodeWithText(listed.title).assertIsDisplayed()
@@ -284,30 +290,16 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
             }
             assertPaintedCover(Color.Green)
             composeRule.onNodeWithText(refreshedTitle).performTouchInput { longClick() }
-            composeRule.onNodeWithContentDescription("更多操作").performClick()
-            composeRule.onNodeWithText("刷新所选书籍").performClick()
-            assertRefreshReceipt(1, 0)
-            assertEquals(List(3) { listed.identity.remoteBookId }, detailReads)
-            assertEquals(List(2) { listed.identity.remoteBookId }, directoryReads)
+            assertTrue(composeRule.onAllNodesWithText("刷新所选书籍").fetchSemanticsNodes().isEmpty())
             assertEquals("The folder and its book operations must not pull membership", 1, pulls.get())
             offline.set(true)
-            composeRule.onNodeWithContentDescription("更多操作").performClick()
-            composeRule.onNodeWithText("刷新所选书籍").performClick()
-            assertRefreshReceipt(0, 1)
-            composeRule.onNodeWithText(refreshedTitle).assertIsDisplayed()
-            assertPaintedCover(Color.Green)
             composeRule.onNodeWithContentDescription("退出选择").performClick()
             composeRule.onNodeWithText(refreshedTitle).performClick()
-            composeRule.waitUntil(10_000) {
-                detailReference.get()?.directoryRefreshFailure?.code == SourceErrorCode.NETWORK_OFFLINE
-            }
             composeRule.onNodeWithText(refreshedTitle).assertIsDisplayed()
             main {
                 val detail = requireNotNull(detailReference.get())
                 assertEquals(listOf(initialChapter, latestChapter), (detail.directoryState as SourceBookState.Content).value.chapters)
             }
-            assertEquals(List(5) { listed.identity.remoteBookId }, detailReads)
-            assertEquals(List(4) { listed.identity.remoteBookId }, directoryReads)
             assertEquals(1, pulls.get())
         } finally {
             finishRefresh.complete(Unit)
@@ -661,8 +653,7 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
             controller.selectBook(selected)
 
             assertEquals(RemoteAddUiResult.Unresolved, controller.addSelectedBookToWebsite(SOURCE_FLOW_TEST_TIME.plusSeconds(1)))
-            val entry = requireNotNull(library.libraryEntries().firstOrNull { it.book.identity == selected.identity })
-            assertTrue(entry.localMembership)
+            assertFalse(library.libraryEntry(selected.identity)?.localMembership == true)
             assertEquals(RemoteReconciliationState.UNRESOLVED, library.bookReconciliation(sourceId, selected.identity.remoteBookId,
                 SourceGatewayFactory.durableOwner(context, packageInfo))?.state)
         } finally {

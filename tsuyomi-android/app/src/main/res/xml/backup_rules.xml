@@ -1,9 +1,13 @@
 <!-- SPDX-FileCopyrightText: 2026 Tsuyomi Contributors -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <full-backup-content>
-    <!-- Keystore material is platform-managed; credential ciphertext is always no-backup. -->
-    <exclude domain="root" path="no_backup/source-credentials/" />
+    <!-- Keystore material is platform-managed; Room state, source preferences, and private partitions are never portable via Auto Backup. -->
+    <exclude domain="root" path="no_backup/" />
     <exclude domain="file" path="source-credentials/" />
-    <exclude domain="database" path="source_credentials.db" />
-    <exclude domain="sharedpref" path="source_credentials.xml" />
+    <exclude domain="file" path="collection-rule-drafts/" />
+    <exclude domain="file" path="datastore/" />
+    <exclude domain="database" path="." />
+    <exclude domain="sharedpref" path="source-private-partitions.xml" />
+    <exclude domain="sharedpref" path="source-session-owners.xml" />
+    <exclude domain="sharedpref" path="source-home-v2.xml" />
 </full-backup-content>

@@ -37,6 +37,7 @@ import kotlin.math.ceil
 import kotlin.math.roundToInt
 import org.tsuyomi.core.media.api.CoverUiState
 import org.tsuyomi.core.ui.components.CoverImage
+import org.tsuyomi.core.ui.components.hasRenderableArtwork
 import org.tsuyomi.core.ui.components.LocalTsuyomiPagerItemVisible
 import org.tsuyomi.core.ui.components.TsuyomiCoverGridCard
 import org.tsuyomi.core.ui.components.currentCoverCardLayout
@@ -76,14 +77,16 @@ internal fun SearchResultRow(
                     val sourceLabel = sourceNames.labelFor(book)
                     val description = resultDescription(book.title, sourceLabel)
                     SearchCoverVisibility(book, onCoverVisibility)
+                    val resolvedCover = coverState(book)
                     TsuyomiCoverGridCard(
                         title = book.title,
                         supportingText = sourceLabel,
                         onClick = { onSelectBook(book) },
-                        cover = { CoverImage(coverState(book), Modifier.fillMaxSize()) },
+                        cover = { CoverImage(resolvedCover, Modifier.fillMaxSize()) },
                         modifier = Modifier.weight(1f).testTag("search-grid-${bookKey(book)}")
                             .semantics { contentDescription = description },
                         titleInsideCover = true,
+                        showTitleOverlay = resolvedCover.hasRenderableArtwork,
                     )
                 }
             }

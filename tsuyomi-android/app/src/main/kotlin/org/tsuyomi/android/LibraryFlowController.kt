@@ -184,6 +184,46 @@ internal class LibraryFlowController private constructor(
         private set
     var remoteRetryEnabled by mutableStateOf(false)
         private set
+    var batchUnfavoriteReport by mutableStateOf<org.tsuyomi.feature.library.BatchUnfavoriteReport?>(null)
+        private set
+    var batchUnfavoriteInFlight by mutableStateOf(false)
+        private set
+    private val batchUnfavoriteMutex = Mutex()
+    suspend fun <T> runSingleFlightBatchUnfavorite(block: suspend () -> T): T? {
+        if (!batchUnfavoriteMutex.tryLock()) return null
+        batchUnfavoriteInFlight = true
+        return try {
+            block()
+        } finally {
+            batchUnfavoriteInFlight = false
+            batchUnfavoriteMutex.unlock()
+        }
+    }
+    fun publishBatchUnfavoriteReport(report: org.tsuyomi.feature.library.BatchUnfavoriteReport?) {
+        batchUnfavoriteReport = report
+    }
+    fun dismissBatchUnfavoriteReport() {
+        batchUnfavoriteReport = null
+    }
+    fun reconcileBatchUnfavoriteOwner(currentOwner: Pair<String, String>?) {
+        val report = batchUnfavoriteReport ?: return
+        if (currentOwner == null ||
+            currentOwner.first != report.durableOwner ||
+            currentOwner.second != report.ownerGeneration
+        ) {
+            batchUnfavoriteReport = null
+        }
+    }
+    fun reconcileBatchUnfavoriteOwners(currentOwners: Map<String, Pair<String, String>?>) {
+        val report = batchUnfavoriteReport ?: return
+        val current = currentOwners[report.sourceId]
+        if (current == null ||
+            current.first != report.durableOwner ||
+            current.second != report.ownerGeneration
+        ) {
+            batchUnfavoriteReport = null
+        }
+    }
     private val reloadMutex = Mutex()
     private var tabPresentations: Map<String, LibraryTabPresentationPreferences> = emptyMap()
     private var callerTab: SystemLibraryFilter = initialFilter
@@ -227,6 +267,14 @@ internal class LibraryFlowController private constructor(
     fun retireSourceDisplay(sourceIds: Set<String>) {
         sourceDisplayRevision++
         fun retired(identity: BookIdentity) = identity is BookIdentity.Remote && identity.sourceId in sourceIds
+        for (sourceId in sourceIds) {
+            coverLeases.remove(sourceId)?.close?.invoke()
+            org.tsuyomi.core.media.api.CoverRepositoryFactory.evictSourceMemory(sourceId)
+        }
+        coverJobs.keys.filter(::retired).forEach { coverJobs.remove(it)?.cancel() }
+        requestedCoverKeys.keys.removeAll(::retired)
+        retainedCoverOrder.removeAll(::retired)
+        if (coverStates.keys.any(::retired)) coverStates = coverStates.filterKeys { !retired(it) }
         val affectedSmartIds = if (rootEntries.any { retired(it.book.identity) }) {
             collections.filter { it.kind == CollectionKind.SMART }.mapTo(hashSetOf()) { it.collectionId }
         } else emptySet()
@@ -237,7 +285,9 @@ internal class LibraryFlowController private constructor(
         rootEntries = rootEntries.map(::clearLedger)
         readLaterEntries = readLaterEntries.map(::clearLedger)
         continueEntries = continueEntries.map(::clearLedger)
-        searchableEntries = searchableEntries.map(::clearLedger)
+        searchableEntries = searchableEntries
+            .filterNot { retired(it.book.identity) && !it.localMembership && !it.readLater }
+            .map(::clearLedger)
         collectionEntryCache.replaceAll { _, entries -> entries.map(::clearLedger) }
         val localIds = rootEntries.mapTo(hashSetOf()) { it.book.identity }
         updatePresentationBooks = updatePresentationBooks.filterKeys { !retired(it) || it in localIds }
@@ -249,6 +299,7 @@ internal class LibraryFlowController private constructor(
             }, updates = state.updates.filterKeys { !retired(it) },
             updateOnlyEntries = state.updateOnlyEntries.filterNot { retired(it.book.identity) },
             updateSession = state.updateSession?.takeUnless { report -> report.reportSourceIds.any(sourceIds::contains) })
+        if (batchUnfavoriteReport?.sourceId in sourceIds) batchUnfavoriteReport = null
     }
 
 
@@ -324,9 +375,6 @@ internal class LibraryFlowController private constructor(
             else if (requestedCoverKeys[identity] == key) {
                 visibleCoverBooks.values.lastOrNull { it.identity == identity }?.let(::startCoverRequest)
             }
-            if (identity is BookIdentity.Remote && visibleCoverBooks.keys.none {
-                    (it.identity as? BookIdentity.Remote)?.sourceId == identity.sourceId && !it.url.isNullOrBlank()
-                }) coverLeases.remove(identity.sourceId)?.close?.invoke()
             trimRetainedCoverStates()
             return
         }
@@ -343,9 +391,57 @@ internal class LibraryFlowController private constructor(
     fun coverState(book: LibraryBook): CoverUiState {
         val fallback = FallbackSpec(book.title, (book.identity as? BookIdentity.Remote)?.sourceId)
         if (book.localPublication?.originalAvailable == false) return CoverUiState.Absent(fallback)
-        if (requestedCoverKeys[book.identity] != book.coverKey()) return CoverUiState.Fallback(fallback)
-        return coverStates[book.identity] ?: CoverUiState.Fallback(fallback)
+        val key = book.coverKey()
+        val matchingKey = requestedCoverKeys[book.identity] == key
+        val existing = coverStates[book.identity]?.takeIf { matchingKey }
+        if (existing != null) return existing
+        val remoteIdentity = book.identity as? BookIdentity.Remote
+        val url = book.coverUrl
+        if (remoteIdentity != null && !url.isNullOrBlank()) {
+            val leaseState = coverLeases[remoteIdentity.sourceId]?.state
+            val repository = leaseState?.repository
+            val sourceId = leaseState?.sourceId
+            val packageRevision = leaseState?.packageRevision
+            val credentialRevision = leaseState?.credentialRevision
+            if (repository != null && sourceId == remoteIdentity.sourceId &&
+                packageRevision != null && credentialRevision != null
+            ) {
+                val cached = runCatching {
+                    repository.cached(
+                        buildRemoteCoverRequest(remoteIdentity, book, url, sourceId, packageRevision, credentialRevision, fallback),
+                    )
+                }.getOrNull()
+                if (cached != null) return cached
+            }
+        }
+        return CoverUiState.Fallback(fallback)
     }
+    private fun buildRemoteCoverRequest(
+        identity: BookIdentity.Remote,
+        book: LibraryBook,
+        url: String,
+        sourceId: String,
+        packageRevision: String,
+        credentialRevision: String,
+        fallback: FallbackSpec,
+    ): CoverRequest = CoverRequest(
+        sourceId = sourceId,
+        packageRevision = packageRevision,
+        credentialRevision = credentialRevision,
+        transportUrl = url,
+        referrerUrl = book.canonicalUrl,
+        targetWidthPx = SourceCoverPresenter.SOURCE_COVER_WIDTH_PX,
+        targetHeightPx = SourceCoverPresenter.SOURCE_COVER_HEIGHT_PX,
+        fallback = fallback,
+        purpose = book.coverPurpose,
+        sourceReference = org.tsuyomi.core.media.api.SourceMediaReference.Cover(
+            identity.sourceId,
+            identity.remoteBookId,
+            url,
+            book.canonicalUrl,
+            book.coverPurpose,
+        ),
+    )
 
     private fun LibraryBook.coverKey() = CoverKey(identity, coverUrl, canonicalUrl, coverPurpose)
 
@@ -405,22 +501,14 @@ internal class LibraryFlowController private constructor(
             retainCoverState(identity, CoverUiState.Fallback(fallback))
             return
         }
+        val coverRequest = buildRemoteCoverRequest(remoteIdentity, book, url, sourceId, packageRevision, credentialRevision, fallback)
+        val currentState = coverStates[identity]
+        if (currentState !is CoverUiState.Ready && currentState !is CoverUiState.StaleReady) {
+            runCatching { repository.cached(coverRequest) }.getOrNull()?.let { retainCoverState(identity, it) }
+        }
         val request = scope.launch(start = CoroutineStart.LAZY) {
             val context = currentCoroutineContext()
-            repository.observe(
-                CoverRequest(
-                    sourceId = sourceId,
-                    packageRevision = packageRevision,
-                    credentialRevision = credentialRevision,
-                    transportUrl = url,
-                    referrerUrl = book.canonicalUrl,
-                    targetWidthPx = 384,
-                    targetHeightPx = 576,
-                    fallback = fallback,
-                    purpose = book.coverPurpose,
-                    sourceReference = org.tsuyomi.core.media.api.SourceMediaReference.Cover(remoteIdentity.sourceId, remoteIdentity.remoteBookId, url, book.canonicalUrl, book.coverPurpose),
-                ),
-            ).collect { state ->
+            repository.observe(coverRequest).collect { state ->
                 context.ensureActive()
                 if (coverJobs[identity] === context.job && requestedCoverKeys[identity] == key) retainCoverState(identity, state)
             }
@@ -474,6 +562,19 @@ internal class LibraryFlowController private constructor(
             val mirrorSnapshots = repository.remoteMirrorSourceRoots().map { (sourceId, displayName) ->
                 Triple(sourceId, displayName, sourceMirrorSnapshot(sourceId))
             }
+            val activeMirrorOwners = buildMap {
+                for ((sourceId, _, snapshot) in mirrorSnapshots) {
+                    if (snapshot != null && !snapshot.binding.frozen) {
+                        val owner = if (ledgerOwners.containsKey(sourceId)) {
+                            ledgerOwners[sourceId]
+                        } else {
+                            sourceReconciliationOwner(sourceId).also { ledgerOwners[sourceId] = it }
+                        }
+                        if (!owner.isNullOrBlank()) put(sourceId, owner)
+                    }
+                }
+            }
+            val nextMirrorEntries = ownedEntries(repository.activeMirrorEntries(activeMirrorOwners), ledgerOwners)
             val snapshotMirrorShortcuts = mirrorSnapshots.flatMap { (sourceId, displayName, snapshot) ->
                 buildList {
                     add(
@@ -533,6 +634,7 @@ internal class LibraryFlowController private constructor(
                         putIfAbsent(mirrorBook.book.identity, mirrorBook.book)
                     }
                 }
+                nextMirrorEntries.forEach { entry -> putIfAbsent(entry.book.identity, entry.book) }
             }
             val websiteGroupingSourceIds = mirrorShortcuts.asSequence()
                 .map(LibraryMirrorShortcut::sourceId)
@@ -544,14 +646,17 @@ internal class LibraryFlowController private constructor(
             val smartIds = nextCollections.filter { it.kind == CollectionKind.SMART }.mapTo(hashSetOf()) { it.collectionId }
             val application = updateApplication?.takeIf { smartIds.isNotEmpty() }
             val access = application?.updateAccess
-            val sourceIds = nextRootEntries.mapNotNullTo(hashSetOf()) { (it.book.identity as? BookIdentity.Remote)?.sourceId }
+            val sourceIds = buildSet {
+                nextRootEntries.mapNotNullTo(this) { (it.book.identity as? BookIdentity.Remote)?.sourceId }
+                addAll(activeMirrorOwners.keys)
+            }
             val admissions = access?.publish { access.readUpdateAdmissions(sourceIds) }.orEmpty()
             val updateScopes = admissions.mapValues { requireNotNull(it.value.read).scope }
             val now = Instant.now()
             var selectedEntries: List<LibraryEntry> = emptyList()
             val collectionCounts = nextCollections.associate { collection ->
                 val id = collection.collectionId
-                val entries = repository.collectionEntries(id, now, updateScopes)
+                val entries = repository.collectionEntries(id, now, updateScopes, activeMirrorOwners)
                 if (id == validSelectedId) selectedEntries = ownedEntries(entries, ledgerOwners)
                 id to entries.size
             }
@@ -573,7 +678,12 @@ internal class LibraryFlowController private constructor(
                 rootEntries = nextRootEntries
                 readLaterEntries = nextReadLaterEntries
                 continueEntries = nextContinueEntries
-                searchableEntries = nextRootEntries + nextReadLaterEntries.filterNot { it.localMembership }
+                val seenSearchIds = hashSetOf<BookIdentity>()
+                searchableEntries = buildList {
+                    for (entry in nextRootEntries) if (seenSearchIds.add(entry.book.identity)) add(entry)
+                    for (entry in nextMirrorEntries) if (seenSearchIds.add(entry.book.identity)) add(entry)
+                    for (entry in nextReadLaterEntries) if (seenSearchIds.add(entry.book.identity)) add(entry)
+                }
                 updatePresentationBooks = nextUpdatePresentationBooks
                 rootLoaded = true
                 selectedCollectionId = validSelectedId
@@ -1034,6 +1144,36 @@ internal class LibraryFlowController private constructor(
         .filter { it.parentCollectionId == selectedCollectionId }
         .mapTo(linkedSetOf()) { it.collectionId }
 
+    fun hasApplicableLocalRemoval(
+        identities: Set<BookIdentity> = state.selectedBookIds,
+        filter: SystemLibraryFilter = state.filter,
+        collectionId: String? = selectedCollectionId,
+    ): Boolean {
+        if (identities.isEmpty()) return false
+        if (collectionId != null && collections.firstOrNull { it.collectionId == collectionId }?.kind == CollectionKind.MANUAL) {
+            return true
+        }
+        val entriesById = buildMap(searchableEntries.size + state.entries.size) {
+            searchableEntries.forEach { put(it.book.identity, it) }
+            continueEntries.forEach { put(it.book.identity, it) }
+            readLaterEntries.forEach { put(it.book.identity, it) }
+            rootEntries.forEach { put(it.book.identity, it) }
+            state.entries.forEach { put(it.book.identity, it) }
+        }
+        if (filter == SystemLibraryFilter.READ_LATER) {
+            return identities.all { entriesById[it]?.readLater == true }
+        }
+        return identities.all { entriesById[it]?.localMembership == true }
+    }
+    fun localRemoveSelectionLabel(
+        filter: SystemLibraryFilter = state.filter,
+        collectionId: String? = selectedCollectionId,
+    ): String = when {
+        collectionId != null && collections.firstOrNull { it.collectionId == collectionId }?.kind == CollectionKind.MANUAL ->
+            "移出收藏夹"
+        filter == SystemLibraryFilter.READ_LATER -> "移出稍后再读"
+        else -> "移出书架"
+    }
 
     fun clearSelection() {
         state = state.copy(
@@ -1047,10 +1187,10 @@ internal class LibraryFlowController private constructor(
         deletionConfirmEnabled = false
     }
 
-    fun toggleAllVisibleSelection() {
+    fun toggleAllVisibleSelection(visibleBookIds: Set<BookIdentity>? = null) {
         when (state.selectionKind) {
             LibrarySelectionKind.BOOK -> {
-                val visible = state.projectedEntries().mapTo(linkedSetOf()) { it.book.identity }
+                val visible = visibleBookIds ?: state.projectedEntries().mapTo(linkedSetOf()) { it.book.identity }
                 val allSelected = visible.isNotEmpty() && state.selectedBookIds.containsAll(visible)
                 val selected = if (allSelected) state.selectedBookIds - visible else state.selectedBookIds + visible
                 state = state.copy(
@@ -1135,30 +1275,68 @@ internal class LibraryFlowController private constructor(
         reload(failureMessage)
     }.isSuccess
 
-    suspend fun removeSelection(failureMessage: String, changedMessage: String = failureMessage): Boolean {
+    suspend fun removeBooksLocally(
+        identities: Set<BookIdentity>,
+        failureMessage: String,
+        forceRootScope: Boolean = false,
+    ): List<String>? = removeBooksLocallyInternal(identities, failureMessage, forceRootScope)
+    suspend fun removeSelection(
+        failureMessage: String,
+        changedMessage: String = failureMessage,
+        forceRootScope: Boolean = false,
+    ): Boolean {
         deletionPreview?.let { plan ->
             if (!deletionConfirmEnabled) return false
             deletionConfirmEnabled = false
             return deleteCollections(plan, failureMessage, changedMessage)
         }
         if (state.selectionKind == LibrarySelectionKind.COLLECTION) return false
+        return removeBooksLocallyInternal(state.selectedBookIds, failureMessage, forceRootScope) != null
+    }
+    private suspend fun removeBooksLocallyInternal(
+        identities: Set<BookIdentity>,
+        failureMessage: String,
+        forceRootScope: Boolean = false,
+    ): List<String>? {
+        if (identities.isEmpty()) {
+            clearSelection()
+            reload(failureMessage)
+            return emptyList()
+        }
         return try {
-            val selected = state.selectedBookIds
-            when {
-                selectedCollectionId != null && currentCollection()?.kind == CollectionKind.MANUAL ->
-                    repository.removeManualMemberships(requireNotNull(selectedCollectionId), selected)
-                state.filter == SystemLibraryFilter.READ_LATER ->
-                    selected.forEach { repository.setReadLater(it, false) }
-                else -> repository.removeFromLibrary(selected)
+            val manualCollectionId = if (forceRootScope) null
+            else selectedCollectionId?.takeIf { currentCollection()?.kind == CollectionKind.MANUAL }
+            val titles = when {
+                manualCollectionId != null -> {
+                    val members = repository.collectionEntries(manualCollectionId).associateBy { it.book.identity }
+                    val targets = identities.filter { it in members }
+                    val removedTitles = targets.map { id -> members.getValue(id).book.title }
+                    if (targets.isNotEmpty()) repository.removeManualMemberships(manualCollectionId, targets.toSet())
+                    removedTitles
+                }
+                !forceRootScope && state.filter == SystemLibraryFilter.READ_LATER -> {
+                    val readLaters = repository.readLaterEntries().associateBy { it.book.identity }
+                    val targets = identities.filter { it in readLaters }
+                    val removedTitles = targets.map { id -> readLaters.getValue(id).book.title }
+                    targets.forEach { repository.setReadLater(it, false) }
+                    removedTitles
+                }
+                else -> {
+                    val pinned = repository.libraryEntries().associateBy { it.book.identity }
+                    val targets = identities.filter { it in pinned }
+                    val removedTitles = targets.map { id -> pinned.getValue(id).book.title }
+                    if (targets.isNotEmpty()) repository.removeFromLibrary(targets.toSet())
+                    removedTitles
+                }
             }
             clearSelection()
             reload(failureMessage)
-            true
+            titles
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
             collectionMessage = failureMessage
-            false
+            null
         }
     }
 

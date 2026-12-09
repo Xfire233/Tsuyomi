@@ -74,6 +74,7 @@ import kotlinx.coroutines.flow.filterNotNull
 import org.tsuyomi.core.display.LocalDisplayEnvironment
 import org.tsuyomi.core.media.api.CoverUiState
 import org.tsuyomi.core.ui.components.CoverImage
+import org.tsuyomi.core.ui.components.hasRenderableArtwork
 import org.tsuyomi.core.ui.components.StateView
 import org.tsuyomi.core.ui.components.TsuyomiAdaptiveListFab
 import org.tsuyomi.core.ui.components.TsuyomiAnimatedContent
@@ -540,13 +541,15 @@ fun SourceHomeBookCard(
         )
         return
     }
+    val resolvedCover = coverState(book)
     TsuyomiCoverGridCard(
         title = book.title,
         supportingText = null,
         onClick = { onOpenBook(book) },
-        cover = { CoverImage(coverState(book), Modifier.fillMaxSize()) },
+        cover = { CoverImage(resolvedCover, Modifier.fillMaxSize()) },
         modifier = Modifier.testTag("source-home-book-${book.identity.remoteBookId}"),
         titleInsideCover = true,
+        showTitleOverlay = resolvedCover.hasRenderableArtwork,
         supportingContent = supportingContent,
     )
 }

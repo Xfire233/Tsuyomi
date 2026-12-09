@@ -22,6 +22,7 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import org.tsuyomi.core.files.QuotaFileStore
 import org.tsuyomi.core.files.StorageException
 import org.tsuyomi.core.files.StorageQuota
@@ -44,6 +45,11 @@ import org.tsuyomi.shared.sourcecontract.SourceHomeSection
 import org.tsuyomi.source.extensionmanager.decodeUnavailableChapterRanges
 import org.tsuyomi.source.extensionmanager.putUnavailableChapterRanges
 
+
+internal data class TimedSourceCacheEntry<T>(
+    val value: T,
+    val fetchedAtEpochMillis: Long?,
+)
 
 /**
  * Durable admission point for source data that has already passed extension decoding and host DTO
@@ -250,16 +256,45 @@ internal open class NormalizedSourceStore(context: Context) {
         detail: SourceBookDetail,
         authority: String? = null,
         commit: suspend (() -> Unit) -> Unit = { it() },
-    ) = writeDetail(detail, authority, packageRevision = null, commit = commit)
+    ) = writeDetail(detail, authority, packageRevision = null, fetchedAtEpochMillis = System.currentTimeMillis(), commit = commit)
 
     suspend fun writeDetail(
         detail: SourceBookDetail,
         authority: String?,
         packageRevision: String?,
         commit: suspend (() -> Unit) -> Unit = { it() },
+    ) = writeDetail(detail, authority, packageRevision, fetchedAtEpochMillis = System.currentTimeMillis(), commit = commit)
+
+    suspend fun writeDetail(
+        detail: SourceBookDetail,
+        authority: String? = null,
+        packageRevision: String? = null,
+        fetchedAtEpochMillis: Long,
+        commit: suspend (() -> Unit) -> Unit = { it() },
     ) {
-        files.writeSuspending(detailPath(detail.summary.identity, authority), SourceValueCodec.encodeDetail(detail, packageRevision), commit)
+        files.writeSuspending(
+            detailPath(detail.summary.identity, authority),
+            SourceValueCodec.encodeDetail(detail, packageRevision, fetchedAtEpochMillis),
+            commit,
+        )
     }
+
+    fun readTimedDetail(
+        identity: BookIdentity.Remote,
+        authority: String? = null,
+        expectedPackageRevision: String? = null,
+        requirePackageRevision: Boolean = false,
+        requireExplicitCoverPurpose: Boolean = false,
+    ): TimedSourceCacheEntry<SourceBookDetail>? =
+        readDetailRecord(identity, authority, expectedPackageRevision, requirePackageRevision) { value, current ->
+            if (!current) null else SourceValueCodec.decodeTimedDetail(value).let { entry ->
+                val detail = entry.value
+                val sanitized = if (!requireExplicitCoverPurpose || detail.summary.coverUrl == null ||
+                    value.requiredObject("summary").nullableString("coverPurpose") != null) detail
+                else detail.copy(summary = detail.summary.copy(coverUrl = null))
+                if (sanitized == detail) entry else entry.copy(value = sanitized)
+            }
+        }
 
     fun readDetail(
         identity: BookIdentity.Remote,
@@ -267,15 +302,19 @@ internal open class NormalizedSourceStore(context: Context) {
         expectedPackageRevision: String? = null,
         requirePackageRevision: Boolean = false,
         requireExplicitCoverPurpose: Boolean = false,
-    ): SourceBookDetail? = readDetailRecord(identity, authority, expectedPackageRevision, requirePackageRevision) { value, current ->
-        if (!current) null else SourceValueCodec.decodeDetail(value).let { detail ->
-            if (!requireExplicitCoverPurpose || detail.summary.coverUrl == null ||
-                value.requiredObject("summary").nullableString("coverPurpose") != null) detail
-            else detail.copy(summary = detail.summary.copy(coverUrl = null))
-        }
-    }
+    ): SourceBookDetail? = readTimedDetail(
+        identity = identity,
+        authority = authority,
+        expectedPackageRevision = expectedPackageRevision,
+        requirePackageRevision = requirePackageRevision,
+        requireExplicitCoverPurpose = requireExplicitCoverPurpose,
+    )?.value
 
-    class DetailForRestore(val summary: SourceBookSummary, val currentDetail: SourceBookDetail?)
+    class DetailForRestore(
+        val summary: SourceBookSummary,
+        val currentDetail: SourceBookDetail?,
+        val fetchedAtEpochMillis: Long? = null,
+    )
 
     /** The first owned record can seed the summary even when its revision cannot supply Detail. */
     fun readDetailForRestore(
@@ -284,9 +323,13 @@ internal open class NormalizedSourceStore(context: Context) {
         expectedPackageRevision: String?,
         requirePackageRevision: Boolean,
     ): DetailForRestore? = readDetailRecord(identity, authority, expectedPackageRevision, requirePackageRevision) { value, current ->
-        val detail = SourceValueCodec.decodeDetail(value)
-        if (detail.summary.identity != identity) null
-        else DetailForRestore(detail.summary, if (current) detail else null)
+        val entry = SourceValueCodec.decodeTimedDetail(value)
+        if (entry.value.summary.identity != identity) null
+        else DetailForRestore(
+            summary = entry.value.summary,
+            currentDetail = if (current) entry.value else null,
+            fetchedAtEpochMillis = if (current) entry.fetchedAtEpochMillis else null,
+        )
     }
 
     private inline fun <T> readDetailRecord(
@@ -301,13 +344,34 @@ internal open class NormalizedSourceStore(context: Context) {
         project(value, SourceValueCodec.matchesDetailRevision(value, expectedPackageRevision, requirePackageRevision))
     }.getOrNull()
 
-    suspend fun writeDirectory(directory: SourceDirectory, authority: String? = null, commit: suspend (() -> Unit) -> Unit = { it() }) {
-        files.writeSuspending(directoryPath(directory.bookIdentity, authority), SourceValueCodec.encodeDirectory(directory), commit)
+    suspend fun writeDirectory(
+        directory: SourceDirectory,
+        authority: String? = null,
+        commit: suspend (() -> Unit) -> Unit = { it() },
+    ) = writeDirectory(directory, authority, fetchedAtEpochMillis = System.currentTimeMillis(), commit = commit)
+
+    suspend fun writeDirectory(
+        directory: SourceDirectory,
+        authority: String? = null,
+        fetchedAtEpochMillis: Long,
+        commit: suspend (() -> Unit) -> Unit = { it() },
+    ) {
+        files.writeSuspending(
+            directoryPath(directory.bookIdentity, authority),
+            SourceValueCodec.encodeDirectory(directory, fetchedAtEpochMillis),
+            commit,
+        )
     }
 
-    fun readDirectory(identity: BookIdentity.Remote, authority: String? = null): SourceDirectory? = runCatching {
-        readOwned({ directoryPath(identity, it) }, authority)?.let(SourceValueCodec::decodeDirectory)
+    fun readTimedDirectory(
+        identity: BookIdentity.Remote,
+        authority: String? = null,
+    ): TimedSourceCacheEntry<SourceDirectory>? = runCatching {
+        readOwned({ directoryPath(identity, it) }, authority)?.let(SourceValueCodec::decodeTimedDirectory)
     }.getOrNull()
+
+    fun readDirectory(identity: BookIdentity.Remote, authority: String? = null): SourceDirectory? =
+        readTimedDirectory(identity, authority)?.value
 
     data class ChapterAcquisition(val packageRevision: String, val chapter: SourceChapter) {
         fun digestFor(path: String): MessageDigest = MessageDigest.getInstance("SHA-256").apply {
@@ -547,11 +611,16 @@ internal object SourceValueCodec {
     private const val SCHEMA = 1
     private val json = Json { ignoreUnknownKeys = false }
 
-    fun encodeDetail(value: SourceBookDetail, packageRevision: String? = null): ByteArray = encode(
+    fun encodeDetail(
+        value: SourceBookDetail,
+        packageRevision: String? = null,
+        fetchedAtEpochMillis: Long = System.currentTimeMillis(),
+    ): ByteArray = encode(
         buildJsonObject {
             put("schema", JsonPrimitive(SCHEMA))
             put("kind", JsonPrimitive("detail"))
             putNullableString("packageRevision", packageRevision)
+            put("fetchedAtEpochMillis", JsonPrimitive(fetchedAtEpochMillis))
             put("summary", encodeSummary(value.summary))
             putNullableString("description", value.description)
             put("tags", buildJsonArray { value.tags.forEach { add(JsonPrimitive(it)) } })
@@ -573,19 +642,31 @@ internal object SourceValueCodec {
             if (storedRevision == null) !requirePackageRevision else storedRevision == expectedPackageRevision
     }
 
-    fun decodeDetail(value: JsonObject): SourceBookDetail = SourceBookDetail(
-        summary = decodeSummary(value.requiredObject("summary")),
-        description = value.nullableString("description"),
-        tags = value.requiredArray("tags").map { it.jsonPrimitive.content },
-        status = value.nullableString("status"),
-        lastUpdatedDate = value.nullableString("lastUpdatedDate"),
-        directoryAvailable = value["directoryAvailable"]?.jsonPrimitive?.content?.toBooleanStrict() ?: true,
+    fun decodeTimedDetail(value: JsonObject): TimedSourceCacheEntry<SourceBookDetail> = TimedSourceCacheEntry(
+        value = SourceBookDetail(
+            summary = decodeSummary(value.requiredObject("summary")),
+            description = value.nullableString("description"),
+            tags = value.requiredArray("tags").map { it.jsonPrimitive.content },
+            status = value.nullableString("status"),
+            lastUpdatedDate = value.nullableString("lastUpdatedDate"),
+            directoryAvailable = value["directoryAvailable"]?.jsonPrimitive?.content?.toBooleanStrict() ?: true,
+        ),
+        fetchedAtEpochMillis = value.nullablePositiveLong("fetchedAtEpochMillis"),
     )
 
-    fun encodeDirectory(value: SourceDirectory): ByteArray = encode(
+    fun decodeTimedDetail(bytes: ByteArray): TimedSourceCacheEntry<SourceBookDetail> =
+        decodeTimedDetail(parseDetail(bytes))
+
+    fun decodeDetail(value: JsonObject): SourceBookDetail = decodeTimedDetail(value).value
+
+    fun encodeDirectory(
+        value: SourceDirectory,
+        fetchedAtEpochMillis: Long = System.currentTimeMillis(),
+    ): ByteArray = encode(
         buildJsonObject {
             put("schema", JsonPrimitive(SCHEMA))
             put("kind", JsonPrimitive("directory"))
+            put("fetchedAtEpochMillis", JsonPrimitive(fetchedAtEpochMillis))
             put("identity", encodeIdentity(value.bookIdentity))
             put("unit", JsonPrimitive(value.unit.name))
             put("complete", JsonPrimitive(value.complete))
@@ -603,24 +684,29 @@ internal object SourceValueCodec {
         },
     )
 
-    fun decodeDirectory(bytes: ByteArray): SourceDirectory {
+    fun decodeTimedDirectory(bytes: ByteArray): TimedSourceCacheEntry<SourceDirectory> {
         val value = decode(bytes, "directory")
-        return SourceDirectory(
-            bookIdentity = decodeIdentity(value.requiredObject("identity")),
-            // Old directories erased forum provenance. Retire only that cached projection;
-            // metadata, documents and durable reading progress remain independently available.
-            unit = SourceDirectoryUnit.valueOf(value.requiredString("unit")),
-            chapters = value.requiredArray("chapters").map { decodeChapter(it.jsonObject) },
-            complete = value["complete"]?.let { field ->
-                when ((field as? JsonPrimitive)?.takeUnless { it.isString }?.content) {
-                    "true" -> true
-                    "false" -> false
-                    else -> error("Expected JSON boolean for directory completeness")
-                }
-            } ?: true,
-            unavailableChapterRanges = value.decodeUnavailableChapterRanges(),
+        return TimedSourceCacheEntry(
+            value = SourceDirectory(
+                bookIdentity = decodeIdentity(value.requiredObject("identity")),
+                // Old directories erased forum provenance. Retire only that cached projection;
+                // metadata, documents and durable reading progress remain independently available.
+                unit = SourceDirectoryUnit.valueOf(value.requiredString("unit")),
+                chapters = value.requiredArray("chapters").map { decodeChapter(it.jsonObject) },
+                complete = value["complete"]?.let { field ->
+                    when ((field as? JsonPrimitive)?.takeUnless { it.isString }?.content) {
+                        "true" -> true
+                        "false" -> false
+                        else -> error("Expected JSON boolean for directory completeness")
+                    }
+                } ?: true,
+                unavailableChapterRanges = value.decodeUnavailableChapterRanges(),
+            ),
+            fetchedAtEpochMillis = value.nullablePositiveLong("fetchedAtEpochMillis"),
         )
     }
+
+    fun decodeDirectory(bytes: ByteArray): SourceDirectory = decodeTimedDirectory(bytes).value
 
     /** A saved Reader target is one exact member, not a directory with count semantics. */
     fun decodeReaderChapter(bytes: ByteArray, identity: BookIdentity.Remote): SourceChapter {
@@ -813,6 +899,11 @@ private fun JsonObject.nullableString(name: String): String? =
     get(name)?.takeUnless { it is JsonNull }?.jsonPrimitive?.contentOrNull
 private fun JsonObject.nullableInt(name: String): Int? =
     get(name)?.takeUnless { it is JsonNull }?.jsonPrimitive?.intOrNull
+private fun JsonObject.nullablePositiveLong(name: String): Long? =
+    (get(name) as? JsonPrimitive)
+        ?.takeUnless { it is JsonNull || it.isString }
+        ?.longOrNull
+        ?.takeIf { it > 0L }
 private fun kotlinx.serialization.json.JsonObjectBuilder.putNullableString(name: String, value: String?) {
     put(name, value?.let(::JsonPrimitive) ?: JsonNull)
 }

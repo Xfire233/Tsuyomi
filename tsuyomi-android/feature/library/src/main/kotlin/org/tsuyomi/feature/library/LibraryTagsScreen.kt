@@ -63,6 +63,38 @@ data class LibraryTagDestination(
     val sourceId: String? = null,
 )
 
+data class LibraryTagRouteHeader(
+    val title: String?,
+    val subtitlePrefix: String? = null,
+)
+
+fun libraryTagRouteHeader(
+    ownership: LibraryTagOwnership,
+    sourceId: String?,
+    normalizedTag: String,
+    entries: List<LibraryEntry>,
+    sourceLabels: Map<String, String>,
+): LibraryTagRouteHeader {
+    val fallbackTitle = normalizedTagDisplay(normalizedTag).takeIf(String::isNotBlank)
+    return when (ownership) {
+        LibraryTagOwnership.LOCAL -> {
+            val displayName = entries.asSequence()
+                .flatMap { it.localTags.asSequence() }
+                .mapNotNull { raw ->
+                    normalizedTagDisplay(raw).takeIf { normalizeLocalLibraryTagName(raw) == normalizedTag }
+                }
+                .minOrNull()
+            LibraryTagRouteHeader(title = displayName ?: fallbackTitle)
+        }
+        LibraryTagOwnership.SOURCE -> {
+            val resolvedSource = sourceId?.takeIf(String::isNotBlank)?.let { id ->
+                sourceLabels[id]?.takeIf(String::isNotBlank) ?: id
+            }
+            LibraryTagRouteHeader(title = fallbackTitle, subtitlePrefix = resolvedSource)
+        }
+    }
+}
+
 private data class TagCount(
     val destination: LibraryTagDestination,
     val name: String,

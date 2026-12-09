@@ -72,7 +72,7 @@ fun UpdateSettingsScreen(
         val excludedBooks = androidx.compose.runtime.remember(snapshot.excludedBooks) {
             snapshot.excludedBooks.sortedWith(compareBy(BookIdentity.Remote::sourceId, BookIdentity.Remote::remoteBookId))
         }
-        val fixedKeys = androidx.compose.runtime.remember { listOf("recent", "schedule", "cadence:OFF", "cadence:HOURS_12", "cadence:DAILY", "cadence:DAYS_3", "cadence:WEEKLY", "constraints", "unmetered", "charging", "battery", "notifications", "exclusions", "load-more") }
+        val fixedKeys = androidx.compose.runtime.remember { listOf("recent", "schedule", "cadence:OFF", "cadence:HOURS_12", "cadence:DAILY", "cadence:DAYS_3", "cadence:WEEKLY", "scope", "include-remote-favorites", "constraints", "unmetered", "charging", "battery", "notifications", "exclusions", "load-more") }
         val reportStart = fixedKeys.size
         val booksStart = reportStart + snapshot.sessionItems.size
         val sourcesStart = booksStart + excludedBooks.size
@@ -96,22 +96,30 @@ fun UpdateSettingsScreen(
                     TsuyomiMenuItem(cadence.label(), { scope.launch { onSetPolicy(policy.copy(cadence = cadence)) } }, selected = policy.cadence == cadence,
                         modifier = Modifier.testTag("updates-cadence-${cadence.name}"))
                 }
-                index == 7 -> SettingsSectionHeader(stringResource(R.string.updates_constraints_heading), Modifier.testTag("updates-section-constraints"))
-                index == 8 -> SettingsSwitchRow(title = stringResource(R.string.updates_unmetered), summary = stringResource(R.string.updates_unmetered_summary),
+                index == 7 -> SettingsSectionHeader(stringResource(R.string.updates_scope_heading), Modifier.testTag("updates-section-scope"))
+                index == 8 -> SettingsSwitchRow(
+                    title = stringResource(R.string.updates_include_remote_favorites),
+                    summary = stringResource(R.string.updates_include_remote_favorites_summary),
+                    checked = policy.includeRemoteFavorites,
+                    onCheckedChange = { scope.launch { onSetPolicy(policy.copy(includeRemoteFavorites = it)) } },
+                    modifier = Modifier.testTag("updates-include-remote-favorites"),
+                )
+                index == 9 -> SettingsSectionHeader(stringResource(R.string.updates_constraints_heading), Modifier.testTag("updates-section-constraints"))
+                index == 10 -> SettingsSwitchRow(title = stringResource(R.string.updates_unmetered), summary = stringResource(R.string.updates_unmetered_summary),
                     checked = policy.unmeteredOnly, enabled = automaticEnabled, disabledReason = stringResource(R.string.updates_constraints_disabled),
                     onCheckedChange = { scope.launch { onSetPolicy(policy.copy(unmeteredOnly = it)) } }, modifier = Modifier.testTag("updates-unmetered"))
-                index == 9 -> SettingsSwitchRow(title = stringResource(R.string.updates_charging), summary = stringResource(R.string.updates_charging_summary),
+                index == 11 -> SettingsSwitchRow(title = stringResource(R.string.updates_charging), summary = stringResource(R.string.updates_charging_summary),
                     checked = policy.requiresCharging, enabled = automaticEnabled, disabledReason = stringResource(R.string.updates_constraints_disabled),
                     onCheckedChange = { scope.launch { onSetPolicy(policy.copy(requiresCharging = it)) } }, modifier = Modifier.testTag("updates-charging"))
-                index == 10 -> SettingsSwitchRow(title = stringResource(R.string.updates_battery_not_low), summary = stringResource(R.string.updates_battery_not_low_summary),
+                index == 12 -> SettingsSwitchRow(title = stringResource(R.string.updates_battery_not_low), summary = stringResource(R.string.updates_battery_not_low_summary),
                     checked = policy.batteryNotLow, enabled = automaticEnabled, disabledReason = stringResource(R.string.updates_constraints_disabled),
                     onCheckedChange = { scope.launch { onSetPolicy(policy.copy(batteryNotLow = it)) } }, modifier = Modifier.testTag("updates-battery"))
-                index == 11 && notificationsUnavailable && onRequestNotifications != null -> SettingsActionRow(
+                index == 13 && notificationsUnavailable && onRequestNotifications != null -> SettingsActionRow(
                     title = stringResource(if (notificationPermissionRequestable) R.string.updates_notifications_enable else R.string.updates_notifications_open_settings),
                     summary = stringResource(if (notificationPermissionRequestable) R.string.updates_notifications_summary else R.string.updates_notifications_settings_summary),
                     onClick = onRequestNotifications, modifier = Modifier.testTag("updates-notifications-enable"))
-                index == 12 -> UpdatePagedText(stringResource(R.string.updates_exclusions_summary))
-                index == 13 && snapshot.hasMoreSessionItems -> TsuyomiButton(stringResource(R.string.updates_load_more_reports, snapshot.sessionItems.size, snapshot.totalSessionItems),
+                index == 14 -> UpdatePagedText(stringResource(R.string.updates_exclusions_summary))
+                index == 15 && snapshot.hasMoreSessionItems -> TsuyomiButton(stringResource(R.string.updates_load_more_reports, snapshot.sessionItems.size, snapshot.totalSessionItems),
                     { scope.launch { onLoadMoreSessionItems() } }, modifier = Modifier.testTag("updates-load-more"), style = TsuyomiButtonStyle.SECONDARY)
                 index < reportStart -> Unit
                 index < booksStart -> {
@@ -184,6 +192,18 @@ fun UpdateSettingsScreen(
                     onSelect = { cadence -> scope.launch { onSetPolicy(policy.copy(cadence = cadence)) } },
                     label = stringResource(R.string.updates_cadence),
                     modifier = Modifier.padding(TsuyomiSpacing.Md).testTag("updates-cadence"),
+                )
+            }
+        }
+        item {
+            SettingsSectionHeader(stringResource(R.string.updates_scope_heading))
+            SettingsGroup(Modifier.padding(horizontal = TsuyomiSpacing.Md)) {
+                SettingsSwitchRow(
+                    title = stringResource(R.string.updates_include_remote_favorites),
+                    summary = stringResource(R.string.updates_include_remote_favorites_summary),
+                    checked = policy.includeRemoteFavorites,
+                    onCheckedChange = { checked -> scope.launch { onSetPolicy(policy.copy(includeRemoteFavorites = checked)) } },
+                    modifier = Modifier.testTag("updates-include-remote-favorites"),
                 )
             }
         }

@@ -15,14 +15,12 @@ import androidx.navigation.NavHostController
 import kotlinx.coroutines.launch
 import org.tsuyomi.core.display.DisplayController
 import org.tsuyomi.core.display.DisplayEnvironment
-import org.tsuyomi.core.preferences.FeatureIntroductionPreferences
 import org.tsuyomi.feature.settings.AboutScreen
 import org.tsuyomi.feature.settings.HelpScreen
 import org.tsuyomi.feature.settings.MoreScreen
 import org.tsuyomi.feature.settings.ReaderDefaultsScreen
 import org.tsuyomi.shared.backup.PortableReaderPreferences
 
-private const val HelpSelectedIntroductionKey = "settings.help.selected-introduction"
 private const val AboutLicenseVisibleKey = "settings.about.license-visible"
 
 internal data class SettingsRouteDependencies(
@@ -79,28 +77,8 @@ internal fun NavGraphBuilder.settingsRoutes(
             },
         )
     }
-    appDestination(Routes.Help) { entry ->
-        val scope = rememberCoroutineScope()
-        val preferences by dependencies.application.featureIntroductionPreferencesRepository.preferences
-            .collectAsStateWithLifecycle(initialValue = FeatureIntroductionPreferences())
-        val selectedIntroductionId by entry.savedStateHandle
-            .getStateFlow<String?>(HelpSelectedIntroductionKey, null)
-            .collectAsStateWithLifecycle()
-        HelpScreen(
-            introductionsEnabled = preferences.enabled,
-            seenVersions = preferences.seenVersions,
-            selectedIntroductionId = selectedIntroductionId,
-            onIntroductionSelected = { id -> entry.savedStateHandle[HelpSelectedIntroductionKey] = id },
-            onIntroductionsEnabledChanged = { enabled ->
-                scope.launch { dependencies.application.featureIntroductionPreferencesRepository.setEnabled(enabled) }
-            },
-            onIntroductionSeen = { id, version ->
-                scope.launch { dependencies.application.featureIntroductionPreferencesRepository.markSeen(id, version) }
-            },
-            onResetSeenVersions = {
-                scope.launch { dependencies.application.featureIntroductionPreferencesRepository.resetSeenVersions() }
-            },
-        )
+    appDestination(Routes.Help) {
+        HelpScreen()
     }
     appDestination(Routes.About) { entry ->
         val resources = LocalResources.current

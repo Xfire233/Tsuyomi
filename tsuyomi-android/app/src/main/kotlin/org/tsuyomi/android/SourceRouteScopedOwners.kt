@@ -238,7 +238,8 @@ internal class SourceDetailRouteOwner(
         }
         if (favoriteOpen && !offlineOnly) {
             // The mirror prepared the exact admitted book before navigation; do not recapture a session here.
-            loadAll(operation = DetailMutationOperation.REFRESH_DETAIL)
+            invalidateCacheIfBookChanged()
+            loadAll(offlineOnly)
             return
         }
         val loadedDetail = (state as? SourceBookState.Content)?.value
@@ -249,8 +250,34 @@ internal class SourceDetailRouteOwner(
             flow.restoreFor(SourceRestorationTarget.DETAIL, packageInfo, routeSelection = null)
             invalidateCacheIfBookChanged()
             loadAll(offlineOnly)
-        } else if (directoryState is SourceBookState.Content || needsDirectoryLoad()) {
-            loadDirectory(offlineOnly)
+        } else {
+            val book = selectedBook
+            val loadedDirectory = (directoryState as? SourceBookState.Content)?.takeIf { it.value.bookIdentity == book?.identity }
+            val online = flow.isDeviceOnline()
+            val effectiveOffline = offlineOnly || !online
+            val requiresVerification = book != null && flow.requiresOwnerVerification(book.identity.sourceId)
+            val now = flow.clockEpochMillis()
+            val detailDecision = if (book == null || loadedDetail == null) FreshnessDecision.OFFLINE_USE_CACHE else evaluateFreshness(
+                fetchedAtEpochMillis = flow.detailFetchedAtEpochMillis,
+                nowEpochMillis = now,
+                thresholdMillis = DETAIL_FRESHNESS_MILLIS,
+                isOnline = !effectiveOffline,
+                manualRefresh = false,
+                requiresVerificationOrUid = requiresVerification,
+            )
+            val directoryDecision = if (book == null) FreshnessDecision.OFFLINE_USE_CACHE else evaluateFreshness(
+                fetchedAtEpochMillis = flow.directoryFetchedAtEpochMillis.takeIf { loadedDirectory != null },
+                nowEpochMillis = now,
+                thresholdMillis = DETAIL_FRESHNESS_MILLIS,
+                isOnline = !effectiveOffline,
+                manualRefresh = false,
+                requiresVerificationOrUid = requiresVerification,
+            )
+            if (loadedDetail != null && detailDecision == FreshnessDecision.STALE_FETCH) {
+                loadAll(offlineOnly)
+            } else if ((loadedDirectory != null && directoryDecision == FreshnessDecision.STALE_FETCH) || needsDirectoryLoad()) {
+                loadDirectory(offlineOnly)
+            }
         }
     }
 
@@ -276,15 +303,31 @@ internal class SourceDetailRouteOwner(
         retryCovers: Boolean = false,
     ) {
         val running = currentFullLoad()
-        if (running != null && running.offlineOnly == offlineOnly && running.operation == operation &&
-            running.refreshMetadata == refreshMetadata) return
+        if (running != null && running.offlineOnly == offlineOnly && (
+                (running.operation == operation && running.refreshMetadata == refreshMetadata) ||
+                    (operation == DetailMutationOperation.REFRESH_DETAIL && running.fetchingDetail && running.fetchingDirectory)
+                )
+        ) {
+            if (operation == DetailMutationOperation.REFRESH_DETAIL) {
+                if (retryCovers) flow.retryFailedVisibleCovers()
+                if (running.mutationToken == null && (mutation?.phase != DetailMutationPhase.WORKING || loadMutation != null)) {
+                    selectedBook?.let { book ->
+                        val promoted = DetailLoadMutationToken(running.generation, book.identity, operation)
+                        running.mutationToken = promoted
+                        loadMutation = promoted
+                        mutation = DetailMutationStatus(operation, DetailMutationPhase.WORKING)
+                    }
+                }
+            }
+            return
+        }
         val token = DetailLoad(flow.selectionGeneration, requireNotNull(currentCoroutineContext()[Job]),
             offlineOnly, operation, refreshMetadata)
         fullLoad = token
         try {
             withSourceNativeReadOperation {
                 SourceReadTrace.operation(SourceReadTrace.Operation.DETAIL) {
-                    coroutineScope { loadAllBody(offlineOnly, operation, refreshMetadata, retryCovers, this) }
+                    coroutineScope { loadAllBody(offlineOnly, operation, refreshMetadata, retryCovers, this, token) }
                 }
             }
         } finally {
@@ -297,22 +340,28 @@ internal class SourceDetailRouteOwner(
     }
 
     private suspend fun loadAllBody(offlineOnly: Boolean, operation: DetailMutationOperation?, refreshMetadata: Boolean,
-        retryCovers: Boolean, readScope: CoroutineScope) {
+        retryCovers: Boolean, readScope: CoroutineScope, loadToken: DetailLoad) {
         val book = selectedBook ?: return
         if (operation != null && mutation?.phase == DetailMutationPhase.WORKING && loadMutation == null) return
         if (retryCovers) flow.retryFailedVisibleCovers()
         val generation = ++requestGeneration
+        loadToken.generation = generation
         if (requestOwner?.invoke() == false) {
             state = SourceBookState.Loading
             directoryState = SourceBookState.Loading
         }
         requestOwner = flow.operationPackage?.let(flow::controlledBrowserOwner)
         requestPackageRevision = flow.operationPackage?.packageSha256
+        val online = flow.isDeviceOnline()
+        val effectiveOffline = offlineOnly || !online
         val directoryRead = startDirectoryRead(generation, book, requestOwner)
-        val token = operation?.let { DetailLoadMutationToken(generation, book.identity, it) }
+        val initialToken = operation?.let { DetailLoadMutationToken(generation, book.identity, it) }
+        if (loadToken.mutationToken == null && initialToken != null) {
+            loadToken.mutationToken = initialToken
+        }
         var directoryRequest: Deferred<SourceBookState<SourceDirectory>>? = null
         try {
-            flow.prepareDetail(book.identity, offlineOnly = offlineOnly)
+            flow.prepareDetail(book.identity, offlineOnly = effectiveOffline)
             if (!isCurrent(generation, book)) return
             state = (flow.detailState as? SourceBookState.Content)?.takeIf { it.value.summary.identity == book.identity }
                 ?: admittedDetail?.let { SourceBookState.Content(it) } ?: SourceBookState.Loading
@@ -328,14 +377,37 @@ internal class SourceDetailRouteOwner(
                 directoryState = cachedDirectory ?: SourceBookState.Loading
                 cachedDirectory
             } else null
+            val now = flow.clockEpochMillis()
+            val requiresVerification = flow.requiresOwnerVerification(book.identity.sourceId)
+            val detailDecision = evaluateFreshness(
+                fetchedAtEpochMillis = flow.detailFetchedAtEpochMillis.takeIf { previousDetail != null },
+                nowEpochMillis = now,
+                thresholdMillis = DETAIL_FRESHNESS_MILLIS,
+                isOnline = !effectiveOffline,
+                manualRefresh = refreshMetadata,
+                requiresVerificationOrUid = requiresVerification,
+            )
+            val directoryDecision = evaluateFreshness(
+                fetchedAtEpochMillis = flow.directoryFetchedAtEpochMillis.takeIf { previousDirectory != null },
+                nowEpochMillis = now,
+                thresholdMillis = DETAIL_FRESHNESS_MILLIS,
+                isOnline = !effectiveOffline,
+                manualRefresh = refreshMetadata,
+                requiresVerificationOrUid = requiresVerification,
+            )
+            val needDetailFetch = previousDetail == null || detailDecision == FreshnessDecision.STALE_FETCH
+            val needDirectoryFetch = previousDirectory == null || directoryDecision == FreshnessDecision.STALE_FETCH
+            if (needDetailFetch) loadToken.fetchingDetail = true
+            if (needDirectoryFetch) loadToken.fetchingDirectory = true
+            val activeToken = loadToken.mutationToken
             retireLoadMutation()
-            if (token != null) {
-                loadMutation = token
-                mutation = DetailMutationStatus(token.operation, DetailMutationPhase.WORKING)
+            if (activeToken != null) {
+                loadMutation = activeToken
+                mutation = DetailMutationStatus(activeToken.operation, DetailMutationPhase.WORKING)
             }
             suspend fun requestDirectorySurface(): SourceBookState<SourceDirectory> {
                 try {
-                    val result = flow.requestDirectory(book, offlineOnly, current = directoryRead::isCurrent) { error ->
+                    val result = flow.requestDirectory(book, effectiveOffline, current = directoryRead::isCurrent) { error ->
                         if (directoryRead.isCurrent()) retainReadVerification(error, detail = false)
                     }
                     if (directoryRead.isCurrent()) publishDirectoryResult(result, previousDirectory)
@@ -345,22 +417,43 @@ internal class SourceDetailRouteOwner(
                     finishDirectoryRead(directoryRead)
                 }
             }
-            val descriptor = try { if (offlineOnly) null else flow.searchDescriptor() }
+            if (!online && !offlineOnly && (operation == DetailMutationOperation.REFRESH_DETAIL || refreshMetadata) && previousDetail != null) {
+                val offlineFailure = SourceBookState.Failure(
+                    SourceErrorCode.NETWORK_OFFLINE,
+                    SourceDiagnostic("offline-detail", "detail-refresh", "network-offline"),
+                )
+                state = previousDetail
+                val directoryAvailable = admittedDetail?.directoryAvailable ?: previousDetail.value.directoryAvailable
+                if (!directoryAvailable) {
+                    if (directoryRead.isCurrent()) directoryState = SourceBookState.Loading
+                } else if (previousDirectory == null && directoryRead.isCurrent()) {
+                    requestDirectorySurface()
+                }
+                if (libraryBookBefore != flow.remoteLibrary.selectedLibraryEntry?.book) onLibraryChanged()
+                loadToken.mutationToken?.let { completeLoadMutation(it, refreshStatus(it, offlineFailure)) }
+                return
+            }
+            val descriptor = try { if (effectiveOffline) null else flow.searchDescriptor() }
                 catch (cancelled: CancellationException) { throw cancelled }
                 catch (_: SourceException) { null }
             if (!isCurrent(generation, book)) return
             tagSearchAvailable = descriptor?.queryKinds?.contains(org.tsuyomi.shared.sourcecontract.SourceSearchKind.TAG) == true
-            if (!offlineOnly && descriptor?.directoryAvailable == true &&
-                (previousDetail == null || refreshMetadata) &&
+            if (!effectiveOffline && descriptor?.directoryAvailable == true &&
+                needDirectoryFetch && needDetailFetch &&
                 flow.independentDetailDirectoryRequests(book)) {
                 if (directoryRead.isCurrent()) directoryRequest = readScope.async { requestDirectorySurface() }
             }
-            val requestedDetail = if (previousDetail != null && !refreshMetadata) previousDetail
-            else flow.requestDetail(book, offlineOnly, refreshMetadata = refreshMetadata, current = { isCurrent(generation, book) }) { error ->
+            val requestedDetail = if (previousDetail != null && detailDecision != FreshnessDecision.STALE_FETCH) previousDetail
+            else flow.requestDetail(
+                book,
+                effectiveOffline,
+                refreshMetadata = refreshMetadata || previousDetail != null,
+                current = { isCurrent(generation, book) },
+            ) { error ->
                 if (isCurrent(generation, book)) retainReadVerification(error, detail = true)
             }
             if (!isCurrent(generation, book)) {
-                abandonLoadMutation(token)
+                abandonLoadMutation(loadToken.mutationToken)
                 return
             }
             val nextDetail = if (requestedDetail is SourceBookState.Failure && previousDetail != null) {
@@ -371,38 +464,43 @@ internal class SourceDetailRouteOwner(
             state = nextDetail
             // Finish the pause before recovery navigation can cancel a later suspended read.
             if (nextDetail is SourceBookState.Failure && detailReadVerification != null && readRecoveryCurrent?.invoke() == true) {
-                token?.let { completeLoadMutation(it, DetailMutationStatus(it.operation, DetailMutationPhase.ERROR, "source-read-failed")) }
+                loadToken.mutationToken?.let { completeLoadMutation(it, DetailMutationStatus(it.operation, DetailMutationPhase.ERROR, "source-read-failed")) }
                 return
             }
             val directoryAvailable = descriptor?.directoryAvailable ?: (nextDetail as? SourceBookState.Content)?.value?.directoryAvailable ?: true
             if (!directoryAvailable) {
                 if (directoryRead.isCurrent()) directoryState = SourceBookState.Loading
                 if (libraryBookBefore != flow.remoteLibrary.selectedLibraryEntry?.book) onLibraryChanged()
-                token?.let { completeLoadMutation(it, refreshStatus(it, requestedDetail as? SourceBookState.Failure)) }
+                loadToken.mutationToken?.let { completeLoadMutation(it, refreshStatus(it, requestedDetail as? SourceBookState.Failure)) }
                 return
             }
             if (!directoryRead.isCurrent()) {
-                abandonLoadMutation(token)
+                abandonLoadMutation(loadToken.mutationToken)
                 if (libraryBookBefore != flow.remoteLibrary.selectedLibraryEntry?.book) onLibraryChanged()
                 return
             }
-            val requestedDirectory = directoryRequest?.await() ?: requestDirectorySurface()
+            val requestedDirectory = if (previousDirectory != null && directoryDecision != FreshnessDecision.STALE_FETCH) {
+                finishDirectoryRead(directoryRead)
+                previousDirectory
+            } else {
+                directoryRequest?.await() ?: requestDirectorySurface()
+            }
             if (!directoryRead.isCurrent()) {
-                abandonLoadMutation(token)
+                abandonLoadMutation(loadToken.mutationToken)
                 return
             }
             if (libraryBookBefore != flow.remoteLibrary.selectedLibraryEntry?.book) onLibraryChanged()
-            token?.let { completeLoadMutation(it,
+            loadToken.mutationToken?.let { completeLoadMutation(it,
                 refreshStatus(it, requestedDetail as? SourceBookState.Failure ?: requestedDirectory as? SourceBookState.Failure)) }
         } catch (cancelled: CancellationException) {
-            abandonLoadMutation(token)
+            abandonLoadMutation(loadToken.mutationToken)
             if (isCurrent(generation, book)) {
                 clearSurfaceReadVerification(detail = true)
                 if (directoryRead.isCurrent()) clearSurfaceReadVerification(detail = false)
             }
             throw cancelled
         } catch (error: Throwable) {
-            token?.let {
+            loadToken.mutationToken?.let {
                 completeLoadMutation(it, DetailMutationStatus(it.operation, DetailMutationPhase.ERROR, "source-read-failed"))
             }
             throw error
@@ -440,23 +538,46 @@ internal class SourceDetailRouteOwner(
         }
     }
 
-    suspend fun loadDirectory(offlineOnly: Boolean = false) {
+    suspend fun loadDirectory(offlineOnly: Boolean = false, manualRefresh: Boolean = false) {
         if (admittedDetail?.directoryAvailable == false) return
         val book = selectedBook ?: return
         if (pendingDirectoryRead?.isPending() == true) return
+        val online = flow.isDeviceOnline()
+        val effectiveOffline = offlineOnly || !online
         val directoryRead = startDirectoryRead(requestGeneration, book, flow.operationPackage?.let(flow::controlledBrowserOwner))
         savedState.remove<String>(NativeReadSessionOnlyKey)
         clearSurfaceReadVerification(detail = false)
         directoryRefreshFailure = null
         try {
-            val descriptor = try { if (offlineOnly) null else flow.searchDescriptor() }
+            val previous = (directoryState as? SourceBookState.Content)?.takeIf { it.value.bookIdentity == book.identity }
+            if (!online && !offlineOnly && manualRefresh && previous != null) {
+                if (directoryRead.isCurrent()) {
+                    directoryState = previous
+                    directoryRefreshFailure = SourceBookState.Failure(
+                        SourceErrorCode.NETWORK_OFFLINE,
+                        SourceDiagnostic("directory-refresh", "directory", "offline"),
+                    )
+                }
+                return
+            }
+            val descriptor = try { if (effectiveOffline) null else flow.searchDescriptor() }
                 catch (cancelled: CancellationException) { throw cancelled }
                 catch (_: SourceException) { null }
             if (!directoryRead.isCurrent()) return
             if (!(descriptor?.directoryAvailable ?: admittedDetail?.directoryAvailable ?: true)) return
-            val previous = (directoryState as? SourceBookState.Content)?.takeIf { it.value.bookIdentity == book.identity }
+            val decision = evaluateFreshness(
+                fetchedAtEpochMillis = flow.directoryFetchedAtEpochMillis.takeIf { previous != null },
+                nowEpochMillis = flow.clockEpochMillis(),
+                thresholdMillis = DETAIL_FRESHNESS_MILLIS,
+                isOnline = !effectiveOffline,
+                manualRefresh = manualRefresh,
+                requiresVerificationOrUid = flow.requiresOwnerVerification(book.identity.sourceId),
+            )
+            if (previous != null && decision != FreshnessDecision.STALE_FETCH) {
+                return
+            }
             if (previous == null) directoryState = SourceBookState.Loading
-            val requestedDirectory = flow.requestDirectory(book, offlineOnly, current = directoryRead::isCurrent) { error ->
+            val requestedDirectory = flow.requestDirectory(book, effectiveOffline, current = directoryRead::isCurrent) { error ->
                 if (directoryRead.isCurrent()) retainReadVerification(error, detail = false)
             }
             if (directoryRead.isCurrent()) publishDirectoryResult(requestedDirectory, previous)
@@ -533,11 +654,15 @@ internal class SourceDetailRouteOwner(
 
     suspend fun selectChapter(chapter: SourceChapter) = flow.prepareChapter(chapter)
 
-    suspend fun addBookToWebsite(book: SourceBookSummary, directUserLease: org.tsuyomi.source.extensionmanager.SourceFavoriteWriteLease) {
+    suspend fun addBookToWebsite(
+        book: SourceBookSummary,
+        directUserLease: org.tsuyomi.source.extensionmanager.SourceFavoriteWriteLease,
+        pinLocalBook: Boolean = false,
+    ) {
         if (selectedBook?.identity != book.identity) return
         val selection = flow.favoriteSelectionOwner(book)
         mutateRemote(DetailMutationOperation.ADD_TO_REMOTE, directUserLease.nativeCookieCustody) {
-            flow.modern.setFavorite(book, true, directUserLease) { !disposed && selection() }
+            flow.modern.setFavorite(book, true, directUserLease, pinLocalBook = pinLocalBook) { !disposed && selection() }
         }
     }
 
@@ -1020,6 +1145,10 @@ internal class SourceDetailRouteOwner(
         val offlineOnly: Boolean,
         val operation: DetailMutationOperation?,
         val refreshMetadata: Boolean,
+        @Volatile var fetchingDetail: Boolean = refreshMetadata,
+        @Volatile var fetchingDirectory: Boolean = refreshMetadata,
+        @Volatile var generation: Long = 0L,
+        @Volatile var mutationToken: DetailLoadMutationToken? = null,
     )
 
     private data class DetailLoadMutationToken(
@@ -2200,7 +2329,10 @@ internal class SourceRemoteLibraryRouteOwner(
         }
     }
 
-    suspend fun refresh(routeCurrent: () -> Boolean = { true }) {
+    suspend fun refresh(
+        intent: SourceRequestIntent = SourceRequestIntent.FOLDER_PULL,
+        routeCurrent: () -> Boolean = { true },
+    ) {
         val request = ++requestGeneration
         val packageInfo = packageProvider() ?: run {
             loading = false
@@ -2217,7 +2349,7 @@ internal class SourceRemoteLibraryRouteOwner(
         status = RemoteLibraryRouteStatus.Loading
         try {
             fun current() = request == requestGeneration && routeCurrent()
-            val result = flow.refreshRemoteLibrarySnapshot(packageInfo, ::current)
+            val result = flow.refreshRemoteLibrarySnapshot(packageInfo, ::current, intent = intent)
             if (!current()) return
             if (!hasCurrentMirror()) clearMirror()
             if (!hasOwner(packageInfo, generation)) {

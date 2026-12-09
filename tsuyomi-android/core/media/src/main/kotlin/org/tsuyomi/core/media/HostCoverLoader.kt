@@ -4,10 +4,13 @@
  */
 package org.tsuyomi.core.media.internal
 
+import android.app.ActivityManager
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.ImageDecoder
 import android.util.LruCache
+import java.io.File
 import java.net.URI
 import java.nio.ByteBuffer
 import java.security.MessageDigest
@@ -33,19 +36,69 @@ import org.tsuyomi.core.files.QuotaFileStore
 import org.tsuyomi.core.files.StorageQuota
 import org.tsuyomi.core.files.StorageRoot
 import org.tsuyomi.core.files.StorageRoots
+import org.tsuyomi.core.media.api.COVER_DISK_QUOTA
 import org.tsuyomi.core.media.api.CoverMediaFetcher
 import org.tsuyomi.core.media.api.MediaKind
-import org.tsuyomi.core.media.api.OFFLINE_MEDIA_ENTRY_LIMIT
+import org.tsuyomi.core.media.api.OFFLINE_MEDIA_DISK_QUOTA
 import org.tsuyomi.core.media.api.OfflineMediaFingerprint
 import org.tsuyomi.core.media.api.OfflineMediaReadback
 import org.tsuyomi.core.media.api.OfflineMediaReadbacks
+import org.tsuyomi.core.media.api.offlineMediaNamespace
 import org.tsuyomi.shared.sourcecontract.HttpsOrigin
 import org.tsuyomi.shared.sourcecontract.MediaPurpose
 
 private const val DEFAULT_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 private const val MAX_SOURCE_PIXELS = 50_000_000L
 private const val COVER_MEMORY_BYTES = 32 * 1024 * 1024
+internal const val MIN_COVER_MEMORY_BYTES = 32 * 1024 * 1024
+internal const val MAX_COVER_MEMORY_BYTES = 96 * 1024 * 1024
+private const val COVER_MEMORY_HEAP_PERCENT = 18L
 private const val READER_MEMORY_BYTES = 24 * 1024 * 1024
+
+internal fun computeCoverMemoryBudgetBytes(memoryClassMiB: Int): Int {
+    val scaled = memoryClassMiB.coerceAtLeast(0).toLong() * 1024L * 1024L * COVER_MEMORY_HEAP_PERCENT / 100L
+    return scaled.coerceIn(MIN_COVER_MEMORY_BYTES.toLong(), MAX_COVER_MEMORY_BYTES.toLong()).toInt()
+}
+
+/** Process-wide bounded cover bitmap LRU partitioned by source and durable owner namespace. */
+internal object SharedCoverMemoryPool {
+    private val lock = Any()
+    @Volatile
+    private var instance: LruCache<String, Bitmap>? = null
+
+    fun get(context: Context): LruCache<String, Bitmap> = instance ?: synchronized(lock) {
+        instance ?: run {
+            val manager = context.applicationContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            val budget = computeCoverMemoryBudgetBytes(manager?.memoryClass ?: 0)
+            object : LruCache<String, Bitmap>(budget) {
+                override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount
+            }.also { instance = it }
+        }
+    }
+
+    fun evictSource(sourceId: String) {
+        val cache = instance ?: return
+        val prefix = "$sourceId\u0000"
+        for (key in cache.snapshot().keys) {
+            if (key.startsWith(prefix)) cache.remove(key)
+        }
+    }
+
+    fun evictAll() {
+        instance?.evictAll()
+    }
+
+    @Suppress("DEPRECATION")
+    fun trimMemory(level: Int) {
+        val cache = instance ?: return
+        when {
+            level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
+                level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL -> cache.evictAll()
+            level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN ||
+                level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW -> cache.trimToSize(cache.maxSize() / 2)
+        }
+    }
+}
 private val SOURCE_IMAGE_MIME_TYPES = setOf("image/jpeg", "image/png", "image/webp")
 
 /** Public resources are independent of manifest origins; private media retains source admission. */
@@ -95,8 +148,11 @@ internal class HostCoverLoader(
     private val maxResponseBytes: Int = DEFAULT_MAX_RESPONSE_BYTES,
     private val mediaFetcher: CoverMediaFetcher? = null,
     private val transport: MediaTransport? = null,
-    diskQuota: StorageQuota = StorageQuota(maxBytes = 128L * 1024L * 1024L, maxEntries = OFFLINE_MEDIA_ENTRY_LIMIT),
+    diskQuota: StorageQuota = COVER_DISK_QUOTA,
+    offlineDiskQuota: StorageQuota = OFFLINE_MEDIA_DISK_QUOTA,
     private val onBitmapDecoded: (() -> Unit)? = null,
+    private val sharedCoverMemory: LruCache<String, Bitmap>? = null,
+    private val memoryKeyPrefix: String = "",
 ) {
     private data class LoadKey(
         val normalizedUrl: String,
@@ -113,13 +169,29 @@ internal class HostCoverLoader(
         var observers: Int,
     )
 
+    private val storageRoots = StorageRoots.from(context)
     private val disk = QuotaFileStore(
-        roots = StorageRoots.from(context),
+        roots = storageRoots,
         root = StorageRoot.CACHE,
         namespace = cacheNamespace,
         quota = diskQuota,
     )
-    private val coverMemory = bitmapCache(COVER_MEMORY_BYTES)
+    private val offlineNamespace = offlineMediaNamespace(cacheNamespace)
+    private val offlineDiskDelegate = lazy {
+        QuotaFileStore(
+            roots = storageRoots,
+            root = StorageRoot.NO_BACKUP,
+            namespace = offlineNamespace,
+            quota = offlineDiskQuota,
+        )
+    }
+    private val offlineDisk: QuotaFileStore get() = offlineDiskDelegate.value
+    private fun existingOfflineDisk(): QuotaFileStore? = when {
+        offlineDiskDelegate.isInitialized() -> offlineDiskDelegate.value
+        File(storageRoots.noBackupDirectory, offlineNamespace).isDirectory -> offlineDiskDelegate.value
+        else -> null
+    }
+    private val coverMemory = sharedCoverMemory ?: bitmapCache(COVER_MEMORY_BYTES)
     private val readerMemory = bitmapCache(READER_MEMORY_BYTES)
     private val closed = AtomicBoolean(false)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -199,8 +271,10 @@ internal class HostCoverLoader(
         val normalized = policy.requireAllowed(url, purpose)
         val referrer = if (purpose == MediaPurpose.PUBLIC) referrerUrl else referrerUrl?.let(policy::requireAllowed)
         val path = diskPath(normalized, purpose)
-        val existing = withContext(Dispatchers.IO) { disk.read(path) }
-        val cached = existing ?: legacyPrivateBytes(normalized, purpose)
+        val existingOffline = withContext(Dispatchers.IO) { existingOfflineDisk()?.read(path) }
+        val cached = existingOffline
+            ?: withContext(Dispatchers.IO) { disk.read(path) }
+            ?: legacyPrivateBytes(normalized, purpose)
         val response = if (cached == null) fetchBoundedToSource(normalized, referrer, sourceFetcher) else null
         if (response != null && response.contentType !in SOURCE_IMAGE_MIME_TYPES) {
             throw MediaLoadException(MediaFailure.UNSUPPORTED_CONTENT)
@@ -210,7 +284,7 @@ internal class HostCoverLoader(
         admit(sourceFetcher)
         val digest = withContext(Dispatchers.IO) {
             val expected = MessageDigest.getInstance("SHA-256").digest(bytes)
-            if (existing == null) disk.writeSuspending(path, bytes) { move ->
+            if (existingOffline == null) offlineDisk.writeSuspending(path, bytes) { move ->
                 admit(sourceFetcher)
                 commit { publish(sourceFetcher, move) }
             }
@@ -221,7 +295,7 @@ internal class HostCoverLoader(
         return OfflineMediaReadback { readbacks, admission ->
             admit(sourceFetcher)
             admission()
-            val matches = withContext(Dispatchers.IO) { matchesDiskBytes(path, fingerprint) }
+            val matches = withContext(Dispatchers.IO) { existingOfflineDisk()?.let { matchesDiskBytes(it, path, fingerprint) } == true }
             admission()
             admit(sourceFetcher)
             if (matches) readbacks?.record(this, path, fingerprint)
@@ -236,14 +310,14 @@ internal class HostCoverLoader(
         val path = diskPath(policy.requireAllowed(url, purpose), purpose)
         val fingerprint = readbacks.find(this, path) ?: return null
         admit(sourceFetcher)
-        val matches = withContext(Dispatchers.IO) { matchesDiskBytes(path, fingerprint) }
+        val matches = withContext(Dispatchers.IO) { existingOfflineDisk()?.let { matchesDiskBytes(it, path, fingerprint) } == true }
         admit(sourceFetcher)
         return matches
     }
 
-    private suspend fun matchesDiskBytes(path: String, fingerprint: OfflineMediaFingerprint): Boolean {
+    private suspend fun matchesDiskBytes(store: QuotaFileStore, path: String, fingerprint: OfflineMediaFingerprint): Boolean {
         val context = currentCoroutineContext()
-        return disk.readStream(path) { stream ->
+        return store.readStream(path) { stream ->
             val digest = MessageDigest.getInstance("SHA-256")
             val chunk = ByteArray(minOf(fingerprint.size, 8 * 1024))
             var remaining = fingerprint.size
@@ -266,7 +340,8 @@ internal class HostCoverLoader(
         currentCoroutineContext().ensureActive()
         if (closed.get()) throw CancellationException("media-loader-closed")
         val normalized = policy.requireAllowed(url, purpose)
-        val bytes = withContext(Dispatchers.IO) { disk.read(diskPath(normalized, purpose)) }
+        val path = diskPath(normalized, purpose)
+        val bytes = withContext(Dispatchers.IO) { existingOfflineDisk()?.read(path) ?: disk.read(path) }
             ?: legacyPrivateBytes(normalized, purpose) ?: return null
         val bitmap = decodeValidated(bytes, targetWidthPx, targetHeightPx)
         var retained = false
@@ -285,7 +360,7 @@ internal class HostCoverLoader(
     fun close() {
         if (!closed.compareAndSet(false, true)) return
         scope.cancel(CancellationException("media-loader-closed"))
-        coverMemory.evictAll()
+        if (sharedCoverMemory == null) coverMemory.evictAll()
         readerMemory.evictAll()
     }
 
@@ -322,7 +397,10 @@ internal class HostCoverLoader(
         val memoryKey = memoryKey(key.normalizedUrl, key.targetWidthPx, key.targetHeightPx, key.purpose)
         memory.get(memoryKey)?.let { admit(fetcher); return it }
         val diskPath = diskPath(key.normalizedUrl, key.purpose)
-        val cached = readDisk(diskPath) ?: legacyPrivateBytes(key.normalizedUrl, key.purpose)
+        val offlineStore = existingOfflineDisk()
+        val offlineCached = offlineStore?.let { readDisk(it, diskPath) }
+        val cacheCached = if (offlineCached == null) readDisk(disk, diskPath) else null
+        val cached = offlineCached ?: cacheCached ?: legacyPrivateBytes(key.normalizedUrl, key.purpose)
         if (cached != null) {
             try {
                 val bitmap = decodeValidated(cached, key.targetWidthPx, key.targetHeightPx)
@@ -332,7 +410,11 @@ internal class HostCoverLoader(
                     return bitmap
                 } catch (failure: Throwable) { bitmap.recycle(); throw failure }
             } catch (_: MediaLoadException) {
-                deleteDisk(diskPath)
+                when {
+                    offlineCached != null && offlineStore != null -> deleteDisk(offlineStore, diskPath)
+                    cacheCached != null -> deleteDisk(disk, diskPath)
+                    else -> deleteDisk(disk, legacyPrivateDiskPath(key.normalizedUrl))
+                }
             }
         }
         val response = fetchBoundedToSource(key.normalizedUrl, key.normalizedReferrerUrl, fetcher)
@@ -343,7 +425,7 @@ internal class HostCoverLoader(
         var retained = false
         try {
             admit(fetcher)
-            writeDisk(diskPath, response.bytes, fetcher)
+            writeDisk(disk, diskPath, response.bytes, fetcher)
             publish(fetcher) {
                 memory.put(memoryKey, bitmap)
                 retained = true
@@ -370,9 +452,9 @@ internal class HostCoverLoader(
         bytes, targetWidthPx, targetHeightPx, maxResponseBytes, expectedMimeType, staticSourceImage = true,
     ).also { onBitmapDecoded?.invoke() }
 
-    private suspend fun readDisk(path: String): ByteArray? = withContext(Dispatchers.IO) {
+    private suspend fun readDisk(store: QuotaFileStore, path: String): ByteArray? = withContext(Dispatchers.IO) {
         try {
-            disk.read(path)
+            store.read(path)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (security: SecurityException) {
@@ -384,10 +466,10 @@ internal class HostCoverLoader(
         }
     }
 
-    private suspend fun writeDisk(path: String, bytes: ByteArray, fetcher: CoverMediaFetcher?) = withContext(Dispatchers.IO) {
+    private suspend fun writeDisk(store: QuotaFileStore, path: String, bytes: ByteArray, fetcher: CoverMediaFetcher?) = withContext(Dispatchers.IO) {
         try {
             admit(fetcher)
-            disk.writeSuspending(path, bytes) { move ->
+            store.writeSuspending(path, bytes) { move ->
                 publish(fetcher, move)
             }
         } catch (cancelled: CancellationException) {
@@ -401,9 +483,9 @@ internal class HostCoverLoader(
         }
     }
 
-    private suspend fun deleteDisk(path: String) = withContext(Dispatchers.IO) {
+    private suspend fun deleteDisk(store: QuotaFileStore, path: String) = withContext(Dispatchers.IO) {
         try {
-            disk.delete(path)
+            store.delete(path)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (security: SecurityException) {
@@ -443,15 +525,17 @@ internal class HostCoverLoader(
     }
 
     private fun memoryKey(normalizedUrl: String, targetWidthPx: Int, targetHeightPx: Int, purpose: MediaPurpose): String =
-        "${purpose.name}\u0000$normalizedUrl#$targetWidthPx:$targetHeightPx"
+        "$memoryKeyPrefix${purpose.name}\u0000$normalizedUrl#$targetWidthPx:$targetHeightPx"
 
     // The enclosing repository namespace retains the captured package/account partition. Old URL-only
     // records are readable only as private media; they never satisfy a public-purpose lookup.
     private fun diskPath(normalizedUrl: String, purpose: MediaPurpose): String =
         "${sha256("${purpose.name}\u0000$normalizedUrl")}.image"
 
+    private fun legacyPrivateDiskPath(url: String): String = "${sha256(url)}.image"
+
     private suspend fun legacyPrivateBytes(url: String, purpose: MediaPurpose): ByteArray? =
-        if (purpose == MediaPurpose.SOURCE_AUTHENTICATED) readDisk("${sha256(url)}.image") else null
+        if (purpose == MediaPurpose.SOURCE_AUTHENTICATED) readDisk(disk, legacyPrivateDiskPath(url)) else null
 
     private fun sha256(value: String): String = MessageDigest.getInstance("SHA-256")
         .digest(value.toByteArray(Charsets.UTF_8))

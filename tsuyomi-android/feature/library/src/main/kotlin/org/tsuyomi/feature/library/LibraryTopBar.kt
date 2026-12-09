@@ -19,6 +19,7 @@ import org.tsuyomi.core.ui.icons.TsuyomiIcons
 @Composable
 fun LibraryTopBar(
     title: String,
+    subtitlePrefix: String? = null,
     bookCount: Int,
     layout: LibraryLayout,
     sortMode: LibrarySortMode,
@@ -52,6 +53,8 @@ fun LibraryTopBar(
     onCreateCollectionFromSelection: () -> Unit = {},
     onAddSelectionToCollection: () -> Unit = {},
     onRemoveSelection: () -> Unit = {},
+    canRemoveSelection: Boolean = true,
+    removeSelectionLabel: String? = null,
     pickingBooks: Boolean = false,
     onCompleteBookPick: () -> Unit = {},
     onCancelBookPick: () -> Unit = {},
@@ -102,13 +105,15 @@ fun LibraryTopBar(
                         onClick = onAddSelectionToCollection,
                     ))
                 }
-                add(
-                    TsuyomiTopBarAction(
-                        icon = TsuyomiIcons.Delete,
-                        label = stringResource(R.string.library_selection_remove),
-                        onClick = onRemoveSelection,
-                    ),
-                )
+                if (canRemoveSelection) {
+                    add(
+                        TsuyomiTopBarAction(
+                            icon = TsuyomiIcons.Delete,
+                            label = removeSelectionLabel ?: stringResource(R.string.library_selection_remove),
+                            onClick = onRemoveSelection,
+                        ),
+                    )
+                }
             },
         )
         return
@@ -142,9 +147,10 @@ fun LibraryTopBar(
     val narrowWindow = with(LocalDensity.current) {
         LocalWindowInfo.current.containerSize.width.toDp() < 360.dp
     }
+    val countSubtitle = stringResource(R.string.library_count, bookCount)
     TsuyomiTopBar(
         title = title,
-        subtitle = stringResource(R.string.library_count, bookCount),
+        subtitle = subtitlePrefix?.takeIf(String::isNotBlank)?.let { "$it · $countSubtitle" } ?: countSubtitle,
         onNavigateUp = onNavigateUp,
         maxVisibleActions = if (root) {
             if (narrowWindow) 2 else 4

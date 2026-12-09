@@ -6,6 +6,7 @@ package org.tsuyomi.android
 
 import android.text.format.DateUtils
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -873,7 +874,6 @@ internal fun NavGraphBuilder.modernAccountRoutes(owner: SourceRouteOwner, nav: N
         ModernReadRecoveryLifetime(owner, entry)
         val historyFailure = modern.failure ?: modern.historySnapshotUnavailableReason
         val historyImportResult = modern.historyImportResult
-        var adoption by remember(modern.authorityGeneration, modern.historyObservedAt) { mutableStateOf<org.tsuyomi.source.extensionmanager.SourceHistoryItemV1?>(null) }
         LaunchedEffect(owner.credentialGeneration) {
             if (owner.requiresExplicitNativeRead(owner.installer.activePackage)) return@LaunchedEffect
             owner.installer.activePackage?.let { packageInfo ->
@@ -914,17 +914,31 @@ internal fun NavGraphBuilder.modernAccountRoutes(owner: SourceRouteOwner, nav: N
                         }
                         outcomeText?.let { Text(it, Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
                             style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                        TsuyomiButton(stringResource(R.string.modern_source_adopt_chapter), onClick = { adoption = item }, enabled = !modern.working, style = TsuyomiButtonStyle.TEXT)
+                        TsuyomiButton(stringResource(R.string.modern_source_adopt_chapter), onClick = { scope.launch {
+                            modern.importHistory(
+                                adopt = item.summary.identity,
+                                onCommittedLocalChange = owner::notifyLibraryChanged,
+                                confirmIfNotStrictlyLater = true,
+                            )
+                        } }, enabled = !modern.working, style = TsuyomiButtonStyle.TEXT)
                     }
                 }
             }
         }
-        adoption?.let { item ->
+        modern.pendingHistoryAdoptConfirmation?.let { item ->
             TsuyomiDialog(title = stringResource(R.string.modern_source_adopt_chapter),
-                onDismissRequest = { adoption = null }, confirmLabel = stringResource(R.string.modern_source_adopt),
-                onConfirm = { adoption = null; scope.launch {
-                    modern.importHistory(item.summary.identity, onCommittedLocalChange = owner::notifyLibraryChanged)
-                } },
+                onDismissRequest = modern::dismissPendingHistoryAdoptConfirmation,
+                confirmLabel = stringResource(R.string.modern_source_adopt),
+                onConfirm = {
+                    modern.dismissPendingHistoryAdoptConfirmation()
+                    scope.launch {
+                        modern.importHistory(
+                            adopt = item.summary.identity,
+                            onCommittedLocalChange = owner::notifyLibraryChanged,
+                            confirmIfNotStrictlyLater = false,
+                        )
+                    }
+                },
                 dismissLabel = stringResource(R.string.modern_source_cancel),
                 text = stringResource(R.string.modern_source_adopt_scope, item.chapter.title))
         }
@@ -964,7 +978,20 @@ internal fun ModernSourceMirror(owner: SourceRouteOwner, nav: NavHostController,
     val currentMirrorEntry by nav.currentBackStackEntryAsState()
     LaunchedEffect(packageInfo, owner.credentialGeneration, handoverGeneration, currentMirrorEntry === entry, renewalPending) {
         if (currentMirrorEntry !== entry || renewalPending) return@LaunchedEffect
-        if (owner.flow.open(packageInfo) !in setOf(SourceSessionOpenResult.UNAVAILABLE, SourceSessionOpenResult.SUPERSEDED)) modern.restoreFavorites()
+        if (owner.flow.open(packageInfo) !in setOf(SourceSessionOpenResult.UNAVAILABLE, SourceSessionOpenResult.SUPERSEDED)) {
+            modern.restoreFavorites()
+            val hasRetainedCache = modern.favorites.isNotEmpty() || modern.favoritesKnownEmpty || modern.favoritesObservedAt != null
+            if (hasRetainedCache && pullDisabled == null && handoverGeneration != null &&
+                !owner.requiresExplicitNativeRead(packageInfo) &&
+                modern.shouldAutoRefreshFavorites(packageInfo)
+            ) {
+                val before = modern.localPublicationGeneration
+                modern.pullFavorites(recoveryOwnerId = entry.id, manual = false) { nav.currentBackStackEntry === entry }
+                if (modern.localPublicationGeneration != before && modern.canNotifyLocalPublication(packageInfo.manifest.sourceId.value)) {
+                    owner.notifyLibraryChanged()
+                }
+            }
+        }
     }
     val bound = owner.flow.operationPackage?.let {
         it.manifest.sourceId == packageInfo.manifest.sourceId && it.packageSha256 == packageInfo.packageSha256 &&
@@ -984,8 +1011,8 @@ internal fun ModernSourceMirror(owner: SourceRouteOwner, nav: NavHostController,
     val selectedBook = books.singleOrNull { remoteLibrarySelectionId(it) in selected }
     val metadataChanged = if (bound) modern.favoriteMetadataChanged else emptySet()
     val artwork = remember(packageInfo, owner.credentialGeneration, handoverGeneration, owner.flow.mediaRetirement) { FavoriteMirrorArtwork() }
-    var refreshingBooks by remember(packageInfo, owner.credentialGeneration, handoverGeneration) { mutableStateOf(false) }
-    var bookRefreshMessage by remember(packageInfo, owner.credentialGeneration, handoverGeneration) { mutableStateOf<String?>(null) }
+    var statusNotice by remember(packageInfo, owner.credentialGeneration, handoverGeneration) { mutableStateOf<String?>(null) }
+    val deviceOnline = modern.isOnlineCheck()
     val canRefreshBooks = bound && owner.installer.isSourceEnabled(packageInfo.manifest.sourceId.value)
     val resources = LocalResources.current
     val favoriteFailure = pullDisabled ?: modern.failure?.takeIf { bound && modern.ownsReadFailure("favorites", entry.id) }
@@ -999,19 +1026,23 @@ internal fun ModernSourceMirror(owner: SourceRouteOwner, nav: NavHostController,
         bound && modern.favoritesKnownEmpty -> RemoteLibraryViewState.EMPTY
         else -> RemoteLibraryViewState.IDLE
     }
+    BackHandler(enabled = currentMirrorEntry?.id == entry.id && selected.isNotEmpty()) {
+        selected = emptySet()
+    }
     RemoteLibraryScreen(sourceId = packageInfo.manifest.sourceId.value, sourceName = packageInfo.manifest.displayName,
         books = books, selectedIds = selected, state = state,
-        message = if (refreshingBooks || modern.isReadingFavorites(entry.id)) stringResource(R.string.modern_source_loading)
-            else bookRefreshMessage ?: preview?.let { stringResource(R.string.cookie_favorite_preview_retained) }
+        message = if (modern.isReadingFavorites(entry.id)) stringResource(R.string.modern_source_loading)
+            else statusNotice ?: preview?.let { stringResource(R.string.cookie_favorite_preview_retained) }
             ?: favoriteFailure?.let { modernFailureMessage(it) }
-            ?: modern.favoritesObservedAt?.takeIf { bound }?.let { stringResource(R.string.modern_source_observed_at, formatModernLocalTimestamp(it)) },
+            ?: if (!deviceOnline && books.isNotEmpty()) stringResource(R.string.source_mirror_offline_cache_notice)
+            else modern.favoritesObservedAt?.takeIf { bound }?.let { stringResource(R.string.modern_source_observed_at, formatModernLocalTimestamp(it)) },
         refreshFailure = favoriteFailure != null && books.isNotEmpty(),
         failureRecovery = if (bound && pullDisabled == null && modern.ownsFavoriteCookieRecovery(entry.id)) {
             { CookieMetadataRecovery(owner) }
         } else null,
         onNavigateUp = { nav.navigateUp() }, onRefresh = if (!bound || pullDisabled != null || modern.working) null else ({ scope.launch(Dispatchers.Main.immediate) {
             if (nav.currentBackStackEntry !== entry || !owner.flow.controlledBrowserOwner(packageInfo)()) return@launch
-            bookRefreshMessage = null
+            statusNotice = null
             owner.beginExplicitNativeRead()
             val before = modern.localPublicationGeneration
             modern.pullFavorites(recoveryOwnerId = entry.id) { nav.currentBackStackEntry === entry }
@@ -1033,26 +1064,13 @@ internal fun ModernSourceMirror(owner: SourceRouteOwner, nav: NavHostController,
                 modern.acknowledgeFavoriteMetadata(book.identity)
         } },
         metadataChangedBooks = metadataChanged,
-        onRefreshSelectedBooks = if (!canRefreshBooks || refreshingBooks || modern.working) null else ({ selectedBooks ->
-            scope.launch(Dispatchers.Main.immediate) {
-                val captured = owner.flow.controlledBrowserOwner(packageInfo)
-                fun current() = nav.currentBackStackEntry === entry && captured()
-                if (refreshingBooks || !current() || !mounted()) return@launch
-                owner.beginExplicitNativeRead()
-                refreshingBooks = true
-                bookRefreshMessage = null
-                try {
-                    val count = owner.flow.refreshFavoriteBooks(packageInfo, selectedBooks) { current() && mounted() }
-                    if (!current()) return@launch
-                    modern.restoreFavorites()
-                    if (!current()) return@launch
-                    owner.notifyLibraryChanged()
-                    bookRefreshMessage = resources.getString(R.string.source_favorite_books_refreshed, count, selectedBooks.size - count)
-                } finally { refreshingBooks = false }
-            }
+        onCheckUpdates = if (!canRefreshBooks || handoverGeneration == null) null else ({
+            val app = owner.flow.applicationContext as TsuyomiApplication
+            app.updateScheduler.enqueueManual(packageInfo.manifest.sourceId.value)
+            statusNotice = resources.getString(R.string.source_mirror_updates_enqueued, packageInfo.manifest.displayName)
         }),
         coverState = { book -> artwork.coverState(owner.flow, book, packageInfo, nav, entry,
-            foreground = currentMirrorEntry === entry, resolveMissing = canRefreshBooks && !refreshingBooks && !modern.working,
+            foreground = currentMirrorEntry === entry, resolveMissing = canRefreshBooks && !modern.working && deviceOnline,
             mounted = ::mounted) },
         websiteRemovalAvailable = modern.favoritesCompleteForDisplay && modern.favoriteWriteUnavailableReason(packageInfo, false) == null,
         unresolvedBookOperations = modern.unresolvedFavoriteOperations,
@@ -1089,22 +1107,62 @@ private fun CookieReadPreviewList(preview: CookieReadPreviewResult,
     var keepResults by remember(preview) { mutableStateOf(emptyMap<String, Boolean>()) }
     Scaffold(topBar = { TsuyomiTopBar(title, onNavigateUp = { nav.navigateUp() }, actions = listOf(
         TsuyomiTopBarAction(TsuyomiIcons.Refresh, stringResource(R.string.cookie_read_preview), onReadAgain))) }) { padding ->
-        LazyColumn(Modifier.fillMaxSize().padding(padding), contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            item { ModernAccountText(stringResource(if (preview.allRows) R.string.cookie_read_preview_only else R.string.cookie_read_preview_partial)) }
-            if (preview.books.isEmpty()) item { ModernAccountText(stringResource(R.string.cookie_read_preview_no_rows)) }
-            items(preview.books, key = ::remoteLibrarySelectionId) { book ->
-                TsuyomiNavigationCard(title = book.title, supportingText = book.author, onClick = { onOpen(book) })
-                if (onKeep != null) {
-                    val key = remoteLibrarySelectionId(book)
-                    val kept = keepResults[key]
-                    TsuyomiButton(
-                        text = stringResource(if (kept == true) R.string.cookie_preview_book_kept else R.string.cookie_preview_keep_book),
-                        style = TsuyomiButtonStyle.TEXT,
-                        enabled = kept != true,
-                        onClick = { scope.launch { keepResults = keepResults + (key to onKeep(book)) } },
-                    )
-                    if (kept == false) ModernAccountText(stringResource(R.string.cookie_preview_keep_failed))
+        val eInk = LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK
+        val headerNotice = stringResource(if (preview.allRows) R.string.cookie_read_preview_only else R.string.cookie_read_preview_partial)
+        if (eInk) {
+            val totalItems = 1 + maxOf(1, preview.books.size)
+            TsuyomiMeasuredPager(
+                itemCount = totalItems,
+                itemKey = { idx ->
+                    when {
+                        idx == 0 -> "preview-header"
+                        preview.books.isEmpty() -> "preview-empty"
+                        else -> "preview:${remoteLibrarySelectionId(preview.books[idx - 1])}"
+                    }
+                },
+                modifier = Modifier.fillMaxSize().padding(padding),
+                itemContent = { idx ->
+                    when {
+                        idx == 0 -> TsuyomiMeasuredTextPager(headerNotice, fillViewport = false, alwaysShowPageControls = false)
+                        preview.books.isEmpty() -> TsuyomiMeasuredTextPager(stringResource(R.string.cookie_read_preview_no_rows), fillViewport = false, alwaysShowPageControls = false)
+                        else -> {
+                            val book = preview.books[idx - 1]
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                TsuyomiNavigationCard(title = book.title, supportingText = book.author, onClick = { onOpen(book) })
+                                if (onKeep != null) {
+                                    val key = remoteLibrarySelectionId(book)
+                                    val kept = keepResults[key]
+                                    TsuyomiButton(
+                                        text = stringResource(if (kept == true) R.string.cookie_preview_book_kept else R.string.cookie_preview_keep_book),
+                                        style = TsuyomiButtonStyle.TEXT,
+                                        enabled = kept != true,
+                                        onClick = { scope.launch { keepResults = keepResults + (key to onKeep(book)) } },
+                                    )
+                                    if (kept == false) ModernAccountText(stringResource(R.string.cookie_preview_keep_failed))
+                                }
+                            }
+                        }
+                    }
+                },
+            )
+        } else {
+            LazyColumn(Modifier.fillMaxSize().padding(padding), contentPadding = PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                item { ModernAccountText(headerNotice) }
+                if (preview.books.isEmpty()) item { ModernAccountText(stringResource(R.string.cookie_read_preview_no_rows)) }
+                items(preview.books, key = ::remoteLibrarySelectionId) { book ->
+                    TsuyomiNavigationCard(title = book.title, supportingText = book.author, onClick = { onOpen(book) })
+                    if (onKeep != null) {
+                        val key = remoteLibrarySelectionId(book)
+                        val kept = keepResults[key]
+                        TsuyomiButton(
+                            text = stringResource(if (kept == true) R.string.cookie_preview_book_kept else R.string.cookie_preview_keep_book),
+                            style = TsuyomiButtonStyle.TEXT,
+                            enabled = kept != true,
+                            onClick = { scope.launch { keepResults = keepResults + (key to onKeep(book)) } },
+                        )
+                        if (kept == false) ModernAccountText(stringResource(R.string.cookie_preview_keep_failed))
+                    }
                 }
             }
         }

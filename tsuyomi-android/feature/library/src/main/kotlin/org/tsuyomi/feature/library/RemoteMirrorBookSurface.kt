@@ -27,6 +27,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
@@ -289,7 +290,7 @@ private fun RemoteMirrorDestinationHeader(
                     modifier = Modifier.weight(1f),
                 )
                 if (websiteRemovalAvailable) RemoteDropAction(
-                    label = "从网站收藏移除",
+                    label = stringResource(R.string.remote_library_unfavorite_site, sourceName.ifBlank { sourceId }),
                     supporting = "本地书籍与数据保留",
                     icon = TsuyomiIcons.Delete,
                     kind = LibraryShortcutDropKind.REMOTE_REMOVE,

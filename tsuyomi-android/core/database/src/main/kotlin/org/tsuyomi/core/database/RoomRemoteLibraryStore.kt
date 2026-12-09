@@ -10,7 +10,6 @@ import org.json.JSONObject
 import java.time.Instant
 import java.util.UUID
 import org.tsuyomi.core.database.room.LibraryDao
-import org.tsuyomi.core.database.room.LibraryEntryEntity
 import org.tsuyomi.core.database.room.RemoteLibraryReconciliationEntity
 import org.tsuyomi.core.database.room.SourceAvailabilityEntity
 import org.tsuyomi.core.database.room.SourceRemotePolicyEntity
@@ -39,8 +38,8 @@ data class RemoteMutationRequest(
     val capabilitySetFingerprint: String,
     val registryGeneration: Long,
     val startedAt: Instant,
-    /** Legacy website ADD also pins locally; native desired-state actions are website-only. */
-    val pinLocalBook: Boolean = true,
+    /** Optional accompanying local pin, applied only after website ADD confirmation succeeds. */
+    val pinLocalBook: Boolean = false,
     val credentialAuthority: String? = null,
     val credentialStorageRevision: String? = null,
     val accountId: String? = null,
@@ -229,6 +228,13 @@ internal class RoomRemoteLibraryStore(
             }
         }
 
+    suspend fun mirrorSnapshotUpdatedAt(sourceId: String, durableOwner: String): Instant? =
+        if (!isQueryableMirrorOwner(durableOwner)) null
+        else dao.remoteMirrorBinding(sourceId, durableOwner)
+            ?.takeUnless { it.frozen }
+            ?.updatedAtEpochSecond
+            ?.let(Instant::ofEpochSecond)
+
     suspend fun remoteMirrorSnapshot(
         sourceId: String,
         expectedDurableOwner: String,
@@ -335,7 +341,6 @@ internal class RoomRemoteLibraryStore(
         val identity = book.identity.requireRemoteIdentity()
         val isAdd = request.operation.equals("ADD", ignoreCase = true)
         if (request.credentialAuthority != null || isAdd) saveRemoteBook(book)
-        if (isAdd && request.pinLocalBook) insertOrPinLibraryEntry(book, request.startedAt)
         val active = dao.activeReconciliation(identity.sourceId, identity.remoteBookId, request.durableOwner)
         if (retryingUnresolvedId == null) {
             check(active == null) { "Remote operation already active or unresolved for this book" }
@@ -417,6 +422,7 @@ internal class RoomRemoteLibraryStore(
         now: Instant,
         displayAuthority: ProtectedSourceAuthority,
         mirrorAlignment: String?,
+        pinLocalBook: Boolean = false,
         admission: suspend () -> Unit,
     ): Boolean = database.withTransaction {
         admission()
@@ -443,6 +449,9 @@ internal class RoomRemoteLibraryStore(
         if (alignedBinding(sourceId, owner, mirrorAlignment) != null) {
             if (operation.equals("REMOVE", true)) dao.deleteRemoteMirrorBook(sourceId, owner, bookId)
             else if (catalog.book(identity) != null) upsertMirrorMember(identity, owner, targetId = null, now = now)
+        }
+        if (pinLocalBook && operation.equals("ADD", true)) {
+            catalog.ensurePinnedEntry(identity, now)
         }
         admission()
         true
@@ -481,20 +490,6 @@ internal class RoomRemoteLibraryStore(
             )
         } ?: incoming
         catalog.saveBook(merged)
-    }
-
-    private suspend fun insertOrPinLibraryEntry(book: LibraryBook, addedAt: Instant): Boolean {
-        val identity = book.identity.requireRemoteIdentity()
-        return dao.insertLibraryEntry(
-            LibraryEntryEntity(
-                identityKey = identity.storageKey,
-                sourceId = identity.sourceId,
-                remoteBookId = identity.remoteBookId,
-                addedAtEpochSecond = addedAt.epochSecond,
-                addedAtNano = addedAt.nano,
-                rating = null,
-            ),
-        ) != -1L || dao.pinLibraryEntryByIdentityKey(identity.storageKey) != 0
     }
 
 }

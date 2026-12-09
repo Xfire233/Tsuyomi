@@ -65,8 +65,11 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
             val queuedBook = summary(sourceId, "queued-$action", "Retired queued intent")
             val accepted = CompletableDeferred<Unit>()
             val release = CompletableDeferred<Unit>()
-            val capturedEpoch = CompletableDeferred<Unit>()
-            val initialPolicySeen = AtomicBoolean()
+            val capturedEpoch = CompletableDeferred<Future<Boolean>>()
+            val releaseCapture = CountDownLatch(1)
+            val policyReads = AtomicInteger()
+            val continuationExecutor = Executors.newSingleThreadExecutor()
+            val continuationDispatcher = continuationExecutor.asCoroutineDispatcher()
             var writes = 0
             var reads = 0
             val flow = controller {
@@ -98,16 +101,17 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
                 val inFlight = async { flow.remoteLibrary.addBookToWebsite(holder) }
                 withTimeout(5_000) { accepted.await() }
                 queryObserver = { sql ->
-                    if (sql.startsWith("SELECT", ignoreCase = true)) {
-                        if (sql.contains("FROM source_remote_policy", ignoreCase = true)) initialPolicySeen.set(true)
-                        if (sql.contains("FROM source_availability", ignoreCase = true) && initialPolicySeen.get()) {
-                            // Capture has returned the immutable policy; its authority recheck is
-                            // now running before mutex admission. No sleeps or transport callback.
-                            capturedEpoch.complete(Unit)
-                        }
+                    if (sql.startsWith("SELECT", ignoreCase = true) &&
+                        sql.contains("FROM source_remote_policy", ignoreCase = true) &&
+                        policyReads.incrementAndGet() == 2
+                    ) {
+                        // Capture already built the lease from read #1; park on leaseStillValid's
+                        // policy read (#2) so the off/on toggle settles before remoteAdmissionFailure
+                        // inspects sourceEnabled on read #3. No sleeps or transport callback.
+                        capturedEpoch.complete(continuationExecutor.parkPolicyLookupCaller(releaseCapture))
                     }
                 }
-                val queued = async {
+                val queued = async(continuationDispatcher) {
                     when (action) {
                         "add" -> flow.remoteLibrary.addBookToWebsite(queuedBook)
                         "remove" -> flow.removeBookFromWebsite(queuedBook)
@@ -117,11 +121,13 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
                         else -> error("Unsupported queued action")
                     }
                 }
-                withTimeout(5_000) { capturedEpoch.await() }
+                val continuationGate = withTimeout(5_000) { capturedEpoch.await() }
                 assertFalse(queued.isCompleted)
                 library.setSourceEnabled(sourceId, false)
                 library.setSourceEnabled(sourceId, true)
                 flow.sourceOptionsChanged(sourceId, sourceEnabledChanged = true, favoritesPullChanged = false)
+                releaseCapture.countDown()
+                assertTrue("Source option change must precede recheck ($action)", continuationGate.get(5, TimeUnit.SECONDS))
                 release.complete(Unit)
                 assertEquals(RemoteAddUiResult.Unresolved, withTimeout(5_000) { inFlight.await() })
                 val expected = when (action) {
@@ -137,7 +143,9 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
                 assertEquals(null, library.bookReconciliation(sourceId, queuedBook.identity.remoteBookId, SourceGatewayFactory.durableOwner(context, packageInfo)))
             } finally {
                 queryObserver = null
+                releaseCapture.countDown()
                 release.complete(Unit)
+                continuationDispatcher.close()
                 flow.close()
             }
         }
@@ -391,7 +399,7 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
             assertEquals(RemoteMutationUiResult.Failure("remote-mutation-blocked-unresolved"), flow.removeBookFromWebsite(book))
             assertEquals(RemoteLibrarySnapshotRefreshResult.Failure("favorites-pull-disabled"), flow.refreshRemoteLibrarySnapshot(packageInfo))
             assertEquals(listOf(1, 0, 0, 1, 0), listOf(adds, removes, moves, targets, pulls))
-            assertTrue(library.libraryEntry(book.identity)?.localMembership == true)
+            assertFalse(library.libraryEntry(book.identity)?.localMembership == true)
         } finally { flow.close() }
     }
 
@@ -401,6 +409,7 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
         val source = installed.manifest.sourceId.value
         val identity = org.tsuyomi.shared.model.BookIdentity.Remote(source, "scoped-library-marker")
         val book = org.tsuyomi.shared.librarydomain.LibraryBook(identity, "Scoped marker", java.time.Instant.EPOCH, java.time.Instant.EPOCH)
+        library.addToLibrary(book)
         suspend fun unresolved(owner: String) {
             val id = library.beginRemoteMutation(org.tsuyomi.core.database.RemoteMutationRequest(book,
                 packageDigest = installed.packageSha256, packageVersion = installed.manifest.version.original,

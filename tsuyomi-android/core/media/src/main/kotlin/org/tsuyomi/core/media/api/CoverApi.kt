@@ -106,7 +106,13 @@ class OfflineMediaReadback internal constructor(
     suspend fun verify(readbacks: OfflineMediaReadbacks? = null, admission: () -> Unit): Boolean = read(readbacks, admission)
 }
 
+internal const val COVER_DISK_MAX_BYTES = 128L * 1024L * 1024L
 internal const val OFFLINE_MEDIA_ENTRY_LIMIT = 4_000
+internal const val OFFLINE_MEDIA_DISK_MAX_BYTES = 512L * 1024L * 1024L
+internal const val OFFLINE_MEDIA_DISK_MAX_ENTRIES = 16_000
+internal val COVER_DISK_QUOTA = org.tsuyomi.core.files.StorageQuota(COVER_DISK_MAX_BYTES, OFFLINE_MEDIA_ENTRY_LIMIT)
+internal val OFFLINE_MEDIA_DISK_QUOTA = org.tsuyomi.core.files.StorageQuota(OFFLINE_MEDIA_DISK_MAX_BYTES, OFFLINE_MEDIA_DISK_MAX_ENTRIES)
+internal fun offlineMediaNamespace(cacheNamespace: String): String = "offline-$cacheNamespace"
 internal data class OfflineMediaFingerprint(val size: Int, val digest: ByteArray)
 
 /** Short-lived evidence for one download batch, retaining no source references, payloads or bitmaps. */
@@ -164,6 +170,21 @@ object CoverRepositoryFactory {
         durableOwner = durableOwner,
     )
 
+    /** Drops all in-memory decoded cover bitmaps belonging to [sourceId] across partitions. */
+    fun evictSourceMemory(sourceId: String) {
+        org.tsuyomi.core.media.internal.SharedCoverMemoryPool.evictSource(sourceId)
+    }
+
+    /** Drops all in-memory decoded cover bitmaps across all sources. */
+    fun evictAllMemory() {
+        org.tsuyomi.core.media.internal.SharedCoverMemoryPool.evictAll()
+    }
+
+    /** Trims the shared in-memory cover pool in response to [android.content.ComponentCallbacks2] levels. */
+    fun trimMemory(level: Int) {
+        org.tsuyomi.core.media.internal.SharedCoverMemoryPool.trimMemory(level)
+    }
+
     /** Copies only a caller-proven old owner; unknown historical namespaces are never enumerated. */
     fun migrateOwnedBytes(context: Context, sourceId: String, packageRevision: String, credentialRevision: String,
         owner: String, previousOwner: String? = null) {
@@ -173,17 +194,21 @@ object CoverRepositoryFactory {
             "cover-${digest("$sourceId\u0000owner:$previousOwner")}" 
         val to = "cover-${digest("$sourceId\u0000owner:$owner")}" 
         if (from == to) return
-        fun store(namespace: String) = org.tsuyomi.core.files.QuotaFileStore(org.tsuyomi.core.files.StorageRoots.from(context),
-            org.tsuyomi.core.files.StorageRoot.CACHE, namespace, org.tsuyomi.core.files.StorageQuota(128L * 1024 * 1024, 4_000))
-        val old = store(from)
-        val current = store(to)
-        val marker = "migration/$from"
-        if (current.read(marker) != null) return
-        for (entry in old.entries()) {
-            if (entry.relativePath.startsWith("migration/")) continue
-            val bytes = old.read(entry.relativePath) ?: continue
-            if (current.read(entry.relativePath) == null) current.write(entry.relativePath, bytes)
+        val roots = org.tsuyomi.core.files.StorageRoots.from(context)
+        fun migrateStore(root: org.tsuyomi.core.files.StorageRoot, fromNamespace: String, toNamespace: String, quota: org.tsuyomi.core.files.StorageQuota) {
+            if (!java.io.File(roots.directory(root), fromNamespace).isDirectory) return
+            val old = org.tsuyomi.core.files.QuotaFileStore(roots, root, fromNamespace, quota)
+            val current = org.tsuyomi.core.files.QuotaFileStore(roots, root, toNamespace, quota)
+            val marker = "migration/$fromNamespace"
+            if (current.read(marker) != null) return
+            for (entry in old.entries()) {
+                if (entry.relativePath.startsWith("migration/")) continue
+                val bytes = old.read(entry.relativePath) ?: continue
+                if (current.read(entry.relativePath) == null) current.write(entry.relativePath, bytes)
+            }
+            current.write(marker, byteArrayOf(1))
         }
-        current.write(marker, byteArrayOf(1))
+        migrateStore(org.tsuyomi.core.files.StorageRoot.CACHE, from, to, COVER_DISK_QUOTA)
+        migrateStore(org.tsuyomi.core.files.StorageRoot.NO_BACKUP, offlineMediaNamespace(from), offlineMediaNamespace(to), OFFLINE_MEDIA_DISK_QUOTA)
     }
 }

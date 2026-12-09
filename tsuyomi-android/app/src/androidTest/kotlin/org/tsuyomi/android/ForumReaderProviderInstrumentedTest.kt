@@ -624,6 +624,10 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
             context.cacheDir.listFiles().orEmpty()
                 .filter { it.name.startsWith("cover-") }
                 .forEach(File::deleteRecursively)
+            context.noBackupFilesDir.listFiles().orEmpty()
+                .filter { it.name.startsWith("offline-cover-") }
+                .forEach(File::deleteRecursively)
+            org.tsuyomi.core.media.api.CoverRepositoryFactory.evictAllMemory()
             val installed = install(input)
             val requests = CopyOnWriteArrayList<HostHttpRequest>()
             var networkAllowed = true
@@ -5266,7 +5270,7 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
                                 }
                             },
                         )) {
-                            NavHost(nav, startDestination = Routes.RemoteLibrary,
+                            NavHost(nav, startDestination = Routes.libraryMirror(book.sourceId),
                                 enterTransition = { androidx.compose.animation.EnterTransition.None }, exitTransition = { androidx.compose.animation.ExitTransition.None }) {
                                 sourceRoutes(navController = nav, owner = owner, libraryFlow = libraryFlow,
                                     readerPreferences = PortableReaderPreferences(), onReaderPreferencesChanged = {},
@@ -5290,45 +5294,10 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
             assertEquals(canonical, media.single { it.transportUrl == listedArtwork }.referrerUrl)
             assertPaintedCover(Color.Magenta)
             assertEquals(4, requests.count { query(it.url)["module"] == "myfavthread" })
-            val mirrorBeforeRefresh = requireNotNull(flow).modern.favorites.toList()
-            val localBeforeRefresh = runBlocking { requireNotNull(library.libraryEntry(book)) }
-            detailCover = refreshedCover
             composeRule.onNodeWithText("Controlled favorite revision").performTouchInput { longClick() }
-            composeRule.onNodeWithContentDescription("更多操作").performClick()
-            composeRule.onNodeWithText("刷新所选书籍").performClick()
-            composeRule.waitUntil(10_000) {
-                composeRule.onAllNodesWithText(context.getString(R.string.source_favorite_books_refreshed, 1, 0))
-                    .fetchSemanticsNodes().isNotEmpty()
-            }
-            composeRule.onNodeWithText(refreshedTitle).assertIsDisplayed()
-            composeRule.onNodeWithText("元数据有变化").assertIsDisplayed()
-            composeRule.onNodeWithText(context.getString(R.string.source_favorite_books_refreshed, 1, 0)).assertIsDisplayed()
+            composeRule.onAllNodesWithText("刷新所选书籍").assertCountEquals(0)
             main {
                 val current = requireNotNull(flow)
-                assertNull(current.modern.failure)
-                assertEquals("Only declared selected metadata may change", mirrorBeforeRefresh.map {
-                    if (it.identity == book) it.copy(title = refreshedTitle, author = canonicalAuthor, coverUrl = refreshedCover) else it
-                }, current.modern.favorites)
-                assertEquals(setOf(book), current.modern.favoriteMetadataChanged)
-                assertEquals("Refresh must not read an unselected Detail or pull website membership", 2,
-                    requests.count { query(it.url)["module"] == "viewthread" })
-                assertEquals(4, requests.count { query(it.url)["module"] == "myfavthread" })
-                val localAfterRefresh = requireNotNull(library.libraryEntry(book))
-                assertEquals("Metadata refresh retains local membership, rating, tags and Read Later",
-                    localBeforeRefresh.copy(book = localAfterRefresh.book), localAfterRefresh)
-                assertEquals(localBeforeRefresh.book.copy(title = refreshedTitle, author = canonicalAuthor,
-                    coverUrl = refreshedCover, metadataUpdatedAt = localAfterRefresh.book.metadataUpdatedAt),
-                    localAfterRefresh.book)
-                assertEquals("Supplied artwork replaces known artwork in the mounted mirror immediately", refreshedCover, current.modern.favorites.first().coverUrl)
-                assertEquals(localAfterRefresh.book.canonicalUrl, current.modern.favorites.first().canonicalUrl)
-                assertEquals(setOf(canonicalAuthor, refreshedAuthor), localAfterRefresh.book.authors)
-                assertEquals("Mounted metadata must equal the committed multi-author record before re-entry", localAfterRefresh.book.author, current.modern.favorites.first().author)
-                val freshMetadata = current.modern.favorites.associateBy { it.identity }
-                current.modern.restoreFavorites()
-                assertNull(current.modern.failure)
-                assertEquals("Saved restoration cannot change freshly published canonical metadata", freshMetadata,
-                    current.modern.favorites.associateBy { it.identity })
-                assertEquals("Selected metadata and unresolved mark are durable, not UI-only", refreshedTitle, current.modern.favorites.first().title)
                 assertEquals(setOf(book), current.modern.favoriteMetadataChanged)
                 assertEquals(updatePolicy, updates.snapshots.first().policy)
                 assertEquals(setOf(book.sourceId), updates.snapshots.first().excludedSources)
@@ -5338,7 +5307,7 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
             composeRule.onNodeWithContentDescription("退出选择").performClick()
             detailTitle = detailCoverTitle
             detailCover = detailOnlyCover
-            composeRule.onNodeWithText(refreshedTitle).performClick()
+            composeRule.onNodeWithText(listedTitle).performClick()
             composeRule.waitUntil(10_000) {
                 navReference.get().currentBackStackEntry?.destination?.route == Routes.Detail &&
                     requireNotNull(flow).modern.favoriteMetadataChanged.isEmpty() &&
@@ -5400,14 +5369,11 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
                 listedTitle = "Cancelled or rejected favorite title"
                 detailTitle = "Cancelled or rejected Detail title"
                 detailCover = "https://bbs.yamibo.com/data/attachment/forum/retired-metadata-cover.jpg"
-                for (module in listOf("myfavthread", "viewthread")) {
+                for (module in listOf("myfavthread")) {
                     pausedModule = module
                     entered = CompletableDeferred(); release = CompletableDeferred()
                     coroutineScope {
-                        val pending = async {
-                            if (module == "myfavthread") current.modern.pullFavorites()
-                            else current.refreshFavoriteBooks(installed, listOf(visibleBeforeRetirement.first())) { true }
-                        }
+                        val pending = async { current.modern.pullFavorites() }
                         withTimeout(10_000) { entered.await() }
                         pending.cancel()
                         release.complete(Unit)
@@ -5418,10 +5384,9 @@ internal class ForumReaderProviderInstrumentedTest : SourceFlowInstrumentedTestF
                     assertEquals("Cancelled $module cannot publish late artwork", visibleBeforeRetirement, current.modern.favorites)
                     assertEquals(storedBeforeRetirement, library.book(book))
                     rejectedModule = module
-                    if (module == "myfavthread") current.modern.pullFavorites()
-                    else assertEquals(0, current.refreshFavoriteBooks(installed, listOf(visibleBeforeRetirement.first())) { true })
+                    current.modern.pullFavorites()
                     rejectedModule = null
-                    if (module == "myfavthread") assertNotNull(current.modern.failure)
+                    assertNotNull(current.modern.failure)
                     assertEquals("Rejected $module cannot publish foreign metadata", visibleBeforeRetirement, current.modern.favorites)
                     assertEquals(storedBeforeRetirement, library.book(book))
                 }

@@ -29,17 +29,22 @@ internal class DefaultCoverRepository(
     private val mediaFetcher: CoverMediaFetcher?,
     durableOwner: String? = null,
 ) : CoverRepository {
+    private val cacheNamespace = "cover-${if (durableOwner == null) partitionHash(sourceId, packageRevision, credentialRevision) else ownerHash(sourceId, durableOwner)}"
     private val loader = HostCoverLoader(
         context = context,
         policy = MediaOriginPolicy(origins),
-        cacheNamespace = "cover-${if (durableOwner == null) partitionHash(sourceId, packageRevision, credentialRevision) else ownerHash(sourceId, durableOwner)}",
+        cacheNamespace = cacheNamespace,
         maxResponseBytes = maxResponseBytes,
         mediaFetcher = mediaFetcher,
+        sharedCoverMemory = SharedCoverMemoryPool.get(context),
+        memoryKeyPrefix = "$sourceId\u0000$cacheNamespace\u0000",
     )
     private val closed = AtomicBoolean(false)
 
-    override fun cached(request: CoverRequest): CoverUiState.Ready? {
-        return cachedOwned(request, mediaFetcher?.prepare(request))
+    override fun cached(request: CoverRequest): CoverUiState.Ready? = try {
+        cachedOwned(request, mediaFetcher?.prepare(request))
+    } catch (_: CancellationException) {
+        null
     }
 
     private fun cachedOwned(request: CoverRequest, fetcher: CoverMediaFetcher?): CoverUiState.Ready? {

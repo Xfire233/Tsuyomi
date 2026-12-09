@@ -390,4 +390,52 @@ class ProtectedSourcePublicationInstrumentedTest {
             assertEquals(original, repository.book(original.identity))
         }
     }
+
+    @Test fun autoAdoptHistoryAdvancesOnlyWhenMissingOrStrictlyLaterAndRevalidatesInTransaction() = runBlocking {
+        repository.publishProtectedHistory(authority, ProtectedSourceObservation("[]", 30_000)) {}
+        val target = book("auto-adopt")
+        val order = listOf("ch-1", "ch-2", "ch-3", "ch-4")
+
+        // 1. Missing local progress -> adopts without confirmation.
+        val loc2 = ReaderLocator(DocumentIdentity(target.identity, "ch-2"), chapterProgress = 0.0, capturedAt = Instant.ofEpochSecond(10))
+        val r1 = repository.importProtectedHistory(
+            authority,
+            listOf(ProtectedHistoryImport(target, loc2, adopt = true, strictlyLaterDirectoryOrder = order, autoAdoptOnlyIfStrictlyLaterOrMissing = true)),
+        ) {}
+        assertEquals(ProtectedHistoryImportOutcome.IMPORTED, r1.outcomes[target.identity])
+        assertEquals(0, r1.skippedDueToLocalProgress)
+        assertEquals("ch-2", repository.progress(target.identity)?.locator?.document?.contentId)
+
+        // 2. Strictly later chapter in complete directory -> adopts without confirmation.
+        val loc4 = ReaderLocator(DocumentIdentity(target.identity, "ch-4"), chapterProgress = 0.0, capturedAt = Instant.ofEpochSecond(20))
+        val r2 = repository.importProtectedHistory(
+            authority,
+            listOf(ProtectedHistoryImport(target, loc4, adopt = true, strictlyLaterDirectoryOrder = order, autoAdoptOnlyIfStrictlyLaterOrMissing = true)),
+        ) {}
+        assertEquals(ProtectedHistoryImportOutcome.IMPORTED, r2.outcomes[target.identity])
+        assertEquals(0, r2.skippedDueToLocalProgress)
+        assertEquals("ch-4", repository.progress(target.identity)?.locator?.document?.contentId)
+
+        // 3. Same chapter preserves local intra-chapter progress without flagging confirmation.
+        val loc4Mid = ReaderLocator(DocumentIdentity(target.identity, "ch-4"), chapterProgress = 0.6, capturedAt = Instant.ofEpochSecond(25))
+        repository.saveProgress(ReadingProgress(target.identity, loc4Mid))
+        val loc4Start = ReaderLocator(DocumentIdentity(target.identity, "ch-4"), chapterProgress = 0.0, capturedAt = Instant.ofEpochSecond(30))
+        val r3 = repository.importProtectedHistory(
+            authority,
+            listOf(ProtectedHistoryImport(target, loc4Start, adopt = true, strictlyLaterDirectoryOrder = order, autoAdoptOnlyIfStrictlyLaterOrMissing = true)),
+        ) {}
+        assertEquals(ProtectedHistoryImportOutcome.PRESERVED, r3.outcomes[target.identity])
+        assertEquals(0, r3.skippedDueToLocalProgress)
+        assertEquals(0.6, requireNotNull(repository.progress(target.identity)?.locator?.chapterProgress), 0.0001)
+
+        // 4. Local already further ahead (ch-4 vs remote ch-3) -> never silently regresses, reports skippedDueToLocalProgress = 1.
+        val loc3 = ReaderLocator(DocumentIdentity(target.identity, "ch-3"), chapterProgress = 0.0, capturedAt = Instant.ofEpochSecond(40))
+        val r4 = repository.importProtectedHistory(
+            authority,
+            listOf(ProtectedHistoryImport(target, loc3, adopt = true, strictlyLaterDirectoryOrder = order, autoAdoptOnlyIfStrictlyLaterOrMissing = true)),
+        ) {}
+        assertEquals(ProtectedHistoryImportOutcome.PRESERVED, r4.outcomes[target.identity])
+        assertEquals(1, r4.skippedDueToLocalProgress)
+        assertEquals("ch-4", repository.progress(target.identity)?.locator?.document?.contentId)
+    }
 }

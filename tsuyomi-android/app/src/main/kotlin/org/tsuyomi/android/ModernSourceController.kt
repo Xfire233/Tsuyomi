@@ -13,6 +13,9 @@ import androidx.compose.runtime.setValue
 import androidx.core.content.edit
 import java.time.Instant
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
@@ -32,6 +35,10 @@ import org.tsuyomi.core.network.HostNetworkException
 import org.tsuyomi.core.network.HostCookieMetadataRequiredException
 import org.tsuyomi.core.network.SourceReadTrace
 import org.tsuyomi.core.network.ProtectedSourceCookieCustody
+import org.tsuyomi.core.network.DirectActionTokenRegistry
+import org.tsuyomi.core.network.HostNativeSingleHandoffTransport
+import org.tsuyomi.core.network.HostNetworkError
+import org.tsuyomi.core.network.HostSourceTransport
 import org.tsuyomi.shared.librarydomain.RemoteReconciliationState
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -76,6 +83,10 @@ internal class ModernSourceController(
     private val normalizedStore = NormalizedSourceStore(this.context)
     val tagUsage = SourceHomeTagUsage(preferences)
     private val epoch = System.currentTimeMillis() * 1024
+    internal var clockEpochMillis: () -> Long = System::currentTimeMillis
+    internal var isOnlineCheck: () -> Boolean = { isNetworkOnline(context) }
+    private val folderScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val folderCoalescer = SourceRequestCoalescer(folderScope)
     private var retirement by mutableLongStateOf(0L)
     private var homeGeneration = 0L
     private var readGeneration = 0L
@@ -287,6 +298,8 @@ internal class ModernSourceController(
                     canPublishSourceResult(published.authority.sourceId)
             }
         }
+    var pendingHistoryAdoptConfirmation: SourceHistoryItemV1? by mutableStateOf(null); private set
+    fun dismissPendingHistoryAdoptConfirmation() { pendingHistoryAdoptConfirmation = null }
     var accountName: String? by mutableStateOf(null); private set
     var accountState: String? by mutableStateOf(null); private set
     var authenticated: Boolean by mutableStateOf(false); private set
@@ -626,6 +639,113 @@ internal class ModernSourceController(
         return if (readinessGeneration == authorityGeneration) reason else "favorite-owner-retired"
     }
 
+    /** Durable + active-failure Modern batch-remove readiness check usable before foreground Browse open. */
+    internal suspend fun canBatchRemoveFromWebsite(packageInfo: VerifiedHxpPackage): Boolean {
+        if (packageInfo.publisherIdentity !is HxpPublisherIdentity.Signed) return false
+        if (packageInfo.sourcePolicy?.favorites?.remove == null) return false
+        if ("remote-library:write:remove" !in packageInfo.effectiveCapabilities) return false
+        val grant = packageInfo.effectiveGrantFingerprint ?: return false
+        val blockedByCookieMetadata = withContext(Dispatchers.Main.immediate) {
+            cookieMetadataRequiredPackage?.packageSha256 == packageInfo.packageSha256
+        }
+        if (blockedByCookieMetadata) return false
+
+        val sourceId = packageInfo.manifest.sourceId.value
+        val durableCheck = withContext(Dispatchers.IO) {
+            if (!SourceGatewayFactory.canUseOwner(context, packageInfo)) return@withContext null
+            val policy = library.sourceRemotePolicy(sourceId) ?: return@withContext null
+            if (!policy.sourceEnabled ||
+                policy.trustedPublisherFingerprint != packageInfo.publisherFingerprint ||
+                policy.capabilitySetFingerprint != grant
+            ) return@withContext null
+            val availability = library.sourceAvailability(sourceId) ?: return@withContext null
+            if (!availability.available || availability.verifiedVersion != packageInfo.manifest.version.original) {
+                return@withContext null
+            }
+            val hmac = try {
+                SourceGatewayFactory.searchCredentialAuthority(context, packageInfo)
+            } catch (_: CredentialStorageException) { return@withContext null }
+            if (hmac == "anonymous") return@withContext null
+            val revision = try {
+                revisions(packageInfo)
+            } catch (_: CredentialStorageException) { return@withContext null }
+            val writeIdentity = packageInfo.sourcePolicy?.favorites?.writeIdentity
+            if (writeIdentity != null) {
+                try {
+                    SourceGatewayFactory.create(
+                        context = context,
+                        packageInfo = packageInfo,
+                        transport = HostSourceTransport {
+                            throw HostNetworkException(HostNetworkError.CANCELLED)
+                        },
+                        directActionTokens = DirectActionTokenRegistry(),
+                        persistRawResponses = false,
+                    ).use { gateway ->
+                        gateway.requireCookieMetadata(SourceGatewayFactory.networkGrant(packageInfo))
+                    }
+                } catch (_: HostCookieMetadataRequiredException) {
+                    return@withContext null
+                } catch (_: CredentialStorageException) {
+                    return@withContext null
+                }
+                Triple(hmac, revision, null as String?)
+            } else {
+                val accountId = packageInfo.manifest.capabilities.cookies.origins.firstNotNullOfOrNull { origin ->
+                    try {
+                        SourceGatewayFactory.displayAccountId(context, packageInfo, origin)
+                    } catch (_: CredentialStorageException) {
+                        null
+                    }
+                } ?: return@withContext null
+                Triple(hmac, revision, accountId)
+            }
+        } ?: return false
+
+        val (hmac, revision, durableAccountId) = durableCheck
+        return withContext(Dispatchers.Main.immediate) {
+            val activeSession = sessions.active()?.takeIf {
+                it.packageInfo.packageSha256 == packageInfo.packageSha256 &&
+                    it.packageInfo.effectiveGrantFingerprint == grant &&
+                    it.packageInfo.manifest.sourceId.value == sourceId
+            }
+            if (activeSession != null) {
+                val activeClient = sessions.clientFor(activeSession)?.projections
+                if (packageInfo.sourcePolicy?.favorites?.writeIdentity != null) {
+                    if (activeClient != null && activeClient.favoriteCookieCustodyUnavailableReason != null) {
+                        return@withContext false
+                    }
+                    if (activeClient == null &&
+                        Phase2SourceGateway.nativeTransport(context, packageInfo) !is HostNativeSingleHandoffTransport
+                    ) return@withContext false
+                }
+                if (favoriteWritePermissions?.sourceEnabled == false) return@withContext false
+                val currentVisible = visibleAuthority
+                if (currentVisible != null &&
+                    currentVisible.packageSha256 == packageInfo.packageSha256 &&
+                    currentVisible.credentialAuthorityHmac == hmac &&
+                    currentVisible.credentialRevision == revision
+                ) {
+                    if (failure == "session-expired") return@withContext false
+                    if (!authenticated && accountState == "anonymous") return@withContext false
+                    val account = statusAuthority
+                    if (account != null) {
+                        if (!authenticated || account.packageSha256 != packageInfo.packageSha256) return@withContext false
+                        if (packageInfo.sourcePolicy?.favorites?.writeIdentity == null && account.accountId == null) {
+                            return@withContext false
+                        }
+                    }
+                }
+            } else if (packageInfo.sourcePolicy?.favorites?.writeIdentity != null) {
+                if (Phase2SourceGateway.nativeTransport(context, packageInfo) !is HostNativeSingleHandoffTransport) {
+                    return@withContext false
+                }
+            } else if (durableAccountId == null) {
+                return@withContext false
+            }
+            true
+        }
+    }
+
 
     /** Preference retirement never revokes website authority or an accepted write's settlement. */
     suspend fun sourceOptionsChanged(sourceId: String, sourceEnabledChanged: Boolean, favoritesPullChanged: Boolean) {
@@ -646,6 +766,7 @@ internal class ModernSourceController(
             if (favoritesPullChanged && readRecovery?.surface == "favorites") clearReadVerification()
             if (sourceEnabledChanged) {
                 historyImportPublication = null
+                pendingHistoryAdoptConfirmation = null
                 home = null
                 homeNavigation = null
                 homePrimary = null
@@ -660,6 +781,9 @@ internal class ModernSourceController(
         if (operationSourceId == sourceId && !operationIsMutation &&
             (sourceEnabledChanged || favoritesPullChanged && operationIsPull)) {
             operationJob?.cancel(SourceOptionRetired(if (sourceEnabledChanged) "source-disabled" else "favorites-pull-disabled"))
+        }
+        if (sourceEnabledChanged) {
+            folderCoalescer.cancelOwner(sourceId)
         }
     }
     /** Native intent captured synchronously by the visible user control, before permission/IO suspension. */
@@ -791,8 +915,41 @@ internal class ModernSourceController(
 
 
 
-    suspend fun setFavorite(book: SourceBookSummary, present: Boolean, directUserLease: SourceFavoriteWriteLease,
-        selectionCurrent: (() -> Boolean)? = null): RemoteMutationUiResult {
+    suspend fun setFavorite(
+        book: SourceBookSummary,
+        present: Boolean,
+        directUserLease: SourceFavoriteWriteLease,
+        pinLocalBook: Boolean = false,
+        selectionCurrent: () -> Boolean,
+    ): RemoteMutationUiResult = executeSetFavorite(
+        book = book,
+        present = present,
+        directUserLease = directUserLease,
+        selectionCurrent = selectionCurrent,
+        pinLocalBook = pinLocalBook,
+    )
+
+    suspend fun setFavorite(
+        book: SourceBookSummary,
+        present: Boolean,
+        directUserLease: SourceFavoriteWriteLease,
+        selectionCurrent: (() -> Boolean)? = null,
+        pinLocalBook: Boolean = false,
+    ): RemoteMutationUiResult = executeSetFavorite(
+        book = book,
+        present = present,
+        directUserLease = directUserLease,
+        selectionCurrent = selectionCurrent,
+        pinLocalBook = pinLocalBook,
+    )
+
+    private suspend fun executeSetFavorite(
+        book: SourceBookSummary,
+        present: Boolean,
+        directUserLease: SourceFavoriteWriteLease,
+        selectionCurrent: (() -> Boolean)?,
+        pinLocalBook: Boolean,
+    ): RemoteMutationUiResult {
         val lease = directUserLease
         if (lease.sourceId != book.identity.sourceId || lease.bookId != book.identity.remoteBookId || lease.desiredPresent != present)
             return RemoteMutationUiResult.Failure("favorite-owner-retired")
@@ -842,8 +999,16 @@ internal class ModernSourceController(
                 if (result is SourceFavoriteWriteResult.Confirmed) {
                     confirmed = try {
                         SourceGatewayFactory.withSourcePublication(context) {
-                            library.confirmNativeFavoriteMutation(id, book.identity, if (present) "ADD" else "REMOVE", accepted, Instant.now(),
-                                displayAuthority = requireNotNull(captured.authenticatedAuthority), mirrorAlignment = captured.mirrorAlignment) {
+                            library.confirmNativeFavoriteMutation(
+                                id,
+                                book.identity,
+                                if (present) "ADD" else "REMOVE",
+                                accepted,
+                                Instant.now(),
+                                displayAuthority = requireNotNull(captured.authenticatedAuthority),
+                                mirrorAlignment = captured.mirrorAlignment,
+                                pinLocalBook = present && pinLocalBook,
+                            ) {
                                 admitFavoriteWrite(captured.active.packageInfo, lease)
                                 admitProtectedOwner(captured, requireNotNull(captured.authenticatedAuthority))
                                 result.admit()
@@ -943,6 +1108,133 @@ internal class ModernSourceController(
     }
     }
 
+    suspend fun removeFavoriteForBatch(
+        packageInfo: VerifiedHxpPackage,
+        book: SourceBookSummary,
+        options: SourceRemotePolicy,
+        expectedSessionRevision: String,
+    ): BatchRemoteRemoveStep {
+        val currentRevision = withContext(Dispatchers.IO) {
+            try {
+                revisions(packageInfo)
+            } catch (_: CredentialStorageException) {
+                null
+            }
+        }
+        if (currentRevision != expectedSessionRevision) {
+            return BatchRemoteRemoveStep.NotAttempted("检测到外部会话变化，已停止剩余网站取消收藏。")
+        }
+        val needsHydration = withContext(Dispatchers.Main.immediate) {
+            statusAuthority?.packageSha256 != packageInfo.packageSha256 || !authenticated
+        }
+        if (needsHydration) {
+            checkAccount()
+        }
+        val activeSession = withContext(Dispatchers.Main.immediate) {
+            sessions.active()?.takeIf {
+                it.packageInfo.packageSha256 == packageInfo.packageSha256 &&
+                    it.packageInfo.effectiveGrantFingerprint == packageInfo.effectiveGrantFingerprint &&
+                    it.packageInfo.manifest.sourceId.value == packageInfo.manifest.sourceId.value
+            }
+        } ?: return BatchRemoteRemoveStep.NotAttempted("当前来源或账号无法执行取消收藏。")
+        val (preHandoverGeneration, preDurableOwner) = withContext(Dispatchers.IO) {
+            try {
+                SourceGatewayFactory.ownerGeneration(context, packageInfo) to
+                    SourceGatewayFactory.durableOwner(context, packageInfo)
+            } catch (_: CredentialStorageException) {
+                null to null
+            }
+        }
+        if (preHandoverGeneration == null || preDurableOwner == null) {
+            return BatchRemoteRemoveStep.NotAttempted("当前来源或账号无法执行取消收藏。")
+        }
+        val lease = withContext(Dispatchers.Main.immediate) {
+            captureFavoriteAction(packageInfo, book, present = false, options)
+        } ?: return BatchRemoteRemoveStep.NotAttempted("当前来源或账号无法执行取消收藏。")
+        val result = withContext(Dispatchers.Main.immediate) {
+            setFavorite(book, false, lease)
+        }
+        return when (result) {
+            RemoteMutationUiResult.Confirmed -> {
+                val postSnapshot = withContext(Dispatchers.IO) {
+                    try {
+                        Triple(
+                            revisions(packageInfo),
+                            SourceGatewayFactory.durableOwner(context, packageInfo),
+                            SourceGatewayFactory.ownerGeneration(context, packageInfo),
+                        )
+                    } catch (_: CredentialStorageException) {
+                        null
+                    }
+                }
+                val postRevision = postSnapshot?.first
+                val postOwner = postSnapshot?.second
+                val postHandover = postSnapshot?.third
+                if (postRevision == null || postOwner == null || postHandover == null) {
+                    BatchRemoteRemoveStep.Unresolved("无法确认更新后的会话状态，已停止剩余网站取消收藏。")
+                } else if (postOwner == preDurableOwner &&
+                    postHandover == preHandoverGeneration &&
+                    postRevision != expectedSessionRevision
+                ) {
+                    val sessionUpdated = sessions.updateSessionCredentialStorageRevision(
+                        sourceId = packageInfo.manifest.sourceId.value,
+                        packageSha256 = packageInfo.packageSha256,
+                        expectedEffectiveGrantFingerprint = packageInfo.effectiveGrantFingerprint,
+                        expectedOwnerGeneration = activeSession.ownerGeneration,
+                        expectedHandoverGeneration = postHandover,
+                        expectedDurableOwner = postOwner,
+                        fromRevision = expectedSessionRevision,
+                        toRevision = postRevision,
+                    )
+                    if (!sessionUpdated && sessions.clientFor(activeSession)?.credentialStorageRevision != null) {
+                        return BatchRemoteRemoveStep.Unresolved("无法确认更新后的会话状态，已停止剩余网站取消收藏。")
+                    }
+                    withContext(Dispatchers.Main.immediate) {
+                        if (sessions.active() == activeSession) {
+                            val sourceId = packageInfo.manifest.sourceId.value
+                            val expectedGen = epoch + activeSession.ownerGeneration
+                            visibleAuthority?.takeIf {
+                                it.sourceId == sourceId &&
+                                    it.packageSha256 == packageInfo.packageSha256 &&
+                                    it.durableOwner == postOwner &&
+                                    it.ownerGeneration == expectedGen &&
+                                    it.credentialRevision == expectedSessionRevision
+                            }?.let { visibleAuthority = it.copy(credentialRevision = postRevision) }
+                            statusAuthority?.takeIf {
+                                it.sourceId == sourceId &&
+                                    it.packageSha256 == packageInfo.packageSha256 &&
+                                    it.durableOwner == postOwner &&
+                                    it.ownerGeneration == expectedGen &&
+                                    it.credentialRevision == expectedSessionRevision
+                            }?.let { currentStatus ->
+                                val updatedStatus = currentStatus.copy(credentialRevision = postRevision)
+                                if (localPublicationAuthority == currentStatus) {
+                                    localPublicationAuthority = updatedStatus
+                                }
+                                statusAuthority = updatedStatus
+                            }
+                            synchronized(credentialRevisions) {
+                                val current = credentialRevisions[sourceId]
+                                if (current?.first == expectedSessionRevision) {
+                                    credentialRevisions[sourceId] = postRevision to (current.second + 1L)
+                                }
+                            }
+                        }
+                    }
+                    BatchRemoteRemoveStep.Confirmed(postRevision)
+                } else {
+                    BatchRemoteRemoveStep.Confirmed(postRevision)
+                }
+            }
+            RemoteMutationUiResult.Unresolved -> BatchRemoteRemoveStep.Unresolved()
+            RemoteMutationUiResult.CurrentStateObserved ->
+                BatchRemoteRemoveStep.Unresolved("已刷新当前状态，请核对后继续操作。")
+            RemoteMutationUiResult.Cancelled ->
+                BatchRemoteRemoveStep.NotAttempted("操作已取消。")
+            is RemoteMutationUiResult.Failure -> BatchRemoteRemoveStep.NotAttempted()
+        }
+    }
+
     /** Safe user-requested reconciliation never mints a token or calls a mutation API. */
     suspend fun reconcileFavorite(book: SourceBookSummary, options: SourceRemotePolicy): RemoteMutationUiResult {
         if (options.sourceId != book.identity.sourceId) return RemoteMutationUiResult.Failure("favorite-owner-retired")
@@ -1035,6 +1327,7 @@ internal class ModernSourceController(
         val primary = if (retainHomeSelection) homePrimary else null
         operationJob?.cancel()
         operationJob = null
+        folderCoalescer.cancelAll()
         activeFavoritesReadOwner = null
         operationSerial++
         clearReadVerification()
@@ -1053,6 +1346,7 @@ internal class ModernSourceController(
         historySnapshotAuthority = null
         historySnapshotCookieAdmission = null
         historyImportPublication = null
+        pendingHistoryAdoptConfirmation = null
         authorityGeneration++
         synchronized(nativeDirectories) { nativeDirectories.clear(); directoryRequests.clear() }
         normalizedPartition = null
@@ -1082,6 +1376,11 @@ internal class ModernSourceController(
         favoriteSnapshotObservedAt = null
         historySnapshotObservedAt = null
         boundSource = null
+    }
+
+    fun close() {
+        retire()
+        folderScope.cancel()
     }
 
     private data class Captured(
@@ -1178,6 +1477,7 @@ internal class ModernSourceController(
                 favoriteSnapshotAuthority = null; favoriteSnapshotCookieAdmission = null
                 historySnapshotAuthority = null; historySnapshotCookieAdmission = null
                 historyImportPublication = null
+                pendingHistoryAdoptConfirmation = null
                 favoriteSnapshotObservedAt = null; historySnapshotObservedAt = null; accountName = null; accountState = null; authenticated = false
             }
             throw SourceProjectionException(SourceFailureCodeV1.SESSION_EXPIRED)
@@ -1241,6 +1541,7 @@ internal class ModernSourceController(
                 }
                 historySnapshotAuthority = null; historySnapshotCookieAdmission = null
                 historyImportPublication = null
+                pendingHistoryAdoptConfirmation = null
                 historySnapshotItems = emptyList()
                 accountName = null
                 accountState = null
@@ -1511,6 +1812,7 @@ internal class ModernSourceController(
             favoriteSnapshotAuthority = null; favoriteSnapshotCookieAdmission = null
             historySnapshotAuthority = null; historySnapshotCookieAdmission = null
             historyImportPublication = null
+            pendingHistoryAdoptConfirmation = null
         }
         captured.authenticatedAuthority = proof
         statusAuthority = proof
@@ -1616,6 +1918,7 @@ internal class ModernSourceController(
         finally {
             if (serial == operationSerial) {
                 if (failure != null) historyImportPublication = null
+                if (failure != null) pendingHistoryAdoptConfirmation = null
                 if (failure != null && recoverySurface != null && recoveryOwnerId != null)
                     readFailureOwner = recoverySurface to recoveryOwnerId
                 if (failure != null && recoverySurface == null) verificationNavigationBlocked = true
@@ -1906,10 +2209,179 @@ internal class ModernSourceController(
     }
 
 
-    suspend fun pullFavorites(recoveryOwnerId: String? = null, routeCurrent: (() -> Boolean)? = null): Boolean {
-        val expectedOperation = operationSerial + 1
-        readFavorites(recoveryOwnerId, routeCurrent = routeCurrent)
-        return favoriteSnapshotOperation == expectedOperation && hasCurrentFavoriteSnapshot()
+    suspend fun shouldAutoRefreshFavorites(packageInfo: VerifiedHxpPackage): Boolean {
+        if (packageInfo.sourcePolicy?.favorites == null) return false
+        val isOnline = isOnlineCheck()
+        if (!isOnline) return false
+        val sourceId = packageInfo.manifest.sourceId.value
+        val policy = withContext(Dispatchers.IO) { library.sourceRemotePolicy(sourceId) }
+        if (policy?.sourceEnabled == false || policy?.favoritesPullEnabled == false) return false
+        val (ownerGeneration, durableOwner) = withContext(Dispatchers.IO) {
+            try {
+                val generation = SourceGatewayFactory.ownerGeneration(context, packageInfo)
+                val owner = if (generation != null) SourceGatewayFactory.durableOwner(context, packageInfo) else null
+                generation to owner
+            } catch (_: CredentialStorageException) {
+                null to null
+            }
+        }
+        val (mountedObservedAt, mountedComplete) = withContext(Dispatchers.Main.immediate) {
+            val matchesMounted = sessions.active()?.packageInfo?.let {
+                it.manifest.sourceId.value == sourceId &&
+                    it.packageSha256 == packageInfo.packageSha256 &&
+                    it.effectiveGrantFingerprint == packageInfo.effectiveGrantFingerprint
+            } == true && favoriteSnapshotAuthority?.sourceId == sourceId
+            if (matchesMounted) favoritesObservedAt to favoritesCompleteForDisplay else null to false
+        }
+        val fetchedAt = mountedObservedAt?.toEpochMilli()
+            ?: durableOwner?.let { owner ->
+                withContext(Dispatchers.IO) { library.mirrorSnapshotUpdatedAt(sourceId, owner)?.toEpochMilli() }
+            }
+        val isComplete = if (mountedObservedAt != null) {
+            mountedComplete
+        } else if (ownerGeneration != null && fetchedAt != null) {
+            retainedFavoriteShelf(packageInfo)?.complete == true
+        } else {
+            false
+        }
+        return evaluateFreshness(
+            fetchedAtEpochMillis = fetchedAt,
+            nowEpochMillis = clockEpochMillis(),
+            thresholdMillis = FOLDER_FRESHNESS_MILLIS,
+            isOnline = isOnline,
+            manualRefresh = false,
+            requiresVerificationOrUid = ownerGeneration == null,
+            isCompleteSnapshot = isComplete,
+        ) == FreshnessDecision.STALE_FETCH
+    }
+
+    private suspend fun favoritesRequestKey(): SourceRequestKey? {
+        val active = sessions.active() ?: return null
+        val packageInfo = active.packageInfo
+        val sourceId = packageInfo.manifest.sourceId.value
+        val identity = withContext(Dispatchers.IO) {
+            try {
+                val ownerGeneration = SourceGatewayFactory.ownerGeneration(context, packageInfo) ?: return@withContext null
+                val durableOwner = SourceGatewayFactory.durableOwner(context, packageInfo)
+                val credentialRevision = SourceGatewayFactory.credentialStorageRevision(context, packageInfo)
+                val options = library.sourceRemotePolicy(sourceId)
+                val scopedGeneration = buildString {
+                    append(ownerGeneration)
+                    append('\u0000')
+                    append(active.ownerGeneration)
+                    append('\u0000')
+                    append(packageInfo.packageSha256)
+                    append('\u0000')
+                    append(options?.sourceEnabledRevision ?: 0L)
+                    append('\u0000')
+                    append(options?.favoritesPullRevision ?: 0L)
+                    append('\u0000')
+                    append(credentialRevision)
+                }
+                durableOwner to scopedGeneration
+            } catch (_: CredentialStorageException) {
+                null
+            }
+        } ?: return null
+        if (sessions.active() != active) return null
+        return SourceRequestKey(
+            sourceId = sourceId,
+            durableOwner = identity.first,
+            ownerGeneration = identity.second,
+            targetKey = "favorites",
+            intent = SourceRequestIntent.FOLDER_PULL,
+        )
+    }
+
+    suspend fun pullFavorites(
+        recoveryOwnerId: String? = null,
+        @Suppress("UNUSED_PARAMETER") manual: Boolean = true,
+        routeCurrent: (() -> Boolean)? = null,
+    ): Boolean {
+        if (routeCurrent?.let { withContext(Dispatchers.Main.immediate) { it() } } == false) return false
+        if (!isOnlineCheck()) {
+            withContext(Dispatchers.Main.immediate) {
+                if (routeCurrent?.invoke() == false) return@withContext
+                if (!operationIsMutation) {
+                    operationJob?.cancel()
+                    operationJob = null
+                }
+                operationSerial++
+                failure = "network:OFFLINE"
+                readFailureOwner = recoveryOwnerId?.let { "favorites" to it }
+                clearReadVerification()
+                verificationNavigationBlocked = false
+                cookieMetadataRequirement = null
+                cookieMetadataPromptVisible = false
+                cookieMetadataProviderUnsupported = false
+                pendingFavoritesRetry = null
+                activeFavoritesReadOwner = null
+                working = false
+                receipt = null
+            }
+            return false
+        }
+        val key = favoritesRequestKey()
+            ?: return withContext(Dispatchers.Main.immediate) {
+                val expectedOperation = operationSerial + 1
+                readFavorites(recoveryOwnerId, routeCurrent = routeCurrent)
+                favoriteSnapshotOperation == expectedOperation && hasCurrentFavoriteSnapshot()
+            }
+        val (preActive, preRetirement, preOperationSerial) = withContext(Dispatchers.Main.immediate) {
+            Triple(sessions.active(), retirement, operationSerial)
+        }
+        suspend fun attributeCoalescedFailure() {
+            if (recoveryOwnerId == null) return
+            withContext(Dispatchers.Main.immediate) {
+                if (routeCurrent?.invoke() == false) return@withContext
+                if (failure != null &&
+                    retirement == preRetirement &&
+                    sessions.active() == preActive &&
+                    operationSerial > preOperationSerial &&
+                    operationSourceId == key.sourceId &&
+                    operationIsPull
+                ) {
+                    readFailureOwner = "favorites" to recoveryOwnerId
+                    readRecovery?.takeIf { it.surface == "favorites" && it.ownerId != recoveryOwnerId }?.let { existing ->
+                        readRecovery = ReadRecovery(
+                            existing.surface,
+                            recoveryOwnerId,
+                            existing.capability,
+                            existing.homeRetry,
+                            existing.favoritesRetry,
+                            existing.historyRetry,
+                        )
+                    }
+                    cookieMetadataRequirement?.takeIf {
+                        it.operation == "favorites.read" && it.ownerId != recoveryOwnerId
+                    }?.let { existing ->
+                        cookieMetadataRequirement = CookieMetadataRequirement(
+                            existing.active,
+                            existing.client,
+                            existing.operation,
+                            recoveryOwnerId,
+                            existing.favoriteRevisions,
+                        )
+                    }
+                }
+            }
+        }
+        val sharedResult = try {
+            folderCoalescer.coalesce(key) {
+                val expectedOperation = operationSerial + 1
+                readFavorites(recoveryOwnerId, routeCurrent = null)
+                favoriteSnapshotOperation == expectedOperation && hasCurrentFavoriteSnapshot()
+            }
+        } catch (cancelled: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            if (cancelled is SourceOptionRetired || cancelled.isCoalescedOwnerRetired()) {
+                attributeCoalescedFailure()
+            }
+            return false
+        }
+        if (routeCurrent?.let { withContext(Dispatchers.Main.immediate) { it() } } == false) return false
+        if (!sharedResult) attributeCoalescedFailure()
+        return sharedResult
     }
 
     private suspend fun readFavorites(recoveryOwnerId: String?, retry: ListReadRetry<SourceFavoriteItemV1>? = null,
@@ -2230,6 +2702,7 @@ internal class ModernSourceController(
     private suspend fun readHistory(recoveryOwnerId: String?, retry: ListReadRetry<SourceHistoryItemV1>? = null) =
         action(recoverySurface = "history", recoveryOwnerId = recoveryOwnerId) {
         historyImportPublication = null
+        pendingHistoryAdoptConfirmation = null
         val trace = SourceReadTrace.current()
         val captured = capture()
         val generation = ++readGeneration
@@ -2276,10 +2749,15 @@ internal class ModernSourceController(
         historySnapshotObservedAt = now
     }
 
-    suspend fun importHistory(adopt: BookIdentity.Remote? = null, onCommittedLocalChange: suspend () -> Unit): Int {
+    suspend fun importHistory(
+        adopt: BookIdentity.Remote? = null,
+        onCommittedLocalChange: suspend () -> Unit,
+        confirmIfNotStrictlyLater: Boolean = false,
+    ): Int {
         var imported = 0
         action {
             historyImportPublication = null
+            pendingHistoryAdoptConfirmation = null
             val serial = operationSerial
             val job = currentCoroutineContext()[kotlinx.coroutines.Job]
             val displayedAuthority = historySnapshotAuthority ?: throw SourceProjectionException(SourceFailureCodeV1.INCOMPLETE)
@@ -2360,9 +2838,13 @@ internal class ModernSourceController(
                 }
                 if (directory.chapters.none { chapter -> captured.client.matchesHistoryChapter(book.remoteBookId, item.chapter, chapter) })
                     throw SourceProjectionException(SourceFailureCodeV1.INCOMPLETE)
-                imports += ProtectedHistoryImport(mergeLibraryBook(library.book(book), item.summary, now),
-                    ReaderLocator(DocumentIdentity(book, item.chapter.chapterId), chapterProgress = 0.0, capturedAt = now),
-                    adopt = adopt != null)
+                imports += ProtectedHistoryImport(
+                    book = mergeLibraryBook(library.book(book), item.summary, now),
+                    locator = ReaderLocator(DocumentIdentity(book, item.chapter.chapterId), chapterProgress = 0.0, capturedAt = now),
+                    adopt = adopt != null,
+                    strictlyLaterDirectoryOrder = directory.chapters.map { it.chapterId },
+                    autoAdoptOnlyIfStrictlyLaterOrMissing = adopt != null && confirmIfNotStrictlyLater,
+                )
             }
             // Nothing local is written until every selected row has either matched or proved exact-ID absence.
             val committed = withContext(NonCancellable) {
@@ -2395,6 +2877,9 @@ internal class ModernSourceController(
                 if (session.projections !== captured.client || captured.retirement != retirement || captured.authenticatedAuthority != statusAuthority)
                     throw CancellationException("History import publication retired")
                 historyImportPublication = HistoryImportPublication(captured, authority, displayedItems, displayedAdmission, result)
+                if (adopt != null && confirmIfNotStrictlyLater && committed.skippedDueToLocalProgress > 0 && ownsDisplayed()) {
+                    pendingHistoryAdoptConfirmation = items.single()
+                }
                 imported = result.importedCount
             }) throw CancellationException("History import owner retired")
         }

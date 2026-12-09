@@ -30,6 +30,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
@@ -60,13 +61,21 @@ fun TsuyomiCoverGridCard(
     cover: @Composable BoxScope.() -> Unit,
     modifier: Modifier = Modifier,
     titleInsideCover: Boolean = false,
+    showTitleOverlay: Boolean = true,
     supportingContent: (@Composable () -> Unit)? = null,
+    editorialTopOverlayInset: Dp = 0.dp,
 ) {
     val layout = currentCoverCardLayout()
     val eInk = LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK
     val cardContent: @Composable ColumnScope.() -> Unit = {
         if (titleInsideCover || layout.usesWideTitleLane) {
-            TsuyomiCoverCardContent(title, supportingText, cover)
+            TsuyomiCoverCardContent(
+                title,
+                supportingText,
+                cover,
+                showTitleOverlay = showTitleOverlay,
+                editorialTopOverlayInset = editorialTopOverlayInset,
+            )
         } else {
             val titleStyle = MaterialTheme.typography.titleSmall
             val supportingStyle = MaterialTheme.typography.labelSmall
@@ -196,7 +205,9 @@ fun TsuyomiCoverCardContent(
     cover: @Composable BoxScope.() -> Unit,
     modifier: Modifier = Modifier,
     metadataModifier: Modifier = Modifier,
+    showTitleOverlay: Boolean = true,
     artworkOverlay: @Composable BoxScope.() -> Unit = {},
+    editorialTopOverlayInset: Dp = 0.dp,
 ) {
     val layout = currentCoverCardLayout()
     if (!layout.usesWideTitleLane) {
@@ -206,9 +217,23 @@ fun TsuyomiCoverCardContent(
                 .aspectRatio(layout.gridAspectRatio)
                 .clipToBounds(),
         ) {
-            cover()
-            artworkOverlay()
-            TsuyomiCoverTitleOverlay(title, supportingText, modifier = metadataModifier)
+            if (showTitleOverlay) {
+                cover()
+                artworkOverlay()
+                TsuyomiCoverTitleOverlay(title, supportingText, modifier = metadataModifier)
+            } else {
+                CompositionLocalProvider(
+                    LocalEditorialCoverSlot provides EditorialCoverSlot(
+                        title = title,
+                        supportingText = supportingText,
+                        metadataModifier = metadataModifier,
+                        topOverlayInset = editorialTopOverlayInset,
+                    ),
+                ) {
+                    cover()
+                }
+                artworkOverlay()
+            }
         }
         return
     }

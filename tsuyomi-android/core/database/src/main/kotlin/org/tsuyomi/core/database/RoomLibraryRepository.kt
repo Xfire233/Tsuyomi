@@ -66,6 +66,8 @@ class RoomLibraryRepository(private val database: TsuyomiDatabase) {
     suspend fun deleteLocalPublication(identity: BookIdentity.Local): Boolean =
         catalog.deleteLocalPublication(identity)
     suspend fun libraryEntries(): List<LibraryEntry> = catalog.libraryEntries()
+    suspend fun activeMirrorEntries(activeOwners: Map<String, String>): List<LibraryEntry> =
+        catalog.activeMirrorEntries(activeOwners)
     suspend fun readLaterEntries(): List<LibraryEntry> = catalog.readLaterEntries()
     suspend fun readerHistoryEntries(): List<LibraryEntry> = catalog.readerHistoryEntries()
     suspend fun readerHistoryEntry(identity: BookIdentity): LibraryEntry? = catalog.readerHistoryEntry(identity)
@@ -157,8 +159,11 @@ class RoomLibraryRepository(private val database: TsuyomiDatabase) {
         now: Instant,
         displayAuthority: ProtectedSourceAuthority,
         mirrorAlignment: String? = displayAuthority.mirrorAlignment,
+        pinLocalBook: Boolean = false,
         admission: suspend () -> Unit,
-    ): Boolean = remote.confirmNativeFavoriteMutation(id, identity, operation, accepted, now, displayAuthority, mirrorAlignment, admission)
+    ): Boolean = remote.confirmNativeFavoriteMutation(
+        id, identity, operation, accepted, now, displayAuthority, mirrorAlignment, pinLocalBook, admission,
+    )
 
     suspend fun transitionNativeFavoriteMutation(
         id: String,
@@ -478,25 +483,55 @@ class RoomLibraryRepository(private val database: TsuyomiDatabase) {
         check(dao.protectedObservation(authority.sourceId, authority.durableOwner, "history")?.ownedBy(authority) == true)
         val outcomes = linkedMapOf<BookIdentity.Remote, ProtectedHistoryImportOutcome>()
         var changed = false
+        var skippedDueToLocalProgress = 0
         imports.forEach { item ->
             val identity = item.book.identity
             require(identity is BookIdentity.Remote && identity.sourceId == authority.sourceId)
             require(item.locator.document.book == identity)
-            val local = progress.progress(identity)
+            val existingProgress = progress.progress(identity)
+            val existingVisit = if (existingProgress == null) dao.readerHistoryByIdentityKey(identity.storageKey) else null
             var outcome = ProtectedHistoryImportOutcome.PRESERVED
-            if (item.adopt || local == null && catalog.readerHistoryEntry(identity) == null) {
+            if (item.autoAdoptOnlyIfStrictlyLaterOrMissing) {
+                val sameDocument = existingProgress?.locator?.document?.namesSameDocumentAs(item.locator.document) == true
+                if (sameDocument) {
+                    // Same chapter always retains the local intra-chapter locator without confirmation or regression.
+                } else {
+                    val canAdopt = when {
+                        existingProgress == null && existingVisit == null -> true
+                        existingProgress != null && item.strictlyLaterDirectoryOrder != null -> {
+                            val localIndex = item.strictlyLaterDirectoryOrder.indexOf(existingProgress.locator.document.contentId)
+                            val remoteIndex = item.strictlyLaterDirectoryOrder.indexOf(item.locator.document.contentId)
+                            localIndex >= 0 && remoteIndex > localIndex
+                        }
+                        else -> false
+                    }
+                    val notOlderThanLocal = existingProgress == null || item.locator.capturedAt >= existingProgress.updatedAt
+                    if (canAdopt && notOlderThanLocal) {
+                        catalog.saveBook(item.book)
+                        if (progress.saveProgress(ReadingProgress(identity, item.locator)) == ProgressWriteResult.APPLIED) {
+                            changed = true
+                            outcome = ProtectedHistoryImportOutcome.IMPORTED
+                        } else {
+                            skippedDueToLocalProgress++
+                        }
+                    } else {
+                        skippedDueToLocalProgress++
+                    }
+                }
+            } else if (item.adopt || existingProgress == null && existingVisit == null) {
                 catalog.saveBook(item.book)
                 changed = true
-                val locator = local?.locator?.takeIf { it.document.namesSameDocumentAs(item.locator.document) }
+                val locator = existingProgress?.locator?.takeIf { it.document.namesSameDocumentAs(item.locator.document) }
                     ?.copy(capturedAt = item.locator.capturedAt) ?: item.locator
-                if (progress.saveProgress(ReadingProgress(identity, locator)) == ProgressWriteResult.APPLIED)
+                if (progress.saveProgress(ReadingProgress(identity, locator)) == ProgressWriteResult.APPLIED) {
                     outcome = ProtectedHistoryImportOutcome.IMPORTED
+                }
             }
             outcomes[identity] = outcome
         }
         admission()
         currentCoroutineContext().ensureActive()
-        ProtectedHistoryImportResult(outcomes, changed)
+        ProtectedHistoryImportResult(outcomes, changed, skippedDueToLocalProgress)
     }
 
     suspend fun copyProtectedMirror(
@@ -535,6 +570,8 @@ class RoomLibraryRepository(private val database: TsuyomiDatabase) {
     suspend fun remoteMirrorSourceRoots(): Map<String, String> = dao.remoteMirrorSourceRoots().associate { it.sourceId to it.displayName }
     suspend fun remoteMirrorSnapshot(sourceId: String, expectedDurableOwner: String, mirrorAlignment: String? = null): RemoteMirrorSnapshot? =
         remote.remoteMirrorSnapshot(sourceId, expectedDurableOwner, mirrorAlignment)
+    suspend fun mirrorSnapshotUpdatedAt(sourceId: String, durableOwner: String): Instant? =
+        remote.mirrorSnapshotUpdatedAt(sourceId, durableOwner)
     suspend fun updateRemoteMirrorBookTarget(identity: BookIdentity.Remote, targetId: String?, durableOwner: String, now: Instant = Instant.now()): Boolean =
         remote.updateRemoteMirrorBookTarget(identity, targetId, durableOwner, now)
     suspend fun removeRemoteMirrorBook(identity: BookIdentity.Remote, durableOwner: String): Boolean = remote.removeRemoteMirrorBook(identity, durableOwner)
@@ -546,7 +583,8 @@ class RoomLibraryRepository(private val database: TsuyomiDatabase) {
         collectionId: String,
         now: Instant = Instant.now(),
         updateScopes: Map<String, UpdateResultScope> = emptyMap(),
-    ): List<LibraryEntry> = collections.collectionEntries(collectionId, now, updateScopes)
+        activeMirrorOwners: Map<String, String> = emptyMap(),
+    ): List<LibraryEntry> = collections.collectionEntries(collectionId, now, updateScopes, activeMirrorOwners)
     suspend fun createSmartCollection(collection: LibraryCollection, rule: SmartRule) =
         collections.createSmartCollection(collection, rule)
     suspend fun smartRule(collectionId: String): SmartRule? = collections.smartRule(collectionId)

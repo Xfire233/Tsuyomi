@@ -9,9 +9,9 @@
     <string name="transfer_review_originals">包含本地原书 %1$d 本；与现有原书冲突时保留现有原书。</string>
     <string name="transfer_original_conflicts">%1$d 本本地原书与现有文件不同，已保留本地现有原书；书架记录与进度已按规则合并。</string>
     <string name="transfer_reset_preferences_title">重置界面与阅读偏好</string>
-    <string name="transfer_reset_preferences_summary">恢复显示、阅读、书架布局和功能说明默认值；不会删除任何书籍或数据</string>
+    <string name="transfer_reset_preferences_summary">恢复显示、阅读与书架布局默认值；不会删除任何书籍或数据</string>
     <string name="transfer_reset_preferences_dialog_title">重置界面与阅读偏好？</string>
-    <string name="transfer_reset_preferences_dialog_message">仅将显示、阅读、书架布局和功能说明恢复为默认设置。书籍、收藏夹、阅读进度、阅读历史、来源包、登录凭据、网站登录状态、网站镜像和缓存均不会改动。</string>
+    <string name="transfer_reset_preferences_dialog_message">仅将显示、阅读与书架布局恢复为默认设置。书籍、收藏夹、阅读进度、阅读历史、来源包、登录凭据、网站登录状态、网站收藏快照和缓存均不会改动。</string>
     <string name="transfer_reset_preferences_confirm">确认重置</string>
     <string name="transfer_reset_preferences_cancel">取消</string>
     <string name="transfer_working_title">正在处理备份文件…</string>

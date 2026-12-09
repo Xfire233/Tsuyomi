@@ -380,13 +380,13 @@ class ManualVerificationHandoffInstrumentedTest {
         composeRule.onNodeWithText("开源许可证").assertIsDisplayed()
         pressBack()
         composeRule.onNodeWithText("帮助").performClick()
-        composeRule.onNodeWithText("网站镜像").performScrollTo().performClick()
-        waitForText("稍后再看")
+        composeRule.onNodeWithText("网站收藏与本地书架").performScrollTo().performClick()
+        waitForText("知道了")
         composeRule.activityRule.scenario.recreate()
-        waitForText("稍后再看")
-        composeRule.onNodeWithText("稍后再看").performClick()
-        waitForTextGone("稍后再看")
-        composeRule.onNodeWithText("网站镜像").assertIsDisplayed()
+        waitForText("知道了")
+        composeRule.onNodeWithText("知道了").performClick()
+        waitForTextGone("知道了")
+        composeRule.onNodeWithText("网站收藏与本地书架").assertIsDisplayed()
         composeRule.onNodeWithText("搜索帮助").assertExists()
     }
 
@@ -889,19 +889,9 @@ class ManualVerificationHandoffInstrumentedTest {
             successText = "简介",
             unboundText = "当前页面未与暂停的详情请求绑定。请点击“打开对应详情页面”，等待自动跳转和页面加载完成后重试。",
         )
-        try {
-            composeRule.waitUntil(timeoutMillis = 15_000) {
-                Phase2SourceGateway.directoryRequestCount() == 2
-            }
-        } catch (error: androidx.compose.ui.test.ComposeTimeoutException) {
-            throw AssertionError(
-                "Verified detail directory did not resume: detailRequests=${Phase2SourceGateway.detailRequestCount()}; " +
-                    "directoryRequests=${Phase2SourceGateway.directoryRequestCount()}; fixtureUi=${platformTextSnapshot()}",
-                error,
-            )
-        }
+        waitForText("第一章 雾中的灯塔")
         assertEquals(1, Phase2SourceGateway.detailRequestCount())
-        assertEquals(2, Phase2SourceGateway.directoryRequestCount())
+        assertEquals(1, Phase2SourceGateway.directoryRequestCount())
     }
 
     @Test

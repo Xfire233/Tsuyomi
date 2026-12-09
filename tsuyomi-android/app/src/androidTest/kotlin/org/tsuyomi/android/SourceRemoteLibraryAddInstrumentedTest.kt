@@ -65,7 +65,7 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
             assertEquals(RemoteAddUiResult.Cancelled, add.await())
             assertEquals(0, writes)
             assertEquals(RemoteReconciliationState.CANCELLED, library.bookReconciliation(sourceId, book.identity.remoteBookId, SourceGatewayFactory.durableOwner(context, packageInfo))?.state)
-            assertTrue(library.libraryEntry(book.identity)?.localMembership == true)
+            assertFalse(library.libraryEntry(book.identity)?.localMembership == true)
             assertTrue(requireNotNull(library.sourceRemotePolicy(sourceId)).sourceEnabled)
         } finally {
             release.complete(Unit)
@@ -223,8 +223,7 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
             releaseResponse.complete(Unit)
 
             assertEquals(RemoteAddUiResult.Unresolved, add.await())
-            val entry = requireNotNull(library.libraryEntries().single { it.book.identity == selected.identity })
-            assertTrue(entry.localMembership)
+            assertFalse(library.libraryEntry(selected.identity)?.localMembership == true)
             assertEquals(RemoteReconciliationState.UNRESOLVED, library.bookReconciliation(sourceId, selected.identity.remoteBookId, SourceGatewayFactory.durableOwner(context, packageInfo))?.state)
         } finally {
             releaseResponse.complete(Unit)
@@ -350,8 +349,7 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
             releaseAcceptance.complete(Unit)
 
             assertEquals(RemoteAddUiResult.Cancelled, add.await())
-            val entry = requireNotNull(library.libraryEntries().single { it.book.identity == selected.identity })
-            assertTrue(entry.localMembership)
+            assertFalse(library.libraryEntry(selected.identity)?.localMembership == true)
             assertEquals(RemoteReconciliationState.CANCELLED, library.bookReconciliation(sourceId, selected.identity.remoteBookId, SourceGatewayFactory.durableOwner(context, packageInfo))?.state)
             library.setSourceAvailability(sourceId, availability.verifiedVersion, true, availability.generation + 2)
             assertEquals(
@@ -545,7 +543,7 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
             assertEquals(1, calls)
             assertEquals(3, reads)
             assertTrue(requireNotNull(flow.remoteMirrorSnapshot(packageInfo)).books.isEmpty())
-            assertTrue(library.libraryEntry(selected.identity)?.localMembership == true)
+            assertFalse(library.libraryEntry(selected.identity)?.localMembership == true)
             assertEquals(RemoteAddUiResult.Unresolved, flow.addSelectedBookToWebsite(SOURCE_FLOW_TEST_TIME.plusSeconds(1)))
             assertEquals(2, calls)
             assertEquals(2, acceptedIds.distinct().size)

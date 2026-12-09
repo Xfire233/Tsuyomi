@@ -17,7 +17,8 @@
 | UI, reader, and global display preferences | Host | DataStore | Portable subset only; E-ink/device refresh preference is local |
 | Source cookies and credentials | Host, source-scoped | protected credential storage | Never |
 | Small extension-local state | Host on behalf of extension | quota-bound namespaced storage | No |
-| Chapter/image cache | Host | cache/files with bounded metadata | No |
+| Disposable cover/image cache | Host | `StorageRoot.CACHE` (`cover-*`, `128 MiB` / `4,000` entries LRU per partition) | No |
+| Explicit offline chapter/forum illustrations | Host | `StorageRoot.NO_BACKUP` (`offline-cover-*`, `512 MiB` / `16,000` entries non-evicting per partition) | No |
 | Import results and warnings | Host | Room audit records | No |
 
 Extensions never own canonical library or progress records. Uninstalling an extension removes executable/package state and its optional source-local storage only after confirmation; books and progress remain dormant.

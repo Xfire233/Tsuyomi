@@ -54,9 +54,6 @@ import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.sourcecontract.RemoteTarget
 import org.tsuyomi.shared.sourcecontract.SourceBookSummary
 
-/** L042-M25: one targeted refresh reads at most this many selected books. */
-const val RemoteBookRefreshLimit = 20
-
 
 fun remoteLibrarySelectionId(book: SourceBookSummary): String =
     "${book.identity.sourceId.length}:${book.identity.sourceId}${book.identity.remoteBookId}"
@@ -113,8 +110,10 @@ fun RemoteLibraryScreen(
     onRequestMoveBook: (SourceBookSummary) -> Unit = {},
     websiteRemovalAvailable: Boolean = true,
     metadataChangedBooks: Set<BookIdentity> = emptySet(),
-    /** Null when the source cannot refresh selected books. */
-    onRefreshSelectedBooks: ((List<SourceBookSummary>) -> Unit)? = null,
+    /** Optional source-scoped chapter update scan entry for this mirror folder. */
+    onCheckUpdates: (() -> Unit)? = null,
+    /** Optional current displayable sort order inside the unified mirror surface. */
+    initialSortMode: LibrarySortMode = LibrarySortMode.CUSTOM,
     /** Host-owned contextual recovery, including refresh failures with retained books. */
     failureRecovery: (@Composable () -> Unit)? = null,
 ) {
@@ -122,9 +121,18 @@ fun RemoteLibraryScreen(
     val contentStateHolder = rememberSaveableStateHolder()
     val selectedCount = selectedIds.size
     var layout by remember { mutableStateOf(LibraryLayout.GRID) }
-    val surfacePagerState = key(sourceId, selectedTargetId, layout) { rememberTsuyomiMeasuredPagerState() }
-    val selectedBook = books.firstOrNull { remoteLibrarySelectionId(it) in selectedIds }
-    val allVisibleSelected = books.isNotEmpty() && books.all { remoteLibrarySelectionId(it) in selectedIds }
+    var sortMode by rememberSaveable(sourceId, selectedTargetId) { mutableStateOf(initialSortMode) }
+    val sortedBooks = remember(books, sortMode) {
+        when (sortMode) {
+            LibrarySortMode.TITLE -> books.sortedBy { it.title.lowercase() }
+            else -> books
+        }
+    }
+    val surfacePagerState = key(sourceId, selectedTargetId, layout, sortMode) { rememberTsuyomiMeasuredPagerState() }
+    val selectedBook = sortedBooks.firstOrNull { remoteLibrarySelectionId(it) in selectedIds }
+    val allVisibleSelected = sortedBooks.isNotEmpty() && sortedBooks.all { remoteLibrarySelectionId(it) in selectedIds }
+    val unfavoriteLabel = stringResource(R.string.remote_library_unfavorite_site, sourceName.ifBlank { sourceId })
+    val eInkProfile = LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK
     val overflowActions = if (selectedCount == 0) {
         buildList {
             if (targets.size > 1 || groupingEnabled) {
@@ -135,7 +143,25 @@ fun RemoteLibraryScreen(
                     ),
                 )
             }
-            if (books.isNotEmpty() && onRequestCopy != null) {
+            if (onCheckUpdates != null) {
+                add(
+                    TsuyomiOverflowAction(
+                        label = stringResource(R.string.remote_library_check_updates),
+                        onClick = onCheckUpdates,
+                    ),
+                )
+            }
+            if (sortedBooks.isNotEmpty()) {
+                add(
+                    TsuyomiOverflowAction(
+                        label = if (sortMode == LibrarySortMode.TITLE) "按网站顺序排序" else "按书名排序",
+                        onClick = {
+                            sortMode = if (sortMode == LibrarySortMode.TITLE) LibrarySortMode.CUSTOM else LibrarySortMode.TITLE
+                        },
+                    ),
+                )
+            }
+            if (sortedBooks.isNotEmpty() && onRequestCopy != null) {
                 add(
                     TsuyomiOverflowAction(
                         label = stringResource(R.string.remote_library_copy_all),
@@ -145,16 +171,7 @@ fun RemoteLibraryScreen(
             }
         }
     } else {
-        val selectedBooks = books.filter { remoteLibrarySelectionId(it) in selectedIds }
-        listOfNotNull(onRefreshSelectedBooks?.let { refresh ->
-            val withinLimit = selectedBooks.size in 1..RemoteBookRefreshLimit
-            TsuyomiOverflowAction(
-                label = if (withinLimit) stringResource(R.string.remote_library_refresh_selected_books)
-                else stringResource(R.string.remote_library_refresh_selected_books_limit, RemoteBookRefreshLimit),
-                onClick = { refresh(selectedBooks) },
-                enabled = withinLimit,
-            )
-        })
+        emptyList()
     }
     val selectionActions = if (selectedCount == 0) {
         emptyList()
@@ -166,16 +183,16 @@ fun RemoteLibraryScreen(
                     label = if (allVisibleSelected) "取消全选" else "全选",
                     onClick = {
                         if (allVisibleSelected) onClearSelection()
-                        else books.filterNot { remoteLibrarySelectionId(it) in selectedIds }.forEach(onToggleSelection)
+                        else sortedBooks.filterNot { remoteLibrarySelectionId(it) in selectedIds }.forEach(onToggleSelection)
                     },
                 ),
             )
             if (onRequestCopy != null) add(TsuyomiTopBarAction(TsuyomiIcons.Copy, stringResource(R.string.remote_library_copy_selected), onRequestCopy))
             if (selectedCount == 1 && selectedBook != null) {
                 if (groupingEnabled) {
-                    add(TsuyomiTopBarAction(TsuyomiIcons.MoveToFolder, "移至网站分类", onClick = { onRequestMoveBook(selectedBook) }))
+                    add(TsuyomiTopBarAction(TsuyomiIcons.MoveToFolder, "移至网站分组", onClick = { onRequestMoveBook(selectedBook) }))
                 }
-                if (websiteRemovalAvailable) add(TsuyomiTopBarAction(TsuyomiIcons.Delete, "从网站收藏移除", onClick = { onRequestRemoveBook(selectedBook) }))
+                if (websiteRemovalAvailable) add(TsuyomiTopBarAction(TsuyomiIcons.Delete, unfavoriteLabel, onClick = { onRequestRemoveBook(selectedBook) }))
             }
         }
     }
@@ -272,11 +289,11 @@ fun RemoteLibraryScreen(
                 -> RemoteMirrorBookSurface(
                     sourceId = sourceId,
                     sourceName = sourceName,
-                    books = books,
+                    books = sortedBooks,
                     targets = if (groupingEnabled) targets else emptyList(),
                     selectedTargetId = selectedTargetId.takeIf { groupingEnabled },
                     groupingEnabled = groupingEnabled,
-                    selectedBookIds = books.filter { remoteLibrarySelectionId(it) in selectedIds }.mapTo(linkedSetOf()) { it.identity },
+                    selectedBookIds = sortedBooks.filter { remoteLibrarySelectionId(it) in selectedIds }.mapTo(linkedSetOf()) { it.identity },
                     unresolvedBookOperations = unresolvedBookOperations,
                     layout = layout,
                     onOpenTarget = { onOpenTarget(it.targetId) },
@@ -288,8 +305,12 @@ fun RemoteLibraryScreen(
                         copy()
                     } },
                     onMoveToTarget = { book, target ->
-                        onSelectTarget(target.targetId)
-                        onRequestMoveBook(book)
+                        if (!eInkProfile) {
+                            onConfirmMove(book, target.targetId, target.displayName)
+                        } else {
+                            onSelectTarget(target.targetId)
+                            onRequestMoveBook(book)
+                        }
                     },
                     onRemoveFromWebsite = onRequestRemoveBook,
                     websiteRemovalAvailable = websiteRemovalAvailable,
@@ -335,11 +356,12 @@ fun RemoteLibraryScreen(
 
 
     if (removeConfirmationBook != null) {
+        val siteLabel = sourceName.ifBlank { sourceId }
         TsuyomiDialog(
             onDismissRequest = onDismissRemoveConfirmation,
-            title = "从网站收藏移除",
-            text = "从网站收藏中移除《${removeConfirmationBook.title}》？\n本地书架、稍后再读、评分、标签和阅读进度都会保留。",
-            confirmLabel = "从网站收藏移除",
+            title = unfavoriteLabel,
+            text = stringResource(R.string.remote_library_unfavorite_confirm_message, siteLabel, removeConfirmationBook.title),
+            confirmLabel = unfavoriteLabel,
             onConfirm = { onConfirmRemove(removeConfirmationBook) },
             dismissLabel = "取消",
             destructive = true,
@@ -353,17 +375,16 @@ fun RemoteLibraryScreen(
         ) {
             mutableStateOf(selectedTargetId ?: targets.firstOrNull()?.targetId.orEmpty())
         }
-        val eInk = LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK
         TsuyomiDialog(
             onDismissRequest = onDismissMoveSelection,
             title = "移至网站分组",
             body = {
-                if (eInk) {
+                if (eInkProfile) {
                     key(moveTargetSelectionBook.identity.sourceId, moveTargetSelectionBook.identity.remoteBookId) {
                         TsuyomiMeasuredPager(itemCount = targets.size, itemKey = { "target:${targets[it].targetId}" },
                             modifier = Modifier.fillMaxWidth().weight(1f, fill = false).testTag("remote-move-target-pager"),
                             fillViewport = false,
-                            state = rememberTsuyomiMeasuredPagerState(pickedTargetId?.let { "target:$it" }),
+                            state = rememberTsuyomiMeasuredPagerState(pickedTargetId.takeIf { it.isNotEmpty() }?.let { "target:$it" }),
                             itemContent = { index ->
                                 val target = targets[index]
                                 TsuyomiMenuItem(target.displayName, { pickedTargetId = target.targetId }, selected = pickedTargetId == target.targetId,
@@ -373,23 +394,23 @@ fun RemoteLibraryScreen(
                 } else {
                     targets.forEach { target ->
                         TsuyomiSelectableRow(
-                            selected = pickedTargetId == target.targetId,
-                            onClick = { pickedTargetId = target.targetId },
+                            selected = target.targetId == selectedTargetId,
+                            onClick = { onConfirmMove(moveTargetSelectionBook, target.targetId, target.displayName) },
                             onLongClick = null,
-                            modifier = Modifier.padding(vertical = 4.dp),
+                            modifier = Modifier.padding(vertical = 4.dp).testTag("remote-move-target-${target.targetId}"),
                         ) {
                             Text(target.displayName, style = MaterialTheme.typography.bodyLarge)
                         }
                     }
                 }
             },
-            confirmLabel = "确认移动",
-            onConfirm = {
+            confirmLabel = if (eInkProfile) "确认移动" else null,
+            onConfirm = if (eInkProfile) ({
                 targets.firstOrNull { it.targetId == pickedTargetId }?.let {
                     onConfirmMove(moveTargetSelectionBook, it.targetId, it.displayName)
                 }
-            },
-            confirmEnabled = pickedTargetId.isNotEmpty(),
+            }) else null,
+            confirmEnabled = eInkProfile && pickedTargetId.isNotEmpty(),
             dismissLabel = "取消",
         )
     }

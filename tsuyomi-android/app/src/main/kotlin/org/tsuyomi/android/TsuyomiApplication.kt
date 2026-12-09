@@ -50,7 +50,6 @@ import org.tsuyomi.core.display.LocalDeviceClassifier
 import org.tsuyomi.core.library.UpdateCoordinator
 import org.tsuyomi.shared.librarydomain.UpdateAccess
 import org.tsuyomi.shared.librarydomain.UpdateSessionLease
-import org.tsuyomi.core.preferences.FeatureIntroductionPreferencesRepository
 import org.tsuyomi.core.preferences.InterfacePreferencesResetter
 import org.tsuyomi.core.preferences.LibraryPreferencesRepository
 import org.tsuyomi.core.preferences.PortableReaderPreferencesRepository
@@ -144,9 +143,6 @@ class TsuyomiApplication : Application() {
     internal val transferCoordinator by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         TransferCoordinator(this, transferRepository, readerPreferencesRepository)
     }
-    val featureIntroductionPreferencesRepository: FeatureIntroductionPreferencesRepository by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
-        FeatureIntroductionPreferencesRepository(preferencesDataStore)
-    }
     val interfacePreferencesResetter: InterfacePreferencesResetter by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         InterfacePreferencesResetter(preferencesDataStore)
     }
@@ -202,6 +198,17 @@ class TsuyomiApplication : Application() {
         }
         transferCoordinator.startRecovery(importRecoveryScope)
         updateScope.launch { updateRuntime.restore() }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        org.tsuyomi.core.media.api.CoverRepositoryFactory.trimMemory(level)
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onLowMemory() {
+        super.onLowMemory()
+        org.tsuyomi.core.media.api.CoverRepositoryFactory.evictAllMemory()
     }
 
 

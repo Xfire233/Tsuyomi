@@ -12,9 +12,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -26,6 +28,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
@@ -82,6 +85,7 @@ internal fun LibraryPresentation(
     reorderEnabled: Boolean,
     modifier: Modifier = Modifier,
     currentCollectionId: String? = null,
+    topBar: (@Composable (SystemLibraryFilter) -> Unit)? = null,
 ) {
     val scope = rememberCoroutineScope()
     val einkPageStateHolder = rememberSaveableStateHolder()
@@ -100,6 +104,7 @@ internal fun LibraryPresentation(
     if (!showNavigationNodes) {
         val dragCoordinator = remember { LibraryDragCoordinator() }
         Column(modifier.fillMaxSize()) {
+            topBar?.invoke(state.filter.takeIf { it in SystemLibraryFilter.primaryTabs } ?: SystemLibraryFilter.ALL)
             LibraryRefreshFailure(state.refreshFailure, onDismissRefreshFailure)
             Box(Modifier.weight(1f)) {
                 einkPageStateHolder.SaveableStateProvider(
@@ -148,9 +153,34 @@ internal fun LibraryPresentation(
     val activeDragCoordinator = pageDragCoordinators.getValue(selectedTab)
     val instantMotion = LocalDisplayEnvironment.current.instantMotion || rememberSystemReducedMotion()
     var tabTransitionJob by remember { mutableStateOf<Job?>(null) }
+    var tabSelectionJob by remember { mutableStateOf<Job?>(null) }
+    var pendingTabTarget by remember { mutableStateOf<SystemLibraryFilter?>(null) }
+    var pendingTabTransitionId by remember { mutableIntStateOf(0) }
+    var pendingTabMotion by remember { mutableStateOf(instantMotion) }
     val currentOnSelectTab by rememberUpdatedState(onSelectTab)
     val currentSelectedTab by rememberUpdatedState(selectedTab)
     val currentDragActive by rememberUpdatedState(activeDragCoordinator.activePayload != null)
+    val displayedTab by remember(pagerState, eink) {
+        derivedStateOf {
+            if (eink) currentSelectedTab
+            else pendingTabTarget ?: libraryPrimaryTabAt(pagerState.currentPage) ?: currentSelectedTab
+        }
+    }
+    suspend fun runTabScroll(target: Int, transitionId: Int) {
+        try {
+            if (instantMotion) pagerState.scrollToPage(target)
+            else pagerState.animateScrollToPage(target)
+        } catch (e: CancellationException) {
+            if (pendingTabTransitionId == transitionId) {
+                tabSelectionJob?.cancel()
+            }
+            throw e
+        } finally {
+            if (pendingTabTransitionId == transitionId) {
+                pendingTabTarget = null
+            }
+        }
+    }
     val structuralCollections = collections.filter { it.parentCollectionId == null }
     val rootMirrors = state.mirrorShortcuts.filter { it.targetId == null }
     val showDestinationRail = !eink && showNavigationNodes && state.isRootProjection &&
@@ -163,11 +193,25 @@ internal fun LibraryPresentation(
             .forEach(LibraryDragCoordinator::cancel)
     }
     LaunchedEffect(selectedTab, instantMotion, eink) {
-        if (!eink) {
-            val target = libraryPrimaryPageFor(selectedTab)
-            if (pagerState.settledPage != target) {
-                if (instantMotion) pagerState.scrollToPage(target) else pagerState.animateScrollToPage(target)
-            }
+        if (eink) {
+            tabTransitionJob?.cancel()
+            pendingTabTarget = null
+            return@LaunchedEffect
+        }
+        if (pendingTabTarget == selectedTab &&
+            pendingTabMotion == instantMotion &&
+            tabTransitionJob?.isActive == true
+        ) {
+            return@LaunchedEffect
+        }
+        val target = libraryPrimaryPageFor(selectedTab)
+        if (pagerState.settledPage != target || pagerState.isScrollInProgress || pendingTabTarget != null) {
+            val transitionId = ++pendingTabTransitionId
+            pendingTabTarget = selectedTab
+            pendingTabMotion = instantMotion
+            tabSelectionJob?.cancel()
+            tabTransitionJob?.cancel()
+            tabTransitionJob = scope.launch { runTabScroll(target, transitionId) }
         }
     }
     LaunchedEffect(pagerState, eink) {
@@ -175,21 +219,25 @@ internal fun LibraryPresentation(
         // Nested pre-fling can briefly report idle before the page is aligned.
         snapshotFlow {
             pagerState.settledPage.takeIf {
-                !pagerState.isScrollInProgress && pagerState.currentPageOffsetFraction == 0f
-            }
+                !pagerState.isScrollInProgress &&
+                    pagerState.currentPageOffsetFraction == 0f &&
+                    pendingTabTarget == null
+            }?.let { page -> page to currentSelectedTab }
         }
-            .filterNotNull()
             .distinctUntilChanged()
-            .collect { page ->
+            .filterNotNull()
+            .collect { (page, selected) ->
                 val tab = libraryPrimaryTabAt(page) ?: return@collect
-                if (!currentDragActive && tab != currentSelectedTab) {
-                    currentOnSelectTab(tab)
+                if (!currentDragActive && tab != selected) {
+                    tabSelectionJob?.cancel()
+                    tabSelectionJob = scope.launch { currentOnSelectTab(tab) }
                 }
             }
     }
 
     Box(modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize()) {
+            topBar?.invoke(displayedTab)
             if (showNavigationNodes) {
                 TsuyomiTextTabRow(
                     options = primaryTabs.map { tab ->
@@ -203,23 +251,29 @@ internal fun LibraryPresentation(
                             },
                         )
                     },
-                    selectedKey = if (eink) selectedTab.name
-                    else libraryPrimaryTabAt(pagerState.currentPage)?.name ?: selectedTab.name,
+                    selectedKey = displayedTab.name,
                     onSelect = { key ->
                         val target = primaryTabs.indexOfFirst { it.name == key }
                         if (target >= 0 && !currentDragActive) {
                             val targetTab = primaryTabs[target]
                             if (eink) {
                                 if (targetTab != selectedTab) {
-                                    tabTransitionJob?.cancel()
-                                    tabTransitionJob = scope.launch { currentOnSelectTab(targetTab) }
+                                    tabSelectionJob?.cancel()
+                                    tabSelectionJob = scope.launch { currentOnSelectTab(targetTab) }
                                 }
-                            } else if (target != pagerState.settledPage || pagerState.isScrollInProgress) {
+                            } else if (target != pagerState.settledPage ||
+                                pagerState.isScrollInProgress ||
+                                targetTab != currentSelectedTab
+                            ) {
+                                val transitionId = ++pendingTabTransitionId
+                                pendingTabTarget = targetTab
+                                pendingTabMotion = instantMotion
+                                tabSelectionJob?.cancel()
+                                if (targetTab != currentSelectedTab) {
+                                    tabSelectionJob = scope.launch { currentOnSelectTab(targetTab) }
+                                }
                                 tabTransitionJob?.cancel()
-                                tabTransitionJob = scope.launch {
-                                    if (instantMotion) pagerState.scrollToPage(target)
-                                    else pagerState.animateScrollToPage(target)
-                                }
+                                tabTransitionJob = scope.launch { runTabScroll(target, transitionId) }
                             }
                         }
                     },
@@ -461,12 +515,31 @@ private fun LibraryPrimaryTabPage(
             )
         }
         if (active && !isEink) {
+            val currentCollection = currentCollectionId?.let { id -> collections.firstOrNull { it.collectionId == id } }
+            val draggedBooks = (dragCoordinator.activePayload as? LibraryDragPayload.Books)?.identities.orEmpty()
+            val hasApplicableLocalRemoval = when {
+                currentCollection?.kind == CollectionKind.MANUAL -> draggedBooks.isNotEmpty()
+                state.filter == SystemLibraryFilter.READ_LATER -> draggedBooks.isNotEmpty() && draggedBooks.all { id ->
+                    state.entries.firstOrNull { it.book.identity == id }?.readLater == true
+                }
+                else -> draggedBooks.isNotEmpty() && draggedBooks.all { id ->
+                    state.entries.firstOrNull { it.book.identity == id }?.localMembership == true
+                }
+            }
+            val (removeIdleLabel, removeActiveLabel) = when {
+                currentCollection?.kind == CollectionKind.MANUAL -> "拖到这里移出收藏夹" to "松开以移出收藏夹"
+                state.filter == SystemLibraryFilter.READ_LATER -> "拖到这里移出稍后再读" to "松开以移出稍后再读"
+                else -> "拖到这里移出书架" to "松开以移出书架"
+            }
             LibraryDragVisualOverlay(
                 coordinator = dragCoordinator,
                 entries = state.entries,
                 layout = state.layout,
                 coverState = coverState,
                 modifier = Modifier.fillMaxSize(),
+                showRemoveTarget = hasApplicableLocalRemoval,
+                removeIdleLabel = removeIdleLabel,
+                removeActiveLabel = removeActiveLabel,
             )
         }
     }

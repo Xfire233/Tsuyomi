@@ -779,7 +779,7 @@ class RoomRemoteLibraryInstrumentedTest {
         )
         assertTrue(requireNotNull(repository.remoteMirrorSnapshot(sourceId, fixtureOwner)).books.isEmpty())
         assertEquals(RemoteReconciliationState.UNRESOLVED, repository.bookReconciliation(sourceId, (book.identity as BookIdentity.Remote).remoteBookId, fixtureOwner)?.state)
-        assertTrue(requireNotNull(repository.libraryEntry(book.identity)).localMembership)
+        assertFalse(repository.libraryEntry(book.identity)?.localMembership == true)
     }
 
     @Test

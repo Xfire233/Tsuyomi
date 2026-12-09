@@ -58,7 +58,6 @@ internal object Routes {
     const val VerifiedDetailPage = "source/verification/verified-detail-page"
     const val VerifiedDirectoryPage = "source/verification/verified-directory-page"
     const val VerifiedChapterPage = "source/verification/verified-chapter-page"
-    const val RemoteLibrary = "source/remote-library"
     const val Transfer = "more/data"
     const val LibraryMirror = "library/mirror/{bindingId}"
     const val LibraryMirrorFolder = "library/mirror/{bindingId}/folder/{targetId}"
@@ -106,7 +105,6 @@ internal fun rootRouteFor(route: String): String = when (route) {
     Routes.VerifiedDetailPage,
     Routes.VerifiedDirectoryPage,
     Routes.VerifiedChapterPage,
-    Routes.RemoteLibrary,
     -> Routes.Browse
     else -> route
 }
@@ -143,7 +141,7 @@ internal fun routeOwnsSourceFlow(route: String): Boolean = route == Routes.Brows
 internal fun restorationTargetForRoute(route: String): SourceRestorationTarget? = when (route) {
     Routes.Detail -> SourceRestorationTarget.DETAIL
     Routes.Reader -> SourceRestorationTarget.READER
-    Routes.RemoteLibrary, Routes.LibraryMirror, Routes.LibraryMirrorFolder -> SourceRestorationTarget.SESSION
+    Routes.LibraryMirror, Routes.LibraryMirrorFolder -> SourceRestorationTarget.SESSION
     else -> null
 }
 
@@ -195,7 +193,7 @@ internal fun routeTitle(route: String): String = when (route) {
     Routes.VerifiedDirectoryPage,
     Routes.VerifiedChapterPage,
     -> stringResource(R.string.title_verification)
-    Routes.RemoteLibrary, Routes.LibraryMirror, Routes.LibraryMirrorFolder -> stringResource(R.string.title_remote_library)
+    Routes.LibraryMirror, Routes.LibraryMirrorFolder -> stringResource(R.string.title_remote_library)
     else -> stringResource(R.string.app_name)
 }
 
@@ -221,7 +219,6 @@ internal fun destinationOwnsAppBar(route: String): Boolean = when (route) {
     Routes.SourceHistory,
     Routes.Detail,
     Routes.Reader,
-    Routes.RemoteLibrary,
     Routes.LibraryMirror,
     Routes.LibraryMirrorFolder,
     Routes.Verification,

@@ -421,6 +421,7 @@ internal class LibraryDragCoordinator {
                 bookTargetIdentity = null
                 bookTargetShortcutId = null
                 rootInsertionIndex = -1
+                externalDestination = null
                 return
             }
             if (activeBookIds.isNotEmpty() && hit?.value?.kind == LibraryShortcutDropKind.BOOK &&
@@ -430,6 +431,7 @@ internal class LibraryDragCoordinator {
                 bookTargetIdentity = hit.value.bookIdentity
                 bookTargetShortcutId = hit.key
                 rootInsertionIndex = -1
+                externalDestination = null
                 return
             }
             collectionTargetId = null
@@ -472,6 +474,7 @@ internal class LibraryDragCoordinator {
             bookTargetIdentity = null
             bookTargetShortcutId = null
             libraryInsertionIndex = -1
+            externalDestination = null
             return
         }
         collectionTargetId = null

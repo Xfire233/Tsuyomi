@@ -179,6 +179,27 @@ class TransferCodecTest {
     }
 
     @Test
+    fun transfer_string_sets_reject_non_arrays_non_strings_empty_values_and_duplicates() {
+        fun bookWithField(field: String, rawJsonValue: String): ByteArray =
+            """{"format":"tsuyomi-transfer","version":6,"createdAt":"2026-08-08T00:00:00Z","library":[{"identity":{"origin":"remote","sourceId":"org.tsuyomi.wenku8","remoteBookId":"1"},"title":"A","localPin":true,"updatedAt":"2026-08-08T00:00:00Z","bookmarks":[],$field:$rawJsonValue}],"shelves":[{"id":"shelf-1","name":"Shelf"}]}""".encodeToByteArray()
+
+        for (field in listOf("\"authors\"", "\"remoteTags\"", "\"localTags\"", "\"shelfIds\"")) {
+            for (invalid in listOf("null", "true", "123", "\"text\"", "{}", "[123]", "[true]", "[null]", "[\"\"]", "[\"dup\",\"dup\"]")) {
+                assertEquals(
+                    "invalid-book",
+                    assertIs<ImportParseResult.Fatal>(TransferCodec.parse(bookWithField(field, invalid))).safeCode,
+                    "$field=$invalid",
+                )
+            }
+        }
+        val oversizedCodePoints = "\"${"😀".repeat(65)}\""
+        assertEquals(
+            "invalid-book",
+            assertIs<ImportParseResult.Fatal>(TransferCodec.parse(bookWithField("\"localTags\"", "[$oversizedCodePoints]"))).safeCode,
+        )
+    }
+
+    @Test
     fun current_reader_preferences_round_trip_without_breaking_legacy_absence() {
         val instant = Instant.parse("2026-08-08T00:00:00Z")
         val preferences = PortableReaderPreferences(

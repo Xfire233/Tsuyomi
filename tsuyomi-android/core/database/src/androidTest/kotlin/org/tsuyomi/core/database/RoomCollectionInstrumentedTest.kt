@@ -28,6 +28,7 @@ import org.tsuyomi.shared.librarydomain.ReadingProgress
 import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.librarydomain.LocalPublicationFormat
 import org.tsuyomi.shared.librarydomain.LocalPublicationMetadata
+import org.tsuyomi.shared.librarydomain.RemoteMirrorBookSnapshot
 import org.tsuyomi.shared.librarydomain.UpdateResultScope
 import org.tsuyomi.shared.smartshelf.MatchMode
 import org.tsuyomi.shared.smartshelf.ProgressState
@@ -181,6 +182,37 @@ class RoomCollectionInstrumentedTest {
 
         assertEquals(listOf(matching), repository.collectionEntries("encoded-author").map { it.book.identity })
         assertEquals(listOf(matching), repository.collectionEntries("encoded-tag").map { it.book.identity })
+    }
+
+    @Test
+    fun smartAuthorContainsMatchesSubstringWithoutMatchingJsonSyntax() = runBlocking {
+        val ada = BookIdentity.Remote("fixture.source", "author-ada")
+        val multi = BookIdentity.Remote("fixture.source", "author-multi")
+        val trailingSlash = BookIdentity.Remote("fixture.source", "author-slash")
+        val empty = BookIdentity.Remote("fixture.source", "author-empty")
+        val literalPercent = BookIdentity.Remote("fixture.source", "author-percent")
+        repository.addToLibrary(LibraryBook(ada, "Ada Book", Instant.EPOCH, Instant.EPOCH, authors = setOf("Ada Lovelace")))
+        repository.addToLibrary(LibraryBook(multi, "Multi Book", Instant.EPOCH, Instant.EPOCH, authors = setOf("Alice", "Bob")))
+        repository.addToLibrary(LibraryBook(trailingSlash, "Slash Book", Instant.EPOCH, Instant.EPOCH, authors = setOf("Foo\\")))
+        repository.addToLibrary(LibraryBook(empty, "Empty Book", Instant.EPOCH, Instant.EPOCH, authors = emptySet()))
+        repository.addToLibrary(LibraryBook(literalPercent, "Percent Book", Instant.EPOCH, Instant.EPOCH, authors = setOf("100%_Author")))
+
+        suspend fun matches(id: String, terms: Set<String>): List<BookIdentity> {
+            repository.createSmartCollection(
+                LibraryCollection(id, CollectionKind.SMART, id, null, 0),
+                SmartRule(root = SmartRuleNode.Predicate(SmartPredicate.AuthorContains(terms))),
+            )
+            return repository.collectionEntries(id).map { it.book.identity }
+        }
+
+        assertEquals(listOf(ada), matches("author-sub", setOf("Ada")))
+        assertEquals(listOf(ada), matches("author-last", setOf("lovelace")))
+        assertEquals(listOf(multi), matches("author-second", setOf("Bob")))
+        assertEquals(listOf(literalPercent), matches("author-like-escape", setOf("100%_")))
+        assertTrue(matches("author-bracket-open", setOf("[")).isEmpty())
+        assertTrue(matches("author-bracket-close", setOf("]")).isEmpty())
+        assertTrue(matches("author-comma", setOf(",")).isEmpty())
+        assertTrue(matches("author-quote", setOf("\"")).isEmpty())
     }
 
     @Test
@@ -399,5 +431,77 @@ class RoomCollectionInstrumentedTest {
         repository.createCollection(LibraryCollection("manual", CollectionKind.MANUAL, "Manual", null, 1))
         assertTrue(runCatching { repository.updateSmartCollection("manual", "Never", replacement) }.isFailure)
         assertEquals(CollectionKind.MANUAL, repository.collections().first { it.collectionId == "manual" }.kind)
+    }
+
+    @Test
+    fun smartShelfIncludesActiveOwnerMirrorMembersDeduplicatesSupportsNormalizedTagsAnd900Args() = runBlocking {
+        val ownerA = "pub/account-a"
+        val ownerB = "pub/account-b"
+        val now = Instant.ofEpochSecond(1_700_000_000L)
+        val bothId = BookIdentity.Remote("src.esj", "both")
+        val mirrorOnlyId = BookIdentity.Remote("src.esj", "mirror-only")
+        val otherOwnerId = BookIdentity.Remote("src.esj", "owner-b-book")
+
+        repository.addToLibrary(LibraryBook(bothId, "Both Local And Mirror", now.minusSeconds(10 * 86_400L), now))
+        repository.saveRemoteMirrorSnapshot(
+            RemoteMirrorReplaceRequest(
+                sourceId = "src.esj",
+                sourceName = "ESJ",
+                books = listOf(
+                    RemoteMirrorBookSnapshot(LibraryBook(bothId, "Both Local And Mirror", now, now), null),
+                    RemoteMirrorBookSnapshot(LibraryBook(mirrorOnlyId, "Mirror Only Unrated", now, now), null),
+                ),
+                targets = emptyList(),
+                updatedAt = now.minusSeconds(2 * 86_400L),
+                durableOwner = ownerA,
+            ),
+        )
+        repository.saveRemoteMirrorSnapshot(
+            RemoteMirrorReplaceRequest(
+                sourceId = "src.esj",
+                sourceName = "ESJ",
+                books = listOf(
+                    RemoteMirrorBookSnapshot(LibraryBook(otherOwnerId, "Owner B Secret", now, now), null),
+                ),
+                targets = emptyList(),
+                updatedAt = now,
+                durableOwner = ownerB,
+            ),
+        )
+        // Untouched mirror-only book can receive unpinned local tags without pinning to root shelf.
+        repository.setLocalTags(mirrorOnlyId, listOf("  ＦｕｌｌＷｉｄｔｈ  Tag "))
+        assertFalse(requireNotNull(repository.libraryEntry(mirrorOnlyId)).localMembership)
+        assertEquals(listOf(bothId), repository.libraryEntries().map { it.book.identity })
+
+        // NOT(RatingBetween(3, 5)) matches unrated mirror-only book (two-valued nullable atomic) and deduplicates `bothId`.
+        val unratedRule = SmartRule(root = SmartRuleNode.Not(SmartRuleNode.Predicate(SmartPredicate.RatingBetween(3.0, 5.0))))
+        repository.createSmartCollection(LibraryCollection("smart-unrated", CollectionKind.SMART, "Unrated", null, 0), unratedRule)
+        val activeA = mapOf("src.esj" to ownerA)
+        assertEquals(setOf(bothId, mirrorOnlyId), repository.collectionEntries("smart-unrated", now, activeMirrorOwners = activeA).map { it.book.identity }.toSet())
+        assertEquals(2, repository.collectionEntries("smart-unrated", now, activeMirrorOwners = activeA).size)
+        // Empty owner scope returns local pins only, never leaking ownerA or ownerB.
+        assertEquals(listOf(bothId), repository.collectionEntries("smart-unrated", now, activeMirrorOwners = emptyMap()).map { it.book.identity })
+
+        // AddedWithinDays(5) uses local added_at (10d ago -> false) for pinned `bothId` and first_observed_at (2d ago -> true) for `mirrorOnlyId`.
+        val recentRule = SmartRule(root = SmartRuleNode.Predicate(SmartPredicate.AddedWithinDays(5)))
+        repository.createSmartCollection(LibraryCollection("smart-recent", CollectionKind.SMART, "Recent", null, 1), recentRule)
+        assertEquals(listOf(mirrorOnlyId), repository.collectionEntries("smart-recent", now, activeMirrorOwners = activeA).map { it.book.identity })
+
+        // Normalized NFKC/lowercase local tag lookup matches unpinned mirror-only book.
+        val tagRule = SmartRule(root = SmartRuleNode.Predicate(SmartPredicate.TagContains(MatchMode.ANY, setOf("fullwidth tag"))))
+        repository.createSmartCollection(LibraryCollection("smart-tag", CollectionKind.SMART, "Tag", null, 2), tagRule)
+        assertEquals(listOf(mirrorOnlyId), repository.collectionEntries("smart-tag", now, activeMirrorOwners = activeA).map { it.book.identity })
+
+        // Full 900-argument rule (14x64 + 4 = 900 args, 16 nodes) succeeds alongside 150 active mirror owners via TEMP table (>999 SQLite param cap).
+        val sourceChunks = ((1..899).map { "pad.$it" } + "src.esj").chunked(64).map {
+            SmartRuleNode.Predicate(SmartPredicate.SourceIn(it.toCollection(linkedSetOf())))
+        }
+        val fullBudgetRule = SmartRule(root = SmartRuleNode.Any(sourceChunks))
+        repository.createSmartCollection(LibraryCollection("smart-900", CollectionKind.SMART, "900", null, 3), fullBudgetRule)
+        val manyOwners = buildMap {
+            put("src.esj", ownerA)
+            for (i in 1..149) put("pad.owner.$i", "pub/owner-$i")
+        }
+        assertEquals(setOf(bothId, mirrorOnlyId), repository.collectionEntries("smart-900", now, activeMirrorOwners = manyOwners).map { it.book.identity }.toSet())
     }
 }

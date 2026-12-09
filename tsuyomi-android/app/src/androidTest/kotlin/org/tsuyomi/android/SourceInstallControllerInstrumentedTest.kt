@@ -528,6 +528,7 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
         val unsigned = assembleUnsignedCandidate("9.9.8", sourceId)
         val signed = assembleSignedSwitchOverlay("source-user-consent")
         val previousMediaDirectories = context.cacheDir.listFiles().orEmpty().map { it.name }.toSet()
+        val previousOfflineMediaDirectories = context.noBackupFilesDir.listFiles().orEmpty().map { it.name }.toSet()
         try {
             val install = SourceInstallController(context, library)
             install.prepare(Uri.fromFile(unsigned), context.contentResolver)
@@ -668,6 +669,8 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
             unsigned.delete()
             signed.delete()
             context.cacheDir.listFiles().orEmpty().filter { it.name.startsWith("cover-") && it.name !in previousMediaDirectories }
+                .forEach(File::deleteRecursively)
+            context.noBackupFilesDir.listFiles().orEmpty().filter { it.name.startsWith("offline-cover-") && it.name !in previousOfflineMediaDirectories }
                 .forEach(File::deleteRecursively)
         }
     }

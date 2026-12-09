@@ -28,9 +28,9 @@
 - **网站收藏与更新**：查看网站收藏并在确认后操作；更新检查默认关闭。
 - **来源扩展**：从官方签名目录或本地文件安装扩展，由[独立仓库](https://github.com/Chachaanteng/tsuyomi-extensions)维护。
 
-当前开发候选已接入 Wenku8、ESJZone、Yamibo 与统一聚合搜索；新增能力不等于已包含在公开发布 APK 中。[0.5.0-beta.1 预发布](https://github.com/Xfire233/Tsuyomi/releases/tag/android-v0.5.0-beta.1)已提供本地阅读与黑白 E-ink 呈现，不代表稳定版 0.5.0 验收；E-ink 改善与完整恢复验证暂停，实机、TalkBack 与该制品的手机验收仍未完成。应用不提供 CAPTCHA 求解或反爬绕过；安全验证由用户在受控页面完成。
+当前开发候选已接入 Wenku8、ESJZone、Yamibo、统一聚合搜索与架构重构 v3.1（Room v21 按账号隔离存储、合屏书架与智能夹、受限共享封面内存池、批量取消收藏及无图竖卡文库本封套）；新增能力不等于已包含在公开发布 APK 中。[0.5.0-beta.1 预发布](https://github.com/Xfire233/Tsuyomi/releases/tag/android-v0.5.0-beta.1)已提供本地阅读与黑白 E-ink 呈现，不代表稳定版 0.5.0 验收；E-ink 改善与完整恢复验证暂停，实机、TalkBack 与该制品的手机验收仍未完成。应用不提供 CAPTCHA 求解或反爬绕过；安全验证由用户在受控页面完成。
 
-当前候选能力、延期／未解决项及对应 issue 统一维护在[根 README](../README.md#当前开发候选与已知限制)；[实现计划与 TODO](../README.md#实现计划--todo)也只在根入口维护，不在组件入口重复列账。
+当前候选能力、延期／未解决项及对应 issue 统一维护在[根 README](../README.md#当前开发候选与已知限制)，版本级用户可见变更见 [`CHANGELOG.md`](CHANGELOG.md)；[实现计划与 TODO](../README.md#实现计划--todo)也只在根入口维护，不在组件入口重复列账。
 
 ## 开发与贡献
 

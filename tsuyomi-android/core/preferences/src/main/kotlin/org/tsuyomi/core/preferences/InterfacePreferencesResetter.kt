@@ -51,7 +51,6 @@ class InterfacePreferencesResetter(
             booleanPreferencesKey("library_shortcut_locked"),
             booleanPreferencesKey("library_root_v1_migrated"),
             booleanPreferencesKey("library_show_updates_only"),
-            booleanPreferencesKey("feature_introductions_enabled"),
             booleanPreferencesKey("reader_lock_portrait"),
             booleanPreferencesKey("reader_progress_visible"),
             booleanPreferencesKey("reader_immersive"),
@@ -69,7 +68,6 @@ class InterfacePreferencesResetter(
         )
         val IntKeys = setOf(intPreferencesKey("reader_font_weight"))
         val StringSetKeys = setOf(
-            stringSetPreferencesKey("feature_introduction_seen_versions"),
             stringSetPreferencesKey("reader_flow_overrides_v1"),
         )
     }

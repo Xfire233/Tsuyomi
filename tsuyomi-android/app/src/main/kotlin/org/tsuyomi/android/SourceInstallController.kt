@@ -1169,6 +1169,7 @@ internal suspend fun completeOwnerMigration(
                 context, source, intent.oldBinding.packageSha256, "", intent.newOwner, previousOwner = intent.oldOwner)
             SourceCredentialTransferStep.CREDENTIALS -> {
                 check(credentials.finishSignerTransfer(intent, uninterruptedGeneration))
+                org.tsuyomi.core.media.api.CoverRepositoryFactory.evictSourceMemory(source)
                 return
             }
         }

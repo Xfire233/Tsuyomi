@@ -788,8 +788,8 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
         }
         val mediaOwner = "detail-download-readbacks-${System.nanoTime()}"
         val credentialRevision = "fixture-credential"
-        val namespace = "cover-${SourceSearchStore.digest("${book.identity.sourceId}\u0000owner:$mediaOwner").take(24)}"
-        val disk = QuotaFileStore(StorageRoots.from(context), StorageRoot.CACHE, namespace, StorageQuota(1_048_576, 1))
+        val namespace = "offline-cover-${SourceSearchStore.digest("${book.identity.sourceId}\u0000owner:$mediaOwner").take(24)}"
+        val disk = QuotaFileStore(StorageRoots.from(context), StorageRoot.NO_BACKUP, namespace, StorageQuota(1_048_576, 4))
         val fetched = mutableListOf<String>()
         val chapterReads = mutableListOf<String>()
         val requests = chapters.map { chapter ->
@@ -800,10 +800,10 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
             1_048_576, book.identity.sourceId, pkg.packageSha256, credentialRevision, CoverMediaFetcher { url, _ ->
                 fetched += url
                 if (url == requests.last().transportUrl) withContext(Dispatchers.IO) {
-                    check(disk.entries().size == 1)
-                    // A concurrent quota-limited cache write after the first chapter reports success.
-                    disk.write("competing.image", encoded)
-                    check(disk.entries().single().relativePath == "competing.image")
+                    val firstEntry = disk.entries().single().relativePath
+                    // Remove chapter 1's durable offline illustration before final download reconciliation.
+                    check(disk.delete(firstEntry))
+                    check(disk.entries().isEmpty())
                 }
                 CoverMediaPayload(encoded, "image/png")
             }, durableOwner = mediaOwner)
@@ -1057,7 +1057,7 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
                 loading.await()
                 assertEquals("Fresh metadata", (owner.state as SourceBookState.Content).value.description)
                 assertEquals(1, metadataRequests)
-                assertEquals(1, directoryRequests)
+                assertEquals(0, directoryRequests)
             } finally { release.complete(Unit); loading.cancelAndJoin() }
         }
     }
@@ -1083,7 +1083,7 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
             withContext(Dispatchers.IO) { NormalizedSourceStore(context).apply {
                 val authority = SourceGatewayFactory.durableOwner(context, packageInfo)
                 writeDetail(SourceBookDetail(book, "Retained metadata", emptyList(), null), authority)
-                writeDirectory(cached, authority)
+                writeDirectory(cached, authority, fetchedAtEpochMillis = 0L)
             } }
             flow.prepareDetail(book.identity)
             flow.prepareChapter(selected)
@@ -1111,7 +1111,13 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
                 owner.loadOnEntry(packageInfo, Any(), offlineOnly = true)
                 assertEquals("Offline entry must never issue a directory request", 1, directoryRequests)
                 owner.loadOnEntry(packageInfo, Any())
-                assertEquals("A new online entry gets one freshness attempt", 2, directoryRequests)
+                assertEquals("Fresh directory within 15m window must not refetch on new online entry", 1, directoryRequests)
+                withContext(Dispatchers.IO) {
+                    NormalizedSourceStore(context).writeDirectory(refreshed, SourceGatewayFactory.durableOwner(context, packageInfo), fetchedAtEpochMillis = 0L)
+                }
+                flow.prepareDetail(book.identity)
+                owner.loadOnEntry(packageInfo, Any())
+                assertEquals("A new online entry refreshes once directory expires past 15m", 2, directoryRequests)
                 assertEquals(0, metadataRequests)
             } finally { release.complete(Unit); loading.cancelAndJoin() }
         }
@@ -1140,7 +1146,7 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
             withContext(Dispatchers.IO) { NormalizedSourceStore(context).apply {
                 val authority = SourceGatewayFactory.durableOwner(context, packageInfo)
                 writeDetail(SourceBookDetail(book, "Retained metadata", emptyList(), null), authority)
-                writeDirectory(cached, authority)
+                writeDirectory(cached, authority, fetchedAtEpochMillis = 0L)
             } }
             flow.prepareDetail(book.identity)
             flow.prepareChapter(selected)
@@ -1200,7 +1206,7 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
         }.use { flow ->
             flow.open(packageInfo)
             flow.prepareBook(book)
-            withContext(Dispatchers.IO) { NormalizedSourceStore(context).writeDirectory(cached, SourceGatewayFactory.durableOwner(context, packageInfo)) }
+            withContext(Dispatchers.IO) { NormalizedSourceStore(context).writeDirectory(cached, SourceGatewayFactory.durableOwner(context, packageInfo), fetchedAtEpochMillis = 0L) }
             flow.prepareDetail(book.identity)
             val owner = SourceDetailRouteOwner(flow, SavedStateHandle()) {}
             val entryToken = Any()
@@ -4531,6 +4537,11 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
             older.await()
             newer.await()
 
+            assertEquals(1, reads)
+            assertEquals(RemoteLibraryRouteStatus.Content, owner.status)
+            assertEquals(listOf(first), owner.books)
+            assertEquals(first.identity, flow.remoteMirrorSnapshot(packageInfo)?.books?.single()?.book?.identity)
+            owner.refresh()
             assertEquals(2, reads)
             assertEquals(RemoteLibraryRouteStatus.Content, owner.status)
             assertEquals(listOf(second), owner.books)

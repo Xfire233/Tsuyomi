@@ -65,6 +65,7 @@ import org.tsuyomi.shared.librarydomain.LibraryEntry
 import org.tsuyomi.core.display.LocalDisplayEnvironment
 import org.tsuyomi.core.media.api.CoverUiState
 import org.tsuyomi.core.ui.components.CoverImage
+import org.tsuyomi.core.ui.components.hasRenderableArtwork
 import org.tsuyomi.core.ui.components.TsuyomiAdaptiveListFab
 import org.tsuyomi.core.ui.components.PaginationBar
 import org.tsuyomi.core.ui.components.TsuyomiMeasuredPager
@@ -692,14 +693,25 @@ internal fun LibraryBookGridCard(
         colors = CardDefaults.cardColors(containerColor = targetContainer),
         border = BorderStroke(2.dp, targetOutline),
     ) {
-        TsuyomiCoverCardContent(
-            title = entry.book.title,
-            supportingText = status,
-            cover = {
-                ProductionBookCover(entry, coverState, onCoverVisibility, Modifier.fillMaxSize())
-            },
-            metadataModifier = Modifier.testTag("library-book-metadata-${identity.storageKey}"),
-            artworkOverlay = {
+        ProductionBookCoverSlot(entry, coverState, onCoverVisibility) { resolvedCover, renderCover ->
+            val editorialTopOverlayInset = if (!wide && !resolvedCover.hasRenderableArtwork) {
+                when {
+                    !selected && update != null -> 44.dp
+                    selected -> 36.dp
+                    update != null -> 26.dp
+                    else -> 0.dp
+                }
+            } else {
+                0.dp
+            }
+            TsuyomiCoverCardContent(
+                title = entry.book.title,
+                supportingText = status,
+                cover = { renderCover(Modifier.fillMaxSize()) },
+                showTitleOverlay = resolvedCover.hasRenderableArtwork,
+                metadataModifier = Modifier.testTag("library-book-metadata-${identity.storageKey}"),
+                editorialTopOverlayInset = editorialTopOverlayInset,
+                artworkOverlay = {
                 update?.let { unresolved ->
                     Surface(
                         modifier = Modifier.align(Alignment.TopStart)
@@ -743,6 +755,7 @@ internal fun LibraryBookGridCard(
                 }
             },
         )
+        }
 
     }
 }
@@ -879,6 +892,18 @@ internal fun ProductionBookCover(
     onCoverVisibility: (LibraryEntry, Boolean) -> Unit,
     modifier: Modifier,
 ) {
+    ProductionBookCoverSlot(entry, coverState, onCoverVisibility) { _, renderCover ->
+        renderCover(modifier)
+    }
+}
+
+@Composable
+private fun ProductionBookCoverSlot(
+    entry: LibraryEntry,
+    coverState: @Composable (LibraryEntry) -> CoverUiState,
+    onCoverVisibility: (LibraryEntry, Boolean) -> Unit,
+    content: @Composable (CoverUiState, @Composable (Modifier) -> Unit) -> Unit,
+) {
     var placed by remember(entryKey(entry)) { mutableStateOf(false) }
     val visible = LocalTsuyomiPagerItemVisible.current && placed
     DisposableEffect(entryKey(entry), entry.book.coverUrl, entry.book.canonicalUrl, entry.book.coverPurpose, visible) {
@@ -895,15 +920,18 @@ internal fun ProductionBookCover(
         },
     ) else null
     CompositionLocalProvider(LocalTsuyomiPagerItemVisible provides visible) {
-        CoverImage(
-            state = coverState(entry),
-            modifier = modifier.onGloballyPositioned {
-                val bounds = it.boundsInWindow()
-                placed = bounds.width > 0f && bounds.height > 0f
-            },
-            unresolvedBadge = unresolved,
-            unresolvedDescription = unresolvedDescription,
-        )
+        val resolved = coverState(entry)
+        content(resolved) { modifier ->
+            CoverImage(
+                state = resolved,
+                modifier = modifier.onGloballyPositioned {
+                    val bounds = it.boundsInWindow()
+                    placed = bounds.width > 0f && bounds.height > 0f
+                },
+                unresolvedBadge = unresolved,
+                unresolvedDescription = unresolvedDescription,
+            )
+        }
     }
 }
 

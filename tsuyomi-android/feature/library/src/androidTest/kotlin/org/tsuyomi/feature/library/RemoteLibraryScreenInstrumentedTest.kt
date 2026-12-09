@@ -323,9 +323,9 @@ class RemoteLibraryScreenInstrumentedTest {
             }
         }
 
-        composeRule.onNodeWithContentDescription("移至网站分类").performClick()
+        composeRule.onNodeWithContentDescription("移至网站分组").performClick()
         composeRule.onNodeWithContentDescription("更多操作").performClick()
-        composeRule.onAllNodesWithText("从网站收藏移除").filterToOne(hasClickAction()).performClick()
+        composeRule.onAllNodesWithText("从文库8取消收藏").filterToOne(hasClickAction()).performClick()
         assertEquals("1", movedBookId)
         assertEquals("1", removedBookId)
     }
@@ -351,8 +351,8 @@ class RemoteLibraryScreenInstrumentedTest {
             }
         }
 
-        composeRule.onNodeWithContentDescription("移至网站分类").assertDoesNotExist()
-        composeRule.onNodeWithContentDescription("从网站收藏移除").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("移至网站分组").assertDoesNotExist()
+        composeRule.onNodeWithContentDescription("从文库8取消收藏").assertIsDisplayed()
     }
 
     @Test
@@ -380,12 +380,12 @@ class RemoteLibraryScreenInstrumentedTest {
             }
         }
 
-        composeRule.onAllNodesWithText("从网站收藏移除").filterToOne(hasClickAction()).assertIsDisplayed()
+        composeRule.onAllNodesWithText("从文库8取消收藏").filterToOne(hasClickAction()).assertIsDisplayed()
         composeRule.onNodeWithText("取消").performClick()
         assertEquals(null, confirmedBookId)
-        composeRule.onAllNodesWithText("从网站收藏移除").filterToOne(hasClickAction()).assertDoesNotExist()
+        composeRule.onAllNodesWithText("从文库8取消收藏").filterToOne(hasClickAction()).assertDoesNotExist()
         composeRule.runOnIdle { pendingRemoval = books.first() }
-        composeRule.onAllNodesWithText("从网站收藏移除").filterToOne(hasClickAction()).performClick()
+        composeRule.onAllNodesWithText("从文库8取消收藏").filterToOne(hasClickAction()).performClick()
         assertEquals("1", confirmedBookId)
     }
 
@@ -659,11 +659,60 @@ class RemoteLibraryScreenInstrumentedTest {
                 }
             }
         }
-        composeRule.onNodeWithContentDescription("移至网站分类").assertDoesNotExist()
-        composeRule.onNodeWithContentDescription("从网站收藏移除").assertDoesNotExist()
+        composeRule.onNodeWithContentDescription("移至网站分组").assertDoesNotExist()
+        composeRule.onNodeWithContentDescription("从Yamibo取消收藏").assertDoesNotExist()
         composeRule.onNodeWithContentDescription("复制所选到本地书架").assertIsDisplayed().performClick()
         assertTrue(copied)
         composeRule.onNodeWithTag("remote-library-folder-favorites").assertDoesNotExist()
+    }
+
+    @Test
+    fun moveTargetCommitsDirectlyOnStandardAndRequiresConfirmationOnEInk() {
+        val targets = listOf(
+            RemoteTarget("default", "默认书架", null, "folder"),
+            RemoteTarget("vip", "特别收藏", null, "folder"),
+        )
+        var profile by mutableStateOf(DisplayProfile.STANDARD)
+        val moves = mutableListOf<Pair<String, String>>()
+        composeRule.setContent {
+            val env = environment.copy(effectiveProfile = profile)
+            DisplayEnvironmentProvider(env) {
+                TsuyomiTheme(env) {
+                    RemoteLibraryScreen(
+                        sourceId = SourceId,
+                        sourceName = "文库8",
+                        books = books,
+                        selectedIds = emptySet(),
+                        state = RemoteLibraryViewState.CONTENT,
+                        message = null,
+                        onNavigateUp = {},
+                        onRefresh = {},
+                        onToggleSelection = {},
+                        onClearSelection = {},
+                        onRequestCopy = {},
+                        onOpenVerification = {},
+                        onOpenBook = {},
+                        targets = targets,
+                        selectedTargetId = "default",
+                        groupingEnabled = true,
+                        moveTargetSelectionBook = books.first(),
+                        onConfirmMove = { _, targetId, targetName -> moves += targetId to targetName },
+                    )
+                }
+            }
+        }
+        // Standard: selecting target immediately submits with no extra confirm button.
+        composeRule.onAllNodesWithText("确认移动").assertCountEquals(0)
+        composeRule.onNodeWithTag("remote-move-target-vip").performClick()
+        assertEquals(listOf("vip" to "特别收藏"), moves)
+
+        // E-Ink: selecting target does NOT submit until clicking 确认移动.
+        composeRule.runOnIdle { moves.clear(); profile = DisplayProfile.EINK }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("remote-move-target-vip").performClick()
+        assertTrue(moves.isEmpty())
+        composeRule.onNodeWithText("确认移动").performClick()
+        assertEquals(listOf("vip" to "特别收藏"), moves)
     }
 
     private fun remoteBookTestTag(remoteBookId: String): String =

@@ -52,17 +52,17 @@ internal class RoomCollectionStore(
         collectionId: String,
         now: Instant,
         updateScopes: Map<String, UpdateResultScope>,
-    ): List<LibraryEntry> {
+        activeMirrorOwners: Map<String, String> = emptyMap(),
+    ): List<LibraryEntry> = database.withTransaction {
         val collection = requireNotNull(dao.collection(collectionId)) { "Unknown collection" }
-        val identities = when (collection.kind) {
-            CollectionKind.MANUAL -> dao.manualCollectionIdentities(collectionId)
+        when (collection.kind) {
+            CollectionKind.MANUAL -> catalog.entriesFor(dao.manualCollectionIdentities(collectionId))
             CollectionKind.SMART -> {
                 val rule = requireNotNull(dao.smartRule(collectionId)) { "Smart collection has no rule" }
-                entriesForSmartRule(rule.astJson, now, updateScopes)
+                catalog.smartShelfEntriesFor(entriesForSmartRule(rule.astJson, now, updateScopes, activeMirrorOwners))
             }
             CollectionKind.SUBSCRIPTION -> emptyList()
         }
-        return catalog.entriesFor(identities)
     }
 
     suspend fun createSmartCollection(collection: LibraryCollection, rule: SmartRule) {
@@ -187,9 +187,7 @@ internal class RoomCollectionStore(
         database.withTransaction {
             createCollection(collection)
             identities.forEachIndexed { index, identity ->
-                val entry = requireNotNull(dao.libraryEntryByIdentityKey(identity.storageKey)?.takeIf { it.locallyPinned }) {
-                    "Book is not in library"
-                }
+                val entry = catalog.ensurePinnedEntry(identity)
                 val remote = identity as? BookIdentity.Remote
                 check(
                     dao.insertManualMembership(
@@ -217,9 +215,7 @@ internal class RoomCollectionStore(
             require(collection.kind == CollectionKind.MANUAL) { "Only manual collections have stored membership" }
             var nextOrder = dao.nextManualMembershipOrder(collectionId)
             identities.count { identity ->
-                val entry = requireNotNull(dao.libraryEntryByIdentityKey(identity.storageKey)?.takeIf { it.locallyPinned }) {
-                    "Book is not in library"
-                }
+                val entry = catalog.ensurePinnedEntry(identity)
                 val remote = identity as? BookIdentity.Remote
                 val inserted = dao.insertManualMembership(
                     ManualCollectionMembershipEntity(
@@ -276,9 +272,7 @@ internal class RoomCollectionStore(
     suspend fun addManualMembership(collectionId: String, identity: BookIdentity): Boolean = database.withTransaction {
         val collection = requireNotNull(dao.collection(collectionId)) { "Unknown collection" }
         require(collection.kind == CollectionKind.MANUAL) { "Only manual collections have stored membership" }
-        val entry = requireNotNull(dao.libraryEntryByIdentityKey(identity.storageKey)?.takeIf { it.locallyPinned }) {
-            "Book is not in library"
-        }
+        val entry = catalog.ensurePinnedEntry(identity)
         val remote = identity as? BookIdentity.Remote
         dao.insertManualMembership(
             ManualCollectionMembershipEntity(
@@ -300,45 +294,37 @@ internal class RoomCollectionStore(
         astJson: String,
         now: Instant,
         updateScopes: Map<String, UpdateResultScope>,
-    ): List<BookIdentityRow> {
+        activeMirrorOwners: Map<String, String> = emptyMap(),
+    ): List<SmartShelfMatchRow> {
         val query = SmartShelfQueryCompiler.compile(SmartRuleCodec.decode(astJson).getOrThrow(), now)
         val context = currentCoroutineContext()
-        // SupportSQLite reserves the writer for the transaction. No suspension or DAO query may
-        // move TEMP setup, SELECT consumption or cleanup off that connection.
         return database.withTransaction {
-            context.ensureActive()
             val db = database.openHelper.writableDatabase
-            val table = "temp.${SmartShelfQueryCompiler.UPDATE_SCOPES_TABLE}"
-            db.execSQL("CREATE TEMP TABLE IF NOT EXISTS $table (source_id TEXT PRIMARY KEY NOT NULL, result_scope TEXT NOT NULL)")
-            db.execSQL("DELETE FROM $table") // Never trust contents restored by a rollback on this connection.
-            try {
-                if (updateScopes.isNotEmpty()) {
-                    db.compileStatement("INSERT INTO $table (source_id, result_scope) VALUES (?, ?)").use { insert ->
-                        updateScopes.forEach { (sourceId, scope) ->
-                            context.ensureActive()
-                            insert.bindString(1, sourceId)
-                            insert.bindString(2, scope.key)
-                            insert.executeInsert()
-                        }
-                    }
-                }
-                context.ensureActive()
+            db.withSmartShelfTempTables(
+                activeMirrorOwners = activeMirrorOwners,
+                updateScopes = updateScopes,
+                context = context,
+            ) {
                 db.query(query).use { cursor ->
                     buildList {
                         while (cursor.moveToNext()) {
                             context.ensureActive()
-                            add(BookIdentityRow(
-                                cursor.getString(0),
-                                cursor.getString(1),
-                                if (cursor.isNull(2)) null else cursor.getString(2),
-                                if (cursor.isNull(3)) null else cursor.getString(3),
-                            ))
+                            add(
+                                SmartShelfMatchRow(
+                                    identity = BookIdentityRow(
+                                        cursor.getString(0),
+                                        cursor.getString(1),
+                                        if (cursor.isNull(2)) null else cursor.getString(2),
+                                        if (cursor.isNull(3)) null else cursor.getString(3),
+                                    ),
+                                    firstObservedAtEpochSecond = if (cursor.isNull(4)) null else cursor.getLong(4),
+                                    inActiveMirror = cursor.getInt(5) != 0,
+                                ),
+                            )
                         }
                         context.ensureActive()
                     }
                 }
-            } finally {
-                db.execSQL("DELETE FROM $table")
             }
         }
     }

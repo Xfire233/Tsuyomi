@@ -10,6 +10,11 @@ import java.io.IOException
 import java.io.InputStreamReader
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.ProxySelector
+import java.net.ServerSocket
+import java.net.SocketAddress
+import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.security.KeyStore
 import java.util.Base64
@@ -29,6 +34,7 @@ import javax.net.ssl.TrustManagerFactory
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -121,6 +127,15 @@ class HttpsRepositoryFetcherTest {
             assertTrue(server.awaitRequests())
             assertEquals(1, server.requests().size)
         }
+        withLoopbackHttpsServer(listOf(redirect("https://repo.example.com:0/secret"))) { server ->
+            val failure = assertThrows(RepositoryFetchException::class.java) {
+                fetcher().fetch(server.url("/signed-index"), PACKAGE_BYTES.size + 1)
+            }
+
+            assertEquals(RepositoryFetchError.INVALID_REDIRECT, failure.error)
+            assertTrue(server.awaitRequests())
+            assertEquals(1, server.requests().size)
+        }
         withLoopbackHttpsServer(listOf(response(body = PACKAGE_BYTES))) { server ->
             val failure = assertThrows(RepositoryFetchException::class.java) {
                 fetcher().fetch(server.url("/signed-index", hostname = "127.0.0.1"), PACKAGE_BYTES.size + 1)
@@ -132,6 +147,98 @@ class HttpsRepositoryFetcherTest {
         }
     }
 
+    @Test
+    fun defaultProductionFetcherRejectsPrivateAddressesAndPortZeroWithoutDialing() {
+        withLoopbackHttpsServer(listOf(response(body = PACKAGE_BYTES))) { server ->
+            val productionFetcher = HttpsRepositoryFetcher()
+            for (url in listOf(
+                server.url("/signed-index", hostname = "127.0.0.1"),
+                server.url("/signed-index", hostname = "localhost"),
+                "https://10.0.0.1/signed-index",
+                "https://198.18.0.1/signed-index",
+                "https://[::1]/signed-index",
+            )) {
+                val failure = assertThrows(RepositoryFetchException::class.java) {
+                    productionFetcher.fetch(url, PACKAGE_BYTES.size + 1)
+                }
+                assertEquals(RepositoryFetchError.NETWORK, failure.error)
+            }
+            assertEquals(0, server.acceptedConnections())
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            requireHttpsRepositoryUrl("https://repo.example.com:0/signed-index")
+        }
+        for (invalidUrl in listOf(
+            "https://127.1/signed-index",
+            "https://repo.example.com:0/signed-index",
+        )) {
+            assertThrows(IllegalArgumentException::class.java) {
+                HttpsRepositoryFetcher().fetch(invalidUrl, 1024)
+            }
+        }
+    }
+
+    @Test
+    fun directDnsValidationChecksEveryAnswerAndFakeIpWithoutRetryWhileProxiesSkipLocalDns() {
+        val directProxySelector = object : ProxySelector() {
+            override fun select(uri: URI): List<Proxy> = listOf(Proxy.NO_PROXY)
+            override fun connectFailed(uri: URI, sa: SocketAddress, ioe: IOException) = Unit
+        }
+        var dnsCalls = 0
+        val mixedAnswersFetcher = HttpsRepositoryFetcher(
+            connectTimeoutMs = 1_000,
+            readTimeoutMs = 2_000,
+            totalTimeoutMs = 5_000,
+            enforcePublicAddresses = true,
+            resolveAddresses = {
+                dnsCalls++
+                listOf(InetAddress.getByName("8.8.8.8"), InetAddress.getByName("10.0.0.1"))
+            },
+            proxySelector = { directProxySelector },
+        )
+        val mixedFailure = assertThrows(RepositoryFetchException::class.java) {
+            mixedAnswersFetcher.fetch("https://repo.example.com/signed-index", 1024)
+        }
+        assertEquals(RepositoryFetchError.NETWORK, mixedFailure.error)
+        assertEquals(1, dnsCalls)
+
+        assertEquals(
+            InetAddress.getByName("198.18.0.1"),
+            HttpsRepositoryFetcher.admitDirectAddresses("repo.example.com", literal = false, listOf(InetAddress.getByName("198.18.0.1"))),
+        )
+        assertNull(
+            HttpsRepositoryFetcher.admitDirectAddresses("198.18.0.1", literal = true, listOf(InetAddress.getByName("198.18.0.1"))),
+        )
+        assertNull(
+            HttpsRepositoryFetcher.admitDirectAddresses("repo.example.com", literal = false, emptyList()),
+        )
+
+        val unusedProxyPort = ServerSocket(0).use { it.localPort }
+        val httpProxySelector = object : ProxySelector() {
+            override fun select(uri: URI): List<Proxy> = listOf(
+                Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", unusedProxyPort)),
+            )
+            override fun connectFailed(uri: URI, sa: SocketAddress, ioe: IOException) = Unit
+        }
+        var proxyDnsCalls = 0
+        val proxiedFetcher = HttpsRepositoryFetcher(
+            connectTimeoutMs = 1_000,
+            readTimeoutMs = 2_000,
+            totalTimeoutMs = 5_000,
+            enforcePublicAddresses = true,
+            resolveAddresses = {
+                proxyDnsCalls++
+                listOf(InetAddress.getByName("127.0.0.1"))
+            },
+            proxySelector = { httpProxySelector },
+        )
+        val proxyFailure = assertThrows(RepositoryFetchException::class.java) {
+            proxiedFetcher.fetch("https://repo.example.com/signed-index", 1024)
+        }
+        assertEquals(RepositoryFetchError.NETWORK, proxyFailure.error)
+        assertEquals(0, proxyDnsCalls)
+    }
+
     private fun fetcher(
         totalTimeoutMs: Int = 5_000,
         readTimeoutMs: Int = 2_000,
@@ -139,6 +246,7 @@ class HttpsRepositoryFetcherTest {
         connectTimeoutMs = 1_000,
         readTimeoutMs = readTimeoutMs,
         totalTimeoutMs = totalTimeoutMs,
+        enforcePublicAddresses = false,
     )
 
     private fun <T> withLoopbackHttpsServer(

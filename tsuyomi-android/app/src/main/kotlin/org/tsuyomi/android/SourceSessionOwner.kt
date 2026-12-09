@@ -41,6 +41,7 @@ internal interface SourceFlowSession : Closeable {
     val credentialAuthority: String? get() = null
     val credentialStorageRevision: String? get() = null
     val hasCurrentHandover: Boolean get() = true
+    val handoverGeneration: String? get() = null
     fun rebindPromotedRevision(previousRevision: String, promotedRevision: String) {}
     /** Saved-content ownership only; never interchangeable with ownerGeneration or request admission. */
     val durableOwner: String? get() = null
@@ -99,6 +100,7 @@ internal class ExtensionSourceFlowSession(
     credentialStorageRevision: String,
     private val durableIdentity: () -> String = { "unknown" },
     private val handoverCurrent: () -> Boolean = { true },
+    override val handoverGeneration: String? = null,
 ) : SourceFlowSession {
     private val storageRevision = java.util.concurrent.atomic.AtomicReference(credentialStorageRevision)
     override val credentialStorageRevision: String get() = storageRevision.get()
@@ -673,6 +675,46 @@ internal class SourceSessionOwner(
         failure?.let { throw it }
         return foregroundRemoved
     }
+    fun updateSessionCredentialStorageRevision(
+        sourceId: String,
+        packageSha256: String,
+        expectedEffectiveGrantFingerprint: String?,
+        expectedOwnerGeneration: Long,
+        expectedHandoverGeneration: String,
+        expectedDurableOwner: String,
+        fromRevision: String,
+        toRevision: String,
+    ): Boolean {
+        if (fromRevision == toRevision) return false
+        val currentClient = synchronized(lock) {
+            if (closed || openGeneration != expectedOwnerGeneration) return@synchronized null
+            val installed = activePackage ?: return@synchronized null
+            if (installed.manifest.sourceId.value != sourceId ||
+                installed.packageSha256 != packageSha256 ||
+                installed.effectiveGrantFingerprint != expectedEffectiveGrantFingerprint ||
+                !isPackageTrusted(installed)
+            ) return@synchronized null
+            client
+        } ?: return false
+        if (!currentClient.hasCurrentHandover ||
+            (currentClient.handoverGeneration != null && currentClient.handoverGeneration != expectedHandoverGeneration) ||
+            currentClient.durableOwner != expectedDurableOwner
+        ) return false
+        return synchronized(lock) {
+            if (closed || openGeneration != expectedOwnerGeneration) return@synchronized false
+            val installed = activePackage ?: return@synchronized false
+            if (installed.manifest.sourceId.value != sourceId ||
+                installed.packageSha256 != packageSha256 ||
+                installed.effectiveGrantFingerprint != expectedEffectiveGrantFingerprint ||
+                !isPackageTrusted(installed) ||
+                client !== currentClient
+            ) return@synchronized false
+            if (currentClient.credentialStorageRevision != fromRevision) return@synchronized false
+            currentClient.rebindPromotedRevision(fromRevision, toRevision)
+            currentClient.credentialStorageRevision == toRevision
+        }
+    }
+
 
     fun closeActiveClient() {
         val (activeClient, invalidated) = synchronized(lock) {
@@ -736,6 +778,7 @@ internal class SourceSessionOwner(
                         credentialAuthority = credentialAuthority,
                         credentialStorageRevision = credentialRevision,
                         durableIdentity = { SourceGatewayFactory.durableOwner(context, packageInfo) },
+                        handoverGeneration = handoverGeneration,
                         handoverCurrent = { SourceGatewayFactory.ownerGeneration(context, packageInfo) == handoverGeneration },
                         delegate = SourceExtensionClient.open(
                             packageInfo,

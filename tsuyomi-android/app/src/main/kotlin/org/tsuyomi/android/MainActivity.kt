@@ -83,6 +83,7 @@ import org.tsuyomi.feature.library.LibraryTagsTopBar
 import org.tsuyomi.feature.library.SystemLibraryFilter
 import org.tsuyomi.feature.library.projectedEntries
 import org.tsuyomi.feature.library.libraryNodeRouteTitle
+import org.tsuyomi.feature.library.libraryTagRouteHeader
 import org.tsuyomi.core.ui.theme.rememberSystemReducedMotion
 import org.tsuyomi.core.ui.components.TsuyomiInstantEnter
 import org.tsuyomi.core.ui.components.TsuyomiInstantExit
@@ -94,8 +95,6 @@ import org.tsuyomi.feature.book.BookDetailScreen
 import org.tsuyomi.feature.book.BookDetailTopBar
 import org.tsuyomi.feature.browse.BrowseScreen
 import org.tsuyomi.feature.browse.BrowseTopBar
-import org.tsuyomi.feature.settings.FeatureIntroductionDialog
-import org.tsuyomi.feature.settings.featureIntroductionDefinition
 import org.tsuyomi.feature.browse.SourceHomeViewState
 import org.tsuyomi.feature.reader.ReaderScreen
 import org.tsuyomi.feature.search.SearchAction
@@ -156,8 +155,6 @@ internal fun TsuyomiApp(
     val readerPreferences by application.readerPreferencesRepository.preferences.collectAsStateWithLifecycle(
         PortableReaderPreferences(flow = "scroll", fontScale = 1.0, lineHeight = 1.5, theme = "paper"),
     )
-    val introductionPreferences: org.tsuyomi.core.preferences.FeatureIntroductionPreferences? by
-        application.featureIntroductionPreferencesRepository.preferences.collectAsStateWithLifecycle(initialValue = null)
     val presentationPreferences by application.libraryPreferencesRepository.preferences
         .collectAsStateWithLifecycle(initialValue = org.tsuyomi.core.preferences.LibraryPresentationPreferences())
     val transferCoordinator = remember(application) { application.transferCoordinator }
@@ -286,6 +283,7 @@ internal fun TsuyomiApp(
         previousHandoverGenerations.clear()
         previousHandoverGenerations.putAll(handoverGenerations)
         if (retired.isNotEmpty()) {
+            retired.forEach(org.tsuyomi.core.media.api.CoverRepositoryFactory::evictSourceMemory)
             trustedSourcePackages.filter { it.manifest.sourceId.value in retired }.forEach(sourceOwner.flow::retireHandoverDisplay)
             libraryFlow.retireSourceDisplay(retired)
             reloadLibrary()
@@ -330,19 +328,132 @@ internal fun TsuyomiApp(
         }
     }
     SideEffect { libraryFlow.configureSourceReconciliationOwners(ledgerOwnerProvider) }
-    var pendingIntroductionId by rememberSaveable { mutableStateOf<String?>(null) }
-    val introductionRouteId = when (currentRoute) {
-        Routes.LibraryMirror, Routes.LibraryMirrorFolder -> "website-mirror"
-        Routes.CollectionRule -> "smart-collection"
-        Routes.RemoteLibrary -> "website-writeback"
-        Routes.Transfer -> "data-transfer"
-        else -> null
-    }
-    LaunchedEffect(currentRoute, introductionRouteId, introductionPreferences) {
-        val preferences = introductionPreferences ?: return@LaunchedEffect
-        pendingIntroductionId = introductionRouteId?.takeIf { id ->
-            preferences.enabled && "$id:1" !in preferences.seenVersions
+    LaunchedEffect(handoverRevision, trustedSourcePackages, sourceOwner.credentialGeneration) {
+        val report = libraryFlow.batchUnfavoriteReport ?: return@LaunchedEffect
+        val pkg = trustedSourcePackages.firstOrNull { it.manifest.sourceId.value == report.sourceId }
+        val currentOwner = pkg?.let { installed ->
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                try {
+                    val gen = SourceGatewayFactory.ownerGeneration(application, installed) ?: return@withContext null
+                    SourceGatewayFactory.durableOwner(application, installed) to gen
+                } catch (_: org.tsuyomi.core.security.CredentialStorageException) { null }
+            }
         }
+        libraryFlow.reconcileBatchUnfavoriteOwner(currentOwner)
+    }
+    val currentCollectionArg = currentEntry?.arguments?.getString("collectionId")
+    val activeBatchUnfavoritePlan by produceState<BatchUnfavoritePlan?>(
+        initialValue = null,
+        currentRoute,
+        currentCollectionArg,
+        libraryFlow.state.selectionDialog,
+        libraryFlow.state.selectionKind,
+        libraryFlow.state.selectedBookIds,
+        libraryFlow.state.filter,
+        libraryFlow.selectedCollectionId,
+        libraryFlow.batchUnfavoriteInFlight,
+        handoverRevision,
+        trustedSourcePackages,
+        sourceOwner.credentialGeneration,
+        sourceOwner.installer.sourcePolicies,
+        sourceOwner.flow.modern.authorityGeneration,
+        sourceOwner.flow.modern.authenticated,
+        sourceOwner.flow.modern.cookieMetadataRequiredPackage,
+    ) {
+        val uiState = libraryFlow.state
+        if (libraryFlow.batchUnfavoriteInFlight ||
+            uiState.selectionDialog != LibrarySelectionDialog.CONFIRM_REMOVE ||
+            uiState.selectionKind != LibrarySelectionKind.BOOK ||
+            libraryFlow.deletionPreview != null ||
+            uiState.selectedBookIds.isEmpty()
+        ) {
+            value = null
+            return@produceState
+        }
+        val forceRootScope = currentRoute == Routes.LibraryTagBooks
+        val manualCollectionId = if (forceRootScope) null else (
+            if (currentRoute == Routes.LibraryCollection) currentCollectionArg else libraryFlow.selectedCollectionId
+            )?.takeIf { id ->
+            libraryFlow.collections.firstOrNull { it.collectionId == id }?.kind == CollectionKind.MANUAL
+        }
+        val effectiveFilter = if (forceRootScope) SystemLibraryFilter.ALL else uiState.filter
+        val remoteIds = uiState.selectedBookIds.map { it as? org.tsuyomi.shared.model.BookIdentity.Remote }
+        if (remoteIds.any { it == null }) { value = null; return@produceState }
+        val nonNullIds = remoteIds.filterNotNull()
+        val singleSourceId = nonNullIds.map { it.sourceId }.distinct().singleOrNull()
+        if (singleSourceId == null) { value = null; return@produceState }
+        val pkg = trustedSourcePackages.firstOrNull { it.manifest.sourceId.value == singleSourceId }
+        if (pkg == null || !sourceOwner.installer.isSourceEnabled(singleSourceId)) { value = null; return@produceState }
+        val isModern = pkg.sourcePolicy?.favorites != null
+        val removeCapable = if (isModern) {
+            sourceOwner.flow.modern.canBatchRemoveFromWebsite(pkg)
+        } else {
+            sourceOwner.flow.remoteLibrary.isLegacyBatchRemoveAuthorized(pkg)
+        }
+        if (!removeCapable) { value = null; return@produceState }
+        val grant = pkg.effectiveGrantFingerprint ?: sourceOwner.installer.remoteCapabilitySetFingerprint(pkg)
+        val resolved = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val locallyEligibleIds = when {
+                manualCollectionId != null -> application.libraryRepository.collectionEntries(manualCollectionId)
+                    .mapTo(hashSetOf()) { it.book.identity }
+                effectiveFilter == SystemLibraryFilter.READ_LATER -> application.libraryRepository.readLaterEntries()
+                    .mapTo(hashSetOf()) { it.book.identity }
+                else -> application.libraryRepository.libraryEntries()
+                    .mapTo(hashSetOf()) { it.book.identity }
+            }
+            if (!locallyEligibleIds.containsAll(nonNullIds)) return@withContext null
+            val ownerGen = SourceGatewayFactory.ownerGeneration(application, pkg) ?: return@withContext null
+            val durableOwner = try { SourceGatewayFactory.durableOwner(application, pkg) }
+                catch (_: org.tsuyomi.core.security.CredentialStorageException) { return@withContext null }
+            val sessionRev = try { SourceGatewayFactory.credentialStorageRevision(application, pkg) }
+                catch (_: org.tsuyomi.core.security.CredentialStorageException) { return@withContext null }
+            val alignment = SourceGatewayFactory.mirrorAlignment(application, pkg) ?: return@withContext null
+            val binding = application.libraryRepository.remoteMirrorBindings(
+                mapOf(singleSourceId to org.tsuyomi.core.database.ReadableMirrorOwner(durableOwner, alignment)),
+            ).firstOrNull()?.takeUnless { it.frozen } ?: return@withContext null
+            if (binding.frozen) return@withContext null
+            val activeMirror = application.libraryRepository.activeMirrorEntries(mapOf(singleSourceId to durableOwner))
+                .associateBy { it.book.identity }
+            val items = nonNullIds.map { id ->
+                val mirrorEntry = activeMirror[id] ?: return@withContext null
+                val recon = application.libraryRepository.bookReconciliation(id.sourceId, id.remoteBookId, durableOwner)
+                if (recon?.state in setOf(
+                        org.tsuyomi.shared.librarydomain.RemoteReconciliationState.PENDING_USER_ACTION,
+                        org.tsuyomi.shared.librarydomain.RemoteReconciliationState.IN_FLIGHT,
+                        org.tsuyomi.shared.librarydomain.RemoteReconciliationState.UNRESOLVED,
+                    )
+                ) return@withContext null
+                val b = mirrorEntry.book
+                BatchUnfavoriteItem(
+                    identity = id,
+                    title = b.title,
+                    summary = org.tsuyomi.shared.sourcecontract.SourceBookSummary(
+                        identity = id,
+                        title = b.title,
+                        author = b.author,
+                        coverUrl = b.coverUrl,
+                        canonicalUrl = b.canonicalUrl ?: return@withContext null,
+                        coverPurpose = b.coverPurpose,
+                    ),
+                )
+            }
+            val accountLabel = pkg.manifest.capabilities.cookies.origins.firstOrNull()?.let { origin ->
+                try { SourceGatewayFactory.displayAccountId(application, pkg, origin) }
+                catch (_: org.tsuyomi.core.security.CredentialStorageException) { null }
+            }
+            BatchUnfavoritePlan(
+                sourceId = singleSourceId,
+                sourceName = pkg.manifest.displayName.ifBlank { singleSourceId },
+                accountLabel = accountLabel,
+                durableOwner = durableOwner,
+                ownerGeneration = ownerGen,
+                packageSha256 = pkg.packageSha256,
+                effectiveGrantFingerprint = grant,
+                initialSessionRevision = sessionRev,
+                books = items,
+            )
+        }
+        value = resolved
     }
     var detailRemoveConfirmationVisible by rememberSaveable { mutableStateOf(false) }
     fun issueDetailCommand(command: SourceDetailRouteOwner.Command) {
@@ -459,16 +570,6 @@ internal fun TsuyomiApp(
         reloadLibrary()
     }
     BackHandler(
-        enabled = currentRoute in setOf(
-            Routes.Library,
-            Routes.LibrarySystem,
-            Routes.LibraryCollection,
-            Routes.LibraryTagBooks,
-        ) && libraryFlow.state.selectionKind != null,
-    ) {
-        libraryFlow.clearSelection()
-    }
-    BackHandler(
         enabled = currentRoute == Routes.Library &&
             libraryFlow.state.selectionKind == null &&
             libraryFlow.state.filter != SystemLibraryFilter.ALL,
@@ -532,35 +633,31 @@ internal fun TsuyomiApp(
             },
         )
     }
-    pendingIntroductionId?.let { id ->
-        featureIntroductionDefinition(id)?.let { introduction ->
-            FeatureIntroductionDialog(
-                introduction = introduction,
-                onAcknowledged = {
-                    pendingIntroductionId = null
-                    scope.launch {
-                        application.featureIntroductionPreferencesRepository.markSeen(
-                            introduction.id,
-                            introduction.version,
-                        )
-                    }
-                },
-                onDismiss = { pendingIntroductionId = null },
-            )
-        }
-    }
     val libraryChrome: @Composable (String, androidx.navigation.NavBackStackEntry, org.tsuyomi.feature.library.LibraryUiState?) -> Unit = { chromeRoute, chromeEntry, routeState ->
-        val chromeTitle = if (chromeRoute == Routes.LibraryCollection || chromeRoute == Routes.LibrarySystem) {
-            libraryNodeRouteTitle(
+        val chromeState = routeState ?: if (chromeRoute == Routes.Library) libraryFlow.rootScreenState()
+            else libraryFlow.state
+        val tagHeader = if (chromeRoute == Routes.LibraryTagBooks) {
+            val args = chromeEntry.libraryTagRouteArgs()
+            libraryTagRouteHeader(
+                ownership = args.ownership,
+                sourceId = args.sourceId,
+                normalizedTag = args.normalizedTag,
+                entries = chromeState.entries,
+                sourceLabels = libraryFlow.tagSourceLabels(),
+            )
+        } else null
+        val chromeTitle = when {
+            chromeRoute == Routes.LibraryCollection || chromeRoute == Routes.LibrarySystem -> libraryNodeRouteTitle(
                 filterName = chromeEntry.arguments?.getString("filter"),
                 collectionId = chromeEntry.arguments?.getString("collectionId"),
                 collections = libraryFlow.collections,
             ) ?: routeTitle(chromeRoute)
-        } else routeTitle(chromeRoute)
-        val chromeState = routeState ?: if (chromeRoute == Routes.Library) libraryFlow.rootScreenState()
-            else libraryFlow.state
+            tagHeader != null -> tagHeader.title ?: routeTitle(chromeRoute)
+            else -> routeTitle(chromeRoute)
+        }
         LibraryTopBar(
             title = chromeTitle,
+            subtitlePrefix = tagHeader?.subtitlePrefix,
             bookCount = chromeState.projectedEntries().size,
             layout = chromeState.layout,
             sortMode = chromeState.sortMode,
@@ -629,7 +726,11 @@ internal fun TsuyomiApp(
                 null -> false
             },
             onClearSelection = libraryFlow::clearSelection,
-            onToggleAllSelection = libraryFlow::toggleAllVisibleSelection,
+            onToggleAllSelection = {
+                libraryFlow.toggleAllVisibleSelection(
+                    chromeState.projectedEntries().mapTo(linkedSetOf()) { it.book.identity },
+                )
+            },
             onCreateCollectionFromSelection = {
                 libraryFlow.requestSelectionDialog(LibrarySelectionDialog.CREATE_COLLECTION)
             },
@@ -648,6 +749,18 @@ internal fun TsuyomiApp(
                     libraryFlow.requestSelectionDialog(LibrarySelectionDialog.CONFIRM_REMOVE)
                 }
             },
+            canRemoveSelection = chromeState.selectionKind == LibrarySelectionKind.COLLECTION ||
+                libraryFlow.hasApplicableLocalRemoval(
+                    identities = chromeState.selectedBookIds,
+                    filter = chromeState.filter,
+                    collectionId = chromeEntry.arguments?.getString("collectionId"),
+                ),
+            removeSelectionLabel = if (chromeState.selectionKind == LibrarySelectionKind.BOOK) {
+                libraryFlow.localRemoveSelectionLabel(
+                    filter = chromeState.filter,
+                    collectionId = chromeEntry.arguments?.getString("collectionId"),
+                )
+            } else null,
             pickingBooks = chromeRoute == Routes.CollectionBookPicker,
             onCompleteBookPick = {
                 bookPickerOwner?.edit { it.copy(booksBeforePick = emptySet()) }
@@ -700,6 +813,7 @@ internal fun TsuyomiApp(
             title = stringResource(R.string.title_book_detail),
             inLibrary = selectedBook != null && sourceOwner.flow.remoteLibrary.selectedLibraryEntry
                 ?.takeIf { it.book.identity == selectedBook.identity }?.localMembership == true,
+            sourceDisplayName = selectedPackage?.manifest?.displayName,
             onNavigateUp = { backDispatcher.onBackPressed() },
             onCacheDetail = { issueDetailCommand(SourceDetailRouteOwner.Command.CACHE_DETAIL) },
             onRefresh = { issueDetailCommand(SourceDetailRouteOwner.Command.REFRESH_DETAIL) },
@@ -757,7 +871,7 @@ internal fun TsuyomiApp(
                     instantNavigation = instantNavigation,
                     topBar = { chromeRoute, chromeEntry ->
                     val routeOwnsAppBar = destinationOwnsAppBar(chromeRoute)
-                    if (routeOwnsAppBar || chromeRoute in setOf(Routes.Library, Routes.LibraryCollection)) {
+                    if (routeOwnsAppBar || chromeRoute in setOf(Routes.Library, Routes.LibraryCollection, Routes.LibraryTagBooks)) {
                         // These destinations own their chrome and content in one NavHost layer.
                     } else if (chromeRoute == Routes.LibraryTags) {
                         LibraryTagsTopBar(
@@ -768,7 +882,6 @@ internal fun TsuyomiApp(
                         )
                     } else if (chromeRoute in setOf(
                         Routes.LibrarySystem,
-                        Routes.LibraryTagBooks,
                         Routes.CollectionBookPicker,
                     )) {
                         libraryChrome(chromeRoute, chromeEntry, null)
@@ -970,6 +1083,92 @@ internal fun TsuyomiApp(
                         onOpenUpdateSettings = { navController.navigate(Routes.UpdateSettings) },
                         onIgnoreUpdate = application.updateCoordinator::ignore,
                         onUndoUpdate = application.updateCoordinator::undo,
+                        batchUnfavoriteEligibility = { _, _ -> activeBatchUnfavoritePlan?.toEligibility() },
+                        onRemoveSelectionWithRemote = { alsoRemote, failureMessage, changedMessage, forceRootScope, onRemoved ->
+                            scope.launch(Dispatchers.Main.immediate) {
+                                val plan = activeBatchUnfavoritePlan
+                                if (!alsoRemote || plan == null || libraryFlow.deletionPreview != null ||
+                                    libraryFlow.state.selectionKind == LibrarySelectionKind.COLLECTION
+                                ) {
+                                    val removed = libraryFlow.runSingleFlightBatchUnfavorite {
+                                        libraryFlow.removeSelection(failureMessage, changedMessage, forceRootScope = forceRootScope)
+                                    }
+                                    if (removed == true) onRemoved()
+                                } else {
+                                    val execution = libraryFlow.runSingleFlightBatchUnfavorite {
+                                        executeBatchUnfavorite(
+                                            plan = plan,
+                                            executeLocalRemoval = { items ->
+                                                libraryFlow.removeBooksLocally(
+                                                    items.mapTo(linkedSetOf()) { it.identity },
+                                                    failureMessage,
+                                                    forceRootScope = forceRootScope,
+                                                )
+                                            },
+                                            readSession = { sid ->
+                                                val currentPkg = sourceOwner.installer.trustedInstalledPackages.firstOrNull { it.manifest.sourceId.value == sid }
+                                                    ?: return@executeBatchUnfavorite null
+                                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                                    try {
+                                                        val gen = SourceGatewayFactory.ownerGeneration(application, currentPkg) ?: return@withContext null
+                                                        val owner = SourceGatewayFactory.durableOwner(application, currentPkg)
+                                                        val rev = SourceGatewayFactory.credentialStorageRevision(application, currentPkg)
+                                                        val grant = currentPkg.effectiveGrantFingerprint
+                                                            ?: sourceOwner.installer.remoteCapabilitySetFingerprint(currentPkg)
+                                                        BatchSessionSnapshot(
+                                                            durableOwner = owner,
+                                                            ownerGeneration = gen,
+                                                            packageSha256 = currentPkg.packageSha256,
+                                                            effectiveGrantFingerprint = grant,
+                                                            sourceEnabled = sourceOwner.installer.isSourceEnabled(sid),
+                                                            sessionRevision = rev,
+                                                        )
+                                                    } catch (_: org.tsuyomi.core.security.CredentialStorageException) { null }
+                                                }
+                                            },
+                                            removeOne = { item, expectedRev ->
+                                                val currentPkg = sourceOwner.installer.trustedInstalledPackages.firstOrNull { it.manifest.sourceId.value == plan.sourceId }
+                                                    ?: return@executeBatchUnfavorite BatchRemoteRemoveStep.NotAttempted("来源当前不可用。")
+                                                if (sourceOwner.flow.open(currentPkg) in setOf(SourceSessionOpenResult.UNAVAILABLE, SourceSessionOpenResult.SUPERSEDED)) {
+                                                    return@executeBatchUnfavorite BatchRemoteRemoveStep.NotAttempted("来源会话不可用。")
+                                                }
+                                                if (currentPkg.sourcePolicy?.favorites != null) {
+                                                    val options = sourceOwner.installer.sourcePolicies[plan.sourceId]
+                                                        ?: return@executeBatchUnfavorite BatchRemoteRemoveStep.NotAttempted("来源策略不可用。")
+                                                    sourceOwner.flow.modern.removeFavoriteForBatch(currentPkg, item.summary, options, expectedRev)
+                                                } else {
+                                                    sourceOwner.flow.removeBookForBatch(item.summary, expectedRev)
+                                                }
+                                            },
+                                            classifyCancelled = { item ->
+                                                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                                    val recon = application.libraryRepository.bookReconciliation(
+                                                        item.identity.sourceId,
+                                                        item.identity.remoteBookId,
+                                                        plan.durableOwner,
+                                                    )
+                                                    recon?.state in setOf(
+                                                        org.tsuyomi.shared.librarydomain.RemoteReconciliationState.IN_FLIGHT,
+                                                        org.tsuyomi.shared.librarydomain.RemoteReconciliationState.UNRESOLVED,
+                                                    )
+                                                }
+                                            },
+                                            onCancelledReport = { partial ->
+                                                sourceOwner.notifyLibraryChanged()
+                                                if (partial.ownerSwitched) libraryFlow.dismissBatchUnfavoriteReport()
+                                                else libraryFlow.publishBatchUnfavoriteReport(partial.report)
+                                            },
+                                        )
+                                    } ?: return@launch
+                                    if (!execution.localFailed) {
+                                        sourceOwner.notifyLibraryChanged()
+                                        if (execution.ownerSwitched) libraryFlow.dismissBatchUnfavoriteReport()
+                                        else libraryFlow.publishBatchUnfavoriteReport(execution.report)
+                                        onRemoved()
+                                    }
+                                }
+                            }
+                        },
                     )
                     updateSettingsRoute(application, libraryFlow) { currentUpdateSnapshot.value }
                     sourceRoutes(

@@ -594,13 +594,18 @@ internal fun JsonObject.obj(name: String): JsonObject? = this[name] as? JsonObje
 internal fun JsonObject.array(name: String): JsonArray? = this[name] as? JsonArray
 internal fun JsonObject.primitive(name: String): JsonPrimitive? = this[name] as? JsonPrimitive
 internal fun JsonObject.stringSet(name: String, maxItems: Int, maxCodePoints: Int): Set<String> {
-    val values = array(name) ?: return emptySet()
-    require(values.size <= maxItems)
-    return values.map {
-        requireNotNull((it as? JsonPrimitive)?.contentOrNull).also { value ->
-            require(value.codePointCount(0, value.length) <= maxCodePoints)
-        }
-    }.toSortedSet()
+    val raw = this[name] ?: return emptySet()
+    require(raw is JsonArray)
+    require(raw.size <= maxItems)
+    val result = sortedSetOf<String>()
+    for (element in raw) {
+        require(element is JsonPrimitive && element.isString)
+        val value = element.content
+        require(value.isNotEmpty())
+        require(value.codePointCount(0, value.length) <= maxCodePoints)
+        require(result.add(value))
+    }
+    return result
 }
 internal fun JsonObject.completedChapterIdSet(name: String): Set<String> {
     val raw = this[name] ?: return emptySet()

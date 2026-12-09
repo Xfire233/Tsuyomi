@@ -400,8 +400,45 @@ internal class SourceCoverPresenter : Closeable {
     fun state(book: SourceBookSummary): CoverUiState {
         val fallback = FallbackSpec(book.title, book.identity.sourceId)
         val key = book.requestKey() ?: return CoverUiState.Absent(fallback)
-        return states[key] ?: CoverUiState.Fallback(fallback)
+        states[key]?.let { return it }
+        return cachedReady(key, book, fallback) ?: CoverUiState.Fallback(fallback)
     }
+
+    private fun cachedReady(key: RequestKey, book: SourceBookSummary, fallback: FallbackSpec): CoverUiState.Ready? {
+        val activeRepository = repository ?: return null
+        val activeSourceId = sourceId ?: return null
+        val activePackageRevision = packageRevision ?: return null
+        val activeCredentialRevision = credentialRevision ?: return null
+        if (activeSourceId != book.identity.sourceId) return null
+        val request = buildCoverRequest(key, book, activeSourceId, activePackageRevision, activeCredentialRevision, fallback)
+        return runCatching { activeRepository.cached(request) }.getOrNull()
+    }
+
+    private fun buildCoverRequest(
+        key: RequestKey,
+        book: SourceBookSummary,
+        activeSourceId: String,
+        activePackageRevision: String,
+        activeCredentialRevision: String,
+        fallback: FallbackSpec,
+    ): CoverRequest = CoverRequest(
+        sourceId = activeSourceId,
+        packageRevision = activePackageRevision,
+        credentialRevision = activeCredentialRevision,
+        transportUrl = key.transportUrl,
+        referrerUrl = key.referrerUrl,
+        purpose = key.purpose,
+        targetWidthPx = SOURCE_COVER_WIDTH_PX,
+        targetHeightPx = SOURCE_COVER_HEIGHT_PX,
+        fallback = fallback,
+        sourceReference = SourceMediaReference.Cover(
+            book.identity.sourceId,
+            book.identity.remoteBookId,
+            book.coverUrl,
+            book.canonicalUrl,
+            book.coverPurpose,
+        ),
+    )
 
     private fun start(key: RequestKey, book: SourceBookSummary) {
         if (jobs[key]?.isActive == true) return
@@ -416,21 +453,12 @@ internal class SourceCoverPresenter : Closeable {
             retain(key, CoverUiState.Fallback(fallback))
             return
         }
+        val request = buildCoverRequest(key, book, activeSourceId, activePackageRevision, activeCredentialRevision, fallback)
+        if (states[key] !is CoverUiState.Ready && states[key] !is CoverUiState.StaleReady) {
+            runCatching { activeRepository.cached(request) }.getOrNull()?.let { retain(key, it) }
+        }
         jobs[key] = scope.launch {
-            activeRepository.observe(
-                CoverRequest(
-                    sourceId = activeSourceId,
-                    packageRevision = activePackageRevision,
-                    credentialRevision = activeCredentialRevision,
-                    transportUrl = key.transportUrl,
-                    referrerUrl = key.referrerUrl,
-                    purpose = key.purpose,
-                    targetWidthPx = SOURCE_COVER_WIDTH_PX,
-                    targetHeightPx = SOURCE_COVER_HEIGHT_PX,
-                    fallback = fallback,
-                    sourceReference = SourceMediaReference.Cover(book.identity.sourceId, book.identity.remoteBookId, book.coverUrl, book.canonicalUrl, book.coverPurpose),
-                ),
-            ).collect { next -> retain(key, preserveRenderableCover(states[key], next)) }
+            activeRepository.observe(request).collect { next -> retain(key, preserveRenderableCover(states[key], next)) }
         }
     }
 
@@ -462,9 +490,9 @@ internal class SourceCoverPresenter : Closeable {
         states = emptyMap()
     }
 
-    private companion object {
-        const val SOURCE_COVER_WIDTH_PX = 240
-        const val SOURCE_COVER_HEIGHT_PX = 360
+    internal companion object {
+        const val SOURCE_COVER_WIDTH_PX = 320
+        const val SOURCE_COVER_HEIGHT_PX = 448
         const val MAX_RETAINED_SOURCE_COVERS = 48
     }
 }

@@ -20,6 +20,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.last
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import org.junit.After
@@ -52,6 +53,9 @@ class HostCoverLoaderInstrumentedTest {
     fun cleanUp() {
         context.cacheDir.listFiles()
             ?.filter { it.name.startsWith("cover-media-test") }
+            ?.forEach(java.io.File::deleteRecursively)
+        context.noBackupFilesDir.listFiles()
+            ?.filter { it.name.startsWith("offline-cover-media-test") }
             ?.forEach(java.io.File::deleteRecursively)
     }
 
@@ -96,7 +100,10 @@ class HostCoverLoaderInstrumentedTest {
             assertNull(loader.readOffline(url, 4, 6, MediaKind.COVER, purpose = MediaPurpose.PUBLIC))
             assertTrue(loader.readOffline(url, 4, 6, MediaKind.COVER) != null)
             assertTrue(loader.cacheForOffline(url, null, 4, 6) { it() }.verify {})
-            assertEquals(2, disk.entries().size)
+            val offlineDisk = QuotaFileStore(StorageRoots.from(context), StorageRoot.NO_BACKUP,
+                org.tsuyomi.core.media.api.offlineMediaNamespace(namespace), StorageQuota(1_048_576, 10))
+            assertEquals(1, disk.entries().size)
+            assertEquals(1, offlineDisk.entries().size)
             assertNull(loader.readOffline(url, 4, 6, MediaKind.COVER, purpose = MediaPurpose.PUBLIC))
         } finally { loader.close() }
     }
@@ -105,6 +112,7 @@ class HostCoverLoaderInstrumentedTest {
     fun provenOwnerMigrationReadsActualOldBytesAcrossUpdatesAndExplicitSignerTransferWithoutNetwork() = runBlocking {
         val sourceId = "fixture.media-owner.${System.nanoTime()}"
         val previousDirectories = context.cacheDir.listFiles().orEmpty().map { it.name }.toSet()
+        val previousOfflineDirectories = context.noBackupFilesDir.listFiles().orEmpty().map { it.name }.toSet()
         val origins = setOf(HttpsOrigin("https://image.example"))
         val request = CoverRequest(sourceId, "old-package", "old-credential", "https://image.example/retained.png",
             targetWidthPx = 4, targetHeightPx = 6, fallback = FallbackSpec("Retained", null))
@@ -145,6 +153,7 @@ class HostCoverLoaderInstrumentedTest {
             assertEquals(1, requests)
         } finally {
             context.cacheDir.listFiles().orEmpty().filter { it.name.startsWith("cover-") && it.name !in previousDirectories }.forEach(java.io.File::deleteRecursively)
+            context.noBackupFilesDir.listFiles().orEmpty().filter { it.name.startsWith("offline-cover-") && it.name !in previousOfflineDirectories }.forEach(java.io.File::deleteRecursively)
         }
     }
 
@@ -266,7 +275,7 @@ class HostCoverLoaderInstrumentedTest {
             assertEquals("Offline reads must not fetch even a missing image", 1, requests)
         } finally { restored.close() }
         val quota = HostCoverLoader(context, policy, "cover-media-test-forum-quota", transport = transport,
-            diskQuota = org.tsuyomi.core.files.StorageQuota(maxBytes = 1, maxEntries = 1))
+            offlineDiskQuota = org.tsuyomi.core.files.StorageQuota(maxBytes = 1, maxEntries = 1))
         try {
             assertTrue(runCatching {
                 quota.cacheForOffline("https://image.example/quota.png", null, 4, 6) { it() }
@@ -311,9 +320,10 @@ class HostCoverLoaderInstrumentedTest {
         val url = "https://image.example/corrupted.png"
         val namespace = "cover-media-test-corrupted-readback"
         val quota = StorageQuota(1_048_576, 10)
-        val disk = QuotaFileStore(StorageRoots.from(context), StorageRoot.CACHE, namespace, quota)
+        val disk = QuotaFileStore(StorageRoots.from(context), StorageRoot.NO_BACKUP,
+            org.tsuyomi.core.media.api.offlineMediaNamespace(namespace), quota)
         val loader = HostCoverLoader(context, MediaOriginPolicy(setOf(HttpsOrigin("https://image.example"))),
-            namespace, mediaFetcher = CoverMediaFetcher { _, _ -> CoverMediaPayload(encoded, "image/png") }, diskQuota = quota)
+            namespace, mediaFetcher = CoverMediaFetcher { _, _ -> CoverMediaPayload(encoded, "image/png") }, offlineDiskQuota = quota)
         try {
             val readback = loader.cacheForOffline(url, null, 4, 6) { it() }
             val batch = OfflineMediaReadbacks()
@@ -335,26 +345,80 @@ class HostCoverLoaderInstrumentedTest {
     }
 
     @Test
-    fun downloadReadbackRejectsImagesEvictedByALaterWriteEvenWithWarmMemory() = runBlocking {
+    fun offlineDownloadSurvivesCoverCacheEvictionRefusesSilentEvictionAndRejectsDeletedBytesWithWarmMemory() = runBlocking {
         val encoded = encodedBitmap(4, 6, Bitmap.CompressFormat.PNG)
         val firstUrl = "https://image.example/first.png"
+        val namespace = "cover-media-test-evicted-readback"
         val kind = MediaKind.READER_ILLUSTRATION
         var requests = 0
-        val loader = HostCoverLoader(context, MediaOriginPolicy(setOf(HttpsOrigin("https://image.example"))),
-            "cover-media-test-evicted-readback", mediaFetcher = CoverMediaFetcher { _, _ ->
+        val loader = HostCoverLoader(
+            context,
+            MediaOriginPolicy(setOf(HttpsOrigin("https://image.example"))),
+            namespace,
+            mediaFetcher = CoverMediaFetcher { _, _ ->
                 requests++
                 CoverMediaPayload(encoded, "image/png")
-            }, diskQuota = StorageQuota(1_048_576, 1))
+            },
+            diskQuota = StorageQuota(1_048_576, 1),
+            offlineDiskQuota = StorageQuota(1_048_576, 1),
+        )
         try {
             val first = loader.cacheForOffline(firstUrl, null, 4, 6) { it() }
             val rendered = requireNotNull(loader.readOffline(firstUrl, 4, 6, kind))
             assertTrue(first.verify {})
-            val second = loader.cacheForOffline("https://image.example/second.png", null, 4, 6) { it() }
+            // Exhausting the disposable cover LRU must not evict an explicit offline download.
+            loader.load("https://image.example/cover-a.png", 4, 6)
+            loader.load("https://image.example/cover-b.png", 4, 6)
+            assertTrue(first.verify {})
+            // Durable offline quota refuses a second write instead of silently evicting the first.
+            assertTrue(runCatching {
+                loader.cacheForOffline("https://image.example/second.png", null, 4, 6) { it() }
+            }.exceptionOrNull() is org.tsuyomi.core.files.StorageException)
+            assertTrue(first.verify {})
+            // Removing the durable offline file directly still invalidates readback despite warm memory.
+            val offlineDisk = QuotaFileStore(StorageRoots.from(context), StorageRoot.NO_BACKUP,
+                org.tsuyomi.core.media.api.offlineMediaNamespace(namespace), StorageQuota(1_048_576, 1))
+            assertTrue(offlineDisk.delete(offlineDisk.entries().single().relativePath))
             assertSame(rendered, loader.cached(firstUrl, 4, 6, kind))
             assertFalse(first.verify {})
-            assertTrue(second.verify {})
-            assertEquals(2, requests)
+            assertEquals(4, requests)
         } finally { loader.close() }
+    }
+
+    @Test
+    fun cachedReturnsNullWhenFetcherCheckCurrentThrowsCancellationException() {
+        val previousDirs = context.cacheDir.listFiles().orEmpty().mapTo(hashSetOf()) { it.name }
+        val sourceId = "fixture.media-cancel.${System.nanoTime()}"
+        val request = CoverRequest(
+            sourceId = sourceId,
+            packageRevision = "pkg-1",
+            credentialRevision = "cred-1",
+            transportUrl = "https://image.example/cover.png",
+            targetWidthPx = 4,
+            targetHeightPx = 6,
+            fallback = FallbackSpec("Cancel", null),
+        )
+        val repository = org.tsuyomi.core.media.api.CoverRepositoryFactory.create(
+            context = context,
+            origins = setOf(HttpsOrigin("https://image.example")),
+            maxResponseBytes = 1_048_576,
+            sourceId = sourceId,
+            packageRevision = "pkg-1",
+            credentialRevision = "cred-1",
+            mediaFetcher = object : CoverMediaFetcher {
+                override suspend fun fetch(url: String, referrerUrl: String?) =
+                    CoverMediaPayload(encodedBitmap(4, 6, Bitmap.CompressFormat.PNG), "image/png")
+                override fun checkCurrent() = throw CancellationException("retired")
+            },
+        )
+        try {
+            assertNull(repository.cached(request))
+        } finally {
+            repository.close()
+            context.cacheDir.listFiles().orEmpty()
+                .filter { it.name.startsWith("cover-") && it.name !in previousDirs }
+                .forEach(java.io.File::deleteRecursively)
+        }
     }
 
     @Test
@@ -597,6 +661,59 @@ class HostCoverLoaderInstrumentedTest {
         assertEquals(360, retained.height)
         assertEquals("Identical observers must share one source exchange", 1, requests.get())
         loader.close()
+    }
+
+    @Test
+    fun sharedCoverMemoryPoolReusesAcrossRepositoryRecreationAndIsolatesSourcesAndOwners() = runBlocking {
+        val factory = org.tsuyomi.core.media.api.CoverRepositoryFactory
+        factory.evictAllMemory()
+        val stamp = System.nanoTime()
+        val sourceA = "fixture.shared.$stamp"
+        val sourceAlt = "$sourceA.alt"
+        val origins = setOf(HttpsOrigin("https://pic.wenku8.com"))
+        val encoded = encodedBitmap(16, 22, Bitmap.CompressFormat.PNG)
+        val requestsA = AtomicInteger()
+        val requestsAlt = AtomicInteger()
+        val reqA = CoverRequest(sourceA, "pkg-1", "cred-1", "https://pic.wenku8.com/shared-$stamp.png",
+            targetWidthPx = 16, targetHeightPx = 22, fallback = FallbackSpec("A", null))
+        val reqAlt = CoverRequest(sourceAlt, "pkg-1", "cred-1", "https://pic.wenku8.com/shared-$stamp.png",
+            targetWidthPx = 16, targetHeightPx = 22, fallback = FallbackSpec("Alt", null))
+        val previousDirs = context.cacheDir.listFiles().orEmpty().mapTo(hashSetOf()) { it.name }
+        try {
+            val repo1 = factory.create(context, origins, 1_048_576, sourceA, "pkg-1", "cred-1",
+                CoverMediaFetcher { _, _ -> requestsA.incrementAndGet(); CoverMediaPayload(encoded, "image/png") }, "pub/acct-1")
+            val loaded = repo1.observe(reqA).last() as CoverUiState.Ready
+            repo1.close()
+            assertNull("Closed repository must never expose cached entries", repo1.cached(reqA))
+
+            val offline = CoverMediaFetcher { _, _ -> throw AssertionError("Unexpected network fetch") }
+            val repo2 = factory.create(context, origins, 1_048_576, sourceA, "pkg-2", "cred-rotated", offline, "pub/acct-1")
+            val foreignOwner = factory.create(context, origins, 1_048_576, sourceA, "pkg-2", "cred-2", offline, "pub/acct-2")
+            val repoAlt = factory.create(context, origins, 1_048_576, sourceAlt, "pkg-1", "cred-1",
+                CoverMediaFetcher { _, _ -> requestsAlt.incrementAndGet(); CoverMediaPayload(encoded, "image/png") }, "pub/acct-1")
+            try {
+                val reused = repo2.cached(reqA.copy(packageRevision = "pkg-2", credentialRevision = "cred-rotated"))
+                assertTrue("Expected synchronous shared LRU hit after repository recreation", reused is CoverUiState.Ready)
+                assertSame(loaded.bitmap, (reused as CoverUiState.Ready).bitmap)
+                assertNull("Different owner must not read another account's shared cover bitmap",
+                    foreignOwner.cached(reqA.copy(packageRevision = "pkg-2", credentialRevision = "cred-2")))
+
+                assertTrue(repoAlt.observe(reqAlt).last() is CoverUiState.Ready)
+                factory.evictSourceMemory(sourceA)
+                assertNull(repo2.cached(reqA.copy(packageRevision = "pkg-2", credentialRevision = "cred-rotated")))
+                assertTrue("Prefix-similar sibling source must survive sourceA eviction", repoAlt.cached(reqAlt) is CoverUiState.Ready)
+
+                factory.trimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)
+                assertNull(repoAlt.cached(reqAlt))
+                assertEquals(1, requestsA.get())
+                assertEquals(1, requestsAlt.get())
+            } finally {
+                repo2.close(); foreignOwner.close(); repoAlt.close()
+            }
+        } finally {
+            factory.evictAllMemory()
+            context.cacheDir.listFiles().orEmpty().filter { it.name.startsWith("cover-") && it.name !in previousDirs }.forEach(java.io.File::deleteRecursively)
+        }
     }
 
     private fun encodedBitmap(

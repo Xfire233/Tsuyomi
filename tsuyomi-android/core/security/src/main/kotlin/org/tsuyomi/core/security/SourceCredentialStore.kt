@@ -897,7 +897,7 @@ class SourceCredentialStore(
     private fun existingCachePartitionId(partition: SourceCredentialPartition): ByteArray? {
         val source = fileFor(partition)
         if (!source.exists()) return null
-        return runCatching { CredentialRecord.decode(source.readBytes()) }
+        return runCatching { CredentialRecord.decode(readRecord(source)) }
             .getOrNull()
             ?.cachePartitionId
     }
@@ -1059,14 +1059,16 @@ class SourceCredentialStore(
             if (!memo.missing) return@withSnapshotAccess readyRevision(memo, partition)
             val source = fileFor(partition)
             if (readPort === defaultRead && lifecycle.revisions.containsKey(source.name)) return@withSnapshotAccess lifecycle.revisions[source.name]
-            val revision = if (source.exists()) sha256(readRecord(source)) else null
+            val revision = if (Files.notExists(source.toPath(), NOFOLLOW_LINKS)) null else sha256(readRecord(source))
             if (readPort === defaultRead) lifecycle.revisions[source.name] = revision
             revision
         }
     }
 
     private fun readRecord(source: File): ByteArray = try {
-        readPort.readBytes(source)
+        readPort.readBytes(source).also {
+            if (it.size > MAX_RECORD_BYTES) throw IOException("Credential record exceeds size limit")
+        }
     } catch (_: IOException) {
         throw CredentialStorageException(CredentialStorageError.UNAVAILABLE)
     }
@@ -1447,7 +1449,25 @@ class SourceCredentialStore(
 
     private companion object {
         val defaultAead: AeadPort = AndroidKeyStoreAesGcm()
-        val defaultRead = ReadPort { it.readBytes() }
+        val defaultRead = ReadPort { readBoundedRegularFile(it, MAX_RECORD_BYTES) }
+
+        private fun readBoundedRegularFile(file: File, maxBytes: Int): ByteArray {
+            val path = file.toPath()
+            if (!Files.isRegularFile(path, NOFOLLOW_LINKS)) throw IOException("Credential file is not a regular file")
+            Files.newInputStream(path, NOFOLLOW_LINKS).use { input ->
+                val output = ByteArrayOutputStream()
+                val buffer = ByteArray(8192)
+                var total = 0
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read == -1) break
+                    total += read
+                    if (total > maxBytes) throw IOException("Credential record exceeds size limit")
+                    output.write(buffer, 0, read)
+                }
+                return output.toByteArray()
+            }
+        }
         val lifecycles = ConcurrentHashMap<String, CredentialLifecycle>()
         const val DIRECTORY_NAME = "source-credentials"
         const val RECORD_MAGIC = 0x54534352 // TSCR
