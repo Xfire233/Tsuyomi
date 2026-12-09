@@ -10,8 +10,11 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeout
@@ -672,6 +675,67 @@ class ControlledWebLoginSessionInstrumentedTest {
             ControlledWebLoginSession(context, "fixture.source", setOf(origin), credentials)
                 .open("https://blocked.example/login")
         }
+    }
+
+    @Test
+    fun idle_browser_and_cleanup_use_distinct_mutex_owners() = runBlocking(Dispatchers.Main.immediate) {
+        val idleEntered = CompletableDeferred<Unit>()
+        val releaseIdle = CompletableDeferred<Unit>()
+        val firstCleanupEntered = CompletableDeferred<Unit>()
+        val releaseFirstCleanup = CompletableDeferred<Unit>()
+        val events = mutableListOf<String>()
+
+        val idleJob = launch(start = CoroutineStart.UNDISPATCHED) {
+            assertEquals(
+                "idle-ok",
+                ControlledWebLoginSession.withIdleBrowser {
+                    idleEntered.complete(Unit)
+                    releaseIdle.await()
+                    events += "idle-exit"
+                    "idle-ok"
+                },
+            )
+        }
+        val firstCleanupJob = launch(start = CoroutineStart.UNDISPATCHED) {
+            idleEntered.await()
+            ControlledWebLoginSession.withBrowserCleanup {
+                events += "cleanup-1-enter"
+                firstCleanupEntered.complete(Unit)
+                releaseFirstCleanup.await()
+                events += "cleanup-1-exit"
+            }
+        }
+        val secondCleanupJob = launch(start = CoroutineStart.UNDISPATCHED) {
+            idleEntered.await()
+            ControlledWebLoginSession.withBrowserCleanup {
+                events += "cleanup-2"
+            }
+        }
+
+        try {
+            withTimeout(5_000) {
+                idleEntered.await()
+                assertNull(ControlledWebLoginSession.withIdleBrowser { "contended-idle" })
+                assertFalse(firstCleanupEntered.isCompleted)
+                assertFalse(firstCleanupJob.isCompleted)
+                assertFalse(secondCleanupJob.isCompleted)
+
+                releaseIdle.complete(Unit)
+                firstCleanupEntered.await()
+                assertNull(ControlledWebLoginSession.withIdleBrowser { "contended-cleanup" })
+                assertFalse(secondCleanupJob.isCompleted)
+
+                releaseFirstCleanup.complete(Unit)
+                idleJob.join()
+                firstCleanupJob.join()
+                secondCleanupJob.join()
+            }
+        } finally {
+            releaseIdle.complete(Unit)
+            releaseFirstCleanup.complete(Unit)
+        }
+
+        assertEquals(listOf("idle-exit", "cleanup-1-enter", "cleanup-1-exit", "cleanup-2"), events)
     }
 
     private suspend fun setCookie(url: String, cookie: String) = suspendCancellableCoroutine { continuation ->

@@ -989,17 +989,19 @@ class ControlledWebLoginSession(
         fun isCookieMetadataSupported(): Boolean = cookieMetadataSupported()
 
         internal suspend fun <T> withBrowserCleanup(block: suspend () -> T): T {
-            GLOBAL_SESSION.lock(VerifiedBrowserGetTransport::class.java)
+            val owner = Any()
+            GLOBAL_SESSION.lock(owner)
             try { return withContext(Dispatchers.Main.immediate) { block() } }
-            finally { GLOBAL_SESSION.unlock(VerifiedBrowserGetTransport::class.java) }
+            finally { GLOBAL_SESSION.unlock(owner) }
         }
 
         internal suspend fun <T> withIdleBrowser(block: suspend () -> T): T? {
-            if (!GLOBAL_SESSION.tryLock(VerifiedBrowserGetTransport::class.java)) return null
+            val owner = Any()
+            if (!GLOBAL_SESSION.tryLock(owner)) return null
             try {
                 return block()
             } finally {
-                GLOBAL_SESSION.unlock(VerifiedBrowserGetTransport::class.java)
+                GLOBAL_SESSION.unlock(owner)
             }
         }
     }
