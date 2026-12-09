@@ -26,6 +26,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import org.tsuyomi.core.ui.components.TsuyomiCheckboxRow
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -249,19 +251,15 @@ fun LibraryScreen(
     onUndoUpdate: suspend (org.tsuyomi.shared.librarydomain.UpdateUndo) -> Unit = {},
 ) {
     val selectedTab = state.filter.takeIf { it in SystemLibraryFilter.primaryTabs } ?: SystemLibraryFilter.ALL
-    val wrapWithTopBar: @Composable (@Composable (Modifier) -> Unit) -> Unit = { content ->
-        if (topBar == null) content(modifier)
-        else Column(modifier) {
-            topBar(selectedTab)
-            content(Modifier.weight(1f).fillMaxWidth())
-        }
-    }
-    when {
-        state.loading -> wrapWithTopBar { contentModifier ->
-            StateView(TsuyomiStateKind.LOADING, stringResource(R.string.library_loading), modifier = contentModifier)
-        }
-        state.failure != null -> wrapWithTopBar { contentModifier ->
-            StateView(
+    var pagerTabSource by remember { mutableStateOf<State<SystemLibraryFilter>?>(null) }
+    val body: @Composable (Modifier) -> Unit = { contentModifier ->
+        when {
+            state.loading -> StateView(
+                TsuyomiStateKind.LOADING,
+                stringResource(R.string.library_loading),
+                modifier = contentModifier,
+            )
+            state.failure != null -> StateView(
                 TsuyomiStateKind.ERROR,
                 stringResource(R.string.library_load_failed),
                 message = state.failure,
@@ -269,11 +267,10 @@ fun LibraryScreen(
                 onAction = onRetry,
                 modifier = contentModifier,
             )
-        }
-        else -> LibraryPresentation(
-            state = state,
-            topBar = topBar,
-            primaryTabStates = primaryTabStates,
+            else -> LibraryPresentation(
+                state = state,
+                onDisplayedTabSourceChanged = { pagerTabSource = it },
+                primaryTabStates = primaryTabStates,
             collections = collections,
             currentCollectionId = currentCollectionId,
             showNavigationNodes = showNavigationNodes,
@@ -308,8 +305,21 @@ fun LibraryScreen(
             onViewportSettled = onViewportSettled,
             coverState = coverState,
             onCoverVisibility = onCoverVisibility,
-            modifier = modifier,
-        )
+                modifier = contentModifier,
+            )
+        }
+    }
+    if (topBar == null) {
+        body(modifier)
+    } else {
+        Column(modifier) {
+            LibraryTopBarSlot(
+                topBar = topBar,
+                selectedTab = selectedTab,
+                pagerTabSource = pagerTabSource.takeIf { !state.loading && state.failure == null && showNavigationNodes },
+            )
+            body(Modifier.weight(1f).fillMaxWidth())
+        }
     }
     LibrarySelectionDialogs(
         state = state,
@@ -337,6 +347,15 @@ fun LibraryScreen(
             onDismiss = onDismissBatchUnfavoriteReport,
         )
     }
+}
+
+@Composable
+private fun LibraryTopBarSlot(
+    topBar: @Composable (SystemLibraryFilter) -> Unit,
+    selectedTab: SystemLibraryFilter,
+    pagerTabSource: State<SystemLibraryFilter>?,
+) {
+    topBar(pagerTabSource?.value ?: selectedTab)
 }
 
 @Composable

@@ -11,6 +11,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -85,7 +87,7 @@ internal fun LibraryPresentation(
     reorderEnabled: Boolean,
     modifier: Modifier = Modifier,
     currentCollectionId: String? = null,
-    topBar: (@Composable (SystemLibraryFilter) -> Unit)? = null,
+    onDisplayedTabSourceChanged: (State<SystemLibraryFilter>?) -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     val einkPageStateHolder = rememberSaveableStateHolder()
@@ -104,7 +106,6 @@ internal fun LibraryPresentation(
     if (!showNavigationNodes) {
         val dragCoordinator = remember { LibraryDragCoordinator() }
         Column(modifier.fillMaxSize()) {
-            topBar?.invoke(state.filter.takeIf { it in SystemLibraryFilter.primaryTabs } ?: SystemLibraryFilter.ALL)
             LibraryRefreshFailure(state.refreshFailure, onDismissRefreshFailure)
             Box(Modifier.weight(1f)) {
                 einkPageStateHolder.SaveableStateProvider(
@@ -160,11 +161,17 @@ internal fun LibraryPresentation(
     val currentOnSelectTab by rememberUpdatedState(onSelectTab)
     val currentSelectedTab by rememberUpdatedState(selectedTab)
     val currentDragActive by rememberUpdatedState(activeDragCoordinator.activePayload != null)
-    val displayedTab by remember(pagerState, eink) {
+    val displayedTabState = remember(pagerState, eink) {
         derivedStateOf {
             if (eink) currentSelectedTab
             else pendingTabTarget ?: libraryPrimaryTabAt(pagerState.currentPage) ?: currentSelectedTab
         }
+    }
+    val displayedTab by displayedTabState
+    val currentOnDisplayedTabSourceChanged by rememberUpdatedState(onDisplayedTabSourceChanged)
+    DisposableEffect(displayedTabState) {
+        currentOnDisplayedTabSourceChanged(displayedTabState)
+        onDispose { currentOnDisplayedTabSourceChanged(null) }
     }
     suspend fun runTabScroll(target: Int, transitionId: Int) {
         try {
@@ -237,7 +244,6 @@ internal fun LibraryPresentation(
 
     Box(modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize()) {
-            topBar?.invoke(displayedTab)
             if (showNavigationNodes) {
                 TsuyomiTextTabRow(
                     options = primaryTabs.map { tab ->

@@ -1059,6 +1059,65 @@ class LibraryScreenInstrumentedTest {
         }
     }
 
+    @Test
+    fun topBarOverflowMenuSurvivesLoadingCompletion() {
+        var loading by mutableStateOf(true)
+        var entries by mutableStateOf<List<LibraryEntry>>(emptyList())
+        var created = false
+        composeRule.setContent {
+            val currentState = state(SystemLibraryFilter.ALL, entries).copy(loading = loading)
+            DisplayEnvironmentProvider(standardEnvironment) {
+                TsuyomiTheme(standardEnvironment) {
+                    LibraryScreen(
+                        state = currentState,
+                        collections = emptyList(),
+                        showNavigationNodes = true,
+                        primaryTabStates = mapOf(SystemLibraryFilter.ALL to currentState),
+                        topBar = { tab ->
+                            LibraryTopBar(
+                                title = "书架",
+                                bookCount = entries.size,
+                                layout = LibraryLayout.GRID,
+                                sortMode = LibrarySortMode.SMART,
+                                sortDescending = false,
+                                refreshing = false,
+                                root = tab == SystemLibraryFilter.ALL,
+                                updateFilter = LibraryUpdateFilter.ALL,
+                                filterSortPanelExpanded = false,
+                                onFilterSortPanelExpandedChange = {},
+                                onSetUpdateFilter = {},
+                                onNavigateUp = null,
+                                onSearch = {},
+                                onCycleLayout = {},
+                                onRefresh = {},
+                                onCheckUpdates = {},
+                                onOpenUpdateSettings = {},
+                                onSelectSort = {},
+                                onSelectSortDirection = {},
+                                onTags = {},
+                                onCreateCollection = { created = true },
+                            )
+                        },
+                        onOpenCollection = {},
+                        onOpenBook = {},
+                        onRetry = {},
+                    )
+                }
+            }
+        }
+
+        composeRule.onNodeWithContentDescription("更多操作").performClick()
+        composeRule.onNodeWithText("新建收藏夹").assertIsDisplayed()
+        composeRule.runOnIdle {
+            entries = listOf(entry("loaded-1", "加载完成书籍"))
+            loading = false
+        }
+        composeRule.onNodeWithText("加载完成书籍").assertExists()
+        composeRule.onNodeWithText("新建收藏夹").assertIsDisplayed().performClick()
+        composeRule.runOnIdle { assertTrue(created) }
+    }
+
+
     private fun localEntry(id: String, title: String): LibraryEntry = LibraryEntry(
         book = LibraryBook(
             identity = BookIdentity.Local(id),
