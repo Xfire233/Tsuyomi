@@ -34,8 +34,8 @@ android {
     namespace = "org.tsuyomi.android"
     defaultConfig {
         applicationId = "org.tsuyomi.android"
-        versionCode = 8
-        versionName = if (buildFingerprint.isEmpty()) "0.5.0-beta.1" else "0.5.0-beta.1+$buildFingerprint"
+        versionCode = 9
+        versionName = if (buildFingerprint.isEmpty()) "0.8.0-beta.1" else "0.8.0-beta.1+$buildFingerprint"
         testInstrumentationRunnerArguments["keep_p4c_review_state"] =
             providers.gradleProperty("tsuyomi.keepP4cReviewState").orElse("false").get()
         buildConfigField("String", "OFFICIAL_REPOSITORY_KEY_ID", "\"$repositoryKeyId\"")
