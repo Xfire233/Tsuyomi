@@ -223,7 +223,7 @@ internal fun ReaderSettingsSheet(
     }
 
     TsuyomiModalSheet(
-        onDismissRequest = ::dismissSheet,
+        onDismissRequest = { dismissSheet() },
         controller = controller,
         modifier = Modifier.testTag("reader-settings-sheet"),
     ) {
@@ -235,7 +235,7 @@ internal fun ReaderSettingsSheet(
             onAction = onAction,
             onFollowGlobalFlow = onFollowGlobalFlow,
             expanded = controller.targetExpanded,
-            onOpenExpanded = ::showExpandedSettings,
+            onOpenExpanded = { showExpandedSettings() },
             selectedProject = selectedProject.value,
             onSelectProject = { selectedProject.value = it },
             pagerStates = pagerStates,

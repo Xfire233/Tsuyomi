@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -424,6 +425,43 @@ fun InfoBanner(
                     }
                 }
             }
+        }
+    }
+}
+
+/** Non-blocking inline pill showing in-flight navigation or content loading over a mounted screen. */
+@Composable
+fun TsuyomiInlineLoadingIndicator(
+    text: String,
+    modifier: Modifier = Modifier,
+) {
+    val eInk = LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK
+    val staticMotion = eInk || LocalDisplayEnvironment.current.instantMotion || rememberSystemReducedMotion()
+    Surface(
+        modifier = modifier.semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+        shape = RoundedCornerShape(999.dp),
+        color = if (eInk) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.surfaceContainerHigh,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+        border = BorderStroke(1.dp, if (eInk) MaterialTheme.colorScheme.outline else MaterialTheme.colorScheme.outlineVariant),
+        tonalElevation = 0.dp,
+        shadowElevation = if (eInk) 0.dp else 2.dp,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = TsuyomiSpacing.Md, vertical = TsuyomiSpacing.Sm),
+            horizontalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Sm),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (!staticMotion) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+            }
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelLarge,
+            )
         }
     }
 }

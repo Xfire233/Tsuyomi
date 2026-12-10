@@ -1018,7 +1018,7 @@ private fun EinkBookDetailContent(
     val boundedModifier = LocalTsuyomiPagerMaxContentHeight.current?.let { modifier.heightIn(max = it) } ?: modifier
     Column(boundedModifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
         TsuyomiMeasuredPager(
-            itemCount = metadataCount + directoryCount, itemKey = ::itemKey, state = pagerState,
+            itemCount = metadataCount + directoryCount, itemKey = { itemKey(it) }, state = pagerState,
             modifier = Modifier.weight(1f).fillMaxWidth().testTag("book-detail-pages"),
             itemContent = { index ->
                 when {

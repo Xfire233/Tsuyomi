@@ -1937,8 +1937,8 @@ private fun ReaderSurfaceContent(
             effectiveFlow = effectiveFlow,
             dualPageEligible = dualPageEligible,
             hasFlowOverride = if (eInk) eInkFlow != null else hasFlowOverride,
-            onAction = ::updateSettings,
-            onFollowGlobalFlow = ::followGlobalFlow,
+            onAction = { updateSettings(it) },
+            onFollowGlobalFlow = { followGlobalFlow() },
             onDismiss = { overlay = null },
         )
         null -> Unit

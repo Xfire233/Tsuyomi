@@ -438,6 +438,193 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
         }
     }
 
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun detail_chapter_tap_shows_unavailable_dialog_and_recovers_after_reload() {
+        val pkg = runBlocking { installFixture().also { fixtureInstaller.restoreInstalled() } }
+        val sourceId = pkg.manifest.sourceId.value
+        val book = summary(sourceId, "retired-detail-entry", "会话失效详情")
+        val chapter = SourceChapter("239", "第239章 正文入口", "https://www.wenku8.net/book/chapter-239.htm")
+        val application = context.applicationContext as TsuyomiApplication
+        val covers = SourceCoverCache(context, library = library)
+        val models = ViewModelStore()
+        val libraryFlow = LibraryFlowController(library, application.libraryPreferencesRepository)
+        val environment = DisplayEnvironment(
+            preferences = DisplayPreferences(displayPreference = DisplayPreference.STANDARD),
+            effectiveProfile = DisplayProfile.STANDARD, decisionReason = DisplayDecisionReason.MANUAL_STANDARD,
+            detectedDeviceLabel = null, dynamicColorEligible = false, dynamicColorEffective = false,
+            effectiveDarkTheme = false, motionPolicy = MotionPolicy.STANDARD, redrawEpoch = 0L,
+        )
+        runBlocking {
+            library.addToLibrary(LibraryBook(book.identity, book.title, Instant.EPOCH, Instant.EPOCH,
+                author = book.author, canonicalUrl = book.canonicalUrl))
+        }
+        controller {
+            FakeSession(
+                detail = { SourceBookDetail(book, null, emptyList(), null) },
+                directoryResult = { SourceDirectory(book.identity, listOf(chapter)) },
+                chapterResult = { target, id -> readerDocument(id, target) },
+            )
+        }.use { flow ->
+            try {
+                runComposeUiTest {
+                    val localBook = runOnUiThread { LocalBookFlow(application, SavedStateHandle()).also { models.put("local", it) } }
+                    val imports = runOnUiThread { PublicationImportCoordinator(application, SavedStateHandle()).also { models.put("imports", it) } }
+                    lateinit var nav: NavHostController
+                    lateinit var routes: SourceRouteOwner
+                    setContent {
+                        DisplayEnvironmentProvider(environment) { TsuyomiTheme(environment) {
+                            nav = rememberNavController()
+                            routes = remember(nav) { SourceRouteOwner(fixtureInstaller, flow, covers, nav, {}, library, {}) }
+                            CompositionLocalProvider(
+                                LocalDestinationScaffold provides DestinationScaffold(
+                                    TsuyomiWindowSize(412, 892), true, { _, _ -> }, { _, _, _ -> }),
+                            ) {
+                                NavHost(nav, startDestination = Routes.Library) {
+                                    composable(Routes.Library) {}
+                                    sourceRoutes(nav, routes, libraryFlow, PortableReaderPreferences(flow = "scroll"), {},
+                                        { _, _, _, _, _ -> }, { _, _, _ -> }, {}, localBook, imports, sourceHomeList = false)
+                                }
+                            }
+                        } }
+                    }
+                    waitForIdle()
+                    runBlocking(Dispatchers.Main.immediate) {
+                        assertTrue(routes.openLibraryDetail(requireNotNull(library.libraryEntry(book.identity))))
+                    }
+                    val directory = onNodeWithTag("book-detail-scroll")
+                    val rowTag = "detail-chapter-${chapter.chapterId}"
+                    val detailEntry = requireNotNull(runOnUiThread { nav.currentBackStackEntry })
+                    val detailOwner = runOnUiThread { sourceDetailRouteOwner(detailEntry, flow) {} }
+                    waitUntil(timeoutMillis = 10_000) {
+                        onAllNodes(hasText("1章")).fetchSemanticsNodes().isNotEmpty()
+                    }
+                    directory.performScrollToNode(hasTestTag(rowTag))
+                    runOnUiThread { flow.modern.retire() }
+                    onNodeWithTag(rowTag).performClick()
+                    onNodeWithText(application.getString(R.string.forum_entry_unavailable)).assertIsDisplayed()
+                    runOnIdle {
+                        assertEquals(Routes.Detail, nav.currentDestination?.route)
+                        assertEquals(null, flow.selectedChapter)
+                    }
+                    onNodeWithText(application.getString(R.string.detail_reload)).performClick()
+                    waitUntil(timeoutMillis = 10_000) {
+                        runOnUiThread { detailOwner.hasCurrentSession && flow.selectedBook?.identity == book.identity } &&
+                            onAllNodes(hasTestTag(rowTag)).fetchSemanticsNodes().isNotEmpty()
+                    }
+                    onNodeWithTag(rowTag).performClick()
+                    waitUntil(timeoutMillis = 10_000) { onNodeWithText("${chapter.title}正文").isDisplayed() }
+                }
+            } finally {
+                runBlocking(Dispatchers.Main.immediate) { covers.clear(); models.clear() }
+            }
+        }
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun detail_chapter_row_reopens_after_returning_from_reader() {
+        val pkg = runBlocking { installFixture().also { fixtureInstaller.restoreInstalled() } }
+        val sourceId = pkg.manifest.sourceId.value
+        val book = summary(sourceId, "detail-return-reopen", "返回详情重进章节")
+        val chapter1 = SourceChapter("239", "第239章 首章", "https://www.wenku8.net/book/chapter-239.htm")
+        val chapter2 = SourceChapter("240", "第240章 次章", "https://www.wenku8.net/book/chapter-240.htm")
+        val application = context.applicationContext as TsuyomiApplication
+        val covers = SourceCoverCache(context, library = library)
+        val models = ViewModelStore()
+        val libraryFlow = LibraryFlowController(library, application.libraryPreferencesRepository)
+        val environment = DisplayEnvironment(
+            preferences = DisplayPreferences(displayPreference = DisplayPreference.STANDARD),
+            effectiveProfile = DisplayProfile.STANDARD, decisionReason = DisplayDecisionReason.MANUAL_STANDARD,
+            detectedDeviceLabel = null, dynamicColorEligible = false, dynamicColorEffective = false,
+            effectiveDarkTheme = false, motionPolicy = MotionPolicy.STANDARD, redrawEpoch = 0L,
+        )
+        runBlocking {
+            library.addToLibrary(LibraryBook(book.identity, book.title, Instant.EPOCH, Instant.EPOCH,
+                author = book.author, canonicalUrl = book.canonicalUrl))
+        }
+        controller {
+            FakeSession(
+                detail = { SourceBookDetail(book, null, emptyList(), null) },
+                directoryResult = { SourceDirectory(book.identity, listOf(chapter1, chapter2)) },
+                chapterResult = { target, id -> readerDocument(id, target) },
+            )
+        }.use { flow ->
+            try {
+                runComposeUiTest {
+                    val localBook = runOnUiThread { LocalBookFlow(application, SavedStateHandle()).also { models.put("local", it) } }
+                    val imports = runOnUiThread { PublicationImportCoordinator(application, SavedStateHandle()).also { models.put("imports", it) } }
+                    lateinit var nav: NavHostController
+                    lateinit var routes: SourceRouteOwner
+                    var detailPackage: org.tsuyomi.source.extensionmanager.VerifiedHxpPackage? = null
+                    var returning = false
+                    var sawNullPackageOnReturn = false
+                    setContent {
+                        DisplayEnvironmentProvider(environment) { TsuyomiTheme(environment) {
+                            nav = rememberNavController()
+                            routes = remember(nav) { SourceRouteOwner(fixtureInstaller, flow, covers, nav, {}, library, {}) }
+                            CompositionLocalProvider(
+                                LocalDestinationScaffold provides DestinationScaffold(
+                                    TsuyomiWindowSize(412, 892), true, { _, _ -> }, { _, _, _ -> }),
+                            ) {
+                                NavHost(nav, startDestination = Routes.Library) {
+                                    composable(Routes.Library) {}
+                                    sourceRoutes(nav, routes, libraryFlow, PortableReaderPreferences(flow = "scroll"), {},
+                                        { _, resolved, _, _, _ ->
+                                            detailPackage = resolved
+                                            if (returning && resolved == null) sawNullPackageOnReturn = true
+                                        },
+                                        { _, _, _ -> }, {}, localBook, imports, sourceHomeList = false)
+                                }
+                            }
+                        } }
+                    }
+                    waitForIdle()
+                    runBlocking(Dispatchers.Main.immediate) {
+                        assertTrue(routes.openLibraryDetail(requireNotNull(library.libraryEntry(book.identity))))
+                    }
+                    val row1Tag = "detail-chapter-${chapter1.chapterId}"
+                    val row2Tag = "detail-chapter-${chapter2.chapterId}"
+                    waitUntil(timeoutMillis = 10_000) {
+                        runOnUiThread { detailPackage != null } &&
+                            onAllNodes(hasText("2章")).fetchSemanticsNodes().isNotEmpty()
+                    }
+                    onNodeWithTag("book-detail-scroll").performScrollToNode(hasTestTag(row1Tag))
+                    onNodeWithTag(row1Tag).performClick()
+                    waitUntil(timeoutMillis = 10_000) { onNodeWithText("${chapter1.title}正文").isDisplayed() }
+
+                    runOnUiThread {
+                        returning = true
+                        detailPackage = null
+                        assertTrue(nav.navigateUp())
+                    }
+                    waitUntil(timeoutMillis = 10_000) {
+                        runOnUiThread { nav.currentDestination?.route == Routes.Detail && detailPackage != null }
+                    }
+                    waitForIdle()
+                    assertTrue(sawNullPackageOnReturn)
+                    onNodeWithTag("book-detail-scroll").performScrollToNode(hasTestTag(row2Tag))
+                    onNodeWithTag(row2Tag).performClick()
+                    waitUntil(timeoutMillis = 10_000) { onNodeWithText("${chapter2.title}正文").isDisplayed() }
+
+                    runOnUiThread {
+                        detailPackage = null
+                        assertTrue(nav.navigateUp())
+                    }
+                    waitUntil(timeoutMillis = 10_000) {
+                        runOnUiThread { nav.currentDestination?.route == Routes.Detail && detailPackage != null }
+                    }
+                    waitForIdle()
+                    onNodeWithTag("book-detail-scroll").performScrollToNode(hasTestTag(row1Tag))
+                    onNodeWithTag(row1Tag).performClick()
+                    waitUntil(timeoutMillis = 10_000) { onNodeWithText("${chapter1.title}正文").isDisplayed() }
+                }
+            } finally {
+                runBlocking(Dispatchers.Main.immediate) { covers.clear(); models.clear() }
+            }
+        }
+    }
+
     @Test
     fun in_reader_toc_and_cross_chapter_locator_keep_mounted_document_until_atomic_swap() = runBlocking {
         withContext(Dispatchers.Main.immediate) {

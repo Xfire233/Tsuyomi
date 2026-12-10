@@ -48,6 +48,7 @@ FULL_INSTRUMENTATION_TASKS = (
     ":feature:book:connectedDebugAndroidTest",
     ":feature:browse:connectedDebugAndroidTest",
     ":feature:library:connectedDebugAndroidTest",
+    ":feature:reader:connectedDebugAndroidTest",
     ":feature:search:connectedDebugAndroidTest",
     ":feature:settings:connectedDebugAndroidTest",
     ":reader:ui:connectedDebugAndroidTest",

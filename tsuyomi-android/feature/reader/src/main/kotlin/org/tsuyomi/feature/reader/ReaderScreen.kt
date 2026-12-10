@@ -5,15 +5,18 @@
 package org.tsuyomi.feature.reader
 
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import org.tsuyomi.core.media.api.CoverUiState
@@ -23,10 +26,12 @@ import org.tsuyomi.core.ui.components.StateView
 import org.tsuyomi.core.ui.components.TsuyomiButton
 import org.tsuyomi.core.ui.components.TsuyomiButtonStyle
 import org.tsuyomi.core.ui.components.TsuyomiDialog
+import org.tsuyomi.core.ui.components.TsuyomiInlineLoadingIndicator
 import org.tsuyomi.core.ui.components.TsuyomiMeasuredPager
 import org.tsuyomi.core.ui.components.TsuyomiMeasuredTextPager
 import org.tsuyomi.core.ui.components.TsuyomiStateKind
 import org.tsuyomi.core.ui.components.TsuyomiTopBar
+import org.tsuyomi.core.ui.theme.TsuyomiSpacing
 import org.tsuyomi.reader.ui.ReaderSurface
 import org.tsuyomi.shared.sourcecontract.ReaderNavigationCountUnit
 import org.tsuyomi.reader.engine.ReaderAdjacentNavigation
@@ -122,6 +127,7 @@ fun ReaderScreen(
         physicalSectionTitle, ownerSectionTitle) {
         forum?.navigationTargets(physicalSectionTitle, ownerSectionTitle)
     }
+    val chapterLoading = loading || forum?.state?.loading == true
     when {
         !presentationReady && document != null || loading && document == null -> ReaderRouteState(onNavigateUp, modifier) {
             StateView(
@@ -130,8 +136,9 @@ fun ReaderScreen(
                 modifier = Modifier.fillMaxSize(),
             )
         }
-        document != null -> ReaderSurface(
-            document = document,
+        document != null -> Box(modifier) {
+            ReaderSurface(
+                document = document,
             auxiliarySheetState = auxiliarySheetState,
             restoredLocator = restoredLocator,
             restorationGeneration = restorationGeneration,
@@ -155,7 +162,7 @@ fun ReaderScreen(
             onNavigateLink = onNavigateLink,
             onSelectContent = { target -> if (forum != null) forum.select(target) else onSelectContent(target) },
             onSelectAdjacentContent = onSelectAdjacentContent,
-            chapterNavigationEnabled = !loading && failure == null && forum?.state?.loading != true && forum?.state?.retired != true,
+            chapterNavigationEnabled = !chapterLoading && failure == null && forum?.state?.retired != true,
             directoryControls = if (forum != null) ({ dismissDirectory -> ForumReaderDirectoryControls(forum, dismissDirectory) }) else null,
             showPostHeaders = forum?.state?.let { it.repliesEnabled || it.ownerHeaderVisible } ?: true,
             postPresentation = forum?.state?.postPresentation.orEmpty(),
@@ -180,12 +187,23 @@ fun ReaderScreen(
             onImageHidden = onImageHidden,
             imageVisibilityGeneration = imageVisibilityGeneration,
             onRetryImage = onRetryImage,
-            modifier = modifier,
+            modifier = Modifier.fillMaxSize(),
             preferences = preferences,
             onPreferencesChanged = onPreferencesChanged,
             returnAnchorState = returnAnchorState,
             onReturnToOrigin = onReturnToOrigin,
-        )
+            )
+            if (chapterLoading) {
+                TsuyomiInlineLoadingIndicator(
+                    text = stringResource(R.string.reader_loading_chapter),
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .statusBarsPadding()
+                        .padding(top = TsuyomiSpacing.Md)
+                        .testTag("reader-chapter-loading-indicator"),
+                )
+            }
+        }
         failure != null -> ReaderRouteState(onNavigateUp, modifier) {
             val message = stringResource(readerFailureMessage(failure.code))
             Column(

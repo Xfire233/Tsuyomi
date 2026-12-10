@@ -11,6 +11,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.padding
+import androidx.compose.ui.Alignment
+import org.tsuyomi.core.ui.components.TsuyomiInlineLoadingIndicator
+import org.tsuyomi.core.ui.theme.TsuyomiSpacing
 import androidx.compose.runtime.Composable
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.Modifier
@@ -822,26 +827,51 @@ internal fun NavGraphBuilder.detailRoute(
         }
         val coverState = summary?.let(owner.flow::coverState)
             ?: CoverUiState.Fallback(FallbackSpec("书籍详情", "source"))
-        var forumEntering by remember(summary?.identity) { mutableStateOf(false) }
-        var forumEntryFailed by remember(summary?.identity) { mutableStateOf(false) }
-        if (forumEntryFailed) TsuyomiDialog(
-            title = stringResource(R.string.title_reader), text = stringResource(R.string.forum_entry_unavailable),
-            onDismissRequest = { forumEntryFailed = false }, confirmLabel = stringResource(R.string.publication_close),
-            onConfirm = { forumEntryFailed = false },
+        var readerEntering by remember(summary?.identity) { mutableStateOf(false) }
+        var readerEntryFailed by remember(summary?.identity) { mutableStateOf(false) }
+        if (readerEntryFailed) TsuyomiDialog(
+            title = stringResource(R.string.title_reader),
+            text = stringResource(R.string.forum_entry_unavailable),
+            onDismissRequest = { readerEntryFailed = false },
+            confirmLabel = stringResource(
+                if (packageInfo != null) R.string.detail_reload else R.string.publication_close,
+            ),
+            onConfirm = {
+                readerEntryFailed = false
+                val reloadPackage = packageInfo
+                if (reloadPackage != null) {
+                    owner.flow.retryFailedVisibleCovers()
+                    scope.launch { detail.restore(reloadPackage) }
+                }
+            },
+            dismissLabel = if (packageInfo != null) stringResource(R.string.publication_close) else null,
         )
         val forumReadingAvailable = packageInfo?.sourcePolicy?.forum != null && summary != null &&
             summary.identity.sourceId == packageInfo.manifest.sourceId.value && detail.state is SourceBookState.Content
         fun openSourceReading(contentId: String? = null) {
-            if (!forumReadingAvailable || forumEntering) return
+            if (readerEntering) return
+            if (!forumReadingAvailable) {
+                if (packageInfo?.sourcePolicy?.forum != null && summary != null && detail.state is SourceBookState.Failure) {
+                    readerEntryFailed = true
+                }
+                return
+            }
             val capturedPackage = requireNotNull(packageInfo)
             val capturedSummary = requireNotNull(summary)
-            forumEntering = true
+            readerEntering = true
             scope.launch(Dispatchers.Main.immediate) {
                 try { openForumReader(navController, owner.flow, capturedPackage, capturedSummary, contentId) }
-                catch (cancelled: CancellationException) { currentCoroutineContext().ensureActive(); forumEntryFailed = true }
-                catch (_: org.tsuyomi.shared.sourcecontract.SourceException) { forumEntryFailed = true }
-                catch (_: IllegalArgumentException) { forumEntryFailed = true }
-                finally { forumEntering = false }
+                catch (cancelled: CancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    if (navController.currentBackStackEntry === entry) readerEntryFailed = true
+                }
+                catch (_: org.tsuyomi.shared.sourcecontract.SourceException) {
+                    if (navController.currentBackStackEntry === entry) readerEntryFailed = true
+                }
+                catch (_: IllegalArgumentException) {
+                    if (navController.currentBackStackEntry === entry) readerEntryFailed = true
+                }
+                finally { readerEntering = false }
             }
         }
         fun openChapter(target: ReaderNavigationTarget) {
@@ -849,15 +879,33 @@ internal fun NavGraphBuilder.detailRoute(
                 openSourceReading(target.contentId)
                 return
             }
-            val capturedPackage = packageInfo ?: return
+            if (readerEntering) return
+            val capturedPackage = packageInfo ?: run {
+                if (requestedPackage.first) readerEntryFailed = true
+                return
+            }
             val capturedSummary = summary ?: return
             val chapter = (detail.directoryState as? SourceBookState.Content)?.value?.chapters
                 ?.firstOrNull { it.chapterId == target.contentId } ?: return
+            val current = owner.flow.controlledBrowserOwner(capturedPackage)
+            if (!detail.hasCurrentSession || !current() || detail.selectedBook?.identity != capturedSummary.identity) {
+                readerEntryFailed = true
+                return
+            }
+            readerEntering = true
             scope.launch(Dispatchers.Main.immediate) {
-                val current = owner.flow.controlledBrowserOwner(capturedPackage)
-                detail.selectChapter(chapter)
-                if (!current() || navController.currentBackStackEntry !== entry) return@launch
-                owner.openReader(capturedPackage, capturedSummary, chapter, offlineOnly = false)
+                try {
+                    detail.selectChapter(chapter)
+                    if (navController.currentBackStackEntry !== entry) return@launch
+                    if (!detail.hasCurrentSession || !current() || !owner.openReader(capturedPackage, capturedSummary, chapter, offlineOnly = false)) {
+                        readerEntryFailed = true
+                    }
+                } catch (cancelled: CancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    if (navController.currentBackStackEntry === entry) readerEntryFailed = true
+                } finally {
+                    readerEntering = false
+                }
             }
         }
         fun openAuthorSearch(reference: SourceAuthorReference) {
@@ -1227,8 +1275,9 @@ internal fun NavGraphBuilder.detailRoute(
         val directoryRefreshScreenState = directoryRefreshState?.toBookScreenState(
             readVerificationAvailable = packageInfo?.sourcePolicy == null || detail.directoryReadVerification != null,
             transform = projectDirectory)
+        Box(Modifier.weight(1f)) {
         BookDetailScreen(
-            modifier = Modifier.weight(1f),
+            modifier = Modifier.fillMaxSize(),
             selectedSummary = detail.selectedBook,
             directoryRefreshFailure = directoryRefreshScreenState as? BookScreenState.Failure,
             state = detailScreenState,
@@ -1261,7 +1310,9 @@ internal fun NavGraphBuilder.detailRoute(
             onConfirmTag = { scope.launch { detail.confirmTagEditor() } },
             onToggleUnreadOnly = detail::toggleUnreadOnly,
             onToggleOrder = detail::toggleOrder,
-            onSelectChapter = ::openChapter,
+            // Pass a lambda instead of ::openChapter; Kotlin's capturing local FunctionReferenceImpl
+            // omits closure fields (packageInfo/requestedPackage) from equals(), pinning stale rows.
+            onSelectChapter = { openChapter(it) },
             onContinueReading = { target ->
                 if (packageInfo?.sourcePolicy?.forum != null) openSourceReading() else openChapter(target)
             },
@@ -1397,6 +1448,16 @@ internal fun NavGraphBuilder.detailRoute(
                 }
             },
         )
+        if (readerEntering) {
+            TsuyomiInlineLoadingIndicator(
+                text = stringResource(org.tsuyomi.feature.reader.R.string.reader_loading_chapter),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = TsuyomiSpacing.Md)
+                    .testTag("detail-chapter-loading-indicator"),
+            )
+        }
+        }
         val noticeDirectory = currentDirectory?.takeIf {
             summary != null && it.identity == summary.identity && requestedSourceId == summary.identity.sourceId &&
                 packageInfo?.manifest?.sourceId?.value == requestedSourceId &&
@@ -1762,10 +1823,15 @@ private fun NavGraphBuilder.readerRoute(
                     ?: flowOf(RequestedReaderFlow(readerPreferences.flow ?: "scroll", false))
             }
             val requestedFlow by flowPreference.collectAsStateWithLifecycle(initialValue = null)
+        val explicitReturnOnly = packageInfo != null &&
+            entry.savedStateHandle.get<String>(NativeReadSessionOnlyKey) == packageInfo.packageSha256
         ReaderScreen(
             bookIdentity = identity,
             document = document,
             loading = !requestedPackage.first || reader.loading ||
+                (!explicitReturnOnly && !renewalPending && verifiedChapterSequence == 0L &&
+                    reader.loadTargetChapter != null && (reader.document == null || reader.pendingChapter != null) &&
+                    reader.failure == null) ||
                 (packageInfo != null && !reader.sourceReady && reader.failure == null) ||
                 (identity != null && (bookmarks == null || requestedFlow == null)),
             failure = reader.failure,

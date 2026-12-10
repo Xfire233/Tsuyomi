@@ -192,6 +192,7 @@
     <string name="modern_source_favorite_unresolved">网站收藏操作结果待确认，请刷新核对</string>
     <string name="modern_source_favorite_reconciled">已刷新并确认网站收藏状态</string>
     <string name="forum_entry_unavailable">插件或登录状态已更改。请重新打开书籍详情；需要登录时，请先完成网站验证。</string>
+    <string name="detail_reload">重新加载详情</string>
     <string name="source_disabled_reason">来源已停用。请在浏览的来源信息中开启「启用来源」；本地书籍、阅读数据、下载和收藏镜像均保留。</string>
     <string name="source_favorites_pull_disabled_reason">网站收藏拉取已关闭。请在浏览的来源信息中开启「允许拉取网站收藏」后再手动刷新；已有镜像保留。</string>
     <string name="source_options_manage">管理来源</string>

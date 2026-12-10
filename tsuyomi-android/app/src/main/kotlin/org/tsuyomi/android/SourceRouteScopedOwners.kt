@@ -175,6 +175,7 @@ internal class SourceDetailRouteOwner(
     private var requestGeneration = 0L
     private var directoryRequestGeneration = 0L
     private var requestOwner: (() -> Boolean)? = flow.operationPackage?.let(flow::controlledBrowserOwner)
+    internal val hasCurrentSession: Boolean get() = requestOwner?.invoke() != false
     private var requestPackageRevision: String? = flow.operationPackage?.packageSha256
     private var loadMutation: DetailLoadMutationToken? = null
     private var fullLoad: DetailLoad? = null

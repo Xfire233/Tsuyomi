@@ -1166,7 +1166,7 @@ private fun ColumnScope.ReaderEInkSearchPane(
         fun searchAction() {
             TsuyomiButton(
                 text = actionLabel,
-                onClick = ::submitSearch,
+                onClick = { submitSearch() },
                 style = TsuyomiButtonStyle.PRIMARY,
                 modifier = Modifier.testTag("reader-eink-search-submit"),
             )

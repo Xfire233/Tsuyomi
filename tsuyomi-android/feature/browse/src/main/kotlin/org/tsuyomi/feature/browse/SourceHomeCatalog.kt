@@ -369,7 +369,7 @@ internal fun SourceHomeEinkContent(
             val count = statusStart + statusCount
             TsuyomiMeasuredPager(
                 itemCount = count,
-                itemKey = ::itemKey,
+                itemKey = { itemKey(it) },
                 state = contentState,
                 modifier = Modifier.fillMaxSize().onGloballyPositioned { catalogTop = it.positionInRoot().y },
                 verticalSpacing = TsuyomiSpacing.Sm,
