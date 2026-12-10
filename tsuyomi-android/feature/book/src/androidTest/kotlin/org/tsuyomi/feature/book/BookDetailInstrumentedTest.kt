@@ -1471,12 +1471,19 @@ class BookDetailInstrumentedTest {
             .performClick()
             .assertIsSelected()
         compose.onNodeWithText("已在书架").assertIsDisplayed()
-        val collapsedHeight = compose.onNodeWithTag("detail-introduction-text").fetchSemanticsNode().boundsInRoot.height
+        val collapsedIntroBounds = compose.onNodeWithTag("detail-introduction-text").fetchSemanticsNode().boundsInRoot
+        assertTrue("Expected collapsed intro left ${collapsedIntroBounds.left} to align with 16dp (${16f * density})", abs(collapsedIntroBounds.left - 16f * density) <= 1f)
+        assertTrue("Expected collapsed intro right ${collapsedIntroBounds.right} to align with 16dp trailing edge (${introductionBounds.right - 16f * density})", abs(collapsedIntroBounds.right - (introductionBounds.right - 16f * density)) <= 1f)
 
         compose.onNodeWithTag("detail-introduction-expand").performClick()
-        compose.onNodeWithTag("detail-introduction-collapse").assertExists()
-        val expandedHeight = compose.onNodeWithTag("detail-introduction-text").fetchSemanticsNode().boundsInRoot.height
-        assertTrue(expandedHeight > collapsedHeight)
+        val collapseNode = compose.onNodeWithTag("detail-introduction-collapse").assertExists().fetchSemanticsNode()
+        val expandedIntroBounds = compose.onNodeWithTag("detail-introduction-text").fetchSemanticsNode().boundsInRoot
+        assertTrue(expandedIntroBounds.height > collapsedIntroBounds.height)
+        assertTrue("Expected expanded intro left ${expandedIntroBounds.left} to align with 16dp (${16f * density})", abs(expandedIntroBounds.left - 16f * density) <= 1f)
+        assertTrue("Expected collapse touch height >= 48dp, got ${collapseNode.touchBoundsInRoot.height}", collapseNode.touchBoundsInRoot.height >= 48f * density - 1f)
+        assertTrue("Expected collapse touch width >= 48dp, got ${collapseNode.touchBoundsInRoot.width}", collapseNode.touchBoundsInRoot.width >= 48f * density - 1f)
+        val collapseLabelLeft = compose.onNodeWithTag("detail-introduction-collapse", useUnmergedTree = true).fetchSemanticsNode().children.first().boundsInRoot.left
+        assertTrue("Expected collapse label left $collapseLabelLeft to align with 16dp (${16f * density})", abs(collapseLabelLeft - 16f * density) <= 1f)
     }
 
     @OptIn(ExperimentalTestApi::class)
@@ -1650,6 +1657,7 @@ class BookDetailInstrumentedTest {
                         onToggleCollection = {},
                         onApplyWebsite = { appliedTargetId = it },
                         onDismiss = {},
+                        sourceName = "Yamibo",
                     )
                 })
             }
@@ -1657,10 +1665,10 @@ class BookDetailInstrumentedTest {
         }
 
         compose.onNodeWithText("稍后再读").assertIsDisplayed()
-        compose.onNodeWithText("全部网站收藏").assertIsDisplayed()
+        compose.onNodeWithText("Yamibo网页收藏").assertIsDisplayed()
         compose.onNodeWithText("默认书架").assertDoesNotExist()
         compose.onNodeWithText("特别收藏").assertDoesNotExist()
-        compose.onNodeWithText("全部网站收藏").performClick()
+        compose.onNodeWithText("Yamibo网页收藏").performClick()
         assertTrue(appliedTargetId == "default")
     }
 

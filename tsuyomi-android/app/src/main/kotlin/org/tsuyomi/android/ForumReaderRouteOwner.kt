@@ -584,6 +584,24 @@ internal class ForumReaderRouteOwner(
         if (admitted) visited = true
         admitted
     }
+    internal fun completionTarget(navigationId: String, expectedDocumentGeneration: Long): Pair<String, () -> Boolean>? {
+        val engine = controller ?: return null
+        val capturedSource = source ?: return null
+        val snapshot = latestControllerState ?: state ?: return null
+        val mounted = snapshot.document ?: return null
+        val matchesUnit = when (val unit = snapshot.unit) {
+            is ForumReadingUnit.Physical -> navigationId == unit.selectedEntryId || navigationId == mounted.identity.contentId
+            is ForumReadingUnit.OwnerChapter -> navigationId == mounted.identity.contentId
+            else -> false
+        }
+        val sessionValid = {
+            !closed && controller === engine && source === capturedSource && capturedSource.isCurrent(engine.lease)
+        }
+        if (entryAdmissionPending || initialLoading || snapshot.loading || snapshot.rootOnly ||
+            !matchesUnit || snapshot.documentGeneration != expectedDocumentGeneration || !sessionValid()
+        ) return null
+        return mounted.identity.contentId to sessionValid
+    }
     suspend fun flushMountedObservation(): Boolean {
         val observed = mountedObservation ?: return false
         return saveProgress(observed.locator, observed.precision, observed.generation)

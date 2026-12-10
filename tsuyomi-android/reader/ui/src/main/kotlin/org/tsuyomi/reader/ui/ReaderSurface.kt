@@ -797,9 +797,8 @@ private fun ReaderSurfaceContent(
     var viewportSize by remember(document.identity) {
         mutableStateOf(IntSize.Zero)
     }
-    // Preparing replacement content must not remove the canonical Reader's saved presentation
-    // slots. A new content revision can keep the same identity and its hidden chrome/settings.
-    var chromeVisible by rememberSaveable(document.identity) { mutableStateOf(true) }
+    // Keep chrome visibility stable across chapter switches and content revisions within the same book.
+    var chromeVisible by rememberSaveable(document.identity.book.storageKey) { mutableStateOf(true) }
     var overlay by rememberSaveable(document.identity) { mutableStateOf<ReaderOverlay?>(null) }
     val completeLayoutItems = preparedLayout.items
     val density = LocalDensity.current
@@ -970,12 +969,15 @@ private fun ReaderSurfaceContent(
     val scrollPositions by remember(document) {
         lazy(LazyThreadSafetyMode.NONE) { ReaderScrollPositions(document) }
     }
+    var scrollViewportAtEnd by remember(document.identity) { mutableStateOf(false) }
+    var scrollViewportObserved by remember(document.identity) { mutableStateOf(false) }
+    var userProgressed by remember(document.identity) { mutableStateOf(false) }
     val readerPosition = if (effectivePresentation == ReaderPresentation.SCROLL) {
-        scrollPositions.position(renderedBlockIndex, renderedCodePointOffset)
+        if (scrollViewportAtEnd && chapterContentComplete) ReaderPosition(100, 101, 101)
+        else scrollPositions.position(renderedBlockIndex, renderedCodePointOffset)
     } else {
         ReaderPosition.fromPageIndex(renderedPageIndex, pageLayout.pages.size.coerceAtLeast(1), pageStep)
     }
-    var scrollViewportAtEnd by remember(document.identity) { mutableStateOf(false) }
     val atChapterEnd = if (effectivePresentation == ReaderPresentation.SCROLL) {
         scrollViewportAtEnd
     } else {
@@ -1084,7 +1086,10 @@ private fun ReaderSurfaceContent(
         renderedPositionIsExact = resolved.precision == LocatorPrecision.EXACT
         val locator = session.capture()
         onPositionChanged(locator, resolved.precision)
-        if (ordinaryAdvance) returnAnchorState.ordinaryAdvance()
+        if (ordinaryAdvance) {
+            userProgressed = true
+            returnAnchorState.ordinaryAdvance()
+        }
         return locator
     }
     fun beginInternalNavigation() {
@@ -1276,10 +1281,24 @@ private fun ReaderSurfaceContent(
             onChapterCompleted(currentContentId)
         }
     }
+    LaunchedEffect(
+        document.identity,
+        currentContentId,
+        chapterCompletionEnabled,
+        chapterContentComplete,
+        atChapterEnd,
+        userProgressed,
+        seekPreview,
+        scrollSeekPhase,
+    ) {
+        if (chapterContentComplete && userProgressed && atChapterEnd && seekPreview == null && scrollSeekPhase == ScrollSeekPhase.IDLE) {
+            reportChapterCompletion()
+        }
+    }
 
     fun selectAdjacentChapter(direction: Int, edgeGesture: Boolean = false): Boolean {
         if (!chapterNavigationEnabled) return false
-        if (direction > 0 && !edgeGesture) reportChapterCompletion()
+        if (direction > 0) reportChapterCompletion()
         adjacentNavigation?.let { navigation ->
             if (if (direction > 0) !navigation.nextAvailable else !navigation.previousAvailable) return false
             navigation.onNavigate(direction > 0, edgeGesture && direction < 0)
@@ -1715,7 +1734,15 @@ private fun ReaderSurfaceContent(
                                 },
                                 onScrollPreviewRestored = { if (callbackIsCurrent()) scrollSeekPhase = ScrollSeekPhase.IDLE },
                                 onScrollPreviewVisualCommit = { index, offset -> if (callbackIsCurrent()) recordScrollPreviewVisualCommit(index, offset) },
-                                onScrollAtEndChanged = { if (callbackIsCurrent()) scrollViewportAtEnd = it },
+                                onScrollAtEndChanged = { atEnd ->
+                                    if (callbackIsCurrent()) {
+                                        if (atEnd && !scrollViewportAtEnd && scrollViewportObserved && seekPreview == null && scrollSeekPhase == ScrollSeekPhase.IDLE) {
+                                            userProgressed = true
+                                        }
+                                        scrollViewportObserved = true
+                                        scrollViewportAtEnd = atEnd
+                                    }
+                                },
                                 chapterEdgeEnabled = !eInk && overlay == null && seekPreview == null &&
                                     !artworkZoom.zoomed && illustrations?.selected == null && chapterNavigationEnabled &&
                                     (document.kind == org.tsuyomi.shared.sourcecontract.ReaderDocumentKind.CHAPTER ||
@@ -2422,7 +2449,10 @@ private fun ScrollReaderBody(
     LaunchedEffect(listState, navigationGeneration) {
         snapshotFlow {
             if (consumedNavigationGeneration != navigationGeneration) return@snapshotFlow null
-            listState.layoutInfo.totalItemsCount > 0 && !listState.canScrollForward
+            if (listState.layoutInfo.totalItemsCount == 0) {
+                return@snapshotFlow if (layoutItems.isEmpty()) false else null
+            }
+            !listState.canScrollForward
         }.filterNotNull().distinctUntilChanged().collect(onAtEndChanged)
     }
     var edgeCue by remember(listState) { mutableIntStateOf(0) }

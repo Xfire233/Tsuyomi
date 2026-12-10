@@ -73,7 +73,9 @@ fun BookDestinationMenu(
     onDismiss: () -> Unit,
     onApplyFlatWebsite: (() -> Unit)? = null,
     flatWebsiteUnavailableReason: String? = null,
+    sourceName: String? = null,
 ) {
+    val flatWebsiteLabel = sourceName?.trim()?.takeIf(String::isNotEmpty)?.let { "${it}网页收藏" } ?: "网页收藏"
     val websiteRows = if (onApplyWebsite == null && onApplyFlatWebsite == null) 0 else
         1 + if (loadingRemoteTargets || remoteTargets.isEmpty() || !websiteGroupingEnabled) 1 else remoteTargets.size
     if (itemIndex == 0) {
@@ -100,7 +102,7 @@ fun BookDestinationMenu(
         when {
         onApplyFlatWebsite != null && flatWebsiteUnavailableReason != null -> DestinationStatusRow(flatWebsiteUnavailableReason)
         onApplyFlatWebsite != null -> DestinationMenuItem(
-            label = "全部网站收藏",
+            label = flatWebsiteLabel,
             icon = TsuyomiIcons.Mirror,
             selected = false,
             modifier = Modifier.testTag("detail-apply-website-destination"),
@@ -116,7 +118,7 @@ fun BookDestinationMenu(
             val defaultTarget = remoteTargets.firstOrNull { it.targetId == selectedRemoteTargetId }
                 ?: remoteTargets.first()
             DestinationMenuItem(
-                label = "全部网站收藏",
+                label = flatWebsiteLabel,
                 icon = TsuyomiIcons.Mirror,
                 selected = false,
                 modifier = Modifier.testTag("detail-apply-website-destination"),

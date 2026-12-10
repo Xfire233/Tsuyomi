@@ -269,26 +269,14 @@ internal fun DetailChapterRow(item: DetailChapterItem, onSelectChapter: (ReaderN
                 .padding(horizontal = TsuyomiSpacing.Md, vertical = TsuyomiSpacing.Sm),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (item.current && !eInk) {
-                Box(
-                    Modifier
-                        .padding(end = 6.dp)
-                        .size(width = 3.dp, height = 22.dp)
-                        .background(
-                            MaterialTheme.colorScheme.activeAccent,
-                            androidx.compose.foundation.shape.RoundedCornerShape(99.dp),
-                        ),
-                )
-            } else {
-                DetailChapterMarker(item)
-                Spacer(Modifier.size(TsuyomiSpacing.Sm))
-            }
+            DetailChapterMarker(item)
+            Spacer(Modifier.size(TsuyomiSpacing.Sm))
             Text(
                 item.chapter.title,
                 modifier = Modifier.weight(1f),
                 style = MaterialTheme.typography.bodyMedium.copy(
                     fontWeight = when {
-                        item.current -> FontWeight.SemiBold
+                        item.current -> FontWeight.Bold
                         item.read == true -> FontWeight.Normal
                         else -> FontWeight.Medium
                     },
@@ -329,6 +317,11 @@ internal fun DetailChapterMarker(item: DetailChapterItem) {
     val eInk = LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK
     Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
         when {
+            item.current && !eInk -> Box(
+                Modifier
+                    .size(width = 3.dp, height = 20.dp)
+                    .background(MaterialTheme.colorScheme.activeAccent, androidx.compose.foundation.shape.RoundedCornerShape(99.dp)),
+            )
             item.updated -> Box(Modifier.size(8.dp).background(if (eInk) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.activeAccent, CircleShape))
             item.read == false -> Box(Modifier.size(6.dp).background(if (eInk) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f), CircleShape))
             item.read == true -> Unit

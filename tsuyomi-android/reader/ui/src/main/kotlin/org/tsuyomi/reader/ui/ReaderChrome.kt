@@ -1397,7 +1397,7 @@ private fun ColumnScope.ReaderContentList(
                     eInk -> MaterialTheme.colorScheme.surfaceVariant
                     else -> MaterialTheme.colorScheme.accentRowHighlight
                 }
-                Row(
+                Box(
                     Modifier
                         .fillMaxWidth()
                         .background(rowBg)
@@ -1407,14 +1407,13 @@ private fun ColumnScope.ReaderContentList(
                             selected = current
                             stateDescription = if (current) "当前章节" else "可打开章节"
                         }
-                        .padding(horizontal = TsuyomiSpacing.Md, vertical = TsuyomiSpacing.Xs)
                         .testTag("reader-chapter-row-${target.navigationTag}"),
-                    verticalAlignment = Alignment.CenterVertically,
+                    contentAlignment = Alignment.CenterStart,
                 ) {
                     if (current && !eInk) {
                         Box(
                             Modifier
-                                .padding(end = 10.dp)
+                                .padding(start = 6.dp)
                                 .size(width = 3.dp, height = 20.dp)
                                 .background(
                                     MaterialTheme.colorScheme.activeAccent,
@@ -1424,7 +1423,8 @@ private fun ColumnScope.ReaderContentList(
                     }
                     Text(
                         target.title,
-                        style = if (current) MaterialTheme.typography.titleMedium else MaterialTheme.typography.bodyLarge,
+                        modifier = Modifier.padding(horizontal = TsuyomiSpacing.Md, vertical = TsuyomiSpacing.Xs),
+                        style = if (current) MaterialTheme.typography.titleMedium.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Bold) else MaterialTheme.typography.bodyLarge,
                         color = when {
                             !current -> MaterialTheme.colorScheme.onSurface
                             eInk -> MaterialTheme.colorScheme.primary

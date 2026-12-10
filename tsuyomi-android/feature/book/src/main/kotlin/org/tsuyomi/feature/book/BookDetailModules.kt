@@ -1105,8 +1105,9 @@ internal fun DetailIntroductionModule(description: String) {
     Column(Modifier.fillMaxWidth().testTag("detail-introduction-module")) {
         DetailModuleHeader(TsuyomiIcons.Info, stringResource(R.string.book_introduction))
         if (description.isNotBlank()) {
+            val eink = LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK
             val textModifier = Modifier.padding(
-                start = TsuyomiSpacing.Md + 20.dp + TsuyomiSpacing.Sm,
+                start = if (eink) TsuyomiSpacing.Md + 20.dp + TsuyomiSpacing.Sm else TsuyomiSpacing.Md,
                 end = TsuyomiSpacing.Md,
             )
             if (expanded) {
@@ -1115,17 +1116,36 @@ internal fun DetailIntroductionModule(description: String) {
                     modifier = textModifier.testTag("detail-introduction-text"),
                     style = MaterialTheme.typography.bodyMedium,
                 )
-                TsuyomiButton(
-                    text = stringResource(R.string.book_collapse_introduction),
-                    onClick = { expanded = false },
-                    modifier = Modifier
-                        .padding(
-                            start = TsuyomiSpacing.Md + 20.dp,
-                            bottom = TsuyomiSpacing.Xs,
+                if (eink) {
+                    TsuyomiButton(
+                        text = stringResource(R.string.book_collapse_introduction),
+                        onClick = { expanded = false },
+                        modifier = Modifier
+                            .padding(
+                                start = TsuyomiSpacing.Md + 20.dp,
+                                bottom = TsuyomiSpacing.Xs,
+                            )
+                            .testTag("detail-introduction-collapse"),
+                        style = TsuyomiButtonStyle.TEXT,
+                    )
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .padding(bottom = TsuyomiSpacing.Xs)
+                            .heightIn(min = 48.dp)
+                            .widthIn(min = 48.dp)
+                            .clickable(role = Role.Button) { expanded = false }
+                            .padding(horizontal = TsuyomiSpacing.Md)
+                            .testTag("detail-introduction-collapse"),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.book_collapse_introduction),
+                            color = MaterialTheme.colorScheme.activeAccent,
+                            style = MaterialTheme.typography.labelLarge,
                         )
-                        .testTag("detail-introduction-collapse"),
-                    style = TsuyomiButtonStyle.TEXT,
-                )
+                    }
+                }
             } else {
                 Box(modifier = textModifier.testTag("detail-introduction-preview")) {
                     Text(

@@ -362,8 +362,16 @@ internal class SourceFlowController(
             commitMountedProgress(book, progress, firstVisit, preserveExact = true, admission = admission)
         }
         admission()
-        if (result == ProgressWriteResult.APPLIED && selectedBook?.identity == book.identity) selectedReadingProgress = progress
+        if (result == ProgressWriteResult.APPLIED && selectedBook?.identity == book.identity) {
+            syncSelectedChapter(locator.document.contentId)
+            selectedReadingProgress = progress
+        }
         return true
+    }
+
+    private fun syncSelectedChapter(contentId: String) {
+        val directory = (directoryState as? SourceBookState.Content)?.value ?: return
+        selectedChapter = directory.chapters.firstOrNull { it.chapterId == contentId }
     }
 
     private fun sessionSupersededException() = SourceException(
@@ -559,7 +567,7 @@ internal class SourceFlowController(
     var selectedBook: SourceBookSummary? = null
         private set
     private var readingHandoverGeneration: String? = null
-    var selectedChapter: SourceChapter? = null
+    var selectedChapter: SourceChapter? by mutableStateOf(null)
         private set
     var completedChapterIds: Set<String> by mutableStateOf(emptySet())
         private set
@@ -2377,6 +2385,7 @@ internal class SourceFlowController(
             if (selectionGeneration != generation) throw CancellationException("Reading selection retired")
         }
         if (result == ProgressWriteResult.APPLIED && selectionGeneration == generation && selectedBook?.identity == book.identity) {
+            syncSelectedChapter(locator.document.contentId)
             selectedReadingProgress = progress
         }
     }

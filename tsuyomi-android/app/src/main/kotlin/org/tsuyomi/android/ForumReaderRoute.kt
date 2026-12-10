@@ -166,6 +166,16 @@ internal fun ForumReaderRoute(
                 }
             }
         },
+        onChapterCompleted = { chapterId ->
+            val (completedId, completionOwner) = reader.completionTarget(chapterId, documentGeneration) ?: return@ReaderScreen
+            scope.launch {
+                preferenceContext.withImportMutationFeedback {
+                    if (!completionOwner()) return@withImportMutationFeedback
+                    owner.flow.markChapterCompleted(summary.identity, completedId)
+                    if (completionOwner()) owner.notifyLibraryChanged()
+                }
+            }
+        },
         preferences = preferences,
         onPreferencesChanged = onPreferencesChanged,
         onDismissFailure = { reader.dismissFailure() },

@@ -1914,11 +1914,12 @@ internal class SourceReaderRouteOwner(
 
     fun completionOwner(chapterId: String, expectedGeneration: Long): (() -> Boolean)? {
         val mounted = mountedCompletionOwner ?: return null
-        val current = {
-            documentGeneration == expectedGeneration && document?.identity?.contentId == chapterId &&
-                mountedCompletionOwner === mounted && !loading && mounted()
+        val identity = document?.identity?.book ?: return null
+        if (documentGeneration != expectedGeneration || document?.identity?.contentId != chapterId || loading || !mounted()) {
+            return null
         }
-        return current.takeIf { it() }
+        // Once completion is emitted for the settled chapter, starting the next chapter must not drop it.
+        return { mounted() && flow.selectedBook?.identity == identity }
     }
 
     suspend fun saveProgress(
