@@ -467,12 +467,16 @@ class ReaderPaginationInstrumentedTest {
         composeRule.onNodeWithTag("reader-foreground-color")
             .performSemanticsAction(SemanticsActions.SetSelection) { it(1, 1, false) }
         composeRule.runOnIdle { environment.value = standardEnvironment() }
+        val expandQuickSettings = hasText("展开全部设置") and hasAnyAncestor(hasTestTag("reader-quick-settings-scroll"))
         composeRule.waitUntil(5_000) {
             composeRule.onAllNodesWithTag("reader-settings-page").fetchSemanticsNodes().isEmpty() &&
-                composeRule.onAllNodesWithTag("reader-quick-settings-scroll").fetchSemanticsNodes().size == 1
+                runCatching {
+                    // The IME opened by editing the color draft can shrink the half-height sheet until scrolled/dismissed.
+                    composeRule.onNodeWithTag("reader-quick-settings-scroll").performScrollToNode(hasText("展开全部设置"))
+                    composeRule.onNode(expandQuickSettings).assertIsDisplayed()
+                }.isSuccess
         }
-        composeRule.onNode(hasText("展开全部设置") and hasAnyAncestor(hasTestTag("reader-quick-settings-scroll")))
-            .assertIsDisplayed().performClick()
+        composeRule.onNode(expandQuickSettings).performClick()
         composeRule.waitUntil(5_000) {
             composeRule.onAllNodesWithTag("reader-full-settings-scroll").fetchSemanticsNodes().size == 1
         }
