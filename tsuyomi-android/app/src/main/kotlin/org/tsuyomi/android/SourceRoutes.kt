@@ -207,6 +207,7 @@ private fun NavGraphBuilder.browseRoute(navController: NavHostController, owner:
                     } else {
                         BrowsePublisherIdentity.SIGNED
                     },
+                    icon = SourceIconCache.iconFor(verified),
                 )
             },
             onRequestImport = owner::requestImport,
@@ -821,6 +822,8 @@ internal fun NavGraphBuilder.detailRoute(
         val unresolvedUpdate = summary?.identity?.let(libraryFlow.state.updates::get)
         val updatedChapterIds = remember(unresolvedUpdate) { unresolvedUpdate?.newChapterIds?.toSet().orEmpty() }
         val websiteGroupingEnabled = !modernFavorites && summary?.identity?.sourceId?.let(libraryFlow::isWebsiteGroupingEnabled) == true
+        val detailSiteName = packageInfo?.manifest?.displayName?.takeIf(String::isNotBlank)
+            ?: summary?.identity?.sourceId.orEmpty()
         DisposableEffect(summary?.identity, summary?.coverUrl, summary?.canonicalUrl, summary?.coverPurpose) {
             summary?.let { owner.flow.setCoverVisible(it, true) }
             onDispose { summary?.let { owner.flow.setCoverVisible(it, false) } }
@@ -1384,6 +1387,7 @@ internal fun NavGraphBuilder.detailRoute(
                     onDismiss = dismissMenu,
                     onApplyFlatWebsite = if (modernFavorites) ({ requestFlatFavorite() }) else null,
                     flatWebsiteUnavailableReason = modernAddUnavailableText,
+                    sourceName = detailSiteName,
                 )
             },
             destinationMessage = when (val feedback = destinationFeedback) {
@@ -1472,8 +1476,6 @@ internal fun NavGraphBuilder.detailRoute(
         }
         if (noticeDirectory != null) DirectoryUnavailableNotice(entry, navController, noticeDirectory)
         }
-        val detailSiteName = packageInfo?.manifest?.displayName?.takeIf(String::isNotBlank)
-            ?: summary?.identity?.sourceId.orEmpty()
         pendingWebsiteAdd?.let { pending ->
             val eInk = LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK
             var alsoPinLocal by rememberSaveable(

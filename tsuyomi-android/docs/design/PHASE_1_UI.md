@@ -254,8 +254,8 @@ Phase 1 必需组件：
 ## 9. 图标与旧项目边界
 
 - Phase 1 只使用已确认许可的 Material Symbols / Compose `ImageVector`。
-- 不复制、导入、描摹或品牌化旧项目的 `wenku8.svg`、`yamibo.svg`、`esj.svg`。
-- 后续 Phase 若需要站点品牌，必须取得官方资产与授权；否则使用通用“内容源”图标。
+- 不在开源宿主仓（`tsuyomi-android`）中复制、导入或硬编码旧项目的 `wenku8.svg`、`yamibo.svg`、`esj.svg`。
+- 按 2026-12-10 维护者修订：站点图标仅允许作为 `.hxp` 扩展包内可选的受限单色矢量 `display.icon`（纳入 `integrity.files` 校验，缺失回退通用 `TsuyomiIcons.Mirror`）分发；复用旧项目图标（含简化后的 `esj.svg`）公开再分发前仍须补齐上游来源 URL、许可或授权记录。
 - 禁止参考或复制 Flutter 的布局、导航、配色、视觉层级、动效和组件实现。
 
 ## 10. 回归准入

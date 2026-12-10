@@ -6,6 +6,7 @@
     <string name="search_query_count">%1$d / 512</string>
     <string name="search_idle_title">输入查询后搜索</string>
     <string name="search_loading_title">正在搜索</string>
+    <string name="search_first_load_hint">首次加载或站点响应较慢时可能需要等待较长时间，请稍候。</string>
     <string name="search_empty_message">没有匹配结果，可调整查询。</string>
     <string name="search_topbar_title">聚合搜索</string>
     <string name="search_loaded_count">已加载 %1$d 项</string>
@@ -35,7 +36,8 @@
     <string name="search_kind_book_url">作品链接</string>
     <string name="search_kind_unsupported">所选来源不支持当前查询方式，请修改条件或来源。</string>
     <string name="search_author_binding">作者绑定：%1$s · %2$s</string>
-    <string name="search_author_binding_id">作者绑定：%1$s · %2$s（编号 %3$s）</string>
+    <string name="search_poster_binding">发帖者绑定：%1$s · %2$s</string>
+    <string name="search_author_binding_id">发帖者绑定：%1$s · %2$s（编号 %3$s）</string>
     <string name="search_author_choose_mode">需要选择作者查询方式</string>
     <string name="search_author_name_mode">按作者名搜索</string>
     <string name="search_period_unavailable">所选来源不支持保存的时间条件，请改为不限。</string>

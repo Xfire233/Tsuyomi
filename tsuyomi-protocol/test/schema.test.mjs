@@ -449,3 +449,22 @@ test('unreleased transfer-v6 preserves explicit cover purpose and legacy-private
   assert.equal(validate(explicitNull), false);
 });
 
+for (const [label, schemaPath, fixturePath] of [
+  ['v1', '../schemas/hxp-manifest-v1.schema.json', '../fixtures/hxp/valid-minimal-manifest.json'],
+  ['v2', '../schemas/hxp-manifest-v2.schema.json', '../fixtures/hxp/valid-local-unsigned-v2-manifest.json'],
+]) {
+  test(`hxp manifest ${label} accepts a safe relative display.icon svg path and rejects unsafe values`, async () => {
+    const ajv = createAjv();
+    const validate = ajv.compile(await loadJson(schemaPath));
+    const valid = await loadJson(fixturePath);
+    valid.display.icon = 'assets/icon.svg';
+    assert.equal(validate(valid), true, ajv.errorsText(validate.errors));
+
+    for (const bad of ['', '/icon.svg', '../icon.svg', 'assets/../icon.svg', 'assets/icon.png', 'assets/icon.svgz', null, `${'a'.repeat(509)}.svg`]) {
+      const candidate = await loadJson(fixturePath);
+      candidate.display.icon = bad;
+      assert.equal(validate(candidate), false, `expected ${label} to reject display.icon=${JSON.stringify(bad)}`);
+    }
+  });
+}
+

@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -91,6 +92,7 @@ fun TsuyomiTopBar(
     overflow: List<TsuyomiOverflowAction> = emptyList(),
     maxVisibleActions: Int? = null,
     titleMenu: TsuyomiTopBarTitleMenu? = null,
+    titleLeadingIcon: ImageVector? = null,
 ) {
     val eInk = LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK
     val expandedHeight = if (eInk) {
@@ -120,7 +122,7 @@ fun TsuyomiTopBar(
         title = {
             val menu = titleMenu?.takeIf { it.actions.isNotEmpty() }
             if (menu == null) {
-                TopBarTitle(title, subtitle, reserveSubtitleSpace = onNavigateUp == null)
+                TopBarTitle(title, subtitle, reserveSubtitleSpace = onNavigateUp == null, leadingIcon = titleLeadingIcon)
             } else {
                 TsuyomiOverflowMenu(
                     actions = menu.actions,
@@ -136,7 +138,7 @@ fun TsuyomiTopBar(
                             horizontalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Xs),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            TopBarTitle(title, subtitle, Modifier.weight(1f, fill = false), reserveSubtitleSpace = onNavigateUp == null)
+                            TopBarTitle(title, subtitle, Modifier.weight(1f, fill = false), reserveSubtitleSpace = onNavigateUp == null, leadingIcon = titleLeadingIcon)
                             Icon(TsuyomiIcons.Disclosure, contentDescription = null)
                         }
                     },
@@ -194,10 +196,17 @@ fun TsuyomiTopBar(
 }
 
 @Composable
-private fun TopBarTitle(title: String, subtitle: String?, modifier: Modifier = Modifier, reserveSubtitleSpace: Boolean) {
-    Column(modifier.semantics { heading() }) {
+private fun TopBarTitle(
+    title: String,
+    subtitle: String?,
+    modifier: Modifier = Modifier,
+    reserveSubtitleSpace: Boolean,
+    leadingIcon: ImageVector? = null,
+) {
+    val eInk = LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK
+    val titleColumn: @Composable (Modifier) -> Unit = { columnModifier ->
+    Column(columnModifier.semantics { heading() }) {
         Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        val eInk = LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK
         // Root bars retain a shared baseline; secondary single-line titles centre beside Back.
         if (eInk && (subtitle != null || reserveSubtitleSpace)) {
             val style = MaterialTheme.typography.labelMedium
@@ -226,5 +235,23 @@ private fun TopBarTitle(title: String, subtitle: String?, modifier: Modifier = M
                 overflow = TextOverflow.Ellipsis,
             )
         }
+    }
+    }
+    if (!eInk && leadingIcon != null) {
+        Row(
+            modifier = modifier,
+            horizontalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Sm),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = leadingIcon,
+                contentDescription = null,
+                modifier = Modifier.size(22.dp),
+                tint = MaterialTheme.colorScheme.onSurface,
+            )
+            titleColumn(Modifier.weight(1f, fill = false))
+        }
+    } else {
+        titleColumn(modifier)
     }
 }

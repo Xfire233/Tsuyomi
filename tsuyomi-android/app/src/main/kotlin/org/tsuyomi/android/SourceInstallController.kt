@@ -284,6 +284,7 @@ class SourceInstallController(
                 label = installed.manifest.displayName,
                 count = null,
                 frozen = false,
+                icon = SourceIconCache.iconFor(installed),
             )
         }
 

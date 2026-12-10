@@ -901,7 +901,9 @@ internal fun TsuyomiApp(
                             } else {
                                 null
                             },
+                            titleLeadingIcon = activeSourcePackage?.let(SourceIconCache::iconFor),
                             titleMenu = sourceHomeSources.takeIf { it.size > 1 }?.let { sources ->
+                                val showSourceIcons = sources.any { SourceIconCache.iconFor(it) != null }
                                 TsuyomiTopBarTitleMenu(
                                     contentDescription = stringResource(R.string.source_home_switch_sources),
                                     panelTitle = stringResource(R.string.source_home_switch_sources_title),
@@ -917,6 +919,11 @@ internal fun TsuyomiApp(
                                                 )
                                             },
                                             selected = source.manifest.sourceId == activeSourcePackage?.manifest?.sourceId,
+                                            icon = if (showSourceIcons) {
+                                                SourceIconCache.iconFor(source) ?: TsuyomiIcons.Mirror
+                                            } else {
+                                                null
+                                            },
                                             onClick = {
                                                 scope.launch(Dispatchers.Main.immediate) {
                                                     sourceSwitchUnavailable = sourceOwner.switchSourceHome(

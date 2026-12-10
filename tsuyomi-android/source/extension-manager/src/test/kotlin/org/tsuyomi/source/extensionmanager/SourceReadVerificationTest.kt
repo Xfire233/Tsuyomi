@@ -116,6 +116,28 @@ class SourceReadVerificationTest {
         val failure = assertThrows(SourceProjectionException::class.java) { runBlocking { withSourceReadRetryBudget(budget) { fail("Expired read") } } }
         assertEquals(SourceFailureCodeV1.CAPPED, failure.code)
     }
+    @Test fun retryBudgetScalesForSixtySecondManifestAndTranslatesOwnExpiryToTimeout() {
+        assertEquals(120_000L, sourceReadRetryBudgetFor(15_000).remainingMillis())
+        assertEquals(135_000L, sourceReadRetryBudgetFor(60_000).remainingMillis())
+        val shortBudget = SourceReadRetryBudget(totalMillis = 50L)
+        val failure = assertThrows(HostNetworkException::class.java) {
+            runBlocking { withSourceReadRetryBudget(shortBudget) { kotlinx.coroutines.delay(500L) } }
+        }
+        assertEquals(HostNetworkError.TIMEOUT, failure.error)
+    }
+    @Test fun transientReadRetriesOnceOnCloudflareTransientGetStatus() = runBlocking {
+        val budget = SourceReadRetryBudget()
+        val getRequest = context().request.copy(method = NetworkMethod.GET)
+        var calls = 0
+        val response = withSourceReadRetryBudget(budget) {
+            transientRead(getRequest, admission = {}) {
+                val status = if (++calls == 1) 520 else 200
+                SourceNetworkResponse(status, getRequest.url, emptyMap(), "ok", null, DecodeMode.AUTO, NetworkCacheState.BYPASSED, "diag-retry-$calls")
+            }
+        }
+        assertEquals(2, calls)
+        assertEquals(200, response.status)
+    }
     @Test fun sourceClassifierOwnsSiteFailureVerdict() = runBlocking {
         val capability = mint()
         val failure = assertThrows(SourceProjectionException::class.java) { runBlocking {

@@ -60,6 +60,7 @@ internal fun signedFixture(
     sourceId: String = "org.tsuyomi.wenku8",
     networkOrigin: String = "https://www.wenku8.net",
     networkOrigins: List<String> = listOf(networkOrigin),
+    displayIcon: String? = null,
 ): SignedFixture {
     val privateKey = Ed25519PrivateKeyParameters(publisherPrivateKey, 0)
     val publisher = PublisherKey(
@@ -70,7 +71,7 @@ internal fun signedFixture(
     val files = JsonObject(mapOf(ENTRY_PATH to JsonPrimitive(sha256(ENTRY_BYTES))) + indexedAssets.mapValues { JsonPrimitive(sha256(it.value)) })
     val contentDigest = sha256(JsonCanonicalizer(files.toString()).encodedUTF8)
     val manifest = manifest(contentDigest, files, version, limits, remoteLibrary, home, updateCheck, publisherKeyId,
-        hostApiMinInclusive, sourceId, networkOrigin, networkOrigins)
+        hostApiMinInclusive, sourceId, networkOrigin, networkOrigins, displayIcon)
     val canonicalManifest = JsonCanonicalizer(manifest).encodedUTF8
     val message = ByteArrayOutputStream().use { output ->
         output.write("tsuyomi-hxp-v1\u0000".toByteArray(StandardCharsets.US_ASCII))
@@ -180,13 +181,18 @@ private fun manifest(
     sourceId: String = "org.tsuyomi.wenku8",
     networkOrigin: String = "https://www.wenku8.net",
     networkOrigins: List<String> = listOf(networkOrigin),
+    displayIcon: String? = null,
 ): String = JsonObject(
     linkedMapOf(
         "format" to JsonPrimitive("tsuyomi-hxp"),
         "manifestVersion" to JsonPrimitive(1),
         "id" to JsonPrimitive(sourceId),
         "version" to JsonPrimitive(version),
-        "display" to JsonObject(mapOf("name" to JsonPrimitive("Wenku8"), "summary" to JsonPrimitive("Test fixture"))),
+        "display" to JsonObject(buildMap {
+            put("name", JsonPrimitive("Wenku8"))
+            put("summary", JsonPrimitive("Test fixture"))
+            displayIcon?.let { put("icon", JsonPrimitive(it)) }
+        }),
         "hostApi" to JsonObject(mapOf("minInclusive" to JsonPrimitive(hostApiMinInclusive), "maxExclusive" to JsonPrimitive("2.0.0"))),
         "entry" to JsonPrimitive(ENTRY_PATH),
         "integrity" to JsonObject(

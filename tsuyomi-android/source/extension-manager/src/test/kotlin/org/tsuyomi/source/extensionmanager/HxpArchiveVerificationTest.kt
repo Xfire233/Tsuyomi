@@ -259,6 +259,110 @@ class HxpArchiveVerificationTest {
         }.error)
     }
 
+    @Test
+    fun optionalMonochromeDisplayIconIsVerifiedWithoutAddingCapabilities() {
+        val svg = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="-2 -1 24 24" width="24" height="24" fill="none">
+              <path d="M4 19V5H20V19Z" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M9 9H15V15H9Z" fill="currentColor" fill-rule="evenodd"/>
+            </svg>
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+        val baseline = signedFixture(version = "0.1.0")
+        val updated = signedFixture(
+            version = "0.2.0",
+            displayIcon = "assets/icon.svg",
+            indexedAssets = mapOf("assets/icon.svg" to svg),
+        )
+        val verifier = HxpArchiveVerifier(InMemoryPublisherKeyStore(listOf(baseline.publisher)))
+        val verified = verifier.verify(updated.bytes)
+        assertEquals("assets/icon.svg", verified.manifest.icon)
+        val icon = verified.icon
+        assertNotNull(icon)
+        assertEquals(-2f, icon!!.minX)
+        assertEquals(-1f, icon.minY)
+        assertEquals(24f, icon.viewportWidth)
+        assertEquals(24f, icon.viewportHeight)
+        assertEquals(2, icon.paths.size)
+        assertEquals(true, icon.paths[0].stroke)
+        assertEquals(false, icon.paths[0].fill)
+        assertEquals(2f, icon.paths[0].strokeWidth)
+        assertEquals(HxpSvgLineCap.ROUND, icon.paths[0].strokeLineCap)
+        assertEquals(HxpSvgLineJoin.ROUND, icon.paths[0].strokeLineJoin)
+        assertEquals(true, icon.paths[1].fill)
+        assertEquals(true, icon.paths[1].evenOdd)
+
+        val root = Files.createTempDirectory("hxp-icon-upgrade").toFile()
+        val installer = newInstaller(root, verifier)
+        val first = installer.prepare(baseline.writeToTemporaryFile())
+        installer.activate(first, ExtensionInstallApproval.approve(first))
+        val second = installer.prepare(updated.writeToTemporaryFile())
+        assertEquals(emptyList<String>(), second.addedCapabilities)
+        assertEquals(emptyList<ResourceLimitIncrease>(), second.resourceLimitIncreases)
+    }
+
+    @Test
+    fun displayIconRejectsMissingIndexUnsafePathsOversizedAndUnsafeSvgSubset() {
+        val validSvg = """<svg viewBox="0 0 24 24"><path d="M2 2H22V22H2Z"/></svg>""".toByteArray(StandardCharsets.UTF_8)
+        for ((iconPath, assets) in listOf(
+            "assets/icon.svg" to emptyMap(),
+            "../icon.svg" to emptyMap(),
+            "assets/icon.png" to mapOf("assets/icon.png" to validSvg),
+        )) {
+            val fixture = signedFixture(displayIcon = iconPath, indexedAssets = assets)
+            val verifier = HxpArchiveVerifier(InMemoryPublisherKeyStore(listOf(fixture.publisher)))
+            assertEquals(
+                "path=$iconPath",
+                HxpVerificationError.INVALID_MANIFEST,
+                assertThrows(HxpVerificationException::class.java) { verifier.verify(fixture.bytes) }.error,
+            )
+        }
+        val rng = java.util.Random(42)
+        val oversized = "<svg viewBox=\"0 0 24 24\"><path d=\"M0 0" +
+            (0 until 1200).joinToString("") { "L${rng.nextInt(9000) + 1000}.${rng.nextInt(99)} ${rng.nextInt(9000) + 1000}.${rng.nextInt(99)}" } +
+            "\"/></svg>"
+        val overPathData = "<svg viewBox=\"0 0 24 24\"><path d=\"M0 0" +
+            (0 until 820).joinToString("") { "L${rng.nextInt(9000) + 1000}.${rng.nextInt(99)} ${rng.nextInt(9000) + 1000}.${rng.nextInt(99)}" } +
+            "\"/></svg>"
+        val tooManyPaths = "<svg viewBox=\"0 0 24 24\">" +
+            (0 until 33).joinToString("") { "<path d=\"M${rng.nextInt(99)} ${rng.nextInt(99)}L${rng.nextInt(999)} ${rng.nextInt(999)}\"/>" } +
+            "</svg>"
+        val unsafePayloads = listOf(
+            "",
+            oversized,
+            overPathData,
+            tooManyPaths,
+            """<!DOCTYPE svg><svg viewBox="0 0 24 24"><path d="M0 0L1 1"/></svg>""",
+            """<!-- desktop path --><svg viewBox="0 0 24 24"><path d="M0 0L1 1"/></svg>""",
+            """<svg viewBox="0 0 24 24"><path d="M0 0&amp;L1 1"/></svg>""",
+            """<svg viewBox="0 0 24 24"><script>alert(1)</script><path d="M0 0L1 1"/></svg>""",
+            """<svg viewBox="0 0 24 24"><g><path d="M0 0L1 1"/></g></svg>""",
+            """<svg viewBox="0 0 24 24"><path d="M0 0L1 1" transform="scale(2)"/></svg>""",
+            """<svg viewBox="0 0 24 24"><path d="M0 0L1 1" href="https://example.com"/></svg>""",
+            """<svg viewBox="0 0 24 24"><path d="M0 0L1 1" style="fill:red"/></svg>""",
+            """<svg viewBox="0 0 24 24"><path d="M0 0L1 1" fill="#000000"/></svg>""",
+            """<svg viewBox="0 0 24 24"><path d="M0 0L1 1" fill="currentColor" fill="none"/></svg>""",
+            """<svg viewBox="0 0 24 24"/>""",
+            """<svg viewBox="0 0 0 24"><path d="M0 0L1 1"/></svg>""",
+            """<svg viewBox="0 0 24 24" fill="none"><path d="M0 0L1 1" stroke="currentColor"/></svg>""",
+            """<svg viewBox="0 0 24 24" fill="none"><path d="M0 0L1 1"/></svg>""",
+            """<svg viewBox="0 0 24 24"><path d="L1 1"/></svg>""",
+            """<svg viewBox="0 0 24 24"><path d="M0 0;alert(1)"/></svg>""",
+        )
+        for (payload in unsafePayloads) {
+            val fixture = signedFixture(
+                displayIcon = "assets/icon.svg",
+                indexedAssets = mapOf("assets/icon.svg" to payload.toByteArray(StandardCharsets.UTF_8)),
+            )
+            val verifier = HxpArchiveVerifier(InMemoryPublisherKeyStore(listOf(fixture.publisher)))
+            assertEquals(
+                "payload=${payload.take(64)}",
+                HxpVerificationError.INVALID_MANIFEST,
+                assertThrows(HxpVerificationException::class.java) { verifier.verify(fixture.bytes) }.error,
+            )
+        }
+    }
+
 
 
 }

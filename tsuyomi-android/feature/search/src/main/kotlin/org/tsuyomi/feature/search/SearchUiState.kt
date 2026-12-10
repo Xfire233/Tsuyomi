@@ -29,6 +29,7 @@ data class SearchSourceOption(
     val descriptor: SourceSearchDescriptor? = null,
     val unavailableReason: String? = null,
     val exclusionReason: String? = null,
+    val modeNote: String? = null,
 )
 
 @Immutable

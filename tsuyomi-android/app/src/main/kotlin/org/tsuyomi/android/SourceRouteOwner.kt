@@ -1272,9 +1272,28 @@ internal class SourceRouteOwner(
             if (explicitPageReturn) {
                 completeSearchVerification(acceptedPage = true, saveSession = {})
             } else if (navController.previousBackStackEntry?.destination?.route == Routes.Search) {
-                // No credentials changed; keep the existing Search lease and its parsed result.
-                searchVerification = null
-                navController.navigateUp()
+                // No credentials changed; keep the existing Search lease and restore the in-memory verified-GET grant.
+                val binding = searchVerification
+                val entry = navController.currentBackStackEntry
+                val origin = navController.previousBackStackEntry
+                val browserCurrent = if (entry?.destination?.route == Routes.VerifiedPage && binding != null) {
+                    controlledBrowserRouteOwner(entry.id, binding.packageInfo)
+                } else null
+                if (binding != null && browserCurrent != null) {
+                    if (browserCurrent()) {
+                        withContext(Dispatchers.IO) {
+                            SourceGatewayFactory.recordExplicitForegroundVerification(navController.context, binding.packageInfo)
+                        }
+                        if (searchVerification === binding && navController.currentBackStackEntry === entry &&
+                            navController.previousBackStackEntry === origin && browserCurrent()) {
+                            searchVerification = null
+                            navController.navigateUp()
+                        }
+                    }
+                } else if (binding == null) {
+                    searchVerification = null
+                    navController.navigateUp()
+                }
             }
             return
         }

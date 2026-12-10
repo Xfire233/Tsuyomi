@@ -42,6 +42,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
@@ -136,6 +137,7 @@ data class BrowseInstalledSource(
     val optionsLoaded: Boolean = true,
     val optionsWorking: Boolean = false,
     val optionsError: Boolean = false,
+    val icon: ImageVector? = null,
 )
 
 enum class BrowseInstallFailure {
@@ -509,6 +511,7 @@ private fun InstalledSourcesContent(
                     { onDetailsSourceIdChange(source.sourceId) }, { onRequestUninstall(source.sourceId) })
             })
     } else {
+    val showSourceIcons = installedSources.any { it.icon != null }
     LazyColumn(
         modifier = modifier,
         state = scrollState,
@@ -526,6 +529,7 @@ private fun InstalledSourcesContent(
                 onOpenRemoteLibrary = { onSourceAction(BrowseSourceAction.OpenRemoteLibrary(source.sourceId)) },
                 onOpenDetails = { onDetailsSourceIdChange(source.sourceId) },
                 onRequestUninstall = { onRequestUninstall(source.sourceId) },
+                showLeadingIcon = showSourceIcons,
             )
         }
         items(unavailableSourceIds, key = { it }, contentType = { "unavailable-source" }) { sourceId ->
@@ -639,6 +643,7 @@ private fun InstalledSourceRow(
     onOpenRemoteLibrary: () -> Unit,
     onOpenDetails: () -> Unit,
     onRequestUninstall: () -> Unit,
+    showLeadingIcon: Boolean = false,
 ) {
     val primaryAction = if (!source.sourceEnabled) onOpenDetails else if (source.homeAvailable) onOpenHome else onSearch
     if (LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK) {
@@ -658,15 +663,28 @@ private fun InstalledSourceRow(
         horizontalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Sm),
         verticalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Xs),
     ) {
-        Column(
+        Row(
             modifier = Modifier
                 .heightIn(min = 48.dp)
                 .widthIn(min = 120.dp)
                 .weight(1f)
                 .clickable(role = Role.Button, onClick = primaryAction)
                 .testTag("browse-source-identity-${source.sourceId}"),
-            verticalArrangement = Arrangement.Center,
+            horizontalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Md),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
+            if (showLeadingIcon) {
+                Icon(
+                    imageVector = source.icon ?: TsuyomiIcons.Mirror,
+                    contentDescription = null,
+                    modifier = Modifier.size(24.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.Center,
+            ) {
             Text(
                 source.name,
                 style = MaterialTheme.typography.titleSmall,
@@ -685,6 +703,7 @@ private fun InstalledSourceRow(
                 overflow = TextOverflow.Ellipsis,
             )
             if (!source.sourceEnabled) Text(stringResource(R.string.browse_source_disabled), style = MaterialTheme.typography.bodySmall)
+            }
         }
         InstalledSourceEntryButton(source, primaryAction, onSearch, onOpenRemoteLibrary, onOpenDetails, onRequestUninstall)
     }

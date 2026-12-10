@@ -1063,14 +1063,30 @@ internal class AggregateSearchRouteOwnerInstrumentedTest : SourceFlowInstrumente
         }
     }
 
-    @Test fun unavailable_author_search_is_observable_without_keyword_fallback_or_network() = runBlocking(Dispatchers.Main) {
+    @Test fun author_search_falls_back_to_keyword_only_when_keyword_is_supported_without_name_author() = runBlocking(Dispatchers.Main) {
         val pkg = installFixture(); val id = pkg.manifest.sourceId.value
-        val provider = AggregateSearchTestProvider(listOf(pkg), mapOf(id to AggregateSearchTestProvider.descriptor(id,
-            kinds = listOf(SourceSearchKind.KEYWORD)))) { page(it) }
-        owner(provider).use { search ->
+        val idOnlyProvider = AggregateSearchTestProvider(listOf(pkg), mapOf(id to AggregateSearchTestProvider.descriptor(id,
+            kinds = listOf(SourceSearchKind.BOOK_ID)))) { page(it) }
+        owner(idOnlyProvider).use { search ->
             search.submitAuthor(SourceAuthorReference(id, null, "unsupported author"))
-            assertTrue(provider.requests.isEmpty()); assertEquals(SearchPhase.ZERO_ELIGIBLE, search.uiState.phase)
+            assertTrue(idOnlyProvider.requests.isEmpty()); assertEquals(SearchPhase.ZERO_ELIGIBLE, search.uiState.phase)
             assertNotNull(search.uiState.sources.single().exclusionReason)
+        }
+        val esjLike = additional(pkg, 2); val yamiboLike = additional(pkg, 3)
+        val forumProvider = AggregateSearchTestProvider(listOf(esjLike, yamiboLike), mapOf(
+            esjLike.manifest.sourceId.value to AggregateSearchTestProvider.descriptor(esjLike.manifest.sourceId.value,
+                kinds = listOf(SourceSearchKind.KEYWORD, SourceSearchKind.TAG)),
+            yamiboLike.manifest.sourceId.value to AggregateSearchTestProvider.descriptor(yamiboLike.manifest.sourceId.value,
+                kinds = listOf(SourceSearchKind.KEYWORD, SourceSearchKind.AUTHOR), requiresAuthorId = true),
+        )) { page(it) }
+        owner(forumProvider).use { search ->
+            search.initialize()
+            search.handle(SearchAction.SelectKind(SourceSearchKind.AUTHOR))
+            search.handle(SearchAction.EditQuery("林川"))
+            assertTrue(search.uiState.sources.all { it.exclusionReason == null && it.modeNote == AUTHOR_KEYWORD_MODE_NOTE })
+            search.submit()
+            assertEquals(2, forumProvider.requests.size)
+            assertTrue(forumProvider.requests.all { it.kind == SourceSearchKind.KEYWORD && it.authorId == null && it.value == "林川" })
         }
     }
 
@@ -1080,13 +1096,62 @@ internal class AggregateSearchRouteOwnerInstrumentedTest : SourceFlowInstrumente
             requiresAuthorId = true))) { page(it) }
         owner(provider).use { search ->
             search.submitAuthor(SourceAuthorReference(id, "uid42", "author"))
-            assertEquals("uid42", provider.requests.single().authorId)
+            assertEquals(listOf(SourceSearchKind.AUTHOR to "uid42", SourceSearchKind.KEYWORD to null),
+                provider.requests.map { it.kind to it.authorId })
+            assertEquals(listOf("author", "author"), provider.requests.map { it.value })
             search.handle(SearchAction.EditQuery("other author")); search.submit()
-            assertEquals(1, provider.requests.size); assertTrue(search.uiState.draft.authorBindingInvalid)
+            assertEquals(2, provider.requests.size); assertTrue(search.uiState.draft.authorBindingInvalid)
             assertEquals("author", search.uiState.items.single().title)
             search.handle(SearchAction.AuthorNameMode); search.submit()
-            assertEquals(1, provider.requests.size); assertFalse(search.uiState.submitEnabled)
+            assertEquals(3, provider.requests.size)
+            assertEquals(SourceSearchKind.KEYWORD, provider.requests.last().kind)
+            assertNull(provider.requests.last().authorId)
+            assertEquals("other author", provider.requests.last().value)
             assertNull(search.uiState.draft.authorReference)
+        }
+    }
+
+    @Test fun bound_forum_author_combines_uid_and_keyword_deduplicates_retries_keyword_and_hides_load_more_in_flight() = runBlocking(Dispatchers.Main) {
+        val pkg = installFixture(); val id = pkg.manifest.sourceId.value
+        val leg1Entered = CompletableDeferred<Unit>(); val leg1Release = CompletableDeferred<Unit>()
+        val retryEntered = CompletableDeferred<Unit>(); val retryRelease = CompletableDeferred<Unit>()
+        var keywordAttempts = 0
+        val provider = AggregateSearchTestProvider(listOf(pkg), mapOf(id to AggregateSearchTestProvider.descriptor(id,
+            kinds = listOf(SourceSearchKind.KEYWORD, SourceSearchKind.TITLE, SourceSearchKind.FULL_TEXT, SourceSearchKind.AUTHOR),
+            requiresAuthorId = true))) { request ->
+            if (request.kind == SourceSearchKind.AUTHOR) {
+                leg1Entered.complete(Unit); leg1Release.await()
+                SourceSearchPage(request.sourceId, request.requestId, listOf(summary(id, "1", "shared"), summary(id, "2", "by-uid")), "a2")
+            } else if (++keywordAttempts == 1) {
+                throw SourceException(SourceErrorCode.RATE_LIMITED, SourceDiagnostic("forum-rate-limit", "search-v1-classify", "rate-limited"))
+            } else {
+                retryEntered.complete(Unit); retryRelease.await()
+                SourceSearchPage(request.sourceId, request.requestId, listOf(summary(id, "1", "shared"), summary(id, "3", "by-name")), null)
+            }
+        }
+        owner(provider).use { search ->
+            search.initialize()
+            val job = async { search.submitAuthor(SourceAuthorReference(id, "uid42", "原创作者")) }
+            withTimeout(5_000) { leg1Entered.await() }
+            assertEquals(SearchPhase.WORKING, search.uiState.phase)
+            assertFalse(search.uiState.canLoadMore)
+            leg1Release.complete(Unit); job.await()
+            assertEquals(listOf("1", "2"), search.uiState.items.map { it.identity.remoteBookId })
+            assertEquals(SearchPhase.PARTIAL, search.uiState.phase)
+            val partial = search.uiState.statuses.single()
+            assertTrue("status=$partial requests=${provider.requests.map { it.kind to it.authorId }}",
+                partial.message.orEmpty().contains("已加载发帖者结果"))
+            val retryJob = async { search.retry(id) }
+            withTimeout(5_000) { retryEntered.await() }
+            assertFalse(search.uiState.canLoadMore)
+            retryRelease.complete(Unit); retryJob.await()
+            assertEquals(
+                listOf(SourceSearchKind.AUTHOR to "uid42", SourceSearchKind.KEYWORD to null, SourceSearchKind.KEYWORD to null),
+                provider.requests.map { it.kind to it.authorId },
+            )
+            assertEquals(listOf("1", "2", "3"), search.uiState.items.map { it.identity.remoteBookId })
+            assertEquals(SearchPhase.PARTIAL, search.uiState.phase)
+            assertTrue(search.uiState.canLoadMore)
         }
     }
 

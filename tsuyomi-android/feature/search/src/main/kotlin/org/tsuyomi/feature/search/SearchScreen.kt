@@ -346,7 +346,7 @@ fun SearchScreen(
                 restoreFocus = restoreBodyFocus && returnFocus == SearchSheet.STATUS, onRestored = { returnFocus = null })
         }
         val onOpenStatus = { openSheet(SearchSheet.STATUS) }
-        addSearchStatusControls(controls, state, onAction, statusModifier, onOpenStatus)
+        addSearchStatusControls(controls, state, onAction, statusModifier, onOpenStatus, eInk)
         val resultRows = (state.items.size + columns - 1) / columns
         val footer = mutableListOf<SearchControl>()
         if (state.canLoadMore) footer += SearchControl("load-more") {
@@ -598,7 +598,7 @@ private fun searchSheetControls(
                 val selected = state.draft.selectedSourceIds?.contains(source.sourceId)
                     ?: (source.descriptor != null && source.unavailableReason == null)
                 val reason = source.unavailableReason ?: source.exclusionReason
-                val label = listOfNotNull(source.name, reason).joinToString("\n")
+                val label = listOfNotNull(source.name, reason ?: source.modeNote).joinToString("\n")
                 controls += SearchControl(source.sourceId) {
                     TsuyomiCheckboxRow(
                         label = label, checked = selected,
@@ -612,7 +612,10 @@ private fun searchSheetControls(
         SearchSheet.CONDITIONS -> {
             text("kind-label", stringResource(R.string.search_kind))
             val selected = selectedSources(state)
-            val kinds = selected.flatMap { it.descriptor?.queryKinds.orEmpty() }.toSet()
+            val kinds = selected.flatMapTo(linkedSetOf()) { option ->
+                val supported = option.descriptor?.queryKinds.orEmpty()
+                if (SourceSearchKind.KEYWORD in supported) supported + SourceSearchKind.AUTHOR else supported
+            }
             (kinds + state.draft.kind).sortedBy { it.ordinal }.forEach { kind ->
                 val label = stringResource(kindLabel(kind))
                 controls += SearchControl("kind-${kind.wireValue}") {
@@ -687,24 +690,25 @@ private fun searchSheetControls(
             }
         }
         SearchSheet.STATUS -> {
+            val eInk = LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK
             state.statuses.forEach { status ->
                 text("status-${status.sourceId}", stringResource(R.string.search_source_status, status.name, status.itemCount))
                 status.message?.let { text("reason-${status.sourceId}", it, status.retryAvailable || status.verificationAvailable) }
                 if (status.cacheSaveFailed) controls += SearchControl("local-cache-${status.sourceId}") {
                     SearchText(stringResource(R.string.search_cache_save_failed), Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                 }
-                if (status.retryAvailable) controls += SearchControl("retry-${status.sourceId}") {
-                    TsuyomiButton(stringResource(R.string.search_retry_action), { onAction(SearchAction.Retry(status.sourceId)) },
-                        enabled = !status.actionPending, style = TsuyomiButtonStyle.SECONDARY)
-                }
-                if (status.verificationAvailable) controls += SearchControl("verify-${status.sourceId}") {
-                    TsuyomiButton(stringResource(R.string.search_open_verification), { onAction(SearchAction.Verify(status.sourceId)) },
-                        enabled = !status.actionPending, style = TsuyomiButtonStyle.SECONDARY)
-                }
-                if (status.offlineAvailable) controls += SearchControl("offline-${status.sourceId}") {
-                    TsuyomiButton(stringResource(R.string.search_offline_action), { onAction(SearchAction.UseOffline(status.sourceId)) },
-                        enabled = !status.actionPending, style = TsuyomiButtonStyle.SECONDARY)
-                }
+                addSearchRecoveryActions(
+                    controls = controls,
+                    keyPrefix = status.sourceId,
+                    eInk = eInk,
+                    enabled = !status.actionPending,
+                    retryText = if (status.retryAvailable) ({ stringResource(R.string.search_retry_action) }) else null,
+                    onRetry = { onAction(SearchAction.Retry(status.sourceId)) },
+                    verifyText = if (status.verificationAvailable) ({ stringResource(R.string.search_open_verification) }) else null,
+                    onVerify = { onAction(SearchAction.Verify(status.sourceId)) },
+                    offlineText = if (status.offlineAvailable) ({ stringResource(R.string.search_offline_action) }) else null,
+                    onOffline = { onAction(SearchAction.UseOffline(status.sourceId)) },
+                )
             }
             if (state.statuses.isEmpty()) text("summary", state.statusMessage ?: stringResource(phaseLabel(state.phase)))
         }
@@ -789,7 +793,7 @@ private fun conditionsSummary(draft: SearchDraft, selected: List<SearchSourceOpt
     val kind = if (draft.kind == SourceSearchKind.KEYWORD) null else stringResource(kindLabel(draft.kind))
     val binding = draft.authorReference?.takeUnless { draft.authorBindingInvalid }?.let { author ->
         val name = selected.firstOrNull { it.sourceId == author.sourceId }?.name ?: author.sourceId
-        stringResource(R.string.search_author_binding, name, author.name)
+        stringResource(if (author.id == null) R.string.search_author_binding else R.string.search_poster_binding, name, author.name)
     }
     return remember(kind, binding, selected, draft.commonFilters, draft.sourceFilters) {
         buildList {

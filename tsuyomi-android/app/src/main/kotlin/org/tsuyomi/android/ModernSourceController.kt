@@ -197,6 +197,7 @@ internal class ModernSourceController(
         val selected: Map<String, String>, var page: SourceHomePageV2? = null,
         var read: Pair<Captured, SourceHomeTraversal>? = null, var failure: String? = null,
         var appendFailure: Boolean = false,
+        var failedFilterSelections: Map<String, String>? = null,
         val owner: Captured? = read?.first,
     )
     private val homeTabs = LinkedHashMap<String, HomeTab>(MODERN_SOURCE_HOME_CACHE_LIMIT, 0.75f, true)
@@ -217,6 +218,14 @@ internal class ModernSourceController(
     private var localPublicationAuthority: ProtectedSourceAuthority? = null
     var home: SourceHomePageV2? by mutableStateOf(null); private set
     var homeAppendFailure: Boolean by mutableStateOf(false); private set
+    var homeAppending: Boolean by mutableStateOf(false); private set
+    var homeActiveFilterSelections: Map<String, String>? by mutableStateOf(null); private set
+    var homeFailedFilterSelections: Map<String, String>? by mutableStateOf(null); private set
+    private fun clearHomeFilterStatus() {
+        homeAppending = false
+        homeActiveFilterSelections = null
+        homeFailedFilterSelections = null
+    }
     private var favoriteSnapshotBooks: List<SourceBookSummary> by mutableStateOf(emptyList())
     private var favoriteSnapshotMembershipComplete = false
     val favorites: List<SourceBookSummary>
@@ -772,6 +781,7 @@ internal class ModernSourceController(
                 homePrimary = null
                 homePendingSelections = null
                 homeRead = null
+                clearHomeFilterStatus()
                 homeTabs.clear()
                 homeCacheGeneration++
                 homeEvidence = null
@@ -1362,6 +1372,7 @@ internal class ModernSourceController(
         homeEvidence = null
         pendingHomeReadRetry = null
         home = null
+        clearHomeFilterStatus()
         favoriteSnapshotBooks = emptyList()
         favoriteSnapshotRevisions = emptyMap()
         favoriteWritePermissions = null
@@ -1470,6 +1481,7 @@ internal class ModernSourceController(
             withContext(Dispatchers.Main.immediate) {
                 home = null; favoriteSnapshotBooks = emptyList(); historySnapshotItems = emptyList(); statusAuthority = null
                 homeRead = null; homeTabs.clear(); homeNavigation = null; homePrimary = null
+                clearHomeFilterStatus()
                 homeCacheGeneration++
                 homeEvidence = null
                 clearReadVerification()
@@ -1925,7 +1937,11 @@ internal class ModernSourceController(
                 if (recoverySurface == "home") {
                     if (pendingHomeReadRetry != null) homeAppendFailure = failure != null && pendingHomeReadRetry?.append == true && homeRead != null
                     else if (failure == null || homeRead == null) homeAppendFailure = false
-                    homePrimary?.let { homeTabs[it]?.let { tab -> tab.failure = failure; tab.appendFailure = homeAppendFailure } }
+                    val failedSelection = if (failure != null && !homeAppendFailure) homeActiveFilterSelections ?: homeFailedFilterSelections else null
+                    homeFailedFilterSelections = failedSelection
+                    homeActiveFilterSelections = null
+                    homeAppending = false
+                    homePrimary?.let { homeTabs[it]?.let { tab -> tab.failure = failure; tab.appendFailure = homeAppendFailure; tab.failedFilterSelections = failedSelection } }
                 }
                 pendingHomeReadRetry = null
                 pendingFavoritesRetry = null
@@ -1962,6 +1978,7 @@ internal class ModernSourceController(
         home = null
         homeRead = null
         homePendingSelections = homeTabs[value]?.selected ?: selected
+        clearHomeFilterStatus()
         val cached = homeTabs[value]
         if (cached == null) {
             homeTabs[value] = HomeTab(selected)
@@ -1986,6 +2003,7 @@ internal class ModernSourceController(
                     verificationNavigationBlocked = cached.failure == "verification-required"
                     failure = cached.failure
                     homeAppendFailure = cached.appendFailure
+                    homeFailedFilterSelections = cached.failedFilterSelections
                     cached.page?.let { admitted ->
                         preferences.edit { putString(navigation.sourceId, JSONObject(admitted.selectedFilters).toString()) }
                     }
@@ -2025,6 +2043,9 @@ internal class ModernSourceController(
     private suspend fun readHome(append: Boolean, selected: Map<String, String>?, selectedFilter: Pair<String, String>? = null,
         recoveryOwnerId: String? = null, renewalRetry: HomeReadRetry? = null) = action(recoverySurface = "home", recoveryOwnerId = recoveryOwnerId) {
         homeAppendFailure = false
+        homeAppending = append
+        homeActiveFilterSelections = if (!append) selected else null
+        if (!append) homeFailedFilterSelections = null
         val serial = operationSerial
         val previous = homeRead
         val evidence = homeRead?.first ?: homeEvidence
@@ -2052,6 +2073,7 @@ internal class ModernSourceController(
         if (append && renewalRetry == null && (!sameProof || home?.sourceId != sourceId)) throw SourceProjectionException(SourceFailureCodeV1.CURSOR_EXPIRED)
         if (boundSource != sourceId) {
             home = null; homeRead = null; homeTabs.clear(); homeNavigation = null; homePrimary = null; homeEvidence = null; boundSource = sourceId
+            homeFailedFilterSelections = null
             homeCacheGeneration++
         } else if (!sameProof) homeRead = null
         if (selected != null && selected.size > 16) throw SourceProjectionException(SourceFailureCodeV1.INVALID_INPUT)
@@ -2134,6 +2156,8 @@ internal class ModernSourceController(
                 homeEvidence = captured
                 homePrimary = next.filters.firstOrNull()?.let { next.selectedFilters[it.id] ?: it.defaultValue }
                 homePendingSelections = next.selectedFilters
+                homeActiveFilterSelections = null
+                homeFailedFilterSelections = null
                 homePrimary?.let { homeTabs[it] = HomeTab(next.selectedFilters, next, homeRead) }
                 trimHomeTabs()
             }) throw CancellationException("Home source retired")

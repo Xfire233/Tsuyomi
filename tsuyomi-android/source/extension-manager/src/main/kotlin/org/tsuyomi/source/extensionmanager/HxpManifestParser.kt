@@ -26,6 +26,7 @@ internal object HxpManifestParser {
     private const val MAX_MANIFEST_BYTES = 128 * 1024
     private val SHA_256 = Regex("^[a-f0-9]{64}$")
     private val KEY_ID = Regex("^[A-Za-z0-9._-]{8,128}$")
+    private val ICON_PATH = Regex("^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$))[A-Za-z0-9._/-]+\\.svg$")
     private val JSON = Json { isLenient = false; ignoreUnknownKeys = false }
 
     fun parse(bytes: ByteArray, hostApiVersion: SemanticVersion): ParsedHxpManifest {
@@ -51,11 +52,16 @@ internal object HxpManifestParser {
         val version = semver(root.string("version"))
 
         val display = root.obj("display").also {
-            it.requireKeys(setOf("name", "summary"), setOf("homepage"))
+            it.requireKeys(setOf("name", "summary"), setOf("homepage", "icon"))
         }
         val displayName = display.string("name").bounded(1, 128)
         val summary = display.string("summary").bounded(1, 512)
         val homepage = display.optionalString("homepage")?.bounded(1, 4096)
+        val icon = display.optionalString("icon")?.also { path ->
+            if (!isSafeArchivePath(path) || path.length > 512 || !ICON_PATH.matches(path)) {
+                fail(HxpVerificationError.INVALID_MANIFEST)
+            }
+        }
 
         val hostApi = root.obj("hostApi").also {
             it.requireKeys(setOf("minInclusive", "maxExclusive"))
@@ -89,6 +95,7 @@ internal object HxpManifestParser {
             path to digestString
         }
         if (entry !in files) fail(HxpVerificationError.INVALID_MANIFEST)
+        if (icon != null && icon !in files) fail(HxpVerificationError.INVALID_MANIFEST)
 
         val signing = root.obj("signing")
         val keyId = when (manifestVersion) {
@@ -126,6 +133,7 @@ internal object HxpManifestParser {
                 displayName = displayName,
                 summary = summary,
                 homepage = homepage,
+                icon = icon,
                 hostApiMinInclusive = hostMin,
                 hostApiMaxExclusive = hostMax,
                 entry = entry,

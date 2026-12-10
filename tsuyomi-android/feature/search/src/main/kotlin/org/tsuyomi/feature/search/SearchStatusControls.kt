@@ -4,14 +4,19 @@
  */
 package org.tsuyomi.feature.search
 
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
 import org.tsuyomi.core.display.DisplayProfile
 import org.tsuyomi.core.display.LocalDisplayEnvironment
 import org.tsuyomi.core.ui.components.StateViewHeading
@@ -27,6 +32,7 @@ internal fun addSearchStatusControls(
     onAction: (SearchAction) -> Unit,
     statusModifier: Modifier,
     onOpenStatus: () -> Unit,
+    eInk: Boolean,
 ) {
     val phase = state.phase
     val primaryKind = if (state.items.isEmpty()) {
@@ -54,6 +60,19 @@ internal fun addSearchStatusControls(
                     title,
                     modifier = Modifier.fillMaxWidth().padding(vertical = TsuyomiSpacing.Md).then(announcement),
                     message = state.statusMessage,
+                )
+            }
+        }
+        if (phase == SearchPhase.WORKING && state.statusMessage == null) {
+            controls += SearchControl("loading-hint") {
+                val hint = stringResource(R.string.search_first_load_hint)
+                if (eInk) SearchText(hint)
+                else Text(
+                    text = hint,
+                    modifier = Modifier.fillMaxWidth().padding(bottom = TsuyomiSpacing.Sm),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
                 )
             }
         }
@@ -111,29 +130,70 @@ internal fun addSearchStatusControls(
             TsuyomiButton(
                 text = stringResource(R.string.search_cancel),
                 onClick = { onAction(SearchAction.Cancel) },
+                modifier = Modifier.padding(vertical = TsuyomiSpacing.Xs),
                 style = TsuyomiButtonStyle.SECONDARY,
             )
         }
     }
     state.statuses.forEach { status ->
-        if (status.retryAvailable) {
-            controls += SearchControl("retry-${status.sourceId}") {
+        addSearchRecoveryActions(
+            controls = controls,
+            keyPrefix = status.sourceId,
+            eInk = eInk,
+            enabled = !status.actionPending,
+            retryText = if (status.retryAvailable) ({ stringResource(R.string.search_retry_source_action, status.name) }) else null,
+            onRetry = { onAction(SearchAction.Retry(status.sourceId)) },
+            verifyText = if (status.verificationAvailable) ({ stringResource(R.string.search_verify_source_action, status.name) }) else null,
+            onVerify = { onAction(SearchAction.Verify(status.sourceId)) },
+        )
+    }
+}
+
+internal fun addSearchRecoveryActions(
+    controls: MutableList<SearchControl>,
+    keyPrefix: String,
+    eInk: Boolean,
+    enabled: Boolean,
+    retryText: (@androidx.compose.runtime.Composable () -> String)? = null,
+    onRetry: () -> Unit = {},
+    verifyText: (@androidx.compose.runtime.Composable () -> String)? = null,
+    onVerify: () -> Unit = {},
+    offlineText: (@androidx.compose.runtime.Composable () -> String)? = null,
+    onOffline: () -> Unit = {},
+) {
+    val actions = buildList<Triple<String, @androidx.compose.runtime.Composable () -> String, () -> Unit>> {
+        retryText?.let { add(Triple("retry-$keyPrefix", it, onRetry)) }
+        verifyText?.let { add(Triple("verify-$keyPrefix", it, onVerify)) }
+        offlineText?.let { add(Triple("offline-$keyPrefix", it, onOffline)) }
+    }
+    if (actions.isEmpty()) return
+    if (eInk) {
+        actions.forEach { (key, label, onClick) ->
+            controls += SearchControl(key) {
                 TsuyomiButton(
-                    text = stringResource(R.string.search_retry_source_action, status.name),
-                    onClick = { onAction(SearchAction.Retry(status.sourceId)) },
-                    enabled = !status.actionPending,
+                    text = label(),
+                    onClick = onClick,
+                    modifier = Modifier.padding(vertical = TsuyomiSpacing.Xs),
+                    enabled = enabled,
                     style = TsuyomiButtonStyle.SECONDARY,
                 )
             }
         }
-        if (status.verificationAvailable) {
-            controls += SearchControl("verify-${status.sourceId}") {
-                TsuyomiButton(
-                    text = stringResource(R.string.search_verify_source_action, status.name),
-                    onClick = { onAction(SearchAction.Verify(status.sourceId)) },
-                    enabled = !status.actionPending,
-                    style = TsuyomiButtonStyle.SECONDARY,
-                )
+    } else {
+        controls += SearchControl("actions-$keyPrefix") {
+            FlowRow(
+                modifier = Modifier.fillMaxWidth().padding(vertical = TsuyomiSpacing.Xs),
+                horizontalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Sm),
+                verticalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Sm),
+            ) {
+                actions.forEach { (_, label, onClick) ->
+                    TsuyomiButton(
+                        text = label(),
+                        onClick = onClick,
+                        enabled = enabled,
+                        style = TsuyomiButtonStyle.SECONDARY,
+                    )
+                }
             }
         }
     }

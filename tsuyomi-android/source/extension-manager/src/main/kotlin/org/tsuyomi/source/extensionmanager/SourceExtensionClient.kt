@@ -492,7 +492,10 @@ class SourceExtensionClient private constructor(
                 else if (traversal != null || detailLease != null) admitNativeGet(root) else SourceSearchJsonCodec.admitGet(root, grant.origins)
             }
             executeSearchStep(admitted, built, 0, gateway, traversal, detailLease, lookupBookId,
-                retryBudget = if (declared.schemaVersion == 2) SourceReadRetryBudget() else null, automaticRecovery = automaticRecovery)
+                retryBudget = if (declared.schemaVersion == 2) sourceReadRetryBudgetFor(grant.requestTimeoutMs) else null, automaticRecovery = automaticRecovery)
+        } catch (error: HostNetworkException) {
+            if (traversal != null || detailLease != null) retireReadCustody()
+            fail(mapNetworkError(error.error), "search-v1-network", error.error.name.lowercase(), error.diagnosticId)
         } catch (failure: SourceException) {
             if (traversal != null || detailLease != null) retireReadCustody()
             val previous = previousTraversal
@@ -624,52 +627,77 @@ class SourceExtensionClient private constructor(
                     else -> null
                 }
             }
+            val admitSearchStep: suspend () -> Unit = {
+                requireSearchOpen(); requirePolicyExports(); searchAdmission(request)
+                traversal?.let { policyExecution.admitSearch(it, it.lease) }; detailLease?.let { admitReadLease(it) }
+            }
+            val verifiedGetEligible = transport === gateway && protectedContext == null &&
+                traversal == null && detailLease == null && networkRequest.method == NetworkMethod.GET
             val rawResponse = try {
-                transientRead(networkRequest, enabled = automaticRecovery, admission = {
-                    requireSearchOpen(); requirePolicyExports(); searchAdmission(request)
-                    traversal?.let { policyExecution.admitSearch(it, it.lease) }; detailLease?.let { admitReadLease(it) }
-                }) {
-                    transport.request(readGrant(protectedContext), protectedContext?.request ?: networkRequest, protectedContext = protectedContext, admission = {
-                        requireSearchOpen(); requirePolicyExports(); searchAdmission(request)
-                        traversal?.let { policyExecution.admitSearch(it, it.lease) }; detailLease?.let { admitReadLease(it) }
-                    })
+                transientRead(networkRequest, enabled = automaticRecovery, admission = admitSearchStep) {
+                    transport.request(readGrant(protectedContext), protectedContext?.request ?: networkRequest, protectedContext = protectedContext, admission = admitSearchStep)
                 }
             } catch (error: HostNetworkException) {
                 fail(mapNetworkError(error.error), "search-v1-network", error.error.name.lowercase(), error.diagnosticId)
             }
-            requireSearchOpen()
-            searchAdmission(request)
-            traversal?.let { policyExecution.admitSearch(it, it.lease) }
-            detailLease?.let { admitReadLease(it) }
-            val response = if (protectedContext == null) rawResponse else SourceProjectionJsonCodec.rawResponse(rawResponse)
-            requireSearchOpen()
-            searchAdmission(request)
-            traversal?.let { policyExecution.admitSearch(it, it.lease) }
-            detailLease?.let { admitReadLease(it) }
-            val classification = classifyReadResponse(response) { text ->
-                if (response.status == 429) "rate-limited" else searchClassification(text, response.finalUrl)
+            admitSearchStep()
+            var response = if (protectedContext == null) rawResponse else SourceProjectionJsonCodec.rawResponse(rawResponse)
+            admitSearchStep()
+            suspend fun validateClassification(candidate: SourceNetworkResponse) {
+                val classification = classifyReadResponse(candidate) { text ->
+                    if (candidate.status == 429) "rate-limited" else searchClassification(text, candidate.finalUrl)
+                }
+                when (classification) {
+                    "ok" -> Unit
+                    "session-required", "login-required" -> fail(SourceErrorCode.SESSION_REQUIRED, "search-v1-classify", "session-required")
+                    "session-expired" -> {
+                        fail(if (request.cursor == null) SourceErrorCode.SESSION_REQUIRED else SourceErrorCode.SEARCH_CURSOR_EXPIRED,
+                            "search-v1-classify", "session-expired")
+                    }
+                    "verification-required" -> {
+                        if (detailLease != null && protectedContext != null) withReadVerification(protectedContext, detailLease,
+                            { admitReadLease(detailLease) }, remoteBookId = lookupBookId) { throw SourceProjectionException(SourceFailureCodeV1.VERIFICATION_REQUIRED) }
+                        fail(SourceErrorCode.VERIFICATION_REQUIRED, "search-v1-classify", "verification-required")
+                    }
+                    "expired-cursor", "cursor-expired" -> fail(SourceErrorCode.SEARCH_CURSOR_EXPIRED, "search-v1-classify", "cursor-expired")
+                    "rate-limited" -> fail(SourceErrorCode.RATE_LIMITED, "search-v1-classify", "rate-limited")
+                    "invalid-input" -> fail(SourceErrorCode.INVALID_SEARCH_INPUT, "search-v1-classify", "invalid-input")
+                    "access-denied" -> fail(SourceErrorCode.ACCESS_DENIED, "search-v1-classify", classification)
+                    "empty-content" -> fail(SourceErrorCode.EMPTY_SOURCE_RESPONSE, "search-v1-classify", classification)
+                    "method-rejected", "server-unavailable", "maintenance" -> throw SourceProjectionException(
+                        SourceFailureCodeV1.entries.single { it.wireValue == classification })
+                    "malformed", "parse-error" -> fail(SourceErrorCode.MALFORMED_SOURCE_RESPONSE, "search-v1-classify", "wrong-page")
+                    else -> fail(SourceErrorCode.MALFORMED_SOURCE_RESPONSE, "search-v1-classify", "invalid-page-classification")
+                }
             }
-            when (classification) {
-                "ok" -> Unit
-                "session-required", "login-required" -> fail(SourceErrorCode.SESSION_REQUIRED, "search-v1-classify", "session-required")
-                "session-expired" -> {
-                    fail(if (request.cursor == null) SourceErrorCode.SESSION_REQUIRED else SourceErrorCode.SEARCH_CURSOR_EXPIRED,
-                        "search-v1-classify", "session-expired")
+            try {
+                validateClassification(response)
+            } catch (error: SourceException) {
+                if (!verifiedGetEligible || verifiedGet == null || !verifiedGetAllowed() ||
+                    (error.code != SourceErrorCode.SESSION_REQUIRED && error.code != SourceErrorCode.VERIFICATION_REQUIRED)
+                ) {
+                    throw error
                 }
-                "verification-required" -> {
-                    if (detailLease != null && protectedContext != null) withReadVerification(protectedContext, detailLease,
-                        { admitReadLease(detailLease) }, remoteBookId = lookupBookId) { throw SourceProjectionException(SourceFailureCodeV1.VERIFICATION_REQUIRED) }
-                    fail(SourceErrorCode.VERIFICATION_REQUIRED, "search-v1-classify", "verification-required")
+                val retried = try {
+                    verifiedGet.request(grant, networkRequest.copy(cache = NetworkCacheMode.NETWORK_ONLY), admission = admitSearchStep)
+                } catch (fallbackError: HostNetworkException) {
+                    admitSearchStep()
+                    Log.w("TsuyomiWebView", "search-fallback-failed code=${fallbackError.error}")
+                    throw error
                 }
-                "expired-cursor", "cursor-expired" -> fail(SourceErrorCode.SEARCH_CURSOR_EXPIRED, "search-v1-classify", "cursor-expired")
-                "rate-limited" -> fail(SourceErrorCode.RATE_LIMITED, "search-v1-classify", "rate-limited")
-                "invalid-input" -> fail(SourceErrorCode.INVALID_SEARCH_INPUT, "search-v1-classify", "invalid-input")
-                "access-denied" -> fail(SourceErrorCode.ACCESS_DENIED, "search-v1-classify", classification)
-                "empty-content" -> fail(SourceErrorCode.EMPTY_SOURCE_RESPONSE, "search-v1-classify", classification)
-                "method-rejected", "server-unavailable", "maintenance" -> throw SourceProjectionException(
-                    SourceFailureCodeV1.entries.single { it.wireValue == classification })
-                "malformed", "parse-error" -> fail(SourceErrorCode.MALFORMED_SOURCE_RESPONSE, "search-v1-classify", "wrong-page")
-                else -> fail(SourceErrorCode.MALFORMED_SOURCE_RESPONSE, "search-v1-classify", "invalid-page-classification")
+                admitSearchStep()
+                try {
+                    validateClassification(retried)
+                } catch (verifiedError: SourceException) {
+                    if (verifiedError.code == SourceErrorCode.SESSION_REQUIRED ||
+                        verifiedError.code == SourceErrorCode.VERIFICATION_REQUIRED
+                    ) {
+                        onVerifiedGetChallenge?.invoke()
+                    }
+                    throw verifiedError
+                }
+                admitSearchStep()
+                response = retried
             }
             val declared = requireNotNull(descriptor)
             val version = declared.schemaVersion
@@ -1447,7 +1475,7 @@ class SourceExtensionClient private constructor(
         nativeObservation: (ProtectedSourceRequestContext, SourceNetworkResponse) -> Unit = { _, _ -> },
         cookieCustody: org.tsuyomi.core.network.ProtectedSourceCookieCustody? = null,
         admission: (suspend () -> Unit)? = null,
-    ): SourceNetworkResponse = withSourceReadRetryBudget(enabled = nativeLease != null) {
+    ): SourceNetworkResponse = withSourceReadRetryBudget(budget = sourceReadRetryBudgetFor(grant.requestTimeoutMs), enabled = nativeLease != null) {
         val refresh = !offlineOnly && currentCoroutineContext()[SourceReadRefresh] != null
         val nativeOperation = when (operation) {
             "detail" -> SourcePolicyNativeReadOperation.DETAIL

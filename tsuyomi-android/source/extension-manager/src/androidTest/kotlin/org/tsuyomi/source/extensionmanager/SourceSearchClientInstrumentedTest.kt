@@ -268,7 +268,7 @@ class SourceSearchClientInstrumentedTest {
         }
     }
 
-    @Test fun sourceCacheHintsNeverReadWriteOrRememberRawTokenPagesAndNoVerifiedRetryRuns() = runBlocking {
+    @Test fun sourceCacheHintsNeverReadWriteOrRememberRawTokenPagesAndVerifiedGetFollowsGate() = runBlocking {
         val cache = object : HostNetworkCache {
             override fun get(key: HostNetworkCacheKey): SourceNetworkResponse? = throw AssertionError("Raw search cache read")
             override fun put(key: HostNetworkCacheKey, response: SourceNetworkResponse) = throw AssertionError("Raw search cache write")
@@ -282,10 +282,17 @@ class SourceSearchClientInstrumentedTest {
         }
         var automaticVerifiedCalls = 0
         val verified = gateway { request -> automaticVerifiedCalls++; response(request, "page") }
-        fixture(cache = cache, verifiedGet = verified, native = { request -> response(request, "verification") }).use { fixture ->
+        fixture(cache = cache, verifiedGet = verified, verifiedGetAllowed = { false }, native = { request -> response(request, "verification") }).use { fixture ->
             expect(SourceErrorCode.VERIFICATION_REQUIRED) { fixture.client.searchPage(query()) }
             assertEquals(0, automaticVerifiedCalls)
             assertEquals(1, fixture.nativeUrls.size)
+        }
+        fixture(cache = cache, verifiedGet = verified, verifiedGetAllowed = { true }, native = { request -> response(request, "verification") }).use { fixture ->
+            val page = fixture.client.searchPage(query())
+            assertEquals(1, page.items.size)
+            assertEquals(1, automaticVerifiedCalls)
+            assertEquals(1, fixture.nativeUrls.size)
+            assertNull(fixture.client.pausedSearch(page.requestId))
         }
     }
 
@@ -643,6 +650,7 @@ class SourceSearchClientInstrumentedTest {
         mutation: String = "",
         cache: HostNetworkCache? = null,
         verifiedGet: HostNetworkGateway? = null,
+        verifiedGetAllowed: () -> Boolean = { true },
         admission: suspend (SourceSearchRequest) -> Unit = {},
         ordinaryReads: Boolean = false,
         moduleBytes: ByteArray? = null,
@@ -672,7 +680,7 @@ class SourceSearchClientInstrumentedTest {
             export default api;
         """.trimIndent().encodeToByteArray()
         val manifest = HxpManifest(
-            SourceId(source), SemanticVersion.parse("1.0.0"), "Search fixture", "Synthetic source wire", origin,
+            SourceId(source), SemanticVersion.parse("1.0.0"), "Search fixture", "Synthetic source wire", origin, null,
             SemanticVersion.parse("1.0.0"), SemanticVersion.parse("2.0.0"), "index.mjs", "a".repeat(64),
             mapOf("index.mjs" to "a".repeat(64)), null,
             HxpCapabilities(HxpNetworkCapability(setOf(HttpsOrigin(origin)), 1, 5_000, 1_048_576),
@@ -687,7 +695,7 @@ class SourceSearchClientInstrumentedTest {
         val urls = mutableListOf<String>()
         val transport = HostHttpTransport { request -> urls += request.url.toString(); native(request) }
         val nativeGateway = if (cache == null) HostNetworkGateway(transport) else HostNetworkGateway(transport, cache)
-        return Fixture(SourceExtensionClient.open(verified, nativeGateway, verifiedGet, searchAdmission = admission), urls)
+        return Fixture(SourceExtensionClient.open(verified, nativeGateway, verifiedGet, verifiedGetAllowed = verifiedGetAllowed, searchAdmission = admission), urls)
     }
 
     private fun gateway(action: suspend (HostHttpRequest) -> HostHttpResponse) = HostNetworkGateway(HostHttpTransport { action(it) })

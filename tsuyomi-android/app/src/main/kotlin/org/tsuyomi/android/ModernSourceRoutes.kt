@@ -342,14 +342,18 @@ internal fun ModernSourceHome(
                     val ordered = if (filter.id == "tag") modern.tagUsage.orderedOptions(page.sourceId, filter) else filter.options
                     ordered.map { TsuyomiFilterCapsuleOption(it.value, it.label) }
                 }
-                TsuyomiFilterCapsulePanel(options, page.selectedFilters[filter.id] ?: filter.defaultValue,
-                    onSelect = { value ->
-                        expandedId = null
-                        if (value != page.selectedFilters[filter.id]) {
-                            owner.beginExplicitNativeRead()
-                            scope.launch { modern.selectHomeFilter(page, filter.id, value, recoveryOwnerId = entry.id) }
+            val displayedSelection = modern.homeActiveFilterSelections?.takeIf { modern.working } ?: page.selectedFilters
+            val selected = displayedSelection[filter.id] ?: filter.defaultValue
+            TsuyomiFilterCapsulePanel(options, selected,
+                onSelect = { value ->
+                    expandedId = null
+                    if (value != selected) {
+                        owner.beginExplicitNativeRead()
+                        scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                            modern.selectHomeFilter(page, filter.id, value, recoveryOwnerId = entry.id)
                         }
-                    }, modifier = Modifier.padding(horizontal = 16.dp).heightIn(max = minOf(320.dp, maxHeight)).onSizeChanged { panelHeight = it.height })
+                    }
+                }, modifier = Modifier.padding(horizontal = 16.dp).heightIn(max = minOf(320.dp, maxHeight)).onSizeChanged { panelHeight = it.height })
             }
         }
     }
@@ -369,12 +373,15 @@ private fun ModernSourceHomeFilters(owner: SourceRouteOwner, page: SourceHomePag
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
         filters.forEach { filter ->
             val options = remember(filter.options) { filter.options.map { TsuyomiFilterCapsuleOption(it.value, it.label) } }
-            val selected = page.selectedFilters[filter.id] ?: filter.defaultValue
+            val displayedSelection = modern.homeActiveFilterSelections?.takeIf { modern.working } ?: page.selectedFilters
+            val selected = displayedSelection[filter.id] ?: filter.defaultValue
             fun select(value: String) {
                 onExpandedChange(null)
                 if (value != selected) {
                     owner.beginExplicitNativeRead()
-                    scope.launch { modern.selectHomeFilter(page, filter.id, value, recoveryOwnerId = entry.id) }
+                    scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                        modern.selectHomeFilter(page, filter.id, value, recoveryOwnerId = entry.id)
+                    }
                 }
             }
             Text(filter.label, style = MaterialTheme.typography.labelLarge)
@@ -447,8 +454,14 @@ private fun ModernSourceHomePage(owner: SourceRouteOwner, nav: NavHostController
     val modern = flow.modern
     val page = modern.home?.takeIf { it.sourceId == packageInfo.manifest.sourceId.value }
     if (page == null) {
-        ModernSourceState(modern, { owner.beginExplicitNativeRead(); scope.launch { modern.loadHome(recoveryOwnerId = entry.id) } },
-            { owner.navigateToModernReadVerification("home") })
+        ModernSourceState(modern, {
+            owner.beginExplicitNativeRead()
+            scope.launch {
+                if (flow.open(packageInfo) !in setOf(SourceSessionOpenResult.UNAVAILABLE, SourceSessionOpenResult.SUPERSEDED)) {
+                    modern.loadHome(recoveryOwnerId = entry.id)
+                }
+            }
+        }, { owner.navigateToModernReadVerification("home") })
         return
     }
     val eink = LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK
@@ -461,7 +474,9 @@ private fun ModernSourceHomePage(owner: SourceRouteOwner, nav: NavHostController
         modern.cachedHomeSelections().mapTo(hashSetOf()) { modernSourceHomeQueryKey(packageInfo, it) }
     }
     SideEffect { anchors.retain(queryKey, protectedQueries) }
-    val itemKeys = remember(page, modern.working, modern.failure, eink) {
+    val showTopStatus = !eink && ((modern.working && !modern.homeAppending) || (modern.failure != null && !modern.homeAppendFailure))
+    val showBottomStatus = !eink && ((modern.working && modern.homeAppending) || (modern.failure != null && modern.homeAppendFailure))
+    val itemKeys = remember(page, modern.working, modern.failure, modern.homeAppending, modern.homeAppendFailure, eink) {
         buildList {
             // Navigation and secondary controls belong to context chrome, never catalogue items.
             if (eink && (modern.working || modern.failure != null)) add("status")
@@ -473,7 +488,7 @@ private fun ModernSourceHomePage(owner: SourceRouteOwner, nav: NavHostController
             if (page.tagReferences.isNotEmpty()) add("tags")
             if (page.sections.all { it.items.isEmpty() }) add("empty")
             if (eink && !page.complete) add("next")
-            if (!eink && (modern.working || modern.failure != null)) add("status")
+            if (showBottomStatus) add("status")
         }
     }
     var catalogTop by remember { mutableFloatStateOf(0f) }
@@ -589,6 +604,23 @@ private fun ModernSourceHomePage(owner: SourceRouteOwner, nav: NavHostController
         val books = remember(page) {
             page.sections.flatMap { section -> section.items.map { "${section.id}:${it.summary.identity.remoteBookId}" to it } }.toMap()
         }
+        val statusContent: @Composable () -> Unit = {
+            Column {
+                ModernSourceStatus(modern)
+                if (modern.failure != null && !modern.working) {
+                    val loginRequired = modern.failure in setOf("login-required", "session-expired", "verification-required")
+                    TsuyomiButton(stringResource(if (loginRequired) R.string.title_verification
+                        else if (modern.homeAppendFailure) org.tsuyomi.core.ui.R.string.coreui_retry else R.string.modern_source_refresh),
+                        onClick = {
+                            if (loginRequired) owner.navigateToModernReadVerification("home")
+                            else { owner.beginExplicitNativeRead(); if (modern.homeAppendFailure) flow.retryFailedVisibleCovers(); scope.launch {
+                                val target = if (modern.homeAppendFailure) page.selectedFilters else modern.homeFailedFilterSelections ?: page.selectedFilters
+                                modern.loadHome(append = modern.homeAppendFailure, selected = target, recoveryOwnerId = entry.id)
+                            } }
+                        }, style = TsuyomiButtonStyle.TEXT)
+                }
+            }
+        }
         val content: @Composable (String, Boolean) -> Unit = { itemKey, metadata ->
             var itemTop by remember(itemKey) { mutableFloatStateOf(Float.NEGATIVE_INFINITY) }
             val covered = obscuredHeight > 0 && itemTop < catalogTop + obscuredHeight.toFloat()
@@ -596,20 +628,7 @@ private fun ModernSourceHomePage(owner: SourceRouteOwner, nav: NavHostController
                 .focusProperties { canFocus = !covered }
                 .then(if (covered) Modifier.clearAndSetSemantics {} else Modifier)) {
                 when {
-                    itemKey == "status" -> Column {
-                        ModernSourceStatus(modern)
-                        if (modern.failure != null && !modern.working) {
-                            val loginRequired = modern.failure in setOf("login-required", "session-expired", "verification-required")
-                            TsuyomiButton(stringResource(if (loginRequired) R.string.title_verification
-                                else if (modern.homeAppendFailure) org.tsuyomi.core.ui.R.string.coreui_retry else R.string.modern_source_refresh),
-                                onClick = {
-                                    if (loginRequired) owner.navigateToModernReadVerification("home")
-                                    else { owner.beginExplicitNativeRead(); if (modern.homeAppendFailure) flow.retryFailedVisibleCovers(); scope.launch {
-                                        modern.loadHome(append = modern.homeAppendFailure, selected = page.selectedFilters, recoveryOwnerId = entry.id)
-                                    } }
-                                }, style = TsuyomiButtonStyle.TEXT)
-                        }
-                    }
+                    itemKey == "status" -> statusContent()
                     itemKey in books -> {
                         val item = books.getValue(itemKey)
                         if (metadata) {
@@ -728,13 +747,20 @@ private fun ModernSourceHomePage(owner: SourceRouteOwner, nav: NavHostController
                         })
                 }
             }
-        } else LazyVerticalGrid(
-            columns = if (list) GridCells.Fixed(1) else if (wide) GridCells.Adaptive(150.dp) else GridCells.Fixed(3),
-            state = grid, modifier = Modifier.fillMaxSize().nestedScroll(appendScroll).testTag("source-home-v2"),
-            contentPadding = PaddingValues(16.dp, 4.dp, 16.dp, bottomPadding),
-            horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            items(itemKeys, key = { it }, span = { GridItemSpan(if (it in books) 1 else maxLineSpan) }) { content(it, false) }
+        } else Column(Modifier.fillMaxSize()) {
+            if (showTopStatus) Box(Modifier.fillMaxWidth()
+                .focusProperties { canFocus = obscuredHeight == 0 }
+                .then(if (obscuredHeight > 0) Modifier.clearAndSetSemantics {} else Modifier)) {
+                statusContent()
+            }
+            LazyVerticalGrid(
+                columns = if (list) GridCells.Fixed(1) else if (wide) GridCells.Adaptive(150.dp) else GridCells.Fixed(3),
+                state = grid, modifier = Modifier.fillMaxWidth().weight(1f).nestedScroll(appendScroll).testTag("source-home-v2"),
+                contentPadding = PaddingValues(16.dp, 4.dp, 16.dp, bottomPadding),
+                horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                items(itemKeys, key = { it }, span = { GridItemSpan(if (it in books) 1 else maxLineSpan) }) { content(it, false) }
+            }
         }
     }
 }
@@ -755,7 +781,7 @@ private fun ModernSourceThreadMetadata(thread: SourceThreadMetadataV1, compact: 
     if (pageContent) {
         val lines = listOfNotNull(
             title,
-            thread.authorReference?.name?.let { stringResource(org.tsuyomi.feature.search.R.string.search_author, it) },
+            thread.authorReference?.name?.let { stringResource(R.string.modern_source_thread_poster, it) },
             typeText,
             if (thread.pinned) stringResource(R.string.modern_source_thread_pinned) else null,
             if (thread.digest) stringResource(R.string.modern_source_thread_digest) else null,
@@ -769,7 +795,7 @@ private fun ModernSourceThreadMetadata(thread: SourceThreadMetadataV1, compact: 
     }
     val content: @Composable () -> Unit = {
         thread.authorReference?.name?.let { name ->
-            Text(stringResource(org.tsuyomi.feature.search.R.string.search_author, name), style = style, color = color)
+            Text(stringResource(R.string.modern_source_thread_poster, name), style = style, color = color)
         }
         typeText?.let { Text(it, style = style, color = color) }
         if (thread.pinned || thread.digest) {
@@ -1193,7 +1219,7 @@ private fun ModernSourceState(modern: ModernSourceController, retry: () -> Unit,
     val authentication = metadata || failureCode in setOf("login-required", "session-expired", "verification-required")
     StateView(kind = if (modern.working) TsuyomiStateKind.LOADING else if (failureCode != null) TsuyomiStateKind.ERROR else TsuyomiStateKind.EMPTY,
         title = stringResource(if (modern.working) R.string.modern_source_loading else if (failureCode != null) R.string.modern_source_error_title else R.string.modern_source_empty),
-        message = failureCode?.let { modernFailureMessage(it) },
+        message = if (modern.working) stringResource(R.string.modern_source_first_load_hint) else failureCode?.let { modernFailureMessage(it) },
         actionLabel = if (modern.working) null else stringResource(if (metadata) R.string.cookie_metadata_complete else if (authentication) R.string.title_verification else R.string.modern_source_refresh),
         onAction = if (authentication) login else retry, modifier = Modifier.fillMaxSize())
 }
@@ -1231,6 +1257,7 @@ private fun modernNetworkFailure(code: String): HostNetworkError? {
 private fun modernNetworkFailureMessageResource(error: HostNetworkError): Int = when (error) {
     HostNetworkError.DISALLOWED_ORIGIN -> R.string.modern_source_network_target_blocked
     HostNetworkError.CANCELLED -> R.string.modern_source_cancelled
+    HostNetworkError.TIMEOUT -> R.string.modern_source_timeout
     else -> R.string.modern_source_failed
 }
 

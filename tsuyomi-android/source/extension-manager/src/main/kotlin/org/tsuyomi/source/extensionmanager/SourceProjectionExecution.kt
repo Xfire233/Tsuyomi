@@ -26,7 +26,7 @@ internal class SourceProjectionExecution(
 ) {
     private val source get() = packageInfo.manifest.sourceId.value
     private fun attempt() = UUID.randomUUID().toString()
-    private suspend fun <T> projection(budget: SourceReadRetryBudget? = null, block: suspend () -> T): T = withSourceReadRetryBudget(budget) { try { block() }
+    private suspend fun <T> projection(budget: SourceReadRetryBudget? = null, block: suspend () -> T): T = withSourceReadRetryBudget(budget ?: sourceReadRetryBudgetFor(packageInfo.manifest.capabilities.network.requestTimeoutMs)) { try { block() }
     catch (cancelled: java.util.concurrent.CancellationException) { throw cancelled }
     catch (error: SourceProjectionException) {
         SourceReadTrace.current()?.failure(SourceReadTrace.sourceReason(error.code.wireValue))
@@ -356,7 +356,7 @@ internal class SourceProjectionExecution(
         val selected = projection { SourceProjectionJsonCodec.selection(JsonObject(selectedFilters.mapValues { JsonPrimitive(it.value) })) }
         if (continuation != null && (continuation.renewalOnly || continuation.client !== client || !continuation.lease.sameAuthority(lease) ||
                 continuation.selectedFilters != selected)) throw SourceProjectionException(SourceFailureCodeV1.CANCELLED)
-        return SourceHomeTraversal(lease, client, selected, continuation?.retryBudget ?: SourceReadRetryBudget()).also { traversal ->
+        return SourceHomeTraversal(lease, client, selected, continuation?.retryBudget ?: sourceReadRetryBudgetFor(packageInfo.manifest.capabilities.network.requestTimeoutMs)).also { traversal ->
             if (continuation != null) {
                 traversal.cursor = continuation.cursor
                 traversal.page = continuation.page

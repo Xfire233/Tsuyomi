@@ -395,9 +395,11 @@ internal class SourceNativeReadOperation : kotlin.coroutines.AbstractCoroutineCo
 }
 
 /** One allowance and one active-time deadline shared by native attempts and verification continuations. */
-internal class SourceReadRetryBudget : kotlin.coroutines.AbstractCoroutineContextElement(Key) {
-    companion object Key : kotlin.coroutines.CoroutineContext.Key<SourceReadRetryBudget> {}
-    private var remainingNanos = 120_000_000_000L
+internal class SourceReadRetryBudget(totalMillis: Long = DEFAULT_TOTAL_MILLIS) : kotlin.coroutines.AbstractCoroutineContextElement(Key) {
+    companion object Key : kotlin.coroutines.CoroutineContext.Key<SourceReadRetryBudget> {
+        const val DEFAULT_TOTAL_MILLIS = 120_000L
+    }
+    private var remainingNanos = totalMillis * 1_000_000L
     private var transientAvailable = true
     private var renewalRequest: org.tsuyomi.shared.sourcecontract.SourceNetworkRequest? = null
     @Synchronized fun expectRenewal(request: org.tsuyomi.shared.sourcecontract.SourceNetworkRequest) { renewalRequest = request }
@@ -411,6 +413,11 @@ internal class SourceReadRetryBudget : kotlin.coroutines.AbstractCoroutineContex
     @Synchronized fun charge(nanos: Long) { remainingNanos -= nanos }
 }
 
+private val CLOUDFLARE_TRANSIENT_STATUSES = setOf(520, 522, 524)
+
+internal fun sourceReadRetryBudgetFor(requestTimeoutMs: Int): SourceReadRetryBudget =
+    SourceReadRetryBudget(maxOf(SourceReadRetryBudget.DEFAULT_TOTAL_MILLIS, requestTimeoutMs.toLong() * 2 + 15_000L))
+
 internal suspend fun <T> withSourceReadRetryBudget(budget: SourceReadRetryBudget? = null, enabled: Boolean = true,
     block: suspend () -> T): T {
     if (!enabled) return block()
@@ -419,9 +426,19 @@ internal suspend fun <T> withSourceReadRetryBudget(budget: SourceReadRetryBudget
     if (active === owner) return block()
     val remaining = owner.remainingMillis()
     if (remaining <= 0) throw SourceProjectionException(SourceFailureCodeV1.CAPPED)
+    var completed = false
+    var outcome: T? = null
     val started = System.nanoTime()
     try {
-        return kotlinx.coroutines.withTimeout(remaining) { kotlinx.coroutines.withContext(owner) { block() } }
+        kotlinx.coroutines.withTimeoutOrNull(remaining) {
+            kotlinx.coroutines.withContext(owner) {
+                outcome = block()
+                completed = true
+            }
+        }
+        if (!completed) throw org.tsuyomi.core.network.HostNetworkException(org.tsuyomi.core.network.HostNetworkError.TIMEOUT)
+        @Suppress("UNCHECKED_CAST")
+        return outcome as T
     } finally { owner.charge(System.nanoTime() - started) }
 }
 
@@ -431,7 +448,19 @@ internal suspend fun <T> transientRead(request: org.tsuyomi.shared.sourcecontrac
     budget?.admitRequest(request)
     while (true) {
         admission()
-        try { return block() }
+        try {
+            val value = block()
+            if (enabled && budget != null &&
+                request?.method == org.tsuyomi.shared.sourcecontract.NetworkMethod.GET &&
+                value is org.tsuyomi.shared.sourcecontract.SourceNetworkResponse &&
+                value.status in CLOUDFLARE_TRANSIENT_STATUSES &&
+                budget.consumeTransient()
+            ) {
+                admission()
+                continue
+            }
+            return value
+        }
         catch (failure: org.tsuyomi.core.network.HostNetworkException) {
             if (!enabled || budget == null || failure.error !in setOf(org.tsuyomi.core.network.HostNetworkError.OFFLINE,
                     org.tsuyomi.core.network.HostNetworkError.TIMEOUT, org.tsuyomi.core.network.HostNetworkError.TRANSPORT) ||

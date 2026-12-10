@@ -477,7 +477,7 @@ private fun LibraryRootItem.nodeModel(): RootNodeModel? = when (this) {
             mirror.count == null -> "网站收藏 · 状态未确认"
             else -> "网站收藏 · ${mirror.count} 本"
         },
-        icon = TsuyomiIcons.Mirror,
+        icon = mirror.icon ?: TsuyomiIcons.Mirror,
         mirror = true,
     )
     is LibraryRootItem.Book -> null

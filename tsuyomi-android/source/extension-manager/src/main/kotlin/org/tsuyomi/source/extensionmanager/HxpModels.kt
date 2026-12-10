@@ -151,6 +151,7 @@ data class HxpManifest(
     val displayName: String,
     val summary: String,
     val homepage: String?,
+    val icon: String? = null,
     val hostApiMinInclusive: SemanticVersion,
     val hostApiMaxExclusive: SemanticVersion,
     val entry: String,
@@ -260,6 +261,7 @@ class VerifiedHxpPackage(
     archiveBytes: ByteArray,
     entryModuleBytes: ByteArray,
     val sourcePolicy: SourcePolicyV1? = null,
+    val icon: HxpMonochromeSvgIcon? = null,
     /** Exact closed manifest capabilities, captured by the verifier rather than reconstructed. */
     internal val canonicalCapabilitiesJson: String? = null,
     internal val canonicalResourceLimitsJson: String? = null,

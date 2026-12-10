@@ -38,7 +38,7 @@ internal object Phase2SourceGateway {
             context = context,
             packageInfo = packageInfo,
             nativeTransport = nativeTransport(context, packageInfo),
-            verifiedGetTransport = if (SourceGatewayFactory.verifiedGetAllowed(context, packageInfo)) VerifiedBrowserGetTransport(
+            verifiedGetTransport = if (origins.isNotEmpty()) VerifiedBrowserGetTransport(
                 context = context,
                 sourceId = packageInfo.manifest.sourceId.value,
                 allowedOrigins = origins,

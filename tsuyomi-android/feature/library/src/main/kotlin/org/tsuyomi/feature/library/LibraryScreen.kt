@@ -33,6 +33,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -86,6 +87,7 @@ data class LibraryMirrorShortcut(
     val count: Int?,
     val frozen: Boolean,
     val dropUnavailableReason: String? = null,
+    val icon: ImageVector? = null,
 )
 
 enum class LocalRemoveScope {

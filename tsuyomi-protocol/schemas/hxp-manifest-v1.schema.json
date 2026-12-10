@@ -17,7 +17,8 @@
       "properties": {
         "name": { "type": "string", "minLength": 1, "maxLength": 128 },
         "summary": { "type": "string", "minLength": 1, "maxLength": 512 },
-        "homepage": { "type": "string", "format": "uri" }
+        "homepage": { "type": "string", "format": "uri" },
+        "icon": { "type": "string", "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$))[A-Za-z0-9._/-]+\\.svg$", "maxLength": 512 }
       }
     },
     "hostApi": {

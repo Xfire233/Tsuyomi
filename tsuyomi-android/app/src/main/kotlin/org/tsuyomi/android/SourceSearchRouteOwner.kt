@@ -80,6 +80,7 @@ internal class SourceSearchRouteOwner(
         val request: SourceSearchRequest,
         val descriptor: SourceSearchDescriptor?,
         val name: String,
+        val initialLegs: List<SourceSearchKind>,
     )
 
     // A new invocation starts with a new envelope even when it executes the same draft.
@@ -92,7 +93,11 @@ internal class SourceSearchRouteOwner(
         var coverCache: SourceCoverCache? = null
         var coverPresenter by mutableStateOf<SourceCoverPresenter?>(null)
         var coverJob: Job? = null
-        var cursor: String? = null
+        val initialLegs = ArrayDeque<SourceSearchKind>()
+        val legCursors = ArrayDeque<Pair<SourceSearchKind, String>>()
+        fun hasContinuation(): Boolean = initialLegs.isNotEmpty() || legCursors.isNotEmpty()
+        fun takeNextContinuation(): Pair<SourceSearchKind, String?>? =
+            initialLegs.removeFirstOrNull()?.let { it to null } ?: legCursors.removeFirstOrNull()
         val seenCursors = hashSetOf<String>()
         val admitted = linkedMapOf<BookIdentity.Remote, SourceBookSummary>()
         @Volatile var request: SourceSearchRequest? = null
@@ -100,6 +105,8 @@ internal class SourceSearchRouteOwner(
         var failure: SourceException? = null
         var retryReady = false
         var pending = false
+        var retryQueued = false
+        var drainingInitialLegs = false
         var exhausted = false
         @Volatile var expired = false
         var offline = false
@@ -152,7 +159,7 @@ internal class SourceSearchRouteOwner(
             val sourceId = child.source.lease.sourceId
             val paused = child.paused
             val request = child.request
-            if (paused != null && paused.step == 0 && request != null && request.cursor == null && !child.expired) {
+            if (paused != null && paused.step == 0 && request != null && request.cursor == null && child.legCursors.isEmpty() && !child.expired) {
                 retiredVerifications[sourceId] = RetiredVerification(
                     revision = revision,
                     requestId = request.requestId,
@@ -162,6 +169,7 @@ internal class SourceSearchRouteOwner(
                     request = request,
                     descriptor = child.descriptor,
                     name = child.name,
+                    initialLegs = child.initialLegs.toList(),
                 )
             } else {
                 retiredVerifications.remove(sourceId)
@@ -337,12 +345,13 @@ internal class SourceSearchRouteOwner(
     private fun exclusion(option: SearchSourceOption, draft: SearchDraft): String? {
         option.unavailableReason?.let { return it }
         val descriptor = option.descriptor ?: return "来源需要升级以支持搜索"
-        if (draft.kind !in descriptor.queryKinds) return "来源不支持此查询方式"
+        val authorKeywordFallback = usesAuthorKeywordFallback(descriptor, draft)
+        if (!authorKeywordFallback && draft.kind !in descriptor.queryKinds) return "来源不支持此查询方式"
         if (draft.authorBindingInvalid) return "需要选择作者查询方式"
-        if (draft.kind == SourceSearchKind.AUTHOR) {
+        if (draft.kind == SourceSearchKind.AUTHOR && !authorKeywordFallback) {
             val author = draft.authorReference
-            if (author?.id != null && author.sourceId != option.sourceId) return "作者编号仅适用于原来源；可按作者名搜索"
-            if (descriptor.authorRequiresId && (author?.id == null || author.sourceId != option.sourceId)) return "此来源需要来源绑定的作者编号"
+            if (author?.id != null && author.sourceId != option.sourceId) return "发帖者编号仅适用于原来源；可按作者名搜索"
+            if (descriptor.authorRequiresId && (author?.id == null || author.sourceId != option.sourceId)) return "此来源需要来源绑定的发帖者编号"
         }
         val common = draft.commonFilters.filterNot { it.key == "period" && it.value == "all" }
         for ((id, value) in common) {
@@ -442,9 +451,11 @@ internal class SourceSearchRouteOwner(
                         refresh()
                         return@withPermit
                     }
-                    val child = Child(source, requireNotNull(option.descriptor), option.name)
+                    val descriptor = requireNotNull(option.descriptor)
+                    val child = Child(source, descriptor, option.name)
+                    child.initialLegs.addAll(initialSearchKinds(descriptor, draft))
                     children[option.sourceId] = child
-                    execute(child, expected, cursor = null)
+                    drainInitialLegs(child, expected)
                 }
             } }.joinAll() }
             if (current(expected) && children.isNotEmpty() && children.values.all { it.failure?.code == SourceErrorCode.INVALID_SEARCH_INPUT }) {
@@ -478,18 +489,35 @@ internal class SourceSearchRouteOwner(
         putAll(draft.sourceFilters[child.source.lease.sourceId].orEmpty())
     }
 
+    private suspend fun drainInitialLegs(child: Child, expected: Long) {
+        child.drainingInitialLegs = true
+        try {
+            while (current(expected) && children[child.source.lease.sourceId] === child &&
+                !child.expired && !child.pending && child.failure == null &&
+                terminalPhase != SearchPhase.CAPPED && child.initialLegs.isNotEmpty()
+            ) {
+                execute(child, expected, cursor = null, requestKind = child.initialLegs.removeFirst())
+            }
+        } finally {
+            child.drainingInitialLegs = false
+        }
+    }
+
     private suspend fun execute(
         child: Child,
         expected: Long,
         cursor: String?,
+        requestKind: SourceSearchKind? = null,
         resume: PausedSourceSearch? = null,
         snapshot: CapturedVerifiedPage? = null,
     ) {
         if (!current(expected) || child.pending || child.expired || terminalPhase == SearchPhase.CAPPED) return
         val draft = applied ?: return
+        val effectiveKind = requestKind ?: draft.kind
         val request = if (resume != null) resume.request else SourceSearchRequest(
-            sourceId = child.source.lease.sourceId, requestId = "q${expected}-p${++attempt}", kind = draft.kind,
-            value = draft.query, authorId = draft.authorReference?.takeIf { it.sourceId == child.source.lease.sourceId }?.id,
+            sourceId = child.source.lease.sourceId, requestId = "q${expected}-p${++attempt}", kind = effectiveKind,
+            value = draft.query,
+            authorId = if (effectiveKind == SourceSearchKind.AUTHOR) draft.authorReference?.takeIf { it.sourceId == child.source.lease.sourceId }?.id else null,
             filters = compiled(child, draft), cursor = cursor,
         )
         child.request = request
@@ -532,7 +560,16 @@ internal class SourceSearchRouteOwner(
             if (!valid(child, expected) || child.request !== request || child.expired) return
             child.failure = failure
             child.paused = child.client?.paused(request.requestId)
-            child.message = failureMessage(failure)
+            child.message = if (failure.code == SourceErrorCode.RATE_LIMITED &&
+                draft.kind == SourceSearchKind.AUTHOR &&
+                request.kind == SourceSearchKind.KEYWORD &&
+                draft.authorReference?.id != null &&
+                child.admitted.isNotEmpty()
+            ) {
+                "已加载发帖者结果；作者名关键词匹配触发来源频率限制，请稍后明确重试"
+            } else {
+                failureMessage(failure)
+            }
             if (failure.code == SourceErrorCode.SEARCH_CURSOR_EXPIRED || failure.code == SourceErrorCode.SEARCH_RECOVERY_EXPIRED) expire(child)
         } catch (failure: SourceProjectionException) {
             if (!valid(child, expected) || child.request !== request || child.expired) return
@@ -587,7 +624,7 @@ internal class SourceSearchRouteOwner(
                 if (!canAdmit(sizes)) {
                     if (claimForeground == null) {
                         terminalPhase = SearchPhase.CAPPED
-                        child.cursor = null
+                        child.initialLegs.clear(); child.legCursors.clear()
                         child.message = capMessage
                     }
                     return@publishPage
@@ -615,26 +652,33 @@ internal class SourceSearchRouteOwner(
     }
 
     private fun advance(child: Child, request: SourceSearchRequest, next: String?) {
-        child.exhausted = next == null
         when {
-            next == null -> { child.cursor = null; child.message = "已完成" }
+            next == null -> Unit
             books.size == SourceSearchStore.MaxItems || normalizedBytes + 2 + (books.size - 1).coerceAtLeast(0) == SourceSearchStore.MaxBytes -> {
                 terminalPhase = SearchPhase.CAPPED
-                child.cursor = null; child.message = capMessage
+                child.initialLegs.clear(); child.legCursors.clear()
+                child.message = capMessage
                 child.client?.close(); child.client = null
             }
-            next == request.cursor || next in child.seenCursors -> {
-                child.cursor = null; child.expired = true; child.message = "来源返回重复续页，请重新搜索"
+            next == request.cursor || "${request.kind.wireValue}:$next" in child.seenCursors -> {
+                child.initialLegs.clear(); child.legCursors.clear()
+                child.expired = true; child.message = "来源返回重复续页，请重新搜索"
                 child.client?.close(); child.client = null
             }
             child.seenCursors.size >= MaxContinuationCursors -> {
                 terminalPhase = SearchPhase.CAPPED
                 capMessage = "已达到来源分页上限，请重新搜索"
-                child.cursor = null; child.message = capMessage
+                child.initialLegs.clear(); child.legCursors.clear()
+                child.message = capMessage
                 child.client?.close(); child.client = null
             }
-            else -> { child.seenCursors.add(next); child.cursor = next }
+            else -> {
+                child.seenCursors.add("${request.kind.wireValue}:$next")
+                child.legCursors.addLast(request.kind to next)
+            }
         }
+        child.exhausted = !child.expired && terminalPhase != SearchPhase.CAPPED && !child.hasContinuation()
+        if (next == null && child.exhausted) child.message = "已完成"
     }
 
     private fun probeOffline(child: Child, draft: SearchDraft, expected: Long) {
@@ -703,8 +747,14 @@ internal class SourceSearchRouteOwner(
         operation = currentCoroutineContext()[Job]
         var saves = emptyList<Job>()
         try {
-            coroutineScope { children.values.filter { it.cursor != null && it.failure == null && !it.expired }.map { child -> launch {
-                jobs.withPermit { execute(child, expected, child.cursor) }
+            coroutineScope { children.values.filter { it.hasContinuation() && it.failure == null && !it.expired }.map { child -> launch {
+                jobs.withPermit {
+                    if (!current(expected) || children[child.source.lease.sourceId] !== child ||
+                        child.pending || child.expired || child.failure != null || terminalPhase == SearchPhase.CAPPED
+                    ) return@withPermit
+                    val (nextKind, nextCursor) = child.takeNextContinuation() ?: return@withPermit
+                    execute(child, expected, nextCursor, requestKind = nextKind)
+                }
             } }.joinAll() }
             if (current(expected)) saves = children.values.mapNotNull { it.cacheSave }
         } finally {
@@ -719,12 +769,31 @@ internal class SourceSearchRouteOwner(
             child.coverPresenter?.retryFailedVisible()
             ensureCoverRepository(child)
         }
-        if (child.pending || child.expired || (child.failure == null && !child.retryReady) || terminalPhase == SearchPhase.CAPPED) return
+        if (child.pending || child.retryQueued || child.expired || (child.failure == null && !child.retryReady) || terminalPhase == SearchPhase.CAPPED) return
         val expected = revision
         val failedRequest = child.request
-        jobs.withPermit {
-            if (child.request === failedRequest && (child.failure != null || child.retryReady))
-                execute(child, expected, failedRequest?.cursor)
+        child.retryQueued = true
+        refresh(updateItems = false)
+        try {
+            jobs.withPermit {
+                if (current(expected) && child.request === failedRequest && (child.failure != null || child.retryReady)) {
+                    if (child.failure != null && failedRequest?.cursor == null && child.admitted.isEmpty()) {
+                        val stale = child.client
+                        child.client = null
+                        stale?.closeAndAwait()
+                    }
+                    child.drainingInitialLegs = true
+                    try {
+                        execute(child, expected, failedRequest?.cursor, requestKind = failedRequest?.kind ?: applied?.kind ?: SourceSearchKind.KEYWORD)
+                        drainInitialLegs(child, expected)
+                    } finally {
+                        child.drainingInitialLegs = false
+                    }
+                }
+            }
+        } finally {
+            child.retryQueued = false
+            if (current(expected)) refresh(updateItems = false)
         }
         child.cacheSave?.join()
     }
@@ -775,7 +844,7 @@ internal class SourceSearchRouteOwner(
                     synchronized(admissionLock) { child.cacheAllowed = false }
                     child.cacheSave?.cancel()
                     recordAdmittedCache(sourceId, proof)
-                    child.cursor = null; child.paused = null; child.failure = null; child.offline = true; child.expired = true
+                    child.initialLegs.clear(); child.legCursors.clear(); child.paused = null; child.failure = null; child.offline = true; child.expired = true
                     child.client?.close(); child.client = null
                     child.message = "离线结果不含续页，请重新搜索以更新"
                     attemptFailures.remove(sourceId)
@@ -826,7 +895,7 @@ internal class SourceSearchRouteOwner(
         return jobs.withPermit {
             if (!bindingCurrent(binding, child)) return@withPermit VerifiedPageUseResult(false)
             val before = child.cacheVersion
-            execute(child, binding.revision, child.request?.cursor, paused, snapshot)
+            execute(child, binding.revision, child.request?.cursor, resume = paused, snapshot = snapshot)
             if (!current(binding.revision) || children[binding.sourceId] !== child) return@withPermit VerifiedPageUseResult(false)
             if (!child.expired) child.coverPresenter?.retryFailedVisible()
             VerifiedPageUseResult(child.cacheVersion != before && child.failure == null && !child.expired, child.failure?.diagnostic)
@@ -880,7 +949,7 @@ internal class SourceSearchRouteOwner(
             if (currentActive.paused?.step?.let { it > 0 } == true || replacement == null ||
                 replacement.lease.packageSha256 != currentActive.source.lease.packageSha256 ||
                 replacement.lease.sourceGeneration != currentActive.source.lease.sourceGeneration ||
-                currentActive.request?.cursor != null) {
+                currentActive.request?.cursor != null || currentActive.legCursors.isNotEmpty()) {
                 expire(currentActive)
                 presenter?.close()
             } else {
@@ -895,6 +964,7 @@ internal class SourceSearchRouteOwner(
                     saveAppliedReceipt()
                     presenter?.close()
                 }
+                renewed.initialLegs.addAll(currentActive.initialLegs)
                 renewed.request = currentActive.request
                 renewed.retryReady = true
                 renewed.message = "登录已返回，请重试此来源"
@@ -906,6 +976,7 @@ internal class SourceSearchRouteOwner(
             replacement.lease.packageSha256 == currentRetired.packageSha256 &&
             replacement.lease.sourceGeneration == currentRetired.sourceGeneration) {
             val renewed = Child(replacement, currentRetired.descriptor, currentRetired.name)
+            renewed.initialLegs.addAll(currentRetired.initialLegs)
             renewed.request = currentRetired.request
             renewed.retryReady = true
             renewed.message = "登录已返回，请重试此来源"
@@ -1010,7 +1081,7 @@ internal class SourceSearchRouteOwner(
     }
 
     private fun expire(child: Child) {
-        child.expired = true; child.cursor = null; child.paused = null
+        child.expired = true; child.initialLegs.clear(); child.legCursors.clear(); child.paused = null
         synchronized(admissionLock) { child.cacheAllowed = false }
         child.cacheSave?.cancel()
         child.client?.close(); child.client = null
@@ -1034,7 +1105,7 @@ internal class SourceSearchRouteOwner(
         retiredVerifications.clear()
         children.values.forEach {
             it.cacheProbe?.cancel(); it.cacheSave?.cancel(); it.client?.close()
-            it.client = null; it.paused = null; it.cursor = null; closeCovers(it)
+            it.client = null; it.paused = null; it.initialLegs.clear(); it.legCursors.clear(); closeCovers(it)
         }
         children.clear()
     }
@@ -1127,21 +1198,27 @@ internal class SourceSearchRouteOwner(
         val intent = normalizedDraft(draft)
         val missingSources = draft.selectedSourceIds.orEmpty().filter { id -> uiState.sources.none { it.sourceId == id } }
             .map { id -> SearchSourceOption(id, id, unavailableReason = "来源未安装或不再受信任") }
-        val options = (uiState.sources + missingSources).map { it.copy(exclusionReason = if (selected(it, draft)) exclusion(it, draft) else null) }
+        val options = (uiState.sources + missingSources).map { option ->
+            val reason = if (selected(option, draft)) exclusion(option, draft) else null
+            val note = if (option.unavailableReason == null && reason == null) {
+                option.descriptor?.let { searchSourceModeNote(it, draft) }
+            } else null
+            option.copy(exclusionReason = reason, modeNote = note)
+        }
         val statuses = children.values.map { child ->
             val attemptedFailure = attemptFailures[child.source.lease.sourceId]?.status
-            val failureReason = attemptedFailure?.failureReason ?: child.failure?.takeUnless { child.pending || child.expired }?.let(::failureMessage)
+            val failureReason = attemptedFailure?.failureReason ?: child.failure?.takeUnless { child.pending || child.expired }?.let { child.message ?: failureMessage(it) }
             SearchSourceStatus(
                 sourceId = child.source.lease.sourceId, name = attemptedFailure?.name ?: child.name, itemCount = child.admitted.size,
                 message = attemptedFailure?.message ?: failureReason ?: child.message,
-                retryAvailable = terminalPhase != SearchPhase.CAPPED && (child.failure != null || child.retryReady) && !child.expired && !child.pending,
+                retryAvailable = terminalPhase != SearchPhase.CAPPED && (child.failure != null || child.retryReady) && !child.expired && !child.pending && !child.retryQueued,
                 verificationAvailable = verification(child.source.lease.sourceId) != null,
-                offlineAvailable = child.offlineAvailable && !child.pending, actionPending = child.pending,
+                offlineAvailable = child.offlineAvailable && !child.pending && !child.retryQueued, actionPending = child.pending || child.retryQueued,
                 failureReason = failureReason,
                 cacheSaveFailed = child.cacheSaveFailed,
             )
         } + attemptFailures.values.mapNotNull { it.status.takeIf { status -> status.sourceId !in children } }
-        val pending = children.values.any { it.pending }
+        val pending = children.values.any { it.pending || it.retryQueued }
         val phase = terminalPhase ?: when {
             pending || operation?.isActive == true -> SearchPhase.WORKING
             applied == null -> SearchPhase.IDLE
@@ -1159,8 +1236,9 @@ internal class SourceSearchRouteOwner(
             statuses = statuses, phase = phase,
             submitEnabled = reason == null, submitDisabledReason = reason, draftChanged = applied != null && applied != intent,
             loadingMore = pending && books.isNotEmpty(),
-            canLoadMore = terminalPhase == null && children.values.any { it.cursor != null && !it.expired && it.failure == null },
-            canResearch = applied != null && !pending && (phase in setOf(SearchPhase.CANCELLED, SearchPhase.EXPIRED, SearchPhase.OFFLINE, SearchPhase.CAPPED)),
+            canLoadMore = terminalPhase == null && !pending && operation?.isActive != true &&
+                children.values.any { !it.drainingInitialLegs && it.hasContinuation() && !it.expired && it.failure == null },
+            canResearch = applied != null && !pending && (phase in setOf(SearchPhase.FAILED, SearchPhase.CANCELLED, SearchPhase.EXPIRED, SearchPhase.OFFLINE, SearchPhase.CAPPED)),
             statusMessage = when (phase) {
                 SearchPhase.CAPPED -> capMessage
                 SearchPhase.EXPIRED -> "续页或验证会话已失效，请重新搜索"
@@ -1246,5 +1324,43 @@ internal class SearchVerificationBinding(
     val requestUrl: String? get() = paused?.takeIf { it.automaticResumeAllowed }?.networkRequest?.url
     val foregroundPageEligible: Boolean get() = paused?.foregroundPageEligible == true
     override fun toString() = "SearchVerificationBinding(redacted)"
+}
+
+internal const val AUTHOR_KEYWORD_MODE_NOTE = "将按关键词搜索作者名"
+internal const val AUTHOR_UID_AND_KEYWORD_MODE_NOTE = "将同时按发帖者编号与作者名关键词搜索"
+
+/** Bound poster-UID author searches also run fuzzy keyword matching on sources supporting both. */
+internal fun usesBoundAuthorWithKeyword(descriptor: SourceSearchDescriptor, draft: SearchDraft): Boolean {
+    if (draft.kind != SourceSearchKind.AUTHOR || draft.authorBindingInvalid) return false
+    val author = draft.authorReference ?: return false
+    if (author.id == null || author.sourceId != descriptor.sourceId) return false
+    return descriptor.authorRequiresId &&
+        SourceSearchKind.AUTHOR in descriptor.queryKinds &&
+        SourceSearchKind.KEYWORD in descriptor.queryKinds
+}
+
+/** Unbound work-author searches fall back to keyword search when a source has no name-based author mode. */
+internal fun usesAuthorKeywordFallback(descriptor: SourceSearchDescriptor, draft: SearchDraft): Boolean {
+    if (draft.kind != SourceSearchKind.AUTHOR || draft.authorBindingInvalid) return false
+    if (draft.authorReference?.id != null) return false
+    if (SourceSearchKind.KEYWORD !in descriptor.queryKinds) return false
+    return SourceSearchKind.AUTHOR !in descriptor.queryKinds || descriptor.authorRequiresId
+}
+
+internal fun searchSourceModeNote(descriptor: SourceSearchDescriptor, draft: SearchDraft): String? = when {
+    usesBoundAuthorWithKeyword(descriptor, draft) -> AUTHOR_UID_AND_KEYWORD_MODE_NOTE
+    usesAuthorKeywordFallback(descriptor, draft) -> AUTHOR_KEYWORD_MODE_NOTE
+    else -> null
+}
+
+/**
+ * UID-bound forum author searches run the exact poster-UID `author` leg followed by `keyword`
+ * matching for the display name so original authors who post directly and threads naming them
+ * merge within one child and deduplicate by identity.
+ */
+internal fun initialSearchKinds(descriptor: SourceSearchDescriptor, draft: SearchDraft): List<SourceSearchKind> = when {
+    usesBoundAuthorWithKeyword(descriptor, draft) -> listOf(SourceSearchKind.AUTHOR, SourceSearchKind.KEYWORD)
+    usesAuthorKeywordFallback(descriptor, draft) -> listOf(SourceSearchKind.KEYWORD)
+    else -> listOf(draft.kind)
 }
 

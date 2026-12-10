@@ -184,6 +184,10 @@ class HxpArchiveVerifier(
                 val sourcePolicy = entries[SourcePolicyV1.ASSET_PATH]?.let {
                     SourcePolicyV1Parser.parse(it, manifest, authenticatedPublisher)
                 }
+                val icon = manifest.icon?.let { iconPath ->
+                    val iconBytes = entries[iconPath] ?: fail(HxpVerificationError.MISSING_REQUIRED_FILE)
+                    HxpMonochromeSvgIconParser.parse(iconBytes)
+                }
                 if (manifest.capabilities.updateCheck?.nativeRouting != null && sourcePolicy == null) {
                     fail(HxpVerificationError.CAPABILITY_POLICY_VIOLATION)
                 }
@@ -198,6 +202,7 @@ class HxpArchiveVerifier(
                     archiveBytes = archiveBytes,
                     entryModuleBytes = entries.getValue(manifest.entry),
                     sourcePolicy = sourcePolicy,
+                    icon = icon,
                     canonicalCapabilitiesJson = manifestJson?.get("capabilities")?.toString(),
                     canonicalResourceLimitsJson = manifestJson?.get("resourceLimits")?.toString(),
                 )

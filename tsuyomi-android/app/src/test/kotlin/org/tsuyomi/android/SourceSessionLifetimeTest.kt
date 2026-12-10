@@ -35,7 +35,7 @@ class SourceSessionLifetimeTest {
 
     private fun pkg(source: String = "org.tsuyomi.test", hash: Char = 'a'): VerifiedHxpPackage {
         val manifest = HxpManifest(
-            SourceId(source), SemanticVersion.parse("1.0.0"), "Session fixture", "Lifecycle only", "https://example.org",
+            SourceId(source), SemanticVersion.parse("1.0.0"), "Session fixture", "Lifecycle only", "https://example.org", null,
             SemanticVersion.parse("1.0.0"), SemanticVersion.parse("2.0.0"), "index.mjs", "a".repeat(64),
             mapOf("index.mjs" to "a".repeat(64)), null,
             HxpCapabilities(HxpNetworkCapability(setOf(HttpsOrigin("https://example.org")), 1, 5_000, 1_048_576),
