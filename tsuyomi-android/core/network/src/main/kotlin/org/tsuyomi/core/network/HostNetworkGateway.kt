@@ -106,6 +106,8 @@ data class HostHttpRequest(
     val maxResponseBytes: Int,
     /** Native only: invoked once after connection/TLS validation, immediately before HTTP bytes. */
     val nativeAcceptance: (suspend () -> Unit)? = null,
+    /** Isolates background media fetches from the source document OkHttp dispatcher and pool. */
+    val media: Boolean = false,
 )
 
 /**
@@ -400,7 +402,7 @@ class HostNetworkGateway(
             val response = try {
                 publicTransport.executePublicResource(HostHttpRequest(current, NetworkMethod.GET,
                     mapOf("Accept" to "image/jpeg,image/png;q=0.9,image/webp;q=0.9"), DecodeMode.AUTO,
-                    null, null, grant.requestTimeoutMs, grant.maxResponseBytes))
+                    null, null, grant.requestTimeoutMs, grant.maxResponseBytes, media = true))
             } catch (failure: HostNetworkException) { throw failure }
             catch (failure: Throwable) { throwTransportFailure(failure) }
             admission()
@@ -465,6 +467,7 @@ class HostNetworkGateway(
                         referrer = referrer?.takeIf { it.asHttpsOrigin() == current.asHttpsOrigin() },
                         timeoutMs = grant.requestTimeoutMs,
                         maxResponseBytes = grant.maxResponseBytes,
+                        media = true,
                     ),
                 ) as? HostHttpResponse ?: throw HostNetworkException(HostNetworkError.DECODE)
             } catch (error: HostNetworkException) {

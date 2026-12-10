@@ -18,8 +18,11 @@ import java.net.URI
 import java.util.Locale
 import java.util.concurrent.CancellationException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SNIHostName
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
@@ -30,7 +33,10 @@ import kotlinx.coroutines.withContext
 import okhttp3.Authenticator
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.Connection
+import okhttp3.ConnectionPool
 import okhttp3.CookieJar
+import okhttp3.Dispatcher
 import okhttp3.Dns
 import okhttp3.EventListener
 import okhttp3.Handshake
@@ -159,7 +165,7 @@ class PinnedHttpsHostTransport internal constructor(
                     try {
                         val pins = suppliedPins?.let { admitAddresses(target.host, target.isIpLiteral, it, trace) }
                         ensureRequestCurrent(started, timeout)
-                        exchange(request, target, pins, native, started, timeout, trace)
+                        exchange(request, target, pins, native, resource || request.media, started, timeout, trace)
                     } finally { watchdog.cancel() }
                 }
             }
@@ -191,13 +197,23 @@ class PinnedHttpsHostTransport internal constructor(
     }
 
     private suspend fun exchange(request: HostHttpRequest, target: Target, pins: Pins?, native: Boolean,
-        started: Long, timeout: Int, trace: SourceReadTrace.Handle?): HostHttpResponse {
+        media: Boolean, started: Long, timeout: Int, trace: SourceReadTrace.Handle?): HostHttpResponse {
         val context = currentCoroutineContext()
         var exchanges = 0
         var originalHeaders: Headers? = null
         var connects = 0
+        val activeConnection = AtomicReference<Connection?>()
+        val timedOut = AtomicBoolean()
+        fun closeActiveConnection() {
+            timedOut.set(true)
+            val connection = activeConnection.getAndSet(null)
+            if (!media || connection?.protocol() != Protocol.HTTP_2) {
+                runCatching { connection?.socket()?.close() }
+            }
+        }
         val dns = PinnedDns(target.host, target.isIpLiteral, pins?.addresses)
-        val builder = client.newBuilder()
+        val baseClient = if (media && client === DEFAULT_CLIENT) MEDIA_CLIENT else client
+        val builder = baseClient.newBuilder()
             .dns(dns)
             .proxySelector(singleRouteProxySelector)
             .protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
@@ -219,6 +235,8 @@ class PinnedHttpsHostTransport internal constructor(
             try {
                 if (++exchanges != 1) throw HostNetworkException(HostNetworkError.TRANSPORT)
                 val connection = chain.connection() ?: throw HostNetworkException(HostNetworkError.TRANSPORT)
+                activeConnection.set(connection)
+                if (timedOut.get()) closeActiveConnection()
                 val route = connection.route()
                 trace?.connection(if (connection.protocol() == Protocol.HTTP_2) SourceReadTrace.Protocol.HTTP_2
                     else SourceReadTrace.Protocol.HTTP_1_1, reused = connects == 0)
@@ -289,6 +307,7 @@ class PinnedHttpsHostTransport internal constructor(
             val result = suspendCancellableCoroutine<HostHttpResponse> { continuation ->
                 continuation.invokeOnCancellation {
                     trace?.cancelled(SourceReadTrace.reason(it ?: CancellationException()), owned = true)
+                    if (shouldCloseConnection(it)) closeActiveConnection()
                     call.cancel()
                 }
                 call.enqueue(object : Callback {
@@ -296,6 +315,7 @@ class PinnedHttpsHostTransport internal constructor(
                         val cause = if (e is ExchangeFailure) e.failure else e
                         trace?.failure(cause)
                         val failure = transportFailure(cause, native)
+                        if (shouldCloseConnection(failure)) closeActiveConnection()
                         continuation.resumeWith(Result.failure(failure))
                     }
                     override fun onResponse(call: Call, response: Response) {
@@ -306,7 +326,10 @@ class PinnedHttpsHostTransport internal constructor(
                             trace?.failure(failure)
                             throw transportFailure(failure, native)
                         }
-                        if (result.isFailure) call.cancel()
+                        if (result.isFailure) {
+                            if (shouldCloseConnection(result.exceptionOrNull())) closeActiveConnection()
+                            call.cancel()
+                        }
                         response.close()
                         continuation.resumeWith(result)
                     }
@@ -316,12 +339,24 @@ class PinnedHttpsHostTransport internal constructor(
             trace?.pass(SourceReadTrace.Stage.RESPONSE_COMPLETE)
             completed = true
             result
+        } catch (failure: Throwable) {
+            if (shouldCloseConnection(failure)) closeActiveConnection()
+            throw failure
         } finally {
             if (!completed) call.cancel()
-            // Completion releases the response; reusable sockets remain owned by OkHttp's pool.
+            // Completion releases the response; failed or timed-out sockets are closed so retries dial fresh TLS.
             trace?.cleanup(owned = true, open = null)
         }
     }
+
+    private fun shouldCloseConnection(failure: Throwable?): Boolean =
+        failure is HostRequestDeadlineExceeded ||
+            failure is TimeoutCancellationException ||
+            (failure is HostNetworkException && failure.error in setOf(
+                HostNetworkError.TIMEOUT,
+                HostNetworkError.TRANSPORT,
+                HostNetworkError.OFFLINE,
+            ))
 
     private fun transportFailure(failure: Throwable, native: Boolean): Throwable = when (failure) {
         is InterruptedIOException -> HostNetworkException(HostNetworkError.TIMEOUT)
@@ -557,10 +592,22 @@ class PinnedHttpsHostTransport internal constructor(
     }
 
     private companion object {
-        val DEFAULT_CLIENT by lazy { OkHttpClient() }
+        val DEFAULT_CLIENT by lazy {
+            OkHttpClient.Builder()
+                .connectionPool(ConnectionPool(5, 30, TimeUnit.SECONDS))
+                .pingInterval(15, TimeUnit.SECONDS)
+                .build()
+        }
+        val MEDIA_CLIENT by lazy {
+            OkHttpClient.Builder()
+                .dispatcher(Dispatcher().apply { maxRequestsPerHost = 8 })
+                .connectionPool(ConnectionPool(8, 30, TimeUnit.SECONDS))
+                .pingInterval(15, TimeUnit.SECONDS)
+                .build()
+        }
         const val HTTPS_PORT = 443
-        const val CONNECT_TIMEOUT_MS = 5_000
-        const val MAX_TOTAL_TIMEOUT_MS = 20_000
+        const val CONNECT_TIMEOUT_MS = 15_000
+        const val MAX_TOTAL_TIMEOUT_MS = 120_000
         const val MAX_RESPONSE_HEADER_BYTES = 16 * 1024
         const val MAX_RESPONSE_LINE_BYTES = 8 * 1024
         const val MAX_RESPONSE_HEADERS = 128

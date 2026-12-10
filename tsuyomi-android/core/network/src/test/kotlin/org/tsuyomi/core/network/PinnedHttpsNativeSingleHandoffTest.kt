@@ -175,6 +175,22 @@ class PinnedHttpsNativeSingleHandoffTest {
         }
     }
 
+    @Test fun http2TimeoutClosesSocketSoNextReadDialsFreshConnection() = runBlocking {
+        LoopbackHostTls(http2 = true, holdFirstResponse = true).use { tls ->
+            val pinned = transport(tls)
+            var accepted = 0
+            val read = request { accepted++ }.copy(method = NetworkMethod.GET, body = null, timeoutMs = 400)
+            rejected(HostNetworkError.TIMEOUT) { pinned.executeSingleHandoff(read, pins) }
+            val retry = pinned.executeSingleHandoff(read.copy(timeoutMs = 5_000), pins)
+            assertEquals(200, retry.status)
+            assertEquals("ok", retry.bytes.decodeToString())
+            assertEquals(2, accepted)
+            assertEquals(2, tls.httpRequests.get())
+            assertEquals(2, tls.connections.get())
+            assertEquals(2, tls.dials.size)
+        }
+    }
+
     @Test fun http2DisconnectedMutationIsNotReplayedOnAnotherStreamOrConnection() = runBlocking {
         LoopbackHostTls(http2 = true, closeOnReuse = true).use { tls ->
             val pinned = transport(tls)

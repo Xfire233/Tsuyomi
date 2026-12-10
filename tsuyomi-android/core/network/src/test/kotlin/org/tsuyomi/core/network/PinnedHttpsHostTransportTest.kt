@@ -263,6 +263,7 @@ class PinnedHttpsHostTransportTest {
 internal class LoopbackHostTls(
     private val response: String = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
     private val holdResponse: Boolean = false,
+    private val holdFirstResponse: Boolean = false,
     private val keepAlive: Boolean = false,
     private val onFirstHttpByte: () -> Unit = {},
     private val tunnelProxy: Boolean = false,
@@ -471,9 +472,9 @@ internal class LoopbackHostTls(
             if ((type == 0 || type == 1) && flags and 1 != 0) {
                 check(headersSeen.remove(stream))
                 if (closeOnReuse && httpRequests.get() > 0) return
-                httpRequests.incrementAndGet()
+                val requestNumber = httpRequests.incrementAndGet()
                 requestReceived.complete(Unit)
-                if (holdResponse) continue
+                if (holdResponse || holdFirstResponse && requestNumber == 1) continue
                 frame(1, 4, stream, byteArrayOf(0x88.toByte())) // HEADERS, END_HEADERS
                 frame(0, 1, stream, "ok".toByteArray(Charsets.US_ASCII)) // DATA, END_STREAM
             }
