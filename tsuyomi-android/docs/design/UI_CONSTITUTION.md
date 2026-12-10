@@ -1288,7 +1288,7 @@ Licenses: Mihon Apache-2.0; LNReader MIT; Feeder/Read You/Book's Story GPL-3; Hi
 | R-HK-3 | REJECT | Remote/HTTP artwork as trusted identity (no license metadata) | `network/esj_api.dart:12-14` |
 | R-HK-4 | REJECT | Identity inferred from aid text prefix; unknown IDs defaulted to another source | `service/source_favorite_adapter.dart` |
 | R-HK-5 | REJECT | Competing button patterns without a selection rule | `bottom_text_icon_button.dart` vs detail text buttons |
-| R-HK-6 | REJECT (host) / AMENDED 2026-12-10 (`.hxp`) | The Apache-2.0 host (`tsuyomi-android`) must not bundle third-party or legacy source marks (`wenku8.svg`, `esj.svg`, `yamibo.svg`). Per 2026-12-10 maintainer decision, sanitized monochrome derivations (including simplified `esj.svg`) may be carried solely inside their respective `.hxp` extension packages via optional `display.icon`; upstream URL/license/permission records remain pending and required before public redistribution. | `assets/images/source/*.svg` |
+| R-HK-6 | REJECT (host) / AMENDED 2026-12-10 & 2026-12-11 (`.hxp`) | The Apache-2.0 host (`tsuyomi-android`) must not bundle source marks (`wenku8.svg`, `esj.svg`, `yamibo.svg`). Per the 2026-12-10 decision and 2026-12-11 maintainer confirmation that `Hikari-novel-flutter-plus` and these three SVGs are maintainer-authored assets (no pending third-party copyright license record), their sanitized monochrome forms may be carried inside their respective `.hxp` extension packages via optional `display.icon`. | `assets/images/source/*.svg` |
 | R-HK-7 | REJECT | Transparent app bar over backdrop with dense text beneath | `pages/novel_detail/view.dart:78-85` |
 | R-HK-8 | REJECT | Chrome collapse/opacity-only state change on E-ink; 700ms collapse | `pages/home/view.dart` |
 

@@ -255,7 +255,7 @@ Phase 1 必需组件：
 
 - Phase 1 只使用已确认许可的 Material Symbols / Compose `ImageVector`。
 - 不在开源宿主仓（`tsuyomi-android`）中复制、导入或硬编码旧项目的 `wenku8.svg`、`yamibo.svg`、`esj.svg`。
-- 按 2026-12-10 维护者修订：站点图标仅允许作为 `.hxp` 扩展包内可选的受限单色矢量 `display.icon`（纳入 `integrity.files` 校验，缺失回退通用 `TsuyomiIcons.Mirror`）分发；复用旧项目图标（含简化后的 `esj.svg`）公开再分发前仍须补齐上游来源 URL、许可或授权记录。
+- 按 2026-12-10 维护者修订（2026-12-11 权属确认）：`wenku8.svg`、`yamibo.svg`、`esj.svg` 为维护者在自有项目 `Hikari-novel-flutter-plus` 中自制的图标资产，无待补齐的第三方上游版权许可；仍仅作为 `.hxp` 扩展包内可选的受限单色矢量 `display.icon`（纳入 `integrity.files` 校验，缺失回退通用 `TsuyomiIcons.Mirror`）分发，不硬编码进开源宿主仓。
 - 禁止参考或复制 Flutter 的布局、导航、配色、视觉层级、动效和组件实现。
 
 ## 10. 回归准入
