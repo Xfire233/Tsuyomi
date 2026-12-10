@@ -192,6 +192,7 @@ private fun DestinationMenuItem(
 ) {
     TsuyomiMenuItem(
         label = label,
+        leadingIcon = icon,
         onClick = onClick,
         selected = selected,
         modifier = modifier.semantics {

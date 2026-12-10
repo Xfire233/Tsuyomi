@@ -6,6 +6,8 @@ package org.tsuyomi.feature.book
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.BorderStroke
@@ -56,6 +58,7 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.unit.dp
@@ -79,11 +82,13 @@ import org.tsuyomi.core.ui.components.TsuyomiMeasuredTextLine
 import org.tsuyomi.core.ui.components.rememberTsuyomiMeasuredTextLines
 import org.tsuyomi.core.ui.components.TsuyomiIconButton
 import org.tsuyomi.core.ui.components.TsuyomiSplitButton
+import org.tsuyomi.core.ui.components.TsuyomiSplitButtonStyle
 import org.tsuyomi.core.ui.components.TsuyomiOverflowAction
 import org.tsuyomi.core.ui.components.TsuyomiTopBar
 import org.tsuyomi.core.ui.components.TsuyomiTopBarAction
 import org.tsuyomi.core.ui.icons.TsuyomiIcons
 import org.tsuyomi.core.ui.theme.TsuyomiSpacing
+import org.tsuyomi.core.ui.theme.activeAccent
 import org.tsuyomi.core.ui.theme.tsuyomiFocusRing
 import org.tsuyomi.core.ui.theme.link
 
@@ -238,16 +243,24 @@ internal fun DetailIdentityModule(
             destinationMenuItemContent = destinationMenuItemContent,
         )
     }
+    var titleLineCount by remember(detail.title) { androidx.compose.runtime.mutableIntStateOf(1) }
     val identityLayout: @Composable (Boolean, Boolean, Modifier) -> Unit = { includeActions, showMenu, layoutModifier ->
+        val metaUnderCoverState = !eInk && includeActions && titleLineCount >= 3
         Layout(
             modifier = layoutModifier,
             content = {
                 coverContent()
                 Box(Modifier.fillMaxWidth().testTag("detail-title-block")) {
-                    DetailTitle(detail.title, expandedTitle, onToggleExpanded = toggleTitle)
+                    DetailTitle(
+                        titleText = detail.title,
+                        expanded = expandedTitle,
+                        onToggleExpanded = toggleTitle,
+                        onDismissPopup = { titleExpanded = false },
+                        onLineCountChanged = { count -> if (titleLineCount != count) titleLineCount = count },
+                    )
                 }
                 DetailAuthor(detail.author, onSearchAuthor)
-                DetailSourceMetadata(detail.status, detail.lastUpdatedDate)
+                DetailSourceMetadata(detail.status, detail.lastUpdatedDate, compact = metaUnderCoverState)
                 if (includeActions) {
                     DetailRatingControl(localState, onSetRating)
                     libraryAction(showMenu)
@@ -260,7 +273,9 @@ internal fun DetailIdentityModule(
             val textWidth = (width - textX).coerceAtLeast(0)
             val title = measurables[1].measure(Constraints.fixedWidth(textWidth))
             val author = measurables[2].measure(Constraints.fixedWidth(textWidth))
-            val metadata = measurables[3].measure(Constraints.fixedWidth(textWidth))
+            val titleThreeLinesThreshold = (25.sp.toPx() * 2.5f).toInt()
+            val metaUnderCover = !eInk && includeActions && (titleLineCount >= 3 || title.height >= titleThreeLinesThreshold)
+            val metadata = measurables[3].measure(Constraints.fixedWidth(if (metaUnderCover) cover.width else textWidth))
             if (!includeActions) {
                 return@Layout layout(width, maxOf(cover.height, title.height + author.height + metadata.height)) {
                     cover.placeRelative(0, 0)
@@ -271,13 +286,36 @@ internal fun DetailIdentityModule(
             }
             val horizontalGap = TsuyomiSpacing.Xs.roundToPx()
             val fallbackGap = TsuyomiSpacing.Sm.roundToPx()
+            val metaGapBelowCover = 6.dp.roundToPx()
             val ratingFrameHeight = (if (eInk) 48.dp else DetailRatingTargetSize).roundToPx()
             val splitHeight = DetailActionHeight.roundToPx()
             val ratingMinimum = measurables[4].maxIntrinsicWidth(ratingFrameHeight)
             val splitMinimum = measurables[5].maxIntrinsicWidth(splitHeight)
-            val sideContentHeight = title.height + author.height + metadata.height + ratingFrameHeight + splitHeight
+
+            // Compensate vertical glyph whitespace inside text line boxes and the 36dp star touch box
+            // so optical spacing around the 5-star row stays balanced against both metadata and split button.
+            val textTopInset = if (eInk) 0 else 2.dp.roundToPx()
+            val textBottomInset = if (eInk) 0 else 3.dp.roundToPx()
+            val starGlyphVisualPx = if (eInk) 20.dp.roundToPx() else 16.4.dp.roundToPx()
+            val starInset = ((ratingFrameHeight - starGlyphVisualPx) / 2).coerceAtLeast(0)
+
+            val hasTitle = title.height > 0
+            val hasAuthor = author.height > 0
+            val hasMeta = metadata.height > 0
+            val rightHasMeta = hasMeta && !metaUnderCover
+
+            val optTitle = (title.height - textTopInset - textBottomInset).coerceAtLeast(0)
+            val optAuthor = if (hasAuthor) (author.height - textTopInset - textBottomInset).coerceAtLeast(0) else 0
+            val optMeta = if (rightHasMeta) (metadata.height - textTopInset - textBottomInset).coerceAtLeast(0) else 0
+            val optStar = starGlyphVisualPx
+            val opticalSum = optTitle + optAuthor + optMeta + optStar + splitHeight
+            val minGapTitleAuthor = if (hasTitle && hasAuthor) 6.dp.roundToPx() else 0
+            val minGapAuthorMeta = if (hasAuthor && rightHasMeta) 4.dp.roundToPx() else 0
+            val minGapStar = 8.dp.roundToPx()
+            val minRightHeight = textTopInset + opticalSum + minGapTitleAuthor + minGapAuthorMeta + minGapStar * 2
+            val leftHeight = cover.height + if (metaUnderCover && hasMeta) metaGapBelowCover + metadata.height else 0
             val sidePlacement = textWidth >= maxOf(ratingMinimum, splitMinimum) &&
-                (sideContentHeight <= cover.height || (!expandedTitle && fontScale <= 1f))
+                (minRightHeight <= leftHeight || fontScale <= 1f)
             val fallbackHorizontal = !sidePlacement && width >= ratingMinimum + horizontalGap + splitMinimum
             val ratingWidth = if (sidePlacement || fallbackHorizontal) ratingMinimum else width
             val splitWidth = splitMinimum.coerceAtMost(width)
@@ -285,27 +323,45 @@ internal fun DetailIdentityModule(
             val split = measurables[5].measure(Constraints.fixed(splitWidth, splitHeight))
 
             if (sidePlacement) {
-                val columnHeight = maxOf(cover.height, sideContentHeight)
-                val blocks = listOf(1 to title, 2 to author, 3 to metadata, 4 to rating, 5 to split)
-                    .filter { (_, placeable) -> placeable.height > 0 }
-                val remainingHeight = columnHeight - blocks.sumOf { (_, placeable) -> placeable.height }
-                val gapCount = (blocks.size - 1).coerceAtLeast(1)
-                val baseGap = remainingHeight / gapCount
-                val extraGapCount = remainingHeight % gapCount
-                val blockY = IntArray(6)
-                var y = 0
-                blocks.forEachIndexed { index, (slot, placeable) ->
-                    blockY[slot] = y
-                    y += placeable.height
-                    if (index < blocks.lastIndex) y += baseGap + if (index < extraGapCount) 1 else 0
-                }
+                val columnHeight = maxOf(leftHeight, minRightHeight)
+                val remaining = (columnHeight - textTopInset - opticalSum).coerceAtLeast(0)
+                val wTitleAuthor = if (hasTitle && hasAuthor) (if (metaUnderCover) 0.72f else 0.65f) else 0f
+                val wAuthorMeta = if (rightHasMeta && (hasAuthor || hasTitle)) 0.35f else 0f
+                val wAboveStar = 1.0f
+                val wBelowStar = 1.0f
+                val wTotal = wTitleAuthor + wAuthorMeta + wAboveStar + wBelowStar
+                val gapTitleAuthor = (remaining * (wTitleAuthor / wTotal)).toInt()
+                val gapAuthorMeta = (remaining * (wAuthorMeta / wTotal)).toInt()
+                val starRoom = remaining - gapTitleAuthor - gapAuthorMeta
+                val gapBelowStar = starRoom / 2
+                val gapAboveStar = starRoom - gapBelowStar
+
+                var opticalCursor = textTopInset
+                val titleY = opticalCursor - textTopInset
+                opticalCursor += optTitle
+                val authorY = if (hasAuthor) {
+                    opticalCursor += gapTitleAuthor
+                    val y = opticalCursor - textTopInset
+                    opticalCursor += optAuthor
+                    y
+                } else 0
+                val metaY = if (rightHasMeta) {
+                    opticalCursor += gapAuthorMeta
+                    val y = opticalCursor - textTopInset
+                    opticalCursor += optMeta
+                    y
+                } else cover.height + metaGapBelowCover
+                opticalCursor += gapAboveStar
+                val ratingY = opticalCursor - starInset
+                val splitY = columnHeight - split.height
+                val metaX = if (metaUnderCover) 0 else textX
                 layout(width, columnHeight) {
                     cover.placeRelative(0, 0)
-                    title.placeRelative(textX, blockY[1])
-                    author.placeRelative(textX, blockY[2])
-                    metadata.placeRelative(textX, blockY[3])
-                    rating.placeRelative(textX, blockY[4])
-                    split.placeRelative(textX, blockY[5])
+                    title.placeRelative(textX, titleY)
+                    if (hasAuthor) author.placeRelative(textX, authorY)
+                    if (hasMeta) metadata.placeRelative(metaX, metaY)
+                    rating.placeRelative(textX, ratingY)
+                    split.placeRelative(textX, splitY)
                 }
             } else {
                 val titleY = 0
@@ -439,6 +495,7 @@ private fun DetailAuthor(author: String?, onSearchAuthor: ((String) -> Unit)?, p
                 val linkStyles = TextLinkStyles(
                     style = SpanStyle(
                         color = MaterialTheme.colorScheme.link,
+                        textDecoration = TextDecoration.Underline,
                     ),
                 )
                 val searchLabel = stringResource(R.string.book_search_author, value)
@@ -458,8 +515,17 @@ private fun DetailAuthor(author: String?, onSearchAuthor: ((String) -> Unit)?, p
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun DetailSourceMetadata(status: String?, lastUpdatedDate: String?, pageContent: Boolean = false) {
-    val metadataStyle = MaterialTheme.typography.bodyMedium.copy(lineHeight = 21.sp)
+private fun DetailSourceMetadata(
+    status: String?,
+    lastUpdatedDate: String?,
+    pageContent: Boolean = false,
+    compact: Boolean = false,
+) {
+    val metadataStyle = if (compact) {
+        MaterialTheme.typography.bodySmall.copy(fontSize = 11.5.sp, lineHeight = 16.sp)
+    } else {
+        MaterialTheme.typography.bodyMedium.copy(lineHeight = 20.sp)
+    }
     val metadataLineHeight = with(LocalDensity.current) { metadataStyle.lineHeight.toDp() }
     if (pageContent) {
         val publicationStatus = status?.trim()?.takeIf(String::isNotEmpty)
@@ -509,15 +575,44 @@ private fun DetailSourceMetadata(status: String?, lastUpdatedDate: String?, page
 }
 
 @Composable
-private fun DetailTitle(titleText: String, expanded: Boolean, pageExpanded: Boolean = false, onToggleExpanded: () -> Unit) {
+private fun DetailTitle(
+    titleText: String,
+    expanded: Boolean,
+    pageExpanded: Boolean = false,
+    onToggleExpanded: () -> Unit,
+    onDismissPopup: () -> Unit = {},
+    onLineCountChanged: (Int) -> Unit = {},
+) {
     var collapsedOverflows by remember(titleText) { mutableStateOf(false) }
-    val showToggle = collapsedOverflows || expanded
-    val titleStyle = MaterialTheme.typography.titleLarge.copy(lineHeight = 27.sp)
+    var lastDismissUptimeMs by remember(titleText) { androidx.compose.runtime.mutableLongStateOf(0L) }
+    val titleStyle = MaterialTheme.typography.titleLarge.copy(lineHeight = 25.sp)
     val actionLabel = stringResource(if (expanded) R.string.book_collapse_full_title else R.string.book_expand_full_title)
     val expansionState = stringResource(if (expanded) R.string.book_title_expanded else R.string.book_title_collapsed)
-    val iconSize = with(LocalDensity.current) { titleStyle.fontSize.toDp() }
+    val density = LocalDensity.current
+    val popupPositionProvider = remember(density) {
+        val gapPx = with(density) { 4.dp.roundToPx() }
+        val edgePx = with(density) { 16.dp.roundToPx() }
+        val topSafePx = with(density) { 40.dp.roundToPx() }
+        object : androidx.compose.ui.window.PopupPositionProvider {
+            override fun calculatePosition(
+                anchorBounds: androidx.compose.ui.unit.IntRect,
+                windowSize: androidx.compose.ui.unit.IntSize,
+                layoutDirection: androidx.compose.ui.unit.LayoutDirection,
+                popupContentSize: androidx.compose.ui.unit.IntSize,
+            ): androidx.compose.ui.unit.IntOffset {
+                val preferredX = anchorBounds.left - gapPx - popupContentSize.width
+                val maxX = (windowSize.width - edgePx - popupContentSize.width).coerceAtLeast(edgePx)
+                val x = preferredX.coerceIn(edgePx, maxX)
+                val preferredY = anchorBounds.bottom - popupContentSize.height
+                val maxY = (anchorBounds.bottom - popupContentSize.height).coerceAtLeast(topSafePx)
+                val y = preferredY.coerceIn(topSafePx, maxY)
+                return androidx.compose.ui.unit.IntOffset(x, y)
+            }
+        }
+    }
     Box(Modifier.fillMaxWidth()) {
         if (expanded && pageExpanded) {
+            val iconSize = with(density) { titleStyle.fontSize.toDp() }
             TsuyomiMeasuredTextPager(
                 text = titleText,
                 modifier = Modifier.fillMaxWidth().heightIn(min = DetailTitleToggleTarget)
@@ -526,21 +621,6 @@ private fun DetailTitle(titleText: String, expanded: Boolean, pageExpanded: Bool
                 fillViewport = false,
                 alwaysShowPageControls = false,
             )
-        } else {
-            Text(
-                text = titleText,
-                modifier = Modifier.fillMaxWidth()
-                    .padding(end = if (showToggle) DetailTitleToggleTarget else 0.dp)
-                    .testTag("detail-title-flow"),
-                maxLines = if (expanded) Int.MAX_VALUE else 2,
-                overflow = TextOverflow.Ellipsis,
-                onTextLayout = { result ->
-                    if (!expanded) collapsedOverflows = result.hasVisualOverflow
-                },
-                style = titleStyle,
-            )
-        }
-        if (showToggle) {
             Box(
                 modifier = Modifier.align(Alignment.BottomEnd)
                     .size(DetailTitleToggleTarget)
@@ -554,6 +634,96 @@ private fun DetailTitle(titleText: String, expanded: Boolean, pageExpanded: Bool
                     contentDescription = actionLabel,
                     modifier = Modifier.size(iconSize),
                 )
+            }
+        } else {
+            Text(
+                text = titleText,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(end = if (collapsedOverflows) 28.dp else 0.dp)
+                    .testTag("detail-title-flow"),
+                maxLines = 4,
+                overflow = TextOverflow.Ellipsis,
+                onTextLayout = { result ->
+                    collapsedOverflows = result.hasVisualOverflow
+                    onLineCountChanged(result.lineCount)
+                },
+                style = titleStyle,
+            )
+            if (collapsedOverflows) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .size(width = 28.dp, height = 26.dp)
+                        .semantics { stateDescription = expansionState }
+                        .clickable(
+                            role = Role.Button,
+                            onClickLabel = actionLabel,
+                        ) {
+                            val now = android.os.SystemClock.uptimeMillis()
+                            if (now - lastDismissUptimeMs > 200L) onToggleExpanded()
+                        }
+                        .testTag("detail-title-overflow"),
+                    contentAlignment = Alignment.CenterEnd,
+                ) {
+                    Icon(
+                        imageVector = TsuyomiIcons.Info,
+                        contentDescription = actionLabel,
+                        modifier = Modifier.size(20.dp),
+                        tint = if (expanded) MaterialTheme.colorScheme.activeAccent
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (expanded) {
+                        val windowWidth = with(LocalDensity.current) {
+                            androidx.compose.ui.platform.LocalWindowInfo.current.containerSize.width.toDp()
+                        }
+                        val popupWidth = (windowWidth - 48.dp).coerceIn(220.dp, 366.dp)
+                        androidx.compose.ui.window.Popup(
+                            popupPositionProvider = popupPositionProvider,
+                            onDismissRequest = {
+                                lastDismissUptimeMs = android.os.SystemClock.uptimeMillis()
+                                onDismissPopup()
+                            },
+                            properties = androidx.compose.ui.window.PopupProperties(
+                                focusable = false,
+                                dismissOnClickOutside = true,
+                                dismissOnBackPress = false,
+                            ),
+                        ) {
+                            var revealed by remember(titleText) { mutableStateOf(false) }
+                            androidx.compose.runtime.LaunchedEffect(titleText) { revealed = true }
+                            Box(
+                                modifier = Modifier.width(popupWidth),
+                                contentAlignment = Alignment.BottomEnd,
+                            ) {
+                                org.tsuyomi.core.ui.components.TsuyomiVisibility(
+                                    visible = revealed,
+                                    enterFrom = org.tsuyomi.core.ui.components.TsuyomiVisibilityEdge.END,
+                                ) {
+                                    Surface(
+                                        modifier = Modifier
+                                            .width(popupWidth)
+                                            .heightIn(max = 180.dp)
+                                            .testTag("detail-title-popup"),
+                                        shape = androidx.compose.foundation.shape.RoundedCornerShape(12.dp),
+                                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                        contentColor = MaterialTheme.colorScheme.onSurface,
+                                        shadowElevation = 8.dp,
+                                        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+                                    ) {
+                                        Text(
+                                            text = titleText,
+                                            modifier = Modifier
+                                                .verticalScroll(rememberScrollState())
+                                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                                            style = MaterialTheme.typography.titleMedium.copy(lineHeight = 23.sp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -573,6 +743,7 @@ private fun DetailRatingControl(localState: DetailLocalState, onSetRating: (Int?
             horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            val eInk = LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK
             repeat(5) { index ->
                 val value = index + 1
                 val selected = value <= (localState.rating ?: 0)
@@ -582,6 +753,12 @@ private fun DetailRatingControl(localState: DetailLocalState, onSetRating: (Int?
                     onClick = { onSetRating(if (localState.rating == value) null else value) },
                     enabled = localState.inLibrary,
                     iconModifier = Modifier.size(DetailRatingGlyphSize).testTag("detail-rating-star-$value-glyph"),
+                    iconTint = when {
+                        !localState.inLibrary -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+                        selected && !eInk -> MaterialTheme.colorScheme.activeAccent
+                        selected -> MaterialTheme.colorScheme.primary
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    },
                     modifier = Modifier.width(DetailRatingSlotWidth).height(DetailRatingTargetSize)
                         .semantics { this.selected = selected }
                         .testTag("detail-rating-star-$value-touch"),
@@ -615,6 +792,8 @@ internal fun DetailLibraryStateButton(
         menuExpanded = destinationMenuExpanded,
         onMenuExpandedChange = onDestinationMenuExpandedChange,
         leadingEnabled = primaryActionEnabled,
+        style = if (inLibrary) TsuyomiSplitButtonStyle.TONAL else TsuyomiSplitButtonStyle.OUTLINED,
+        leadingIcon = null,
         modifier = modifier
             .semantics {
                 selected = inLibrary
@@ -648,77 +827,58 @@ internal fun DetailTagActionsModule(
     val addTagError = addTagMutation?.takeIf { it.phase == DetailMutationPhase.ERROR }
 
     val addTagLabel = stringResource(R.string.book_add_tag)
-    val addGlyphSize = 16.dp
-    val legendBackground = MaterialTheme.colorScheme.background
-    val legendColor = MaterialTheme.colorScheme.outlineVariant
-    Box(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = TsuyomiSpacing.Md, vertical = TsuyomiSpacing.Xs)
+            .padding(vertical = TsuyomiSpacing.Xs)
             .testTag("detail-tag-surface"),
     ) {
-        Column(
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 24.dp)
-                .border(1.dp, legendColor, MaterialTheme.shapes.small)
-                .testTag("detail-tag-region")
-                .padding(
-                    start = TsuyomiSpacing.Sm,
-                    top = TsuyomiSpacing.Sm + TsuyomiSpacing.Xs,
-                    end = TsuyomiSpacing.Sm,
-                    bottom = TsuyomiSpacing.Xs,
-                ),
+                .heightIn(min = 48.dp)
+                .padding(start = TsuyomiSpacing.Md, end = TsuyomiSpacing.Xs)
+                .testTag("detail-tag-header"),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
+            Icon(
+                imageVector = TsuyomiIcons.Tag,
+                contentDescription = null,
+                modifier = Modifier.size(20.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                text = stringResource(R.string.book_tags),
+                modifier = Modifier.weight(1f).padding(start = TsuyomiSpacing.Sm).testTag("detail-tag-title"),
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            TsuyomiIconButton(
+                imageVector = TsuyomiIcons.Add,
+                contentDescription = addTagLabel,
+                onClick = onOpenTagEditor,
+                enabled = enabled && !addTagWorking,
+                iconModifier = Modifier
+                    .size(24.dp)
+                    .testTag("detail-add-tag-glyph"),
+                modifier = Modifier.size(48.dp).testTag("detail-add-tag"),
+                iconTint = MaterialTheme.colorScheme.onSurface,
+            )
+        }
+        if (tags.isNotEmpty()) {
+            val hasClickableTags = onSearchTag != null && tags.any { it in sourceSearchTags }
             JustifiedTagFlow(
-                modifier = Modifier.fillMaxWidth().testTag("detail-tag-module"),
-                minHorizontalGap = TsuyomiSpacing.Xs,
-                verticalGap = TsuyomiSpacing.Xs,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = TsuyomiSpacing.Md)
+                    .testTag("detail-tag-region")
+                    .testTag("detail-tag-module"),
+                minHorizontalGap = TsuyomiSpacing.Sm,
+                verticalGap = if (hasClickableTags) 0.dp else TsuyomiSpacing.Sm,
             ) {
                 tags.forEach { tag ->
                     DetailTagLabel(tag, onSearchTag?.takeIf { tag in sourceSearchTags }?.let { callback -> { callback(tag) } })
                 }
-            }
-        }
-        Row(
-            modifier = Modifier.fillMaxWidth().height(48.dp).testTag("detail-tag-header"),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box(
-                modifier = Modifier
-                    .padding(start = TsuyomiSpacing.Sm + TsuyomiSpacing.Xs)
-                    .background(legendBackground)
-                    .padding(horizontal = TsuyomiSpacing.Xs),
-            ) {
-                Text(
-                    text = stringResource(R.string.book_tags),
-                    modifier = Modifier.testTag("detail-tag-title"),
-                    style = MaterialTheme.typography.labelLarge,
-                    color = legendColor,
-                )
-            }
-            Spacer(Modifier.weight(1f))
-            Box(
-                modifier = Modifier.size(48.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(width = 24.dp, height = 20.dp)
-                        .background(legendBackground)
-                        .testTag("detail-add-tag-gap"),
-                )
-                TsuyomiIconButton(
-                    imageVector = TsuyomiIcons.Add,
-                    contentDescription = addTagLabel,
-                    onClick = onOpenTagEditor,
-                    enabled = enabled && !addTagWorking,
-                    iconModifier = Modifier
-                        .size(addGlyphSize)
-                        .testTag("detail-add-tag-glyph"),
-                    modifier = Modifier.testTag("detail-add-tag"),
-                    iconTint = MaterialTheme.colorScheme.primary,
-                )
             }
         }
     }
@@ -853,28 +1013,29 @@ internal fun DetailTagLabel(text: String, onClick: (() -> Unit)? = null) {
     val interaction = if (onClick == null) Modifier else {
         val source = remember { MutableInteractionSource() }
         val focused by source.collectIsFocusedAsState()
-        Modifier.widthIn(min = 48.dp)
+        Modifier.then(if (eink) Modifier.widthIn(min = 48.dp) else Modifier)
             .tsuyomiFocusRing(MaterialTheme.shapes.small, focused, MaterialTheme.colorScheme.primary)
             .clickable(interactionSource = source, indication = if (eink) null else LocalIndication.current,
                 role = Role.Button, onClickLabel = stringResource(R.string.book_search_source_tag, text), onClick = onClick)
     }
+    val visualShape = androidx.compose.foundation.shape.RoundedCornerShape(8.dp)
     Box(
-        modifier = Modifier.heightIn(min = 48.dp)
+        modifier = Modifier.heightIn(min = if (onClick != null) 40.dp else 32.dp)
             .then(interaction),
         contentAlignment = Alignment.Center,
     ) {
         Surface(
-            modifier = Modifier.heightIn(min = 40.dp).testTag("detail-tag-label"),
-            shape = MaterialTheme.shapes.small,
-            color = if (eink) TsuyomiEInkPalette.Paper else MaterialTheme.colorScheme.surfaceVariant,
+            modifier = Modifier.heightIn(min = 32.dp).testTag("detail-tag-label"),
+            shape = visualShape,
+            color = if (eink) TsuyomiEInkPalette.Paper else MaterialTheme.colorScheme.surfaceContainerHigh,
             contentColor = if (eink) TsuyomiEInkPalette.Ink else MaterialTheme.colorScheme.onSurfaceVariant,
             border = if (eink) BorderStroke(1.dp, TsuyomiEInkPalette.Ink) else null,
         ) {
             Box(
-                modifier = Modifier.padding(horizontal = TsuyomiSpacing.Sm),
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(text, style = MaterialTheme.typography.labelLarge)
+                Text(text, style = MaterialTheme.typography.labelMedium)
             }
         }
     }
@@ -966,15 +1127,31 @@ internal fun DetailIntroductionModule(description: String) {
                                 .testTag("detail-introduction-expand"),
                             contentAlignment = Alignment.BottomEnd,
                         ) {
-                            Text(
-                                text = "… ${stringResource(R.string.book_expand_introduction)}",
-                                modifier = Modifier
-                                    .background(MaterialTheme.colorScheme.surface)
-                                    .padding(start = TsuyomiSpacing.Xs)
-                                    .testTag("detail-introduction-expand-label"),
-                                color = MaterialTheme.colorScheme.primary,
-                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                            )
+                            val surfaceColor = MaterialTheme.colorScheme.surface
+                            val introLineHeight = with(LocalDensity.current) {
+                                MaterialTheme.typography.bodyMedium.lineHeight.toDp()
+                            }
+                            Row(verticalAlignment = Alignment.Bottom) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(36.dp)
+                                        .height(introLineHeight)
+                                        .background(
+                                            androidx.compose.ui.graphics.Brush.horizontalGradient(
+                                                listOf(surfaceColor.copy(alpha = 0f), surfaceColor),
+                                            ),
+                                        ),
+                                )
+                                Text(
+                                    text = "… ${stringResource(R.string.book_expand_introduction)}",
+                                    modifier = Modifier
+                                        .background(surfaceColor)
+                                        .padding(start = 2.dp)
+                                        .testTag("detail-introduction-expand-label"),
+                                    color = MaterialTheme.colorScheme.activeAccent,
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                )
+                            }
                         }
                     }
                 }
@@ -1064,23 +1241,13 @@ internal fun DetailFailure(
     onOpenVerification: () -> Unit,
     modifier: Modifier,
 ) {
-    Column(
-        modifier = modifier.padding(TsuyomiSpacing.Lg),
-        verticalArrangement = Arrangement.Center,
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Text(state.message ?: stringResource(R.string.book_source_failure))
-        TsuyomiButton(
-            text = state.retryLabel ?: stringResource(if (state.verificationRequired) R.string.book_open_verification else R.string.book_retry),
-            onClick = if (state.verificationRequired) onOpenVerification else onRetry,
-            style = TsuyomiButtonStyle.TEXT,
-        )
-        if (state.offlineCacheAvailable) {
-            TsuyomiButton(
-                text = stringResource(R.string.book_offline),
-                onClick = onUseOfflineCache,
-                style = TsuyomiButtonStyle.TEXT,
-            )
-        }
-    }
+    org.tsuyomi.core.ui.components.StateView(
+        kind = org.tsuyomi.core.ui.components.TsuyomiStateKind.ERROR,
+        title = state.message ?: stringResource(R.string.book_source_failure),
+        actionLabel = state.retryLabel ?: stringResource(if (state.verificationRequired) R.string.book_open_verification else R.string.book_retry),
+        onAction = if (state.verificationRequired) onOpenVerification else onRetry,
+        secondaryActionLabel = if (state.offlineCacheAvailable) stringResource(R.string.book_offline) else null,
+        onSecondaryAction = if (state.offlineCacheAvailable) onUseOfflineCache else null,
+        modifier = modifier,
+    )
 }

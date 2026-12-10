@@ -1197,6 +1197,7 @@ internal fun NavGraphBuilder.detailRoute(
             detailChrome(detail, packageInfo, entry, if (modernFavorites) remoteMembership else legacyMembership, refreshAction)
             val readFailure = modern.failure?.takeIf { modern.ownsReadFailure("favorites", entry.id) }
             val preview = owner.cookieReadPreviewDisplay(entry.id)
+            val routeHeaderBanners: @Composable () -> Unit = {
             legacyFavoriteFeedback?.let { feedback ->
                 val failure = when (feedback) {
                     is RemoteLibrarySnapshotRefreshResult.Success -> null
@@ -1212,6 +1213,8 @@ internal fun NavGraphBuilder.detailRoute(
                     message = failure?.let { modernFailureMessage(it) },
                     primaryActionLabel = if (needsLogin) stringResource(R.string.title_verification) else null,
                     onPrimaryAction = if (needsLogin) owner::navigateToVerification else null,
+                    primaryActionStyle = org.tsuyomi.core.ui.components.TsuyomiButtonStyle.SECONDARY,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                 )
             }
             if (modernFavorites && detail.state is SourceBookState.Content && disabledReason == null &&
@@ -1237,7 +1240,10 @@ internal fun NavGraphBuilder.detailRoute(
                     },
                     primaryActionLabel = recoveryLabel,
                     onPrimaryAction = recoveryLabel?.let { { owner.navigateToModernReadVerification("favorites") } },
+                    primaryActionStyle = org.tsuyomi.core.ui.components.TsuyomiButtonStyle.SECONDARY,
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                 )
+            }
             }
         val directoryRefreshState: SourceBookState<SourceDirectory>? = detail.directoryRefreshFailure
         fun openDetailVerification(detailFailed: Boolean) {
@@ -1278,6 +1284,7 @@ internal fun NavGraphBuilder.detailRoute(
         Box(Modifier.weight(1f)) {
         BookDetailScreen(
             modifier = Modifier.fillMaxSize(),
+            headerBanners = routeHeaderBanners,
             selectedSummary = detail.selectedBook,
             directoryRefreshFailure = directoryRefreshScreenState as? BookScreenState.Failure,
             state = detailScreenState,

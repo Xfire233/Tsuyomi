@@ -276,7 +276,7 @@ internal object HikariBackupCodec {
         }
         val fontScale = settings.primitive("fontScale")?.doubleOrNull?.takeIf { it in 0.5..3.0 }
         val lineHeight = settings.primitive("lineHeight")?.doubleOrNull?.takeIf { it in 0.8..3.0 }
-        val theme = settings.string("theme")?.takeIf { it in setOf("paper", "warmGray", "nightInk", "black", "inkGreen") }
+        val theme = settings.string("theme")?.takeIf { it in setOf("paper", "sepia", "warmGray", "inkGreen", "mistBlue", "blushPaper", "warmNight", "midnightBlue", "nightInk", "black", "custom") }
         return PortableReaderPreferences(flow, fontScale, lineHeight, theme)
     }
 

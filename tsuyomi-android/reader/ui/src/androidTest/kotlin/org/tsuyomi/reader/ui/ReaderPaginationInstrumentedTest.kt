@@ -396,7 +396,7 @@ class ReaderPaginationInstrumentedTest {
             assertEquals(28.0, preferences.value.paragraphSpacing ?: Double.NaN, 0.0)
         }
 
-        composeRule.onNodeWithText("全部设置").performClick()
+        composeRule.onNodeWithText("展开全部设置").performClick()
         composeRule.waitForIdle()
         val fullScroll = composeRule.onNodeWithTag("reader-full-settings-scroll")
         fullScroll.assertIsDisplayed()
@@ -439,7 +439,7 @@ class ReaderPaginationInstrumentedTest {
                 TsuyomiTheme(environment.value) {
                     ReaderSettingsSheet(
                         settingsIdentity = "draft-book",
-                        state = ReaderSettingsUiState(foregroundColor = "#123456"),
+                        state = ReaderSettingsUiState(theme = ReaderTheme.CUSTOM, foregroundColor = "#123456"),
                         effectiveFlow = ReaderFlow.PAGED,
                         dualPageEligible = false,
                         hasFlowOverride = false,
@@ -467,12 +467,11 @@ class ReaderPaginationInstrumentedTest {
         composeRule.onNodeWithTag("reader-foreground-color")
             .performSemanticsAction(SemanticsActions.SetSelection) { it(1, 1, false) }
         composeRule.runOnIdle { environment.value = standardEnvironment() }
-        // The outgoing E-ink title also reads "全部设置"; target the mounted Standard quick controls.
         composeRule.waitUntil(5_000) {
             composeRule.onAllNodesWithTag("reader-settings-page").fetchSemanticsNodes().isEmpty() &&
                 composeRule.onAllNodesWithTag("reader-quick-settings-scroll").fetchSemanticsNodes().size == 1
         }
-        composeRule.onNode(hasText("全部设置") and hasAnyAncestor(hasTestTag("reader-quick-settings-scroll")))
+        composeRule.onNode(hasText("展开全部设置") and hasAnyAncestor(hasTestTag("reader-quick-settings-scroll")))
             .assertIsDisplayed().performClick()
         composeRule.waitUntil(5_000) {
             composeRule.onAllNodesWithTag("reader-full-settings-scroll").fetchSemanticsNodes().size == 1

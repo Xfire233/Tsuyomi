@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -265,12 +266,38 @@ internal fun StandardBookDetailScreen(
     onRetryDirectory: () -> Unit = onRetry,
     onOpenDirectoryVerification: () -> Unit = onOpenVerification,
     remoteResyncEnabled: Boolean = true,
+    headerBanners: @Composable () -> Unit = {},
 ) {
     val detailStateHolder = rememberSaveableStateHolder()
     val loadedDetail = (state as? BookScreenState.Content)?.value
     val readyDirectory = (directoryState as? BookScreenState.Content)?.value
     val directoryWithoutMetadata = selectedSummary != null && readyDirectory?.identity == selectedSummary.identity
     val detailIdentity = (loadedDetail?.identity ?: selectedSummary?.identity)?.storageKey ?: "status"
+    val unresolvedMutation = mutation?.operation == DetailMutationOperation.ADD_TO_REMOTE ||
+        mutation?.operation == DetailMutationOperation.REMOVE_FROM_REMOTE ||
+        mutation?.operation == DetailMutationOperation.MOVE_REMOTE ||
+        mutation?.operation == DetailMutationOperation.RECONCILE_RETRY
+    val mutationBanner = @Composable {
+        if (localState.reconciliation != "UNRESOLVED" || !unresolvedMutation) {
+            mutation?.let { DetailMutationBanner(it) }
+        }
+    }
+    val destinationBanner = @Composable {
+        if (localState.reconciliation != "UNRESOLVED") {
+            destinationMessage?.let {
+                DestinationFeedbackBanner(it, partialMoveTargetName, onRetryMoveOnly, onKeepDefaultLibrary)
+            }
+        } else {
+            UnresolvedReconciliationBanner(
+                operation = localState.reconciliationOperation,
+                onRetry = onRetryRemoteReconciliation,
+                resyncMessage = resyncMessage,
+                onResync = onResyncRemoteLibrary,
+                readOnly = localState.reconciliationReadOnly,
+                resyncEnabled = remoteResyncEnabled,
+            )
+        }
+    }
     val detailContent = @Composable { contentModifier: Modifier ->
         // Each profile has a different composition tree; neither may replace the other's saved page/volume state.
         detailStateHolder.SaveableStateProvider("detail:$detailIdentity:${if (einkPagination) "EINK" else "STANDARD"}") {
@@ -320,6 +347,11 @@ internal fun StandardBookDetailScreen(
                 focusChapterId = focusChapterId,
                 onFocusHandled = onFocusHandled,
                 einkPagination = einkPagination,
+                inlineBanners = {
+                    headerBanners()
+                    mutationBanner()
+                    destinationBanner()
+                },
                 modifier = contentModifier,
             )
             state is BookScreenState.Failure -> DetailFailure(
@@ -337,34 +369,13 @@ internal fun StandardBookDetailScreen(
         }
         }
     }
-    val unresolvedMutation = mutation?.operation == DetailMutationOperation.ADD_TO_REMOTE ||
-        mutation?.operation == DetailMutationOperation.REMOVE_FROM_REMOTE ||
-        mutation?.operation == DetailMutationOperation.MOVE_REMOTE ||
-        mutation?.operation == DetailMutationOperation.RECONCILE_RETRY
-    val mutationBanner = @Composable {
-        if (localState.reconciliation != "UNRESOLVED" || !unresolvedMutation) {
-            mutation?.let { DetailMutationBanner(it) }
-        }
-    }
-    val destinationBanner = @Composable {
-        if (localState.reconciliation != "UNRESOLVED") {
-            destinationMessage?.let {
-                DestinationFeedbackBanner(it, partialMoveTargetName, onRetryMoveOnly, onKeepDefaultLibrary)
-            }
-        } else {
-            UnresolvedReconciliationBanner(
-                operation = localState.reconciliationOperation,
-                onRetry = onRetryRemoteReconciliation,
-                resyncMessage = resyncMessage,
-                onResync = onResyncRemoteLibrary,
-                readOnly = localState.reconciliationReadOnly,
-                resyncEnabled = remoteResyncEnabled,
-            )
-        }
-    }
+    val inlineInList = !einkPagination && (loadedDetail != null || directoryWithoutMetadata)
     Column(modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))) {
-        mutationBanner()
-        destinationBanner()
+        if (!inlineInList) {
+            headerBanners()
+            mutationBanner()
+            destinationBanner()
+        }
         detailContent(Modifier.weight(1f))
     }
 }
@@ -405,7 +416,7 @@ private fun DestinationFeedbackBanner(
 ) {
     Card(
         modifier = Modifier.fillMaxWidth()
-            .padding(horizontal = 20.dp, vertical = 8.dp)
+            .padding(horizontal = TsuyomiSpacing.Md, vertical = TsuyomiSpacing.Sm)
             .semantics { liveRegion = LiveRegionMode.Polite },
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
     ) {
@@ -480,6 +491,7 @@ private fun DetailContent(
     onFocusHandled: () -> Unit,
     tagMutation: DetailMutationStatus?,
     einkPagination: Boolean,
+    inlineBanners: @Composable () -> Unit = {},
     modifier: Modifier,
 ) {
     val identity = detail?.identity ?: requireNotNull(selectedSummary).identity
@@ -541,7 +553,7 @@ private fun DetailContent(
     }
     val listState = rememberLazyListState()
     val cacheSelectionFocusRequester = remember { FocusRequester() }
-    val metadataItemCount = if (detail == null) 2 else 3
+    val metadataItemCount = if (detail == null) 3 else 4
     val atDirectory by remember(listState, metadataItemCount) {
         derivedStateOf { listState.firstVisibleItemIndex >= metadataItemCount }
     }
@@ -628,7 +640,13 @@ private fun DetailContent(
         LazyColumn(
             state = listState,
             modifier = Modifier.fillMaxSize().testTag("book-detail-scroll"),
+            contentPadding = PaddingValues(bottom = 96.dp),
         ) {
+            item(key = "banners") {
+                Column(Modifier.fillMaxWidth()) {
+                    inlineBanners()
+                }
+            }
             item(key = "identity") {
                 if (detail != null) DetailIdentityModule(
                     detail = detail,
@@ -760,7 +778,7 @@ private fun DetailContent(
                     R.string.book_start_reading else R.string.book_continue_reading)
                 TsuyomiExtendedFab(text = readingLabel, imageVector = TsuyomiIcons.ContinueReading,
                     contentDescription = readingLabel, onClick = onReadSource,
-                    modifier = Modifier.testTag("detail-reading-fab"))
+                    modifier = Modifier.testTag("detail-reading-fab"), emphasized = true)
             }
             if (directoryAvailable && !cacheState.selecting && readingChapter != null) {
                 if (atDirectory && !einkPagination) {
@@ -780,6 +798,7 @@ private fun DetailContent(
                         contentDescription = readingLabel,
                         onClick = { onContinueReading(readingChapter) },
                         modifier = Modifier.testTag("detail-reading-fab"),
+                        emphasized = true,
                     )
                 }
             }

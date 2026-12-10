@@ -41,6 +41,9 @@ import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.Label
+import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.filled.SelectAll
@@ -103,4 +106,7 @@ object TsuyomiIcons {
     val MoveToFolder: ImageVector = Icons.AutoMirrored.Filled.DriveFileMove
     val SelectAll: ImageVector = Icons.Filled.SelectAll
     val DeselectAll: ImageVector = Icons.Filled.Deselect
+    val Tag: ImageVector = Icons.Filled.Label
+    val Fullscreen: ImageVector = Icons.Filled.Fullscreen
+    val ReadingInfo: ImageVector = Icons.Filled.Subtitles
 }

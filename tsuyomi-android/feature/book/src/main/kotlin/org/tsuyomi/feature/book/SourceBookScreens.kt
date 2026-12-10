@@ -122,6 +122,7 @@ fun BookDetailScreen(
     onRetryDirectory: () -> Unit = onRetry,
     onOpenDirectoryVerification: () -> Unit = onOpenVerification,
     remoteResyncEnabled: Boolean = true,
+    headerBanners: @Composable () -> Unit = {},
 ) {
     StandardBookDetailScreen(
         state = state,
@@ -184,6 +185,7 @@ fun BookDetailScreen(
         focusChapterId = focusChapterId,
         onFocusHandled = onFocusHandled,
         einkPagination = LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK,
+        headerBanners = headerBanners,
         modifier = modifier,
     )
 }

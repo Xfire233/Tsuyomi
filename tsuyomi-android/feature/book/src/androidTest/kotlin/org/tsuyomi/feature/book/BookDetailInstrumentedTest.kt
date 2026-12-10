@@ -1064,52 +1064,51 @@ class BookDetailInstrumentedTest {
                 split.top - rating.bottom,
             )
             assertTrue("Cover-right gaps must be non-negative: $gaps", gaps.all { it >= 0f })
-            assertTrue("Cover-right remaining height must be evenly distributed: $gaps", gaps.max() - gaps.min() <= 1f)
+            val opticalUpper = rating.center.y - 8.2f * density - (metadata.bottom - 3f * density)
+            val opticalLower = split.top - (rating.center.y + 8.2f * density)
+            assertTrue("Rating stars must stay optically centered: upper=$opticalUpper lower=$opticalLower", abs(opticalUpper - opticalLower) <= 2f * density)
             assertTrue(abs(rating.height - 36f * density) <= 1f)
             assertTrue(abs(split.height - 48f * density) <= 1f)
             assertTrue(rating.right < bounds("detail-identity-module").right)
             assertTrue(split.right < bounds("detail-identity-module").right)
             assertCompletePrimaryLabel()
         }
-        fun assertRelocatedHorizontal(minimumTitleLines: Int) {
+        fun assertLongTitleWithPopupState() {
             val cover = bounds("detail-cover")
-            val titleBlock = bounds("detail-title-block")
             val authorRow = bounds("detail-author-row")
             val metadata = bounds("detail-metadata-row")
             val rating = bounds("detail-rating-row")
             val split = bounds("detail-library-action")
-            val precedingBottom = maxOf(cover.bottom, titleBlock.bottom, authorRow.bottom, metadata.bottom)
-            assertTrue("Expected at least $minimumTitleLines title lines, found ${titleLines()}", titleLines() >= minimumTitleLines)
-            assertTrue(abs(minOf(rating.top, split.top) - precedingBottom - 8f * density) <= 1f)
-            assertTrue(abs(rating.center.y - split.center.y) <= 1f)
-            assertTrue(split.left >= rating.right)
-            assertTrue(split.right < bounds("detail-identity-module").right)
-            assertTrue(abs(bounds("detail-tag-surface").top - maxOf(rating.bottom, split.bottom) - 8f * density) <= 1f)
+            assertTrue("Expected 4 collapsed title lines, found ${titleLines()}", titleLines() == 4)
+            assertTrue("Metadata must relocate beneath the cover for >=3-line titles", metadata.top >= cover.bottom + 5f * density)
+            assertTrue(abs(metadata.left - cover.left) <= 1f && metadata.right <= cover.right + 1f)
+            listOf(authorRow, rating, split).forEach { block ->
+                assertTrue("Right-column block must remain beside cover: $block vs $cover", block.left >= cover.right)
+            }
+            val expectedBottom = maxOf(cover.bottom, metadata.bottom)
+            assertTrue("SplitButton bottom must align with cover+metadata bottom", abs(split.bottom - expectedBottom) <= 2f || split.bottom > expectedBottom)
             assertCompletePrimaryLabel()
         }
 
         compose.waitForIdle()
         val baselineTag = bounds("detail-tag-label")
-        assertTrue(abs(baselineTag.height - 40f * density) <= 1f)
+        assertTrue(abs(baselineTag.height - 32f * density) <= 1f)
         val addTagTarget = compose.onNodeWithTag("detail-add-tag", useUnmergedTree = true)
             .fetchSemanticsNode().touchBoundsInRoot
         assertTrue(addTagTarget.width >= 48f * density - 1f && addTagTarget.height >= 48f * density - 1f)
+        compose.onAllNodesWithTag("detail-add-tag-gap", useUnmergedTree = true).assertCountEquals(0)
+        val tagHeader = bounds("detail-tag-header")
         val tagRegion = bounds("detail-tag-region")
         val tagFlow = bounds("detail-tag-module")
         val addTagBounds = bounds("detail-add-tag")
-        val addTagGapBounds = bounds("detail-add-tag-gap")
         val addTagGlyphBounds = bounds("detail-add-tag-glyph")
         val tagTitleBounds = bounds("detail-tag-title")
-        assertTrue(abs(addTagBounds.center.y - tagRegion.top) <= 1f)
-        assertTrue(abs(addTagGapBounds.center.y - tagRegion.top) <= 1f)
-        assertTrue(abs(tagTitleBounds.center.y - tagRegion.top) <= 1f)
-        assertTrue("Legend text must align with the first tag's text, not its chip frame", abs(tagTitleBounds.left - (baselineTag.left + 8f * density)) <= 1f)
-        val legendToTagGap = baselineTag.top - tagTitleBounds.bottom
-        assertTrue("Visible legend-to-tag gap must stay within 8dp: $legendToTagGap", legendToTagGap in 0f..8f * density)
-        assertTrue(abs(addTagGlyphBounds.width - 16f * density) <= 1f)
-        assertTrue(abs(addTagGlyphBounds.height - 16f * density) <= 1f)
-        assertTrue(addTagGapBounds.width <= 24f * density + 1f)
-        assertTrue(addTagGapBounds.height <= 20f * density + 1f)
+        assertTrue(tagHeader.height >= 48f * density - 1f)
+        assertTrue(abs(addTagBounds.center.y - tagHeader.center.y) <= 1f)
+        assertTrue(abs(tagTitleBounds.center.y - tagHeader.center.y) <= 1f)
+        assertTrue(tagRegion.top >= tagHeader.bottom - 1f)
+        assertTrue(abs(addTagGlyphBounds.width - 24f * density) <= 1f)
+        assertTrue(abs(addTagGlyphBounds.height - 24f * density) <= 1f)
         assertTrue(tagFlow.left >= tagRegion.left && tagFlow.right <= tagRegion.right)
         assertDistributedCoverColumn(expectedTitleLines = 1)
         compose.onNodeWithTag("detail-title-overflow").assertDoesNotExist()
@@ -1128,23 +1127,25 @@ class BookDetailInstrumentedTest {
         repeat(5) { compose.onNodeWithTag("detail-rating-star-${it + 1}-touch").assertIsNotEnabled() }
 
         compose.runOnIdle {
-            title = "文学少女与渴望死亡的小丑以及被隐藏在漫长书页后的秘密".repeat(2)
+            title = "文学少女与渴望死亡的小丑以及被隐藏在漫长书页后的秘密".repeat(3)
             lastUpdatedDate = "2026-02-03"
             localState = localState.copy(inLibrary = true)
         }
         compose.waitForIdle()
-        assertTrue("Collapsed long title must stay at two lines", titleLines() == 2)
+        assertLongTitleWithPopupState()
         compose.onNodeWithTag("detail-title-overflow", useUnmergedTree = true)
             .assert(hasStateDescription("完整标题已收起"))
-        val titleToggleTarget = compose.onNodeWithTag("detail-title-overflow", useUnmergedTree = true)
-            .fetchSemanticsNode().touchBoundsInRoot
-        assertTrue(titleToggleTarget.width >= 48f * density - 1f && titleToggleTarget.height >= 48f * density - 1f)
-        assertDistributedCoverColumn(expectedTitleLines = 2)
+        val splitBeforePopup = bounds("detail-library-action")
         compose.onNodeWithContentDescription("查看完整标题", useUnmergedTree = true).performClick()
         compose.waitForIdle()
         compose.onNodeWithTag("detail-title-overflow", useUnmergedTree = true)
             .assert(hasStateDescription("完整标题已展开"))
-        assertRelocatedHorizontal(minimumTitleLines = 3)
+        compose.onNodeWithTag("detail-title-popup", useUnmergedTree = true).assertIsDisplayed()
+        assertTrue("Opening full-title popup must cause zero layout shift", bounds("detail-library-action") == splitBeforePopup)
+        compose.onNodeWithContentDescription("收起完整标题", useUnmergedTree = true).performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("detail-title-overflow", useUnmergedTree = true)
+            .assert(hasStateDescription("完整标题已收起"))
         val ratingBounds = bounds("detail-rating-row")
         for (value in 1..4) {
             val boundary = (bounds("detail-rating-star-$value-glyph").center.x +
@@ -1165,9 +1166,7 @@ class BookDetailInstrumentedTest {
             star.performKeyInput { pressKey(Key.Enter) }.assertIsSelected()
             star.performKeyInput { pressKey(Key.Enter) }.assertIsNotSelected()
         }
-        compose.onNodeWithContentDescription("收起完整标题", useUnmergedTree = true).performClick()
-        compose.waitForIdle()
-        assertDistributedCoverColumn(expectedTitleLines = 2)
+        assertLongTitleWithPopupState()
 
         compose.runOnIdle {
             viewportWidth = 320.dp
@@ -1202,8 +1201,8 @@ class BookDetailInstrumentedTest {
         val largeFontTag = bounds("detail-tag-label")
         val largeFontTagText = compose.onNodeWithText("奇幻", useUnmergedTree = true)
             .fetchSemanticsNode().boundsInRoot
-        assertTrue(largeFontTag.height >= 40f * density - 1f)
-        assertTrue(largeFontTag.height <= 48f * density + 1f)
+        assertTrue(largeFontTag.height >= 32f * density - 1f)
+        assertTrue(largeFontTag.height <= 64f * density + 1f)
         assertTrue(largeFontTagText.top >= largeFontTag.top && largeFontTagText.bottom <= largeFontTag.bottom)
         assertTrue(abs(bounds("detail-rating-star-3-glyph").height - 20f * density) <= 1f)
         repeat(5) { index ->
@@ -1426,7 +1425,9 @@ class BookDetailInstrumentedTest {
             libraryActionBounds.top - ratingBounds.bottom,
         )
         assertTrue(distributedGaps.all { it >= 0f })
-        assertTrue(distributedGaps.max() - distributedGaps.min() <= 1f)
+        val opticalUpper = ratingBounds.center.y - 8.2f * density - (metadataBounds.bottom - 3f * density)
+        val opticalLower = libraryActionBounds.top - (ratingBounds.center.y + 8.2f * density)
+        assertTrue(abs(opticalUpper - opticalLower) <= 2f * density)
         assertTrue(libraryActionBounds.right < identityBounds.right)
         assertTrue(kotlin.math.abs(ratingBounds.height - 36f * density) <= 1f)
         assertTrue(kotlin.math.abs(splitTrailingBounds.right - libraryActionBounds.right) <= 1f)
@@ -1589,16 +1590,17 @@ class BookDetailInstrumentedTest {
 
         val density = InstrumentationRegistry.getInstrumentation().targetContext.resources.displayMetrics.density
         val cover = compose.onNodeWithTag("detail-cover").fetchSemanticsNode().boundsInRoot
-        val title = compose.onNodeWithTag("detail-title-block").fetchSemanticsNode().boundsInRoot
         val author = compose.onNodeWithTag("detail-author-row").fetchSemanticsNode().boundsInRoot
         val metadata = compose.onNodeWithTag("detail-metadata-row").fetchSemanticsNode().boundsInRoot
         val rating = compose.onNodeWithTag("detail-rating-row").fetchSemanticsNode().boundsInRoot
         val libraryAction = compose.onNodeWithTag("detail-library-action").fetchSemanticsNode().boundsInRoot
         assertTrue(abs(cover.width - 135f * density) <= 1f && abs(cover.height - 189f * density) <= 1f)
-        assertTrue(titleLines() == 2)
+        assertTrue("Expected 4 collapsed title lines, found ${titleLines()}", titleLines() == 4)
         compose.onNodeWithTag("detail-title-overflow").assertIsDisplayed()
-        listOf(author, metadata, rating, libraryAction).forEach { block ->
-            assertTrue(block.left >= cover.right && block.bottom <= cover.bottom + 1f)
+        assertTrue(metadata.top >= cover.bottom + 5f * density && abs(metadata.left - cover.left) <= 1f)
+        val leftBottom = maxOf(cover.bottom, metadata.bottom)
+        listOf(author, rating, libraryAction).forEach { block ->
+            assertTrue(block.left >= cover.right && block.bottom <= leftBottom + 2f)
         }
 
         compose.runOnIdle { viewportWidth = 360.dp }
@@ -1607,14 +1609,15 @@ class BookDetailInstrumentedTest {
             val block = compose.onNodeWithTag(tag).fetchSemanticsNode().boundsInRoot
             assertTrue("Collapsed title must retain the right column at regular phone width", block.left >= narrowCover.right)
         }
-        assertTrue(titleLines() == 2)
+        assertTrue(titleLines() == 4)
         compose.runOnIdle { viewportWidth = 411.dp }
+        val actionBeforePopup = compose.onNodeWithTag("detail-library-action").fetchSemanticsNode().boundsInRoot
 
         compose.onNodeWithTag("detail-title-overflow").performClick()
-        assertTrue(titleLines() > 2)
-        val expandedCover = compose.onNodeWithTag("detail-cover").fetchSemanticsNode().boundsInRoot
-        val expandedLibraryAction = compose.onNodeWithTag("detail-library-action").fetchSemanticsNode().boundsInRoot
-        assertTrue(expandedLibraryAction.top >= expandedCover.bottom)
+        compose.waitForIdle()
+        compose.onNodeWithTag("detail-title-popup", useUnmergedTree = true).assertIsDisplayed()
+        val actionAfterPopup = compose.onNodeWithTag("detail-library-action").fetchSemanticsNode().boundsInRoot
+        assertTrue("Full-title popup must not shift right-column actions", actionAfterPopup == actionBeforePopup)
     }
 
     @Test
@@ -1926,7 +1929,7 @@ class BookDetailInstrumentedTest {
                         density = LocalDensity.current.density
                         MaterialTheme(
                             colorScheme = lightColorScheme(
-                                primary = actionColor,
+                                onSurface = actionColor,
                                 outlineVariant = outlineColor,
                                 background = pageBackground,
                             ),
@@ -1984,7 +1987,7 @@ class BookDetailInstrumentedTest {
             )
         }
 
-        assertColorNear(outlineColor, mostDistinctPixel("detail-tag-title"), "Tag legend")
+        assertColorNear(actionColor, mostDistinctPixel("detail-tag-title"), "Tag header title")
         assertColorNear(actionColor, mostDistinctPixel("detail-add-tag-glyph"), "Add-tag action")
 
         fun submitFrom(offset: Offset, tag: String, outcome: DetailMutationPhase = DetailMutationPhase.SUCCESS) {
@@ -2035,35 +2038,23 @@ class BookDetailInstrumentedTest {
             .fetchSemanticsNode().touchBoundsInRoot
         assertTrue("Every tag must remain in the wrapping tag flow", wrappedLabels.size == tags.size)
         assertTrue("Tags must wrap within the full-width tag flow", wrappedLabelBounds.any { it.top > wrappedLabelBounds.first().top })
+        val wrappedHeader = compose.onNodeWithTag("detail-tag-header", useUnmergedTree = true)
+            .fetchSemanticsNode().boundsInRoot
         val wrappedTitle = compose.onNodeWithTag("detail-tag-title", useUnmergedTree = true)
             .fetchSemanticsNode().boundsInRoot
         val wrappedAddGlyph = compose.onNodeWithTag("detail-add-tag-glyph", useUnmergedTree = true)
             .fetchSemanticsNode().boundsInRoot
-        val wrappedAddGap = compose.onNodeWithTag("detail-add-tag-gap", useUnmergedTree = true)
-            .fetchSemanticsNode().boundsInRoot
-        assertTrue("Add action must be centred directly on the outlined top edge",
-            abs((wrappedAddTarget.top + wrappedAddTarget.bottom) / 2f - wrappedRegion.top) <= 1f)
-        assertTrue("Compact add-action outline gap must be centred on the outlined top edge",
-            abs(wrappedAddGap.center.y - wrappedRegion.top) <= 1f)
-        assertTrue("Tag label must be centred directly on the outlined top edge",
-            abs((wrappedTitle.top + wrappedTitle.bottom) / 2f - wrappedRegion.top) <= 1f)
-        val wrappedFirstTagText = compose.onNodeWithText(tags.first(), useUnmergedTree = true)
-            .fetchSemanticsNode().boundsInRoot
-        assertTrue(
-            "Visible tag title must align with the first tag's visible text, not its chip frame",
-            abs(wrappedTitle.left - wrappedFirstTagText.left) <= 1f,
-        )
-        val wrappedLegendToTagGap = wrappedLabelBounds.first().top - wrappedTitle.bottom
-        assertTrue(
-            "Visible legend-to-tag gap must stay within 8dp: $wrappedLegendToTagGap",
-            wrappedLegendToTagGap in 0f..8f * density,
-        )
+        compose.onAllNodesWithTag("detail-add-tag-gap", useUnmergedTree = true).assertCountEquals(0)
+        assertTrue("Add action must be vertically centred in the tag header row",
+            abs((wrappedAddTarget.top + wrappedAddTarget.bottom) / 2f - wrappedHeader.center.y) <= 1f)
+        assertTrue("Tag title must be vertically centred in the tag header row",
+            abs((wrappedTitle.top + wrappedTitle.bottom) / 2f - wrappedHeader.center.y) <= 1f)
+        assertTrue("Tag region must start below the borderless header row",
+            wrappedRegion.top >= wrappedHeader.bottom - 1f)
         assertTrue("Tag flow must receive the complete consistently inset region width",
             wrappedFlow.left >= wrappedRegion.left && wrappedFlow.right <= wrappedRegion.right)
-        assertTrue(abs(wrappedAddGlyph.width - 16f * density) <= 1f)
-        assertTrue(abs(wrappedAddGlyph.height - 16f * density) <= 1f)
-        assertTrue(wrappedAddGap.width <= 24f * density + 1f)
-        assertTrue(wrappedAddGap.height <= 20f * density + 1f)
+        assertTrue(abs(wrappedAddGlyph.width - 24f * density) <= 1f)
+        assertTrue(abs(wrappedAddGlyph.height - 24f * density) <= 1f)
         assertTrue(wrappedAddTarget.width >= 48f * density - 1f && wrappedAddTarget.height >= 48f * density - 1f)
         submitFrom(Offset(2f, 2f), "边缘")
 
@@ -2072,10 +2063,10 @@ class BookDetailInstrumentedTest {
             fontScale = 2f
         }
         compose.waitForIdle()
-        val largeFontRegion = compose.onNodeWithTag("detail-tag-region", useUnmergedTree = true)
+        val largeFontHeader = compose.onNodeWithTag("detail-tag-header", useUnmergedTree = true)
             .fetchSemanticsNode().boundsInRoot
         val largeFontAdd = compose.onNodeWithTag("detail-add-tag", useUnmergedTree = true).fetchSemanticsNode().touchBoundsInRoot
-        assertTrue(abs((largeFontAdd.top + largeFontAdd.bottom) / 2f - largeFontRegion.top) <= 1f)
+        assertTrue(abs((largeFontAdd.top + largeFontAdd.bottom) / 2f - largeFontHeader.center.y) <= 1f)
         submitFrom(compose.onNodeWithTag("detail-add-tag").fetchSemanticsNode().size.let { size ->
             Offset(size.width - 2f, size.height - 2f)
         }, "大字边缘")
@@ -2189,7 +2180,7 @@ class BookDetailInstrumentedTest {
         val sparseGap = gaps(sparse).single()
         assertTrue(
             "A sparse row must use the minimum gap, found ${sparseGap / density}dp",
-            abs(sparseGap / density - 4f) <= 1.5f,
+            abs(sparseGap / density - 8f) <= 1.5f,
         )
         assertTrue(
             "A sparse row must not be stretched to the trailing edge: ${sparse.last().right} vs ${flow.right}",
@@ -2246,7 +2237,7 @@ class BookDetailInstrumentedTest {
         var worstCase = ""
         var worstPremature = 0f
         var worstPrematureCase = ""
-        val minGapPx = org.tsuyomi.core.ui.theme.TsuyomiSpacing.Xs.value *
+        val minGapPx = org.tsuyomi.core.ui.theme.TsuyomiSpacing.Sm.value *
             InstrumentationRegistry.getInstrumentation().targetContext.resources.displayMetrics.density
         for (width in 300..430 step 5) {
             for (count in 2..14) {

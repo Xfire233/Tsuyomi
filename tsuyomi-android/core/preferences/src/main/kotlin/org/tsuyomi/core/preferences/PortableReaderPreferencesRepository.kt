@@ -228,7 +228,7 @@ class PortableReaderPreferencesRepository(private val dataStore: DataStore<Prefe
         val LAST_APPLIED_IMPORT = stringPreferencesKey("last_applied_import_session_digest")
         val IMPORT_OWNER = stringPreferencesKey("pending_import_session_digest")
         val IMPORT_LEGACY_UNKNOWN = booleanPreferencesKey("pending_import_legacy_outcome_unknown")
-        val THEMES = setOf("paper", "warmGray", "nightInk", "black", "inkGreen")
+        val THEMES = setOf("paper", "sepia", "warmGray", "inkGreen", "mistBlue", "blushPaper", "warmNight", "midnightBlue", "nightInk", "black", "custom")
         val FONT_FAMILIES = setOf("system", "sans", "serif", "monospace")
         val TEXT_ALIGNMENTS = setOf("start", "justify", "center", "end")
         val FONT_WEIGHTS = setOf(400, 500)

@@ -38,6 +38,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import org.tsuyomi.core.ui.components.TsuyomiMeasuredTextPager
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -49,6 +50,14 @@ import kotlin.math.roundToInt
 import org.tsuyomi.core.display.DisplayEnvironment
 import org.tsuyomi.core.display.DisplayProfile
 import org.tsuyomi.core.ui.components.InlineStatus
+import org.tsuyomi.core.ui.components.DEFAULT_CUSTOM_READER_BG_HEX
+import org.tsuyomi.core.ui.components.DEFAULT_CUSTOM_READER_FG_HEX
+import org.tsuyomi.core.ui.components.READER_BG_SWATCH_PRESETS
+import org.tsuyomi.core.ui.components.READER_FG_SWATCH_PRESETS
+import org.tsuyomi.core.ui.components.TsuyomiColorSwatchRow
+import org.tsuyomi.core.ui.components.TsuyomiReaderThemeTile
+import org.tsuyomi.core.ui.components.parseReaderHexColor
+import org.tsuyomi.core.ui.components.readerThemePaletteFor
 import org.tsuyomi.core.ui.components.PAGINATION_JUMP_THRESHOLD
 import org.tsuyomi.core.ui.components.SegmentedSelector
 import org.tsuyomi.core.ui.components.SettingsGroup
@@ -220,24 +229,6 @@ fun ReaderDefaultsScreen(
                 onSelect = { onPreferencesChanged(preferences.copy(textAlignment = it)) },
                 modifier = Modifier.padding(TsuyomiSpacing.Md),
             )
-            ReaderColorOverrideRow(
-                label = stringResource(R.string.settings_reader_foreground_color),
-                draft = foregroundDraft,
-                onDraftChanged = { foregroundDraft = it },
-                tag = "settings-reader-foreground-color",
-                focusedColorField = focusedColorField,
-                onColorFieldFocused = { focusedColorField = it },
-                onValueChanged = { onPreferencesChanged(preferences.copy(foregroundColor = it)) },
-            )
-            ReaderColorOverrideRow(
-                label = stringResource(R.string.settings_reader_background_color),
-                draft = backgroundDraft,
-                onDraftChanged = { backgroundDraft = it },
-                tag = "settings-reader-background-color",
-                focusedColorField = focusedColorField,
-                onColorFieldFocused = { focusedColorField = it },
-                onValueChanged = { onPreferencesChanged(preferences.copy(backgroundColor = it)) },
-            )
         }
 
         SettingsSectionHeader(stringResource(R.string.settings_reader_section_page))
@@ -254,20 +245,93 @@ fun ReaderDefaultsScreen(
                 disabledReason = if (eInk) stringResource(R.string.settings_reader_flow_eink_constraint) else null,
                 modifier = Modifier.padding(TsuyomiSpacing.Md),
             )
-            SegmentedSelector(
-                options = listOf(
-                    TsuyomiSegment("paper", stringResource(R.string.settings_reader_theme_paper)),
-                    TsuyomiSegment("warmGray", stringResource(R.string.settings_reader_theme_warm)),
-                    TsuyomiSegment("nightInk", stringResource(R.string.settings_reader_theme_night)),
-                    TsuyomiSegment("black", stringResource(R.string.settings_reader_theme_black)),
-                    TsuyomiSegment("inkGreen", stringResource(R.string.settings_reader_theme_ink_green)),
-                ),
-                selected = preferences.theme ?: "paper",
-                onSelect = { onPreferencesChanged(preferences.copy(theme = it)) },
-                enabled = !eInk,
-                disabledReason = if (eInk) stringResource(R.string.settings_reader_theme_eink_constraint) else null,
-                modifier = Modifier.padding(horizontal = TsuyomiSpacing.Md, vertical = TsuyomiSpacing.Sm),
-            )
+            val selectedTheme = preferences.theme ?: "paper"
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = TsuyomiSpacing.Md, vertical = TsuyomiSpacing.Sm),
+                verticalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Sm),
+            ) {
+                Text(
+                    text = stringResource(R.string.settings_reader_theme_label),
+                    style = MaterialTheme.typography.bodyLarge,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Sm),
+                ) {
+                    ReaderChoiceField.THEME.options.forEach { option ->
+                        val palette = readerThemePaletteFor(option.value)
+                        val bg = if (option.value == "custom") {
+                            parseReaderHexColor(preferences.backgroundColor) ?: Color(palette.background)
+                        } else Color(palette.background)
+                        val fg = if (option.value == "custom") {
+                            parseReaderHexColor(preferences.foregroundColor) ?: Color(palette.foreground)
+                        } else Color(palette.foreground)
+                        TsuyomiReaderThemeTile(
+                            label = stringResource(option.labelRes),
+                            background = bg,
+                            foreground = fg,
+                            selected = selectedTheme == option.value,
+                            enabled = !eInk,
+                            onClick = {
+                                if (option.value == "custom") {
+                                    val nextBg = preferences.backgroundColor ?: DEFAULT_CUSTOM_READER_BG_HEX
+                                    val nextFg = preferences.foregroundColor ?: DEFAULT_CUSTOM_READER_FG_HEX
+                                    backgroundDraft = TextFieldValue(nextBg)
+                                    foregroundDraft = TextFieldValue(nextFg)
+                                    onPreferencesChanged(
+                                        preferences.copy(theme = "custom", backgroundColor = nextBg, foregroundColor = nextFg),
+                                    )
+                                } else {
+                                    onPreferencesChanged(preferences.copy(theme = option.value))
+                                }
+                            },
+                            modifier = Modifier.testTag("settings-reader-theme-${option.key}"),
+                        )
+                    }
+                }
+            }
+            if (!eInk && selectedTheme == "custom") {
+                val currentBg = preferences.backgroundColor ?: DEFAULT_CUSTOM_READER_BG_HEX
+                val currentFg = preferences.foregroundColor ?: DEFAULT_CUSTOM_READER_FG_HEX
+                TsuyomiColorSwatchRow(
+                    label = stringResource(R.string.settings_reader_background_color),
+                    selectedHex = currentBg,
+                    presets = READER_BG_SWATCH_PRESETS,
+                    onSelect = { hex ->
+                        backgroundDraft = TextFieldValue(hex)
+                        onPreferencesChanged(preferences.copy(backgroundColor = hex))
+                    },
+                    modifier = Modifier.padding(horizontal = TsuyomiSpacing.Md, vertical = TsuyomiSpacing.Xs),
+                )
+                ReaderColorOverrideRow(
+                    label = stringResource(R.string.settings_reader_background_color),
+                    draft = backgroundDraft,
+                    onDraftChanged = { backgroundDraft = it },
+                    tag = "settings-reader-background-color",
+                    focusedColorField = focusedColorField,
+                    onColorFieldFocused = { focusedColorField = it },
+                    onValueChanged = { onPreferencesChanged(preferences.copy(backgroundColor = it)) },
+                )
+                TsuyomiColorSwatchRow(
+                    label = stringResource(R.string.settings_reader_foreground_color),
+                    selectedHex = currentFg,
+                    presets = READER_FG_SWATCH_PRESETS,
+                    onSelect = { hex ->
+                        foregroundDraft = TextFieldValue(hex)
+                        onPreferencesChanged(preferences.copy(foregroundColor = hex))
+                    },
+                    modifier = Modifier.padding(horizontal = TsuyomiSpacing.Md, vertical = TsuyomiSpacing.Xs),
+                )
+                ReaderColorOverrideRow(
+                    label = stringResource(R.string.settings_reader_foreground_color),
+                    draft = foregroundDraft,
+                    onDraftChanged = { foregroundDraft = it },
+                    tag = "settings-reader-foreground-color",
+                    focusedColorField = focusedColorField,
+                    onColorFieldFocused = { focusedColorField = it },
+                    onValueChanged = { onPreferencesChanged(preferences.copy(foregroundColor = it)) },
+                )
+            }
         }
         if (eInk) {
             InlineStatus(
@@ -704,10 +768,16 @@ private enum class ReaderChoiceField(
         true,
         listOf(
             ReaderChoiceOption("paper", "paper", R.string.settings_reader_theme_paper),
+            ReaderChoiceOption("sepia", "sepia", R.string.settings_reader_theme_sepia),
             ReaderChoiceOption("warm", "warmGray", R.string.settings_reader_theme_warm),
+            ReaderChoiceOption("ink-green", "inkGreen", R.string.settings_reader_theme_ink_green),
+            ReaderChoiceOption("mist-blue", "mistBlue", R.string.settings_reader_theme_mist_blue),
+            ReaderChoiceOption("blush-paper", "blushPaper", R.string.settings_reader_theme_blush_paper),
+            ReaderChoiceOption("warm-night", "warmNight", R.string.settings_reader_theme_warm_night),
+            ReaderChoiceOption("midnight-blue", "midnightBlue", R.string.settings_reader_theme_midnight_blue),
             ReaderChoiceOption("night", "nightInk", R.string.settings_reader_theme_night),
             ReaderChoiceOption("black", "black", R.string.settings_reader_theme_black),
-            ReaderChoiceOption("ink-green", "inkGreen", R.string.settings_reader_theme_ink_green),
+            ReaderChoiceOption("custom", "custom", R.string.settings_reader_theme_custom),
         ),
     ),
     ;

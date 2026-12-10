@@ -8,6 +8,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
+import androidx.compose.ui.Alignment
+import org.tsuyomi.core.ui.theme.activeAccent
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import org.tsuyomi.core.display.DisplayProfile
@@ -28,10 +33,20 @@ fun TsuyomiPullToRefresh(
 ) {
     val standard = LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.STANDARD
     if (standard && enabled) {
+        val state = rememberPullToRefreshState()
         PullToRefreshBox(
             isRefreshing = isRefreshing,
             onRefresh = onRefresh,
             modifier = modifier,
+            state = state,
+            indicator = {
+                PullToRefreshDefaults.Indicator(
+                    modifier = Modifier.align(Alignment.TopCenter),
+                    isRefreshing = isRefreshing,
+                    state = state,
+                    color = MaterialTheme.colorScheme.activeAccent,
+                )
+            },
         ) { content() }
     } else {
         Box(modifier.fillMaxSize()) { content() }

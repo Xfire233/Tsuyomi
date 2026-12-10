@@ -7,6 +7,7 @@ package org.tsuyomi.reader.ui
 import android.content.pm.ActivityInfo
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.ScrollState
@@ -3190,6 +3191,31 @@ private fun readerSettingsSaver(requestedFlow: ReaderFlow) = Saver<ReaderSetting
     },
 )
 
+private fun derivedReaderScheme(
+    background: Color,
+    foreground: Color,
+    secondary: Color? = null,
+): androidx.compose.material3.ColorScheme {
+    val isDark = background.luminance() < 0.5f
+    val base = if (isDark) TsuyomiDarkColorScheme else TsuyomiLightColorScheme
+    val lowest = if (isDark) androidx.compose.ui.graphics.lerp(background, Color.Black, 0.25f)
+        else androidx.compose.ui.graphics.lerp(background, Color.White, 0.55f)
+    return base.copy(
+        background = background,
+        surface = background,
+        onBackground = foreground,
+        onSurface = foreground,
+        onSurfaceVariant = secondary ?: androidx.compose.ui.graphics.lerp(foreground, background, 0.28f),
+        surfaceContainerLowest = lowest,
+        surfaceContainerLow = androidx.compose.ui.graphics.lerp(background, foreground, 0.03f),
+        surfaceContainer = androidx.compose.ui.graphics.lerp(background, foreground, 0.055f),
+        surfaceContainerHigh = androidx.compose.ui.graphics.lerp(background, foreground, 0.085f),
+        surfaceContainerHighest = androidx.compose.ui.graphics.lerp(background, foreground, 0.125f),
+        surfaceVariant = androidx.compose.ui.graphics.lerp(background, foreground, 0.07f),
+        outlineVariant = androidx.compose.ui.graphics.lerp(background, foreground, 0.19f),
+    )
+}
+
 private fun readerColorScheme(
     theme: ReaderTheme,
     foregroundColor: String?,
@@ -3201,6 +3227,13 @@ private fun readerColorScheme(
         onBackground = Color(0xFF292723),
         onSurface = Color(0xFF292723),
         onSurfaceVariant = Color(0xFF5F5B53),
+        surfaceContainerLowest = Color(0xFFFFFFFF),
+        surfaceContainerLow = Color(0xFFFAF5E8),
+        surfaceContainer = Color(0xFFF4EDE0),
+        surfaceContainerHigh = Color(0xFFEDE4D3),
+        surfaceContainerHighest = Color(0xFFE4DAC6),
+        surfaceVariant = Color(0xFFECE4D4),
+        outlineVariant = Color(0xFFD5CCB9),
     )
     ReaderTheme.WARM_GRAY -> TsuyomiLightColorScheme.copy(
         background = Color(0xFFF0EEE9),
@@ -3208,6 +3241,13 @@ private fun readerColorScheme(
         onBackground = Color(0xFF292825),
         onSurface = Color(0xFF292825),
         onSurfaceVariant = Color(0xFF5D5A54),
+        surfaceContainerLowest = Color(0xFFF7F5F1),
+        surfaceContainerLow = Color(0xFFEBE8E1),
+        surfaceContainer = Color(0xFFE5E1D9),
+        surfaceContainerHigh = Color(0xFFDED9D0),
+        surfaceContainerHighest = Color(0xFFD5CFC5),
+        surfaceVariant = Color(0xFFE0DCD3),
+        outlineVariant = Color(0xFFC8C2B6),
     )
     ReaderTheme.NIGHT_INK -> TsuyomiDarkColorScheme.copy(
         background = Color(0xFF202124),
@@ -3215,6 +3255,13 @@ private fun readerColorScheme(
         onBackground = Color(0xFFE8EAED),
         onSurface = Color(0xFFE8EAED),
         onSurfaceVariant = Color(0xFFBDC1C6),
+        surfaceContainerLowest = Color(0xFF17181A),
+        surfaceContainerLow = Color(0xFF25262A),
+        surfaceContainer = Color(0xFF2B2D31),
+        surfaceContainerHigh = Color(0xFF33363B),
+        surfaceContainerHighest = Color(0xFF3C4046),
+        surfaceVariant = Color(0xFF303236),
+        outlineVariant = Color(0xFF4A4D53),
     )
     ReaderTheme.BLACK -> TsuyomiDarkColorScheme.copy(
         background = Color.Black,
@@ -3222,6 +3269,13 @@ private fun readerColorScheme(
         onBackground = Color.White,
         onSurface = Color.White,
         onSurfaceVariant = Color(0xFFD0D0D0),
+        surfaceContainerLowest = Color.Black,
+        surfaceContainerLow = Color(0xFF0E0E0E),
+        surfaceContainer = Color(0xFF141414),
+        surfaceContainerHigh = Color(0xFF1C1C1C),
+        surfaceContainerHighest = Color(0xFF262626),
+        surfaceVariant = Color(0xFF1A1A1A),
+        outlineVariant = Color(0xFF383838),
     )
     ReaderTheme.INK_GREEN -> TsuyomiLightColorScheme.copy(
         background = Color(0xFFEFF4E8),
@@ -3229,14 +3283,25 @@ private fun readerColorScheme(
         onBackground = Color(0xFF1B2A1F),
         onSurface = Color(0xFF1B2A1F),
         onSurfaceVariant = Color(0xFF506055),
+        surfaceContainerLowest = Color(0xFFF6FAF0),
+        surfaceContainerLow = Color(0xFFE8EFE0),
+        surfaceContainer = Color(0xFFE1E9D7),
+        surfaceContainerHigh = Color(0xFFD8E2CC),
+        surfaceContainerHighest = Color(0xFFCDD9C0),
+        surfaceVariant = Color(0xFFDBE4D0),
+        outlineVariant = Color(0xFFC0CCB3),
     )
-}.let { themed ->
-    val background = backgroundColor.readerColor() ?: themed.background
-    val foreground = foregroundColor.readerColor() ?: themed.onBackground
-    themed.copy(
-        background = background,
-        onBackground = foreground,
-    )
+    ReaderTheme.CUSTOM -> {
+        val fallback = theme.palette()
+        derivedReaderScheme(
+            background = backgroundColor.readerColor() ?: Color(fallback.background),
+            foreground = foregroundColor.readerColor() ?: Color(fallback.foreground),
+        )
+    }
+    else -> {
+        val p = theme.palette()
+        derivedReaderScheme(Color(p.background), Color(p.foreground), Color(p.secondary))
+    }
 }
 
 private fun String?.readerColor(): Color? =
@@ -3246,10 +3311,16 @@ private fun String?.readerColor(): Color? =
         ?.let { rgb -> Color(0xFF000000L or rgb) }
 
 private fun readerTheme(value: String?): ReaderTheme = when (value) {
+    "sepia" -> ReaderTheme.SEPIA
     "warmGray" -> ReaderTheme.WARM_GRAY
+    "inkGreen" -> ReaderTheme.INK_GREEN
+    "mistBlue" -> ReaderTheme.MIST_BLUE
+    "blushPaper" -> ReaderTheme.BLUSH_PAPER
+    "warmNight" -> ReaderTheme.WARM_NIGHT
+    "midnightBlue" -> ReaderTheme.MIDNIGHT_BLUE
     "nightInk" -> ReaderTheme.NIGHT_INK
     "black" -> ReaderTheme.BLACK
-    "inkGreen" -> ReaderTheme.INK_GREEN
+    "custom" -> ReaderTheme.CUSTOM
     else -> ReaderTheme.PAPER
 }
 
@@ -3279,9 +3350,15 @@ private fun ReaderFlow.portableValue(): String = when (this) {
 
 private fun ReaderTheme.portableValue(): String = when (this) {
     ReaderTheme.PAPER -> "paper"
+    ReaderTheme.SEPIA -> "sepia"
     ReaderTheme.WARM_GRAY -> "warmGray"
+    ReaderTheme.INK_GREEN -> "inkGreen"
+    ReaderTheme.MIST_BLUE -> "mistBlue"
+    ReaderTheme.BLUSH_PAPER -> "blushPaper"
+    ReaderTheme.WARM_NIGHT -> "warmNight"
+    ReaderTheme.MIDNIGHT_BLUE -> "midnightBlue"
     ReaderTheme.NIGHT_INK -> "nightInk"
     ReaderTheme.BLACK -> "black"
-    ReaderTheme.INK_GREEN -> "inkGreen"
+    ReaderTheme.CUSTOM -> "custom"
 }
 

@@ -62,6 +62,10 @@ import org.tsuyomi.core.ui.theme.TsuyomiEInkPalette
 import org.tsuyomi.core.ui.theme.instantMotion
 import org.tsuyomi.core.ui.theme.tsuyomiAnimateColorAsState
 import org.tsuyomi.core.ui.theme.tsuyomiFocusRing
+import androidx.compose.ui.graphics.graphicsLayer
+import org.tsuyomi.core.ui.theme.accentContainer
+import org.tsuyomi.core.ui.theme.onAccentContainer
+import org.tsuyomi.core.ui.theme.tsuyomiAnimateFloatAsState
 import org.tsuyomi.core.ui.theme.activeAccent
 
 /** One top-level destination rendered by [TsuyomiNavigation]. Labels must stay within 4 CJK chars. */
@@ -244,21 +248,30 @@ private fun NavigationItemView(
     val indicatorTarget = when {
         eInk -> if (selected) TsuyomiEInkPalette.Ink else TsuyomiEInkPalette.Paper
         !selected -> Color.Transparent
-        else -> MaterialTheme.colorScheme.secondaryContainer
+        else -> MaterialTheme.colorScheme.accentContainer
     }
     val indicatorColor = tsuyomiAnimateColorAsState(indicatorTarget, instant, "navIndicator")
+    val indicatorScaleX = if (eInk) 1f else tsuyomiAnimateFloatAsState(if (selected) 1f else 0.45f, instant, "navIndicatorScale")
     // The icon sits on the indicator pill; the label sits on the bar/rail surface.
-    val iconTint = when {
-        selected && eInk -> TsuyomiEInkPalette.Paper
-        selected -> MaterialTheme.colorScheme.activeAccent
-        else -> MaterialTheme.colorScheme.onSurfaceVariant
-    }
-    val labelColor = when {
-        eInk && selected -> TsuyomiEInkPalette.Paper
-        eInk -> TsuyomiEInkPalette.Ink
-        selected -> MaterialTheme.colorScheme.activeAccent
-        else -> MaterialTheme.colorScheme.onSurfaceVariant
-    }
+    val iconTint = tsuyomiAnimateColorAsState(
+        target = when {
+            selected && eInk -> TsuyomiEInkPalette.Paper
+            selected -> MaterialTheme.colorScheme.onAccentContainer
+            else -> MaterialTheme.colorScheme.onSurfaceVariant
+        },
+        instant = instant,
+        label = "navIconTint",
+    )
+    val labelColor = tsuyomiAnimateColorAsState(
+        target = when {
+            eInk && selected -> TsuyomiEInkPalette.Paper
+            eInk -> TsuyomiEInkPalette.Ink
+            selected -> MaterialTheme.colorScheme.activeAccent
+            else -> MaterialTheme.colorScheme.onSurfaceVariant
+        },
+        instant = instant,
+        label = "navLabelColor",
+    )
 
     Column(
         modifier = modifier
@@ -287,10 +300,16 @@ private fun NavigationItemView(
             modifier = Modifier
                 .width(56.dp)
                 .height(if (compact) 28.dp else 32.dp)
-                .background(indicatorColor, indicatorShape)
                 .testTag("tsuyomi_nav_indicator_${item.route}"),
             contentAlignment = Alignment.Center,
         ) {
+            Box(
+                modifier = Modifier
+                    .width(56.dp)
+                    .height(if (compact) 28.dp else 32.dp)
+                    .graphicsLayer { scaleX = indicatorScaleX }
+                    .background(indicatorColor, indicatorShape),
+            )
             Icon(
                 imageVector = item.icon,
                 contentDescription = null,

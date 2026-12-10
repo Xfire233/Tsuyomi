@@ -221,7 +221,7 @@ internal fun ModernSourceHome(
         try {
             val target = values.indexOf(modern.homePrimary)
             if (target >= 0 && (pager.settledPage != target || pager.isScrollInProgress)) {
-                if (instant) pager.scrollToPage(target) else pager.animateScrollToPage(target)
+                TsuyomiTextTabPagerDefaults.animateScrollToTab(pager, target, instant)
             }
         } finally {
             if (primaryTransitionOwner == transitionOwner) primaryTransitionPending = false
@@ -276,6 +276,8 @@ internal fun ModernSourceHome(
                             }
                         },
                         modifier = Modifier.padding(horizontal = 16.dp).testTag("source-home-primary-tabs"),
+                        pagerState = if (eink) null else pager,
+                        lockedTargetIndex = if (primaryTransitionPending) values.indexOf(modern.homePrimary).takeIf { it >= 0 } else null,
                     )
                 }
                 modern.home?.takeIf { !eink && it.sourceId == packageInfo.manifest.sourceId.value }?.let { page ->

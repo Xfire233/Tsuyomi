@@ -1409,28 +1409,20 @@ class ManualVerificationHandoffInstrumentedTest {
             val surfacePixels = composeRule.onNodeWithTag("detail-tag-surface", useUnmergedTree = true)
                 .captureToImage().toPixelMap()
             val pageBackground = surfacePixels[0, 0]
-            val addGapPixels = composeRule.onNodeWithTag("detail-add-tag-gap", useUnmergedTree = true)
-                .captureToImage().toPixelMap()
-            assertColorNear(
-                expected = pageBackground,
-                actual = addGapPixels[0, 0],
-                message = "The add-action outline gap must use the surrounding Detail page background",
-                tolerance = 0.01f,
-            )
-
-            val border = mostDistinctPixel("detail-tag-region", pageBackground, topBandOnly = true)
-            val legend = mostDistinctPixel("detail-tag-title", pageBackground)
-            assertColorNear(
-                expected = border,
-                actual = legend,
-                message = "The tag title must use the same theme outline color as the tag-region border",
-            )
+            composeRule.onAllNodesWithTag("detail-add-tag-gap", useUnmergedTree = true).assertCountEquals(0)
+            val title = mostDistinctPixel("detail-tag-title", pageBackground)
             val action = mostDistinctPixel("detail-add-tag-glyph", pageBackground)
-            val outlineDistance =
-                abs(action.red - border.red) + abs(action.green - border.green) + abs(action.blue - border.blue)
+            assertColorNear(
+                expected = title,
+                actual = action,
+                message = "The borderless tag title and add-tag action must both use the theme onSurface role",
+                tolerance = 0.08f,
+            )
+            val contrastDistance =
+                abs(action.red - pageBackground.red) + abs(action.green - pageBackground.green) + abs(action.blue - pageBackground.blue)
             assertTrue(
-                "The add-tag action must use the distinct theme primary role: action=$action outline=$border",
-                outlineDistance >= 0.08f,
+                "The add-tag action must remain clearly visible against the Detail background: action=$action bg=$pageBackground",
+                contrastDistance >= 0.4f,
             )
         }
 
@@ -1693,8 +1685,8 @@ class ManualVerificationHandoffInstrumentedTest {
             sliderBounds.width
         }
         assertEquals(quickActionBounds[0].top, quickActionBounds[1].top, 1f)
-        assertEquals(quickActionBounds[2].top, quickActionBounds[3].top, 1f)
-        assertTrue(quickActionBounds[2].top > quickActionBounds[0].top)
+        assertEquals(quickActionBounds[1].top, quickActionBounds[2].top, 1f)
+        assertTrue(quickActionBounds[0].top > quickActionBounds[3].top)
         val readerPreferencesRepository = (composeRule.activity.application as TsuyomiApplication).readerPreferencesRepository
         val beforeQueuedTypography = runBlocking { readerPreferencesRepository.preferences.first() }
         val otherBook = BookIdentity.Remote("org.tsuyomi.reader.test", "queued-global-flow")
@@ -1720,10 +1712,10 @@ class ManualVerificationHandoffInstrumentedTest {
             }
         }
         waitForText("连续滚动")
-        waitForText("全部设置")
+        waitForText("展开全部设置")
         composeRule.onNodeWithText("连续滚动").performClick()
-        waitForText("分页")
-        composeRule.onNodeWithText("全部设置").performClick()
+        composeRule.onNodeWithText("连续滚动").assertIsSelected()
+        composeRule.onNodeWithText("展开全部设置").performClick()
         waitForText("排版")
         waitForText("页面")
         assertEquals(1, composeRule.onAllNodesWithText("排版").fetchSemanticsNodes().size)
@@ -1751,19 +1743,19 @@ class ManualVerificationHandoffInstrumentedTest {
         waitForText("设置")
 
         composeRule.onNodeWithText("设置").performClick()
-        waitForText("全部设置")
-        composeRule.onNodeWithText("全部设置").performClick()
+        waitForText("展开全部设置")
+        composeRule.onNodeWithText("展开全部设置").performClick()
         waitForText("排版")
         composeRule.onNodeWithText("页面").performScrollTo().assertIsDisplayed()
 
         pressBack()
-        waitForText("全部设置")
+        waitForText("展开全部设置")
         waitForText("分页")
         quickActionTags.forEach { tag -> composeRule.onNodeWithTag(tag).assertIsDisplayed() }
         typographySliderTags.forEach { tag -> composeRule.onNodeWithTag(tag).assertIsDisplayed() }
         composeRule.onNodeWithTag("reader-full-settings-groups").assertDoesNotExist()
         pressBack()
-        waitForTextGone("全部设置")
+        waitForTextGone("展开全部设置")
         waitForText("邮差把未署名的信收入防水袋，沿着旧轨道继续前行。")
         composeRule.onNodeWithTag("reader-content-surface").performTouchInput {
             click(centerRight)

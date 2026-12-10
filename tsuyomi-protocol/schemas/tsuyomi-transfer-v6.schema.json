@@ -637,10 +637,16 @@
             "theme": {
               "enum": [
                 "paper",
+                "sepia",
                 "warmGray",
+                "inkGreen",
+                "mistBlue",
+                "blushPaper",
+                "warmNight",
+                "midnightBlue",
                 "nightInk",
                 "black",
-                "inkGreen"
+                "custom"
               ]
             },
             "horizontalMargin": {

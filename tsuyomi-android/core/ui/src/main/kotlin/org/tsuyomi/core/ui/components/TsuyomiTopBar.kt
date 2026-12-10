@@ -46,6 +46,7 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import org.tsuyomi.core.ui.R
 import org.tsuyomi.core.ui.icons.TsuyomiIcons
 import org.tsuyomi.core.ui.theme.TsuyomiSpacing
+import org.tsuyomi.core.ui.theme.activeAccent
 import org.tsuyomi.core.display.DisplayProfile
 import org.tsuyomi.core.display.LocalDisplayEnvironment
 
@@ -61,6 +62,7 @@ data class TsuyomiTopBarAction(
     val onMenuExpandedChange: ((Boolean) -> Unit)? = null,
     val testTag: String? = null,
     val stateDescription: String? = null,
+    val selected: Boolean = false,
 )
 
 /** An optional bounded source/context menu attached directly to the compact app-bar title. */
@@ -157,7 +159,8 @@ fun TsuyomiTopBar(
                     action.stateDescription?.let { stateDescription = it }
                 }
                 if (action.menu.isEmpty()) {
-                    TsuyomiIconButton(action.icon, action.label, action.onClick, modifier = actionModifier)
+                    val tint = if (action.selected) MaterialTheme.colorScheme.activeAccent else MaterialTheme.colorScheme.onSurface
+                    TsuyomiIconButton(action.icon, action.label, action.onClick, modifier = actionModifier, iconTint = tint)
                 } else {
                     TsuyomiOverflowMenu(
                         actions = action.menu,

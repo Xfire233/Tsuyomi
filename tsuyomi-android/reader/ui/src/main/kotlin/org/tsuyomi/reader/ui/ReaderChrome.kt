@@ -112,6 +112,9 @@ import org.tsuyomi.core.display.displayGrayscaleLayer
 import org.tsuyomi.core.ui.components.TsuyomiMeasuredPager
 import org.tsuyomi.core.ui.components.TsuyomiMeasuredPagerState
 import org.tsuyomi.core.ui.components.rememberTsuyomiMeasuredPagerState
+import org.tsuyomi.core.ui.theme.accentRowHighlight
+import org.tsuyomi.core.ui.theme.onAccentRowHighlight
+import org.tsuyomi.core.ui.theme.activeAccent
 import org.tsuyomi.core.ui.theme.TsuyomiSpacing
 import org.tsuyomi.shared.locator.ReaderLocator
 import org.tsuyomi.shared.model.BookIdentity
@@ -140,6 +143,7 @@ internal fun ReaderTopChrome(
                 icon = if (bookmarked) TsuyomiIcons.Bookmark else TsuyomiIcons.BookmarkOutline,
                 label = stringResource(if (bookmarked) R.string.reader_remove_bookmark else R.string.reader_add_bookmark),
                 onClick = onToggleBookmark,
+                selected = bookmarked,
             ),
             TsuyomiTopBarAction(
                 icon = TsuyomiIcons.Search,
@@ -212,7 +216,11 @@ internal fun ReaderReadingInfoBar(
             if (chapterContentComplete) {
                 LinearProgressIndicator(
                     progress = { progress.coerceIn(0, 100) / 100f },
-                    modifier = Modifier.fillMaxWidth().height(3.dp),
+                    modifier = Modifier.fillMaxWidth().height(2.5.dp),
+                    color = MaterialTheme.colorScheme.activeAccent,
+                    trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                    drawStopIndicator = {},
+                    gapSize = 0.dp,
                 )
             } else {
                 Spacer(Modifier.fillMaxWidth().height(3.dp))
@@ -269,9 +277,14 @@ internal fun ReaderBottomChrome(
     LaunchedEffect(preview) { interactionProgress = preview }
     Surface(
         modifier = modifier.fillMaxWidth(),
-        color = MaterialTheme.colorScheme.surface,
-        tonalElevation = 3.dp,
+        color = if (eInk) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.surfaceContainer,
+        tonalElevation = 0.dp,
     ) {
+        Column(Modifier.fillMaxWidth()) {
+            HorizontalDivider(
+                thickness = if (eInk) 1.dp else 0.5.dp,
+                color = if (eInk) MaterialTheme.colorScheme.outline else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+            )
         Column(
             Modifier
                 .fillMaxWidth()
@@ -316,7 +329,7 @@ internal fun ReaderBottomChrome(
                     Text(
                         boundedPositionLabel,
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (seekPreview == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary,
+                        color = if (seekPreview == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.activeAccent,
                     )
                 } else if (!continuousSeek) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -333,7 +346,7 @@ internal fun ReaderBottomChrome(
                                 previewPosition.pageCount,
                             ),
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (seekPreview == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary,
+                            color = if (seekPreview == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.activeAccent,
                         )
                     }
                 } else {
@@ -357,21 +370,14 @@ internal fun ReaderBottomChrome(
                     textAlign = TextAlign.Center,
                 )
             } else {
-                Box(Modifier.fillMaxWidth()) {
-                    if (continuousSeek) {
-                        Row(
-                            Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 2.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            repeat(5) { index ->
-                                Box(
-                                    Modifier
-                                        .size(if (index == 0 || index == 4) 5.dp else 3.dp)
-                                        .background(MaterialTheme.colorScheme.outline, CircleShape),
-                                )
-                            }
-                        }
+                val dragLabel = if (seekPreview != null) {
+                    when {
+                        !chapterContentComplete -> boundedPositionLabel
+                        continuousSeek -> "$preview%"
+                        else -> "${previewPosition.page}/${previewPosition.pageCount} · $preview%"
                     }
+                } else null
+                Box(Modifier.fillMaxWidth()) {
                     TsuyomiSlider(
                         value = if (eInk) ((previewPosition.page - 1) / position.pageStep).toFloat() else preview.toFloat(),
                         onValueChange = { value ->
@@ -390,6 +396,7 @@ internal fun ReaderBottomChrome(
                         valueRange = if (eInk) 0f..(selectableStops - 1).toFloat() else 0f..100f,
                         steps = sliderSteps,
                         enabled = true,
+                        dragBubbleLabel = dragLabel,
                         valueDescription = if (!chapterContentComplete) {
                             boundedPositionLabel
                         } else if (continuousSeek) {
@@ -462,6 +469,7 @@ internal fun ReaderBottomChrome(
                 }
             }
         }
+        }
     }
 }
 
@@ -499,10 +507,12 @@ private fun ReaderBottomAction(
                 stateDescription = availabilityDescription
             }
             .testTag("reader-bottom-action-$label"),
+        verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Icon(icon, contentDescription = null, modifier = Modifier.size(if (compact) 20.dp else 24.dp))
-        if (!compact) Text(label, style = MaterialTheme.typography.labelSmall)
+        val contentTint = MaterialTheme.colorScheme.onSurface.copy(alpha = if (enabled) 1f else 0.38f)
+        Icon(icon, contentDescription = null, modifier = Modifier.size(if (compact) 20.dp else 24.dp), tint = contentTint)
+        if (!compact) Text(label, style = MaterialTheme.typography.labelSmall, color = contentTint)
     }
 }
 
@@ -1374,16 +1384,23 @@ private fun ColumnScope.ReaderContentList(
                             overflow = TextOverflow.Ellipsis,
                         )
                         HorizontalDivider(
-                            thickness = 2.dp,
-                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.55f),
+                            thickness = 1.dp,
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
                         )
                     }
                 }
             } else {
                 val current = target.navigationKey == currentTargetKey
+                val eInk = LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK
+                val rowBg = when {
+                    !current -> androidx.compose.ui.graphics.Color.Transparent
+                    eInk -> MaterialTheme.colorScheme.surfaceVariant
+                    else -> MaterialTheme.colorScheme.accentRowHighlight
+                }
                 Row(
                     Modifier
                         .fillMaxWidth()
+                        .background(rowBg)
                         .heightIn(min = 48.dp)
                         .clickable(role = Role.Button) { onSelectContent(target) }
                         .semantics {
@@ -1394,10 +1411,25 @@ private fun ColumnScope.ReaderContentList(
                         .testTag("reader-chapter-row-${target.navigationTag}"),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    if (current && !eInk) {
+                        Box(
+                            Modifier
+                                .padding(end = 10.dp)
+                                .size(width = 3.dp, height = 20.dp)
+                                .background(
+                                    MaterialTheme.colorScheme.activeAccent,
+                                    androidx.compose.foundation.shape.RoundedCornerShape(99.dp),
+                                ),
+                        )
+                    }
                     Text(
                         target.title,
                         style = if (current) MaterialTheme.typography.titleMedium else MaterialTheme.typography.bodyLarge,
-                        color = if (current) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                        color = when {
+                            !current -> MaterialTheme.colorScheme.onSurface
+                            eInk -> MaterialTheme.colorScheme.primary
+                            else -> MaterialTheme.colorScheme.onAccentRowHighlight
+                        },
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )

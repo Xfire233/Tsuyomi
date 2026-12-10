@@ -6,6 +6,8 @@ package org.tsuyomi.reader.ui
 
 import androidx.compose.runtime.Immutable
 import kotlin.math.roundToInt
+import org.tsuyomi.core.ui.components.TsuyomiReaderThemePalette
+import org.tsuyomi.core.ui.components.readerThemePaletteFor
 import org.tsuyomi.shared.sourcecontract.ReaderDocument
 import org.tsuyomi.shared.sourcecontract.canonicalAnchorText
 
@@ -122,7 +124,35 @@ enum class ReaderAuxiliaryTab(val label: String) {
 }
 
 @Immutable
-enum class ReaderTheme { PAPER, WARM_GRAY, NIGHT_INK, BLACK, INK_GREEN }
+enum class ReaderTheme {
+    PAPER,
+    SEPIA,
+    WARM_GRAY,
+    INK_GREEN,
+    MIST_BLUE,
+    BLUSH_PAPER,
+    WARM_NIGHT,
+    MIDNIGHT_BLUE,
+    NIGHT_INK,
+    BLACK,
+    CUSTOM,
+}
+
+internal fun ReaderTheme.palette(): TsuyomiReaderThemePalette = readerThemePaletteFor(
+    when (this) {
+        ReaderTheme.PAPER -> "paper"
+        ReaderTheme.SEPIA -> "sepia"
+        ReaderTheme.WARM_GRAY -> "warmGray"
+        ReaderTheme.INK_GREEN -> "inkGreen"
+        ReaderTheme.MIST_BLUE -> "mistBlue"
+        ReaderTheme.BLUSH_PAPER -> "blushPaper"
+        ReaderTheme.WARM_NIGHT -> "warmNight"
+        ReaderTheme.MIDNIGHT_BLUE -> "midnightBlue"
+        ReaderTheme.NIGHT_INK -> "nightInk"
+        ReaderTheme.BLACK -> "black"
+        ReaderTheme.CUSTOM -> "custom"
+    },
+)
 
 @Immutable
 data class ReaderSettingsUiState(

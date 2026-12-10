@@ -16,6 +16,23 @@ import androidx.compose.foundation.layout.paddingFromBaseline
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.TabRowDefaults
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
+import androidx.compose.ui.platform.LocalFontFamilyResolver
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.PrimaryScrollableTabRow
 import androidx.compose.material3.PrimaryTabRow
@@ -36,6 +53,13 @@ import org.tsuyomi.core.display.LocalDisplayEnvironment
 import org.tsuyomi.core.ui.theme.TsuyomiSpacing
 import org.tsuyomi.core.ui.theme.libraryTabSelected
 import org.tsuyomi.core.ui.theme.libraryTabUnselected
+import org.tsuyomi.core.ui.theme.TsuyomiMotion
+import org.tsuyomi.core.ui.theme.instantMotion
+import org.tsuyomi.core.ui.theme.policyMotionSpec
+import org.tsuyomi.core.ui.theme.rememberSystemReducedMotion
+import org.tsuyomi.core.ui.theme.tsuyomiAnimateFloatAsState
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 import org.tsuyomi.core.ui.theme.activeAccent
 data class TsuyomiTabOption(
@@ -57,6 +81,17 @@ object TsuyomiTextTabPagerDefaults {
         state = state,
         snapPositionalThreshold = TEXT_TAB_PAGER_SNAP_POSITIONAL_THRESHOLD,
     )
+
+    suspend fun animateScrollToTab(state: PagerState, target: Int, instant: Boolean) {
+        if (instant) {
+            state.scrollToPage(target)
+        } else {
+            state.animateScrollToPage(
+                page = target,
+                animationSpec = policyMotionSpec(instant = false, durationMillis = TsuyomiMotion.PAGE_TURN_DURATION_MS),
+            )
+        }
+    }
 }
 
 @Composable
@@ -110,12 +145,20 @@ fun TsuyomiTabRow(
             )
         }
     }
+    val indicatorShape = RoundedCornerShape(topStart = 3.dp, topEnd = 3.dp)
     if (equalWidthWhenFits && options.size <= 4) {
         PrimaryTabRow(
             selectedTabIndex = selectedIndex,
             modifier = modifier.fillMaxWidth(),
             containerColor = Color.Transparent,
-            contentColor = MaterialTheme.colorScheme.primary,
+            contentColor = activeAccent,
+            indicator = {
+                TabRowDefaults.PrimaryIndicator(
+                    modifier = Modifier.tabIndicatorOffset(selectedIndex, matchContentSize = true),
+                    color = activeAccent,
+                    shape = indicatorShape,
+                )
+            },
             divider = {},
             tabs = tabs,
         )
@@ -124,7 +167,14 @@ fun TsuyomiTabRow(
             selectedTabIndex = selectedIndex,
             modifier = modifier.fillMaxWidth(),
             containerColor = Color.Transparent,
-            contentColor = MaterialTheme.colorScheme.primary,
+            contentColor = activeAccent,
+            indicator = {
+                TabRowDefaults.PrimaryIndicator(
+                    modifier = Modifier.tabIndicatorOffset(selectedIndex, matchContentSize = true),
+                    color = activeAccent,
+                    shape = indicatorShape,
+                )
+            },
             edgePadding = 16.dp,
             divider = {},
             tabs = tabs,
@@ -138,43 +188,105 @@ fun TsuyomiTextTabRow(
     selectedKey: String?,
     onSelect: (String) -> Unit,
     modifier: Modifier = Modifier,
+    pagerState: PagerState? = null,
+    lockedTargetIndex: Int? = null,
 ) {
     if (LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK) {
         TsuyomiTabRow(options, selectedKey, onSelect, modifier)
         return
     }
+    val instant = LocalDisplayEnvironment.current.instantMotion || rememberSystemReducedMotion()
     val selectedStyle = MaterialTheme.typography.libraryTabSelected
     val unselectedStyle = MaterialTheme.typography.libraryTabUnselected
     val textMeasurer = rememberTextMeasurer()
     val density = LocalDensity.current
+    val fontFamilyResolver = LocalFontFamilyResolver.current
+    val scrollState = rememberScrollState()
+    val tabBounds = remember { mutableStateMapOf<Int, Pair<Int, Int>>() }
+    val selectedIndex = options.indexOfFirst { it.key == selectedKey }.coerceAtLeast(0)
+    val rowWidthPx = remember { mutableIntStateOf(0) }
+    LaunchedEffect(selectedIndex, instant) {
+        val bounds = tabBounds[selectedIndex] ?: return@LaunchedEffect
+        val targetScroll = (bounds.first + bounds.second / 2 - rowWidthPx.intValue / 2).coerceIn(0, scrollState.maxValue)
+        if (instant) scrollState.scrollTo(targetScroll) else scrollState.animateScrollTo(targetScroll)
+    }
+    val activeColor = MaterialTheme.colorScheme.activeAccent
+    val inactiveColor = MaterialTheme.colorScheme.onSurfaceVariant
+    val unselectedScale = (unselectedStyle.fontSize.value / selectedStyle.fontSize.value).coerceIn(0.75f, 1f)
     Row(
         modifier.fillMaxWidth()
-            .horizontalScroll(rememberScrollState())
+            .onGloballyPositioned { rowWidthPx.intValue = it.size.width }
+            .horizontalScroll(scrollState)
             .selectableGroup()
             .padding(horizontal = TsuyomiSpacing.Sm),
         horizontalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Sm),
     ) {
-        options.forEach { option ->
+        options.forEachIndexed { index, option ->
             val selected = option.key == selectedKey
-            val selectedLayout = textMeasurer.measure(option.label, selectedStyle, softWrap = false, maxLines = 1)
+            val selectedLayout = remember(option.label, selectedStyle, density, fontFamilyResolver) {
+                textMeasurer.measure(option.label, selectedStyle, softWrap = false, maxLines = 1)
+            }
+            val slotWidth = with(density) { selectedLayout.size.width.toDp() }
             val baseline = with(density) { selectedLayout.firstBaseline.toDp() }
             val descent = with(density) { (selectedLayout.size.height - selectedLayout.firstBaseline).toDp() }
+            val liveFraction = remember(pagerState, index) {
+                mutableFloatStateOf(if (selected) 1f else 0f)
+            }
+            LaunchedEffect(pagerState, index, lockedTargetIndex, instant) {
+                if (pagerState != null && lockedTargetIndex == null && !instant) {
+                    snapshotFlow {
+                        (1f - abs((pagerState.currentPage + pagerState.currentPageOffsetFraction) - index)).coerceIn(0f, 1f)
+                    }.collect { liveFraction.floatValue = it }
+                }
+            }
+            val targetFraction = when {
+                lockedTargetIndex != null -> if (index == lockedTargetIndex) 1f else 0f
+                else -> if (selected) 1f else 0f
+            }
+            val animatedFraction = tsuyomiAnimateFloatAsState(targetFraction, instant, "textTabFraction_${option.key}")
+            val fraction = if (pagerState != null && lockedTargetIndex == null && !instant) {
+                liveFraction.floatValue
+            } else {
+                animatedFraction
+            }
+            val scale = unselectedScale + (1f - unselectedScale) * fraction
+            val color = lerp(inactiveColor, activeColor, fraction)
             Tab(
                 selected = selected,
                 onClick = { onSelect(option.key) },
-                modifier = Modifier.testTag("tsuyomi-tab-${option.key}")
+                modifier = Modifier
+                    .onGloballyPositioned { coords ->
+                        tabBounds[index] = coords.positionInParent().x.roundToInt() to coords.size.width
+                    }
+                    .testTag("tsuyomi-tab-${option.key}")
                     .sizeIn(minWidth = 48.dp, minHeight = 48.dp),
-                selectedContentColor = MaterialTheme.colorScheme.activeAccent,
-                unselectedContentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                selectedContentColor = activeColor,
+                unselectedContentColor = inactiveColor,
             ) {
-                Text(
-                    text = option.label,
-                    modifier = Modifier.padding(horizontal = TsuyomiSpacing.Sm)
-                        .paddingFromBaseline(top = baseline + TsuyomiSpacing.Sm, bottom = descent + TsuyomiSpacing.Sm),
-                    style = if (selected) selectedStyle else unselectedStyle,
-                    maxLines = 1,
-                    softWrap = false,
-                )
+                Box(
+                    modifier = Modifier
+                        .padding(horizontal = TsuyomiSpacing.Sm)
+                        .width(slotWidth),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    Text(
+                        text = option.label,
+                        modifier = Modifier
+                            .paddingFromBaseline(top = baseline + TsuyomiSpacing.Sm, bottom = descent + TsuyomiSpacing.Sm)
+                            .graphicsLayer {
+                                scaleX = scale
+                                scaleY = scale
+                                transformOrigin = TransformOrigin(0f, 0.82f)
+                            },
+                        style = if (fraction >= 0.5f) selectedStyle else unselectedStyle.copy(
+                            fontSize = selectedStyle.fontSize,
+                            lineHeight = selectedStyle.lineHeight,
+                        ),
+                        color = color,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
             }
         }
     }

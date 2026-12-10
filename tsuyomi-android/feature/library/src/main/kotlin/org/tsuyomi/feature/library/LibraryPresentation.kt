@@ -175,8 +175,7 @@ internal fun LibraryPresentation(
     }
     suspend fun runTabScroll(target: Int, transitionId: Int) {
         try {
-            if (instantMotion) pagerState.scrollToPage(target)
-            else pagerState.animateScrollToPage(target)
+            org.tsuyomi.core.ui.components.TsuyomiTextTabPagerDefaults.animateScrollToTab(pagerState, target, instantMotion)
         } catch (e: CancellationException) {
             if (pendingTabTransitionId == transitionId) {
                 tabSelectionJob?.cancel()
@@ -284,6 +283,8 @@ internal fun LibraryPresentation(
                         }
                     },
                     modifier = Modifier.testTag("library-primary-tabs"),
+                    pagerState = if (eink) null else pagerState,
+                    lockedTargetIndex = pendingTabTarget?.let { primaryTabs.indexOf(it).takeIf { i -> i >= 0 } },
                 )
             }
             LibraryRefreshFailure(state.refreshFailure, onDismissRefreshFailure)

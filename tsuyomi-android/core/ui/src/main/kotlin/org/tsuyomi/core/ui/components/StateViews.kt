@@ -371,6 +371,7 @@ fun InfoBanner(
     onPrimaryAction: (() -> Unit)? = null,
     dismissLabel: String? = null,
     onDismiss: (() -> Unit)? = null,
+    primaryActionStyle: TsuyomiButtonStyle = TsuyomiButtonStyle.PRIMARY,
 ) {
     val eInk = LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK
     Surface(
@@ -413,7 +414,7 @@ fun InfoBanner(
                         TsuyomiButton(
                             text = primaryActionLabel,
                             onClick = onPrimaryAction,
-                            style = TsuyomiButtonStyle.PRIMARY,
+                            style = primaryActionStyle,
                         )
                     }
                     if (dismissLabel != null && onDismiss != null) {

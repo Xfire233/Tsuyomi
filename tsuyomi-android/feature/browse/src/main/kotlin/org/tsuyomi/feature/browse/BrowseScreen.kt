@@ -65,6 +65,7 @@ import org.tsuyomi.core.ui.components.TsuyomiOverflowAction
 import org.tsuyomi.core.ui.components.TsuyomiStateKind
 import org.tsuyomi.core.ui.components.TsuyomiTopBar
 import org.tsuyomi.core.ui.components.TsuyomiSplitButton
+import org.tsuyomi.core.ui.components.TsuyomiSplitButtonStyle
 import org.tsuyomi.core.ui.components.TsuyomiTabOption
 import org.tsuyomi.core.ui.components.TsuyomiTabRow
 import org.tsuyomi.core.ui.components.TsuyomiTextField
@@ -1779,6 +1780,7 @@ private fun InstalledSourceEntryButton(source: BrowseInstalledSource, primaryAct
     TsuyomiSplitButton(text = stringResource(if (source.sourceEnabled) R.string.browse_source_enter_action else R.string.browse_source_details_title), trailingIcon = TsuyomiIcons.Disclosure,
         trailingDescription = stringResource(R.string.browse_source_more_actions, source.name), onLeadingClick = primaryAction,
         onMenuOpen = {}, menuExpanded = expanded, onMenuExpandedChange = { expanded = it }, leadingEnabled = true,
+        style = TsuyomiSplitButtonStyle.TONAL,
         modifier = Modifier.testTag("browse-source-entry-${source.sourceId}"),
         menuItemCount = searchCount + remoteCount + 2,
         menuItemKey = { index -> when { index < searchCount -> "search"; index < searchCount + remoteCount -> "remote"; index == searchCount + remoteCount -> "details"; else -> "uninstall" } },

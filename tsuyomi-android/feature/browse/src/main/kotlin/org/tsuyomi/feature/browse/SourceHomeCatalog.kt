@@ -191,7 +191,7 @@ internal fun SourceHomeStandardContent(
         try {
             val target = primaryValues.indexOf(state.selectedPrimary)
             if (target >= 0 && (pagerState.settledPage != target || pagerState.isScrollInProgress)) {
-                if (instantMotion) pagerState.scrollToPage(target) else pagerState.animateScrollToPage(target)
+                TsuyomiTextTabPagerDefaults.animateScrollToTab(pagerState, target, instantMotion)
             }
         } finally {
             // A drag may cancel motion; an older effect must not release a newer click's ownership.
@@ -241,6 +241,8 @@ internal fun SourceHomeStandardContent(
                         }
                     },
                     modifier = Modifier.testTag("source-home-primary-tabs"),
+                    pagerState = pagerState,
+                    lockedTargetIndex = if (primaryTransitionPending) primaryValues.indexOf(state.selectedPrimary).takeIf { it >= 0 } else null,
                 )
             }
         }

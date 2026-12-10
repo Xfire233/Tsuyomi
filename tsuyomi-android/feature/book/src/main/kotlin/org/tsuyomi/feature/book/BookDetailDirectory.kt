@@ -49,6 +49,16 @@ import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.unit.dp
 import org.tsuyomi.core.ui.icons.TsuyomiIcons
 import org.tsuyomi.core.ui.theme.TsuyomiSpacing
+import org.tsuyomi.core.display.DisplayProfile
+import org.tsuyomi.core.display.LocalDisplayEnvironment
+import org.tsuyomi.core.ui.theme.accentContainer
+import org.tsuyomi.core.ui.theme.accentRowHighlight
+import org.tsuyomi.core.ui.theme.onAccentRowHighlight
+import org.tsuyomi.core.ui.theme.activeAccent
+import org.tsuyomi.core.ui.theme.instantMotion
+import org.tsuyomi.core.ui.theme.onAccentContainer
+import org.tsuyomi.core.ui.theme.rememberSystemReducedMotion
+import org.tsuyomi.core.ui.theme.tsuyomiAnimateFloatAsState
 import org.tsuyomi.core.ui.components.TsuyomiToggleChip
 import org.tsuyomi.core.ui.components.TsuyomiIconButton
 import org.tsuyomi.core.ui.components.TsuyomiButton
@@ -67,17 +77,25 @@ internal fun DetailVolumeHeader(
     onToggle: () -> Unit,
     unit: SourceDirectoryUnit = SourceDirectoryUnit.CHAPTER,
 ) {
+    val environment = LocalDisplayEnvironment.current
+    val instant = environment.instantMotion || rememberSystemReducedMotion()
+    val chevronAngle = tsuyomiAnimateFloatAsState(if (expanded) 0f else -90f, instant, "volumeChevron")
     val state = stringResource(if (expanded) R.string.book_volume_expanded else R.string.book_volume_collapsed)
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(role = Role.Button, onClick = onToggle)
-            .heightIn(min = 52.dp)
-            .padding(start = TsuyomiSpacing.Md + 20.dp + TsuyomiSpacing.Sm, end = TsuyomiSpacing.Xs)
+            .heightIn(min = 48.dp)
+            .padding(start = TsuyomiSpacing.Md, end = TsuyomiSpacing.Xs)
             .semantics { stateDescription = state },
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(title, modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+        Text(
+            title,
+            modifier = Modifier.weight(1f),
+            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+            color = MaterialTheme.colorScheme.onSurface,
+        )
         Text(
             stringResource(if (unit == SourceDirectoryUnit.PAGE) R.string.book_page_count else R.string.book_chapter_count, chapterCount),
             style = MaterialTheme.typography.labelMedium,
@@ -86,7 +104,7 @@ internal fun DetailVolumeHeader(
         Icon(
             imageVector = TsuyomiIcons.Disclosure,
             contentDescription = null,
-            modifier = Modifier.size(48.dp).padding(12.dp).rotate(if (expanded) 0f else -90f),
+            modifier = Modifier.size(48.dp).padding(12.dp).rotate(chevronAngle),
             tint = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
@@ -231,9 +249,14 @@ internal fun DetailChapterRow(item: DetailChapterItem, onSelectChapter: (ReaderN
         if (downloaded) add(stringResource(R.string.book_chapter_downloaded))
         if (item.current) add(stringResource(R.string.book_chapter_current))
     }.joinToString("，")
+    val eInk = LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        color = if (item.current) MaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.surface,
+        color = when {
+            !item.current -> MaterialTheme.colorScheme.surface
+            eInk -> MaterialTheme.colorScheme.surfaceVariant
+            else -> MaterialTheme.colorScheme.accentRowHighlight
+        },
     ) {
         Row(
             modifier = Modifier
@@ -246,15 +269,35 @@ internal fun DetailChapterRow(item: DetailChapterItem, onSelectChapter: (ReaderN
                 .padding(horizontal = TsuyomiSpacing.Md, vertical = TsuyomiSpacing.Sm),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            DetailChapterMarker(item)
-            Spacer(Modifier.size(TsuyomiSpacing.Sm))
+            if (item.current && !eInk) {
+                Box(
+                    Modifier
+                        .padding(end = 6.dp)
+                        .size(width = 3.dp, height = 22.dp)
+                        .background(
+                            MaterialTheme.colorScheme.activeAccent,
+                            androidx.compose.foundation.shape.RoundedCornerShape(99.dp),
+                        ),
+                )
+            } else {
+                DetailChapterMarker(item)
+                Spacer(Modifier.size(TsuyomiSpacing.Sm))
+            }
             Text(
                 item.chapter.title,
                 modifier = Modifier.weight(1f),
                 style = MaterialTheme.typography.bodyMedium.copy(
-                    fontWeight = if (item.read == true) FontWeight.Normal else FontWeight.Medium,
+                    fontWeight = when {
+                        item.current -> FontWeight.SemiBold
+                        item.read == true -> FontWeight.Normal
+                        else -> FontWeight.Medium
+                    },
                 ),
-                color = if (item.read == true) MaterialTheme.colorScheme.outline else MaterialTheme.colorScheme.onSurface,
+                color = when {
+                    item.current && !eInk -> MaterialTheme.colorScheme.onAccentRowHighlight
+                    item.read == true -> MaterialTheme.colorScheme.outline
+                    else -> MaterialTheme.colorScheme.onSurface
+                },
             )
             if (downloaded) {
                 Icon(
@@ -267,12 +310,13 @@ internal fun DetailChapterRow(item: DetailChapterItem, onSelectChapter: (ReaderN
                 Surface(
                     modifier = Modifier.padding(start = TsuyomiSpacing.Xs),
                     shape = MaterialTheme.shapes.small,
-                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    color = if (eInk) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.accentContainer,
+                    contentColor = if (eInk) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onAccentRowHighlight,
                 ) {
                     Text(
                         stringResource(R.string.book_current_badge),
                         modifier = Modifier.padding(horizontal = TsuyomiSpacing.Sm, vertical = 2.dp),
-                        style = MaterialTheme.typography.labelSmall,
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
                     )
                 }
             }
@@ -282,12 +326,13 @@ internal fun DetailChapterRow(item: DetailChapterItem, onSelectChapter: (ReaderN
 
 @Composable
 internal fun DetailChapterMarker(item: DetailChapterItem) {
+    val eInk = LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK
     Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
         when {
-            item.updated -> Box(Modifier.size(8.dp).background(MaterialTheme.colorScheme.error, CircleShape))
-            item.read == false -> Box(Modifier.size(8.dp).background(MaterialTheme.colorScheme.primary, CircleShape))
+            item.updated -> Box(Modifier.size(8.dp).background(if (eInk) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.activeAccent, CircleShape))
+            item.read == false -> Box(Modifier.size(6.dp).background(if (eInk) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f), CircleShape))
             item.read == true -> Unit
-            else -> Box(Modifier.size(8.dp).border(1.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape))
+            else -> Box(Modifier.size(6.dp).border(1.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape))
         }
     }
 }

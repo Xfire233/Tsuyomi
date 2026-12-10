@@ -365,7 +365,7 @@ object TransferCodec {
             flow = string("flow", if (version >= 4) READER_FLOWS_V4 else READER_FLOWS_LEGACY),
             fontScale = number("fontScale", 0.5..3.0),
             lineHeight = number("lineHeight", 0.8..3.0),
-            theme = string("theme", THEMES),
+            theme = string("theme", if (version >= 6) THEMES_V6 else THEMES_LEGACY),
             horizontalMargin = number("horizontalMargin", 12.0..40.0),
             paragraphSpacing = number("paragraphSpacing", 0.0..32.0),
             lockPortrait = boolean("lockPortrait"),
@@ -550,7 +550,8 @@ object TransferCodec {
     private val READER_FIELDS_V4 = READER_FIELDS_V2 + setOf("fontFamily", "fontWeight", "letterSpacing", "firstLineIndent", "verticalMargin", "textAlignment", "foregroundColor", "backgroundColor")
     private val READER_FLOWS_LEGACY = setOf("scroll", "paged")
     private val READER_FLOWS_V4 = READER_FLOWS_LEGACY + "dual"
-    private val THEMES = setOf("paper", "warmGray", "nightInk", "black", "inkGreen")
+    private val THEMES_LEGACY = setOf("paper", "warmGray", "nightInk", "black", "inkGreen")
+    private val THEMES_V6 = THEMES_LEGACY + setOf("sepia", "mistBlue", "blushPaper", "warmNight", "midnightBlue", "custom")
     private val FONT_FAMILIES = setOf("system", "sans", "serif", "monospace")
     private val TEXT_ALIGNMENTS = setOf("start", "justify", "center", "end")
     private val HEX_COLOR = Regex("^#[0-9A-F]{6}$")
