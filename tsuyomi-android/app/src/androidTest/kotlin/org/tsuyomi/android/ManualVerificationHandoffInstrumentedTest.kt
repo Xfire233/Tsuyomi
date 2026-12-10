@@ -2149,6 +2149,9 @@ class ManualVerificationHandoffInstrumentedTest {
         composeRule.onNodeWithText(completionLabel).performClick()
         waitForTextGone(completionLabel)
         waitForTextGone("手动登录或验证")
+        composeRule.waitUntil(15_000) {
+            composeRule.onAllNodes(hasSetTextAction()).fetchSemanticsNodes().size == 1
+        }
         composeRule.onNode(hasSetTextAction()).assertTextContains("challenge")
         assertEquals(searchRequestsBeforeLogin, Phase2SourceGateway.searchRequestCount())
 
