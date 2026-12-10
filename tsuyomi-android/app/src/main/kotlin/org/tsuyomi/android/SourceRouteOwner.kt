@@ -1087,6 +1087,13 @@ internal class SourceRouteOwner(
             }
         }
         if (!admitted()) return false
+        if (packageInfo.sourcePolicy == null &&
+            entry.savedStateHandle.get<Boolean>(CookieMetadataVerificationKey) != true &&
+            entry.savedStateHandle.get<Boolean>(CookieRecoverySessionOnlyKey) != true &&
+            entry.savedStateHandle.get<Boolean>(NativeReadVerificationKey) != true &&
+            origin.savedStateHandle.get<String>(NativeReadSessionOnlyKey) == packageInfo.packageSha256) {
+            origin.savedStateHandle.remove<String>(NativeReadSessionOnlyKey)
+        }
         if (searchVerification === searchBinding) searchVerification = null
         credentialGeneration++
         onLibraryChanged()

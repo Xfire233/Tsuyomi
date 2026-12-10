@@ -52,10 +52,14 @@ internal fun isActiveMainFrameError(view: WebView, activeWebView: WebView?, requ
 
 private val CHALLENGE_TITLES = listOf(
     "just a moment", "attention required", "checking your browser", "security check",
-    "请稍候", "安全检查", "安全验证", "正在验证", "ddos-guard",
+    "请稍候", "安全检查", "安全验证", "正在验证",
+    "請稍候", "安全檢查", "安全驗證", "正在驗證", "ddos-guard",
 )
 
 internal fun isChallengeTitle(title: String): Boolean = CHALLENGE_TITLES.any { title.contains(it, ignoreCase = true) }
+
+internal fun resolvedVerifiedGetFinalUrl(requestUrl: URI, normalizedRequestUrl: String, documentPageUrl: String): URI =
+    if (sameChallengeTarget(documentPageUrl, normalizedRequestUrl)) requestUrl else URI(documentPageUrl)
 
 private fun HttpsOrigin.allows(uri: URI): Boolean {
     val declared = URI(canonical)
@@ -173,13 +177,32 @@ class VerifiedBrowserGetTransport(
             var frameUrl: String? = null
             var mainFrameHttpError = false
             var inChallengeTransition = false
+            var pageReadyToCommit = false
             var committed: CommittedBrowserDocument? = null
             var committedAt = 0L
             var previousRendererId = priorRendererId
             fun retireDocument() {
                 frameEpoch++
                 frameUrl = null
+                pageReadyToCommit = false
                 committed = null
+            }
+            fun syncSameDocumentChallengeUrl(candidateUrl: String?): Boolean {
+                val current = candidateUrl ?: return false
+                if (!isChallengeQueryStrip(frameUrl, current)) return false
+                if (!navigation.onSameDocumentChallengeUrl(current)) return false
+                frameUrl = current
+                committed = committed?.let { existing ->
+                    if (isChallengeQueryStrip(existing.pageUrl, current)) CommittedBrowserDocument(current, existing.rendererId)
+                    else existing
+                }
+                return true
+            }
+            fun resolveCallbackUrl(callbackUrl: String?, observedUrl: String?): String? {
+                if (observedUrl != null) syncSameDocumentChallengeUrl(observedUrl)
+                return if (observedUrl != null && observedUrl == frameUrl && isChallengeQueryStrip(callbackUrl, observedUrl)) {
+                    observedUrl
+                } else callbackUrl
             }
             fun allowedUrl(url: String?): String? = url?.substringBefore('#')?.takeIf { target ->
                 runCatching { URI(target) }.getOrNull()?.let { uri -> allowedOrigins.any { it.allows(uri) } } == true
@@ -208,10 +231,12 @@ class VerifiedBrowserGetTransport(
                     if (activeWebView !== view || closed) return true
                     val url = allowedUrl(webRequest.url.toString())
                     if (webRequest.isForMainFrame) {
+                        val previousUrl = frameUrl
+                        val previousTitle = view.title.orEmpty()
                         retireDocument()
                         val challengeNav = url != null && navigation.matchesTarget(url) && (
                             mainFrameHttpError || inChallengeTransition || hasCloudflareChallengeQuery(url) ||
-                                hasCloudflareChallengeQuery(frameUrl) || isChallengeTitle(view.title.orEmpty())
+                                hasCloudflareChallengeQuery(previousUrl) || isChallengeTitle(previousTitle)
                             )
                         if (challengeNav) inChallengeTransition = true
                         if (url == null || (webRequest.method != "GET" && !challengeNav) ||
@@ -283,13 +308,26 @@ class VerifiedBrowserGetTransport(
                     }
                 }
 
-                override fun onPageCommitVisible(view: WebView, url: String) {
+                override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
+                    if (activeWebView !== view || closed || mainFrameError != null || isReload) return
                     val target = allowedUrl(url) ?: return
+                    if (target != allowedUrl(view.url)) return
+                    if (syncSameDocumentChallengeUrl(target) && committed == null && pageReadyToCommit) {
+                        probeCommit(view, target)
+                    }
+                }
+
+                override fun onPageCommitVisible(view: WebView, url: String) {
+                    val observed = allowedUrl(view.url)
+                    val target = resolveCallbackUrl(allowedUrl(url), observed) ?: return
+                    if (target == frameUrl && target == observed) pageReadyToCommit = true
                     probeCommit(view, target)
                 }
 
                 override fun onPageFinished(view: WebView, url: String) {
-                    val target = allowedUrl(url) ?: return
+                    val observed = allowedUrl(view.url)
+                    val target = resolveCallbackUrl(allowedUrl(url), observed) ?: return
+                    if (target == frameUrl && target == observed) pageReadyToCommit = true
                     probeCommit(view, target)
                 }
 
@@ -319,12 +357,18 @@ class VerifiedBrowserGetTransport(
                     currentCredentialGeneration()
 
             val (document, response) = awaitReadableResponse(
-                view, request,
-                { committed?.takeIf { SystemClock.uptimeMillis() - committedAt >= SETTLE_MS } },
+                view, request, requestUrl,
+                {
+                    syncSameDocumentChallengeUrl(allowedUrl(view.url))
+                    committed?.takeIf { SystemClock.uptimeMillis() - committedAt >= SETTLE_MS }
+                },
                 ::checkActive, ::isCurrent,
             )
-            val stillCurrent = { isCurrent(document) }
-            currentCoroutineContext().ensureActive()
+            fun stillCurrent(): Boolean {
+                syncSameDocumentChallengeUrl(allowedUrl(view.url))
+                val current = committed ?: return false
+                return current.rendererId == document.rendererId && isCurrent(current)
+            }
             if (!stillCurrent()) throw HostNetworkException(HostNetworkError.TRANSPORT)
             if (pageMarkersOf(response.text).contains(ACCESS_DENIED_MARKER)) {
                 noteBlocked()
@@ -521,6 +565,7 @@ class VerifiedBrowserGetTransport(
     private suspend fun awaitReadableResponse(
         view: WebView,
         request: HostHttpRequest,
+        normalizedRequestUrl: String,
         committed: () -> CommittedBrowserDocument?,
         checkActive: () -> Unit,
         isCurrent: (CommittedBrowserDocument) -> Boolean,
@@ -540,12 +585,21 @@ class VerifiedBrowserGetTransport(
                         interactiveChallengeSinceMs = null
                         val captured = evaluateDocument(view, captureBrowserDocumentScript(request.maxResponseBytes, true, document))
                         checkActive()
-                        if (!isCurrent(document) || captured == "null") throw HostNetworkException(HostNetworkError.TRANSPORT)
+                        if (!isCurrent(document) || captured == "null") {
+                            val updated = committed()
+                            if (updated != null && updated !== document && updated.rendererId == document.rendererId) continue
+                            throw HostNetworkException(HostNetworkError.TRANSPORT)
+                        }
                         val stillReady = evaluateDocument(view, challengeProbe)
                         checkActive()
-                        if (!isCurrent(document) || stillReady == "null") throw HostNetworkException(HostNetworkError.TRANSPORT)
+                        if (!isCurrent(document) || stillReady == "null") {
+                            val updated = committed()
+                            if (updated != null && updated !== document && updated.rendererId == document.rendererId) continue
+                            throw HostNetworkException(HostNetworkError.TRANSPORT)
+                        }
                         if (stillReady == "false" && !isChallengeTitle(view.title.orEmpty())) {
-                            return@withTimeoutOrNull document to captureText(captured, document, request.maxResponseBytes)
+                            val finalUrl = resolvedVerifiedGetFinalUrl(request.url, normalizedRequestUrl, document.pageUrl)
+                            return@withTimeoutOrNull document to captureText(captured, finalUrl, request.maxResponseBytes)
                         }
                     } else if (isCurrent(document) && (!ready || titleBlocked)) {
                         sawChallenge = true
@@ -586,7 +640,7 @@ class VerifiedBrowserGetTransport(
         pendingCapture = null
     }
 
-    private fun captureText(rawResult: String, document: CommittedBrowserDocument, maxBytes: Int): HostBrowserTextResponse {
+    private fun captureText(rawResult: String, finalUrl: URI, maxBytes: Int): HostBrowserTextResponse {
         val payload = runCatching { JSONObject(rawResult) }.getOrNull() ?: throw HostNetworkException(HostNetworkError.DECODE)
         if (payload.optBoolean("oversized")) throw HostNetworkException(HostNetworkError.RESPONSE_LIMIT)
         if (payload.optBoolean("malformed")) throw HostNetworkException(HostNetworkError.DECODE)
@@ -602,7 +656,7 @@ class VerifiedBrowserGetTransport(
         }
         return HostBrowserTextResponse(
             status = 200,
-            finalUrl = URI(document.pageUrl),
+            finalUrl = finalUrl,
             headers = HostResponseHeaders.of("content-type" to "$contentType; charset=utf-8"),
             text = text,
         ).also { it.requireWithin(maxBytes) }

@@ -107,14 +107,25 @@ internal data class VerifiedPageNavigationBinding(
 
 private val CLOUDFLARE_CHALLENGE_PARAM = Regex("^__cf_chl_[a-z0-9_]+$", RegexOption.IGNORE_CASE)
 
-internal fun stripCloudflareChallengeQuery(url: String): String {
+private fun countCloudflareChallengeParams(url: String): Int {
+    val withoutFragment = url.substringBefore('#')
+    val queryStart = withoutFragment.indexOf('?')
+    if (queryStart < 0) return 0
+    return withoutFragment.substring(queryStart + 1).split('&').count { part ->
+        CLOUDFLARE_CHALLENGE_PARAM.matches(part.substringBefore('='))
+    }
+}
+
+fun stripCloudflareChallengeQuery(url: String): String {
     val withoutFragment = url.substringBefore('#')
     val queryStart = withoutFragment.indexOf('?')
     if (queryStart < 0) return withoutFragment
     val base = withoutFragment.substring(0, queryStart)
     val rawQuery = withoutFragment.substring(queryStart + 1)
-    if (rawQuery.isEmpty()) return base
-    val kept = rawQuery.split('&').filter { part ->
+    if (rawQuery.isEmpty()) return withoutFragment
+    val parts = rawQuery.split('&')
+    if (parts.none { CLOUDFLARE_CHALLENGE_PARAM.matches(it.substringBefore('=')) }) return withoutFragment
+    val kept = parts.filter { part ->
         val name = part.substringBefore('=')
         name.isNotEmpty() && !CLOUDFLARE_CHALLENGE_PARAM.matches(name)
     }
@@ -122,10 +133,16 @@ internal fun stripCloudflareChallengeQuery(url: String): String {
 }
 
 internal fun hasCloudflareChallengeQuery(url: String?): Boolean =
-    url != null && stripCloudflareChallengeQuery(url) != url.substringBefore('#')
+    url != null && countCloudflareChallengeParams(url) > 0
 
-private fun sameChallengeTarget(first: String?, second: String?): Boolean =
-    first != null && second != null && stripCloudflareChallengeQuery(first) == stripCloudflareChallengeQuery(second)
+internal fun sameChallengeTarget(first: String?, second: String?): Boolean =
+    first != null && second != null &&
+        stripCloudflareChallengeQuery(first).removeSuffix("?") == stripCloudflareChallengeQuery(second).removeSuffix("?")
+
+internal fun isChallengeQueryStrip(previousUrl: String?, currentUrl: String?): Boolean =
+    previousUrl != null && currentUrl != null && previousUrl != currentUrl &&
+        sameChallengeTarget(previousUrl, currentUrl) &&
+        countCloudflareChallengeParams(currentUrl) < countCloudflareChallengeParams(previousUrl)
 
 internal class VerifiedPageNavigationTracker {
     private var requestUrl: String? = null
@@ -186,8 +203,18 @@ internal class VerifiedPageNavigationTracker {
         return requestUrl != null
     }
 
+    private fun matchesOriginalRequest(originalUrl: String?): Boolean =
+        if (exact) originalUrl == requestUrl else sameChallengeTarget(originalUrl, requestUrl)
+
+    fun onSameDocumentChallengeUrl(targetUrl: String): Boolean {
+        if (exact || requestUrl == null || expectedPageUrl != null) return false
+        if (!isChallengeQueryStrip(currentPageUrl, targetUrl)) return false
+        currentPageUrl = targetUrl
+        return true
+    }
+
     fun onUpgradedRedirect(targetUrl: String, originalUrl: String?) {
-        if (originalUrl == null || originalUrl != requestUrl) { clear(); return }
+        if (originalUrl == null || !matchesOriginalRequest(originalUrl)) { clear(); return }
         onMainFrameNavigation(targetUrl, isRedirect = true, hasGesture = false)
         needsOriginalUrl = false // The host-controlled HTTPS load becomes WebView's new original URL.
     }
@@ -215,7 +242,7 @@ internal class VerifiedPageNavigationTracker {
                 expectedPageUrl = null
             }
             expectedPageUrl != null && targetUrl == currentPageUrl -> Unit // A late start for the redirect's previous target.
-            currentPageUrl != null || originalUrl == request -> {
+            currentPageUrl != null || matchesOriginalRequest(originalUrl) -> {
                 // Some providers omit redirect callbacks. The native original URL, not another
                 // allowed top-frame start by itself, must link the commit to the request.
                 currentPageUrl = targetUrl
@@ -228,7 +255,7 @@ internal class VerifiedPageNavigationTracker {
 
     fun onPageCommitted(targetUrl: String, originalUrl: String? = null) {
         if (requestUrl == null || currentPageUrl != targetUrl || expectedPageUrl != null) return
-        if (needsOriginalUrl && originalUrl != requestUrl) { clear(); return }
+        if (needsOriginalUrl && !matchesOriginalRequest(originalUrl)) { clear(); return }
         needsOriginalUrl = false
         settled = true
     }
@@ -334,6 +361,7 @@ class ControlledWebLoginSession(
     private var sameUrlReload = false
     private var pendingVerifiedPageLoad = false
     private var boundCapture: CommittedBrowserDocument? = null
+    private var commitVisibleGeneration: Long? = null
     private var finishedGeneration: Long? = null
     private var mainFrameFailed = false
     private var mainFrameUrl: String? = null
@@ -571,16 +599,30 @@ class ControlledWebLoginSession(
                     }
                 }
 
+                override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
+                    if (webView !== view || !active || isReload) return
+                    val pageUrl = allowedDocumentUrl(url) ?: return
+                    if (allowedDocumentUrl(view.url) != pageUrl) return
+                    if (syncSameDocumentChallengeUrl(pageUrl) && committedDocument == null &&
+                        (commitVisibleGeneration == mainFrameGeneration || finishedGeneration == mainFrameGeneration)
+                    ) {
+                        probeCommit(view, pageUrl, fromPageFinished = finishedGeneration == mainFrameGeneration)
+                    }
+                }
+
                 override fun onPageCommitVisible(view: WebView, url: String) {
                     if (webView !== view || !active) return
-                    val pageUrl = allowedDocumentUrl(url) ?: return
+                    val observed = allowedDocumentUrl(view.url)
+                    val pageUrl = resolveChallengeCallbackUrl(allowedDocumentUrl(url), observed) ?: return
+                    if (mainFrameUrl == pageUrl && observed == pageUrl) commitVisibleGeneration = mainFrameGeneration
                     probeCommit(view, pageUrl, fromPageFinished = false)
                 }
 
                 override fun onPageFinished(view: WebView, url: String) {
                     if (webView !== view || !active || pendingVerifiedPageLoad) return
-                    val pageUrl = allowedDocumentUrl(url) ?: return
-                    if (allowedDocumentUrl(view.url) != pageUrl) return
+                    val observed = allowedDocumentUrl(view.url)
+                    val pageUrl = resolveChallengeCallbackUrl(allowedDocumentUrl(url), observed) ?: return
+                    if (observed != pageUrl) return
                     if (mainFrameUrl != pageUrl) {
                         // BFCache back/forward navigation may deliver onPageFinished without onPageStarted.
                         mainFrameGeneration++
@@ -745,14 +787,43 @@ class ControlledWebLoginSession(
         return boundDocumentGeneration(document.pageUrl)
     }
 
+    private fun syncSameDocumentChallengeUrl(candidateUrl: String?): Boolean {
+        val current = candidateUrl ?: return false
+        if (!isChallengeQueryStrip(mainFrameUrl, current)) return false
+        if (!verifiedPageNavigation.onSameDocumentChallengeUrl(current)) return false
+        if (committedDocument == null && previousCommittedUrl == current) sameUrlReload = true
+        mainFrameUrl = current
+        lastStartedUrl = current
+        committedDocument = committedDocument?.let { existing ->
+            if (isChallengeQueryStrip(existing.pageUrl, current)) {
+                previousCommittedUrl = current
+                CommittedBrowserDocument(current, existing.rendererId)
+            } else existing
+        }
+        if (boundCapture != null && committedDocument?.rendererId == boundCapture?.rendererId) {
+            boundCapture = committedDocument
+        }
+        return true
+    }
+
+    private fun resolveChallengeCallbackUrl(callbackUrl: String?, observedUrl: String?): String? {
+        if (observedUrl != null) syncSameDocumentChallengeUrl(observedUrl)
+        return if (observedUrl != null && observedUrl == mainFrameUrl && isChallengeQueryStrip(callbackUrl, observedUrl)) {
+            observedUrl
+        } else callbackUrl
+    }
+
     private fun currentDocument(): CommittedBrowserDocument? {
         if (!active) return null
-        return committedDocument?.takeIf { allowedDocumentUrl(webView?.url) == it.pageUrl }
+        val observed = allowedDocumentUrl(webView?.url) ?: return null
+        syncSameDocumentChallengeUrl(observed)
+        return committedDocument?.takeIf { observed == it.pageUrl }
     }
 
     private fun retireDocument() {
         documentEpoch++
         committedDocument = null
+        commitVisibleGeneration = null
         finishedGeneration = null
         mainFrameUrl = null
     }

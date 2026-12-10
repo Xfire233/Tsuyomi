@@ -659,6 +659,45 @@ class ControlledWebLoginSessionInstrumentedTest {
     }
 
     @Test
+    fun same_document_cloudflare_query_strip_and_omitted_redirect_preserve_binding() {
+        val requestUrl = "https://www.wenku8.net/modules/article/reader.php?aid=1234&cid=10001"
+        val tokenUrl = "$requestUrl&__cf_chl_f_tk=first&__cf_chl_tk=second"
+        val partialUrl = "$requestUrl&__cf_chl_tk=second"
+        val tracker = VerifiedPageNavigationTracker()
+        tracker.start(requestUrl)
+        tracker.onPageStarted(requestUrl)
+        tracker.onPageCommitted(requestUrl)
+        tracker.onPageStarted(tokenUrl, allowChallenge = true)
+        assertTrue(tracker.onSameDocumentChallengeUrl(partialUrl))
+        assertTrue(tracker.onSameDocumentChallengeUrl(requestUrl))
+        assertFalse(tracker.onSameDocumentChallengeUrl(tokenUrl))
+        assertFalse(tracker.onSameDocumentChallengeUrl("https://www.wenku8.net/modules/article/reader.php?aid=1234&cid=10002"))
+        tracker.onPageCommitted(requestUrl)
+        assertEquals(VerifiedPageNavigationBinding(requestUrl, requestUrl), tracker.bindingFor(requestUrl))
+
+        val settledTracker = VerifiedPageNavigationTracker()
+        settledTracker.start(requestUrl)
+        settledTracker.onPageStarted(tokenUrl, allowChallenge = true)
+        settledTracker.onPageCommitted(tokenUrl)
+        assertTrue(settledTracker.onSameDocumentChallengeUrl(requestUrl))
+        assertEquals(VerifiedPageNavigationBinding(requestUrl, requestUrl), settledTracker.bindingFor(requestUrl))
+
+        val redirectedUrl = "https://www.wenku8.net/novel/1/1234/10001.htm"
+        val redirectTracker = VerifiedPageNavigationTracker()
+        redirectTracker.start(requestUrl)
+        redirectTracker.onPageStarted(tokenUrl, allowChallenge = true)
+        redirectTracker.onPageStarted(redirectedUrl, originalUrl = tokenUrl)
+        redirectTracker.onPageCommitted(redirectedUrl, originalUrl = tokenUrl)
+        assertEquals(VerifiedPageNavigationBinding(requestUrl, redirectedUrl), redirectTracker.bindingFor(redirectedUrl))
+
+        assertFalse(hasCloudflareChallengeQuery("https://www.wenku8.net/novel/1/1234/10001.htm?"))
+        assertEquals("https://www.wenku8.net/novel/1/1234/10001.htm?", stripCloudflareChallengeQuery("https://www.wenku8.net/novel/1/1234/10001.htm?"))
+        assertEquals(java.net.URI(requestUrl), resolvedVerifiedGetFinalUrl(java.net.URI(requestUrl), requestUrl, tokenUrl))
+        assertEquals(java.net.URI(redirectedUrl), resolvedVerifiedGetFinalUrl(java.net.URI(requestUrl), requestUrl, redirectedUrl))
+        assertTrue(isChallengeTitle("請稍候..."))
+    }
+
+    @Test
     fun cancel_discards_webview_cookie() = runBlocking(Dispatchers.Main) {
         val session = ControlledWebLoginSession(context, "fixture.source", setOf(origin), credentials)
         session.open("https://allowed.example/login")

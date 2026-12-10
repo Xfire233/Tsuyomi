@@ -43,6 +43,7 @@ import org.tsuyomi.core.network.RemoteOperationRedirectPolicy
 import org.tsuyomi.core.network.RemoteOperationRequestPolicy
 import org.tsuyomi.core.webview.CapturedVerifiedPage
 import org.tsuyomi.core.webview.ControlledWebLoginSession
+import org.tsuyomi.core.webview.stripCloudflareChallengeQuery
 import org.tsuyomi.shared.sourcecontract.SourceCookieMode
 import org.tsuyomi.core.security.CredentialStorageError
 import org.tsuyomi.core.security.CredentialStorageException
@@ -750,8 +751,13 @@ internal object SourceGatewayFactory {
     ): HostNetworkGateway {
         val requestUrl = runCatching { URI(snapshot.requestUrl).withoutFragment() }
             .getOrElse { throw HostNetworkException(HostNetworkError.INVALID_REQUEST) }
-        val pageUrl = runCatching { URI(snapshot.pageUrl).withoutFragment() }
+        val rawPageUrl = runCatching { URI(snapshot.pageUrl).withoutFragment() }
             .getOrElse { throw HostNetworkException(HostNetworkError.INVALID_REQUEST) }
+        val pageUrl = if (packageInfo.sourcePolicy == null && rawPageUrl != requestUrl) {
+            val raw = rawPageUrl.toASCIIString()
+            val stripped = stripCloudflareChallengeQuery(raw)
+            if (stripped == raw) rawPageUrl else URI(stripped)
+        } else rawPageUrl
         val transportState = AtomicInteger(0)
         val transport = HostSourceTransport { request ->
             if (request.method != org.tsuyomi.shared.sourcecontract.NetworkMethod.GET) {
