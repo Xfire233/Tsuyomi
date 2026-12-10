@@ -1550,12 +1550,25 @@ class ManualVerificationHandoffInstrumentedTest {
             // The Continue tab lists every book with reading progress, including records the user
             // removed from the shelf, so the row is not guaranteed to be inside the first window of
             // the lazy surface. Scroll to it instead of assuming it is already rendered.
+            val continueSurface = librarySurface("CONTINUE")
+            val continueBook = hasText("雾港纪事") and hasAnyAncestor(continueSurface)
             composeRule.waitUntil(timeoutMillis = 15_000) {
-                composeRule.onAllNodes(librarySurface("CONTINUE")).fetchSemanticsNodes().isNotEmpty()
+                val page = composeRule.onAllNodesWithTag("library-primary-page-CONTINUE").fetchSemanticsNodes().singleOrNull()
+                    ?: return@waitUntil false
+                val viewport = composeRule.onAllNodesWithTag("library-primary-pager").fetchSemanticsNodes().singleOrNull()
+                    ?: return@waitUntil false
+                if (page.boundsInRoot.left != viewport.boundsInRoot.left || page.boundsInRoot.right != viewport.boundsInRoot.right) {
+                    return@waitUntil false
+                }
+                // Reopening Library displays the cached projection while controller.reload refreshes asynchronously.
+                runCatching {
+                    val surface = composeRule.onNode(continueSurface)
+                    surface.performScrollToIndex(0)
+                    surface.performScrollToNode(hasText("雾港纪事"))
+                    composeRule.onNode(continueBook).assertIsDisplayed()
+                }.isSuccess
             }
-            composeRule.onNode(librarySurface("CONTINUE")).performScrollToNode(hasText("雾港纪事"))
-            waitForText("雾港纪事")
-            composeRule.onNode(hasText("雾港纪事") and hasAnyAncestor(librarySurface("CONTINUE"))).performClick()
+            composeRule.onNode(continueBook).performClick()
             waitForText("设置")
             composeRule.onNodeWithContentDescription("返回").performClick()
             composeRule.waitUntil(timeoutMillis = 15_000) {
