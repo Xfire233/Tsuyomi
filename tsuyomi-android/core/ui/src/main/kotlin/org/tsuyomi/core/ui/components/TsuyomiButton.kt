@@ -434,11 +434,11 @@ fun TsuyomiToggleChip(
     }
     val useCompact = compact && !isEInk
     val scheme = MaterialTheme.colorScheme
-    val chipModifier = (if (useCompact) Modifier.then(if (fillWidth) Modifier.fillMaxWidth() else Modifier) else modifier)
+    val chipModifier = modifier
+        .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier)
         .heightIn(min = if (useCompact) 40.dp else 48.dp)
         .semantics { this.stateDescription = stateDescription }
-    val chip: @Composable () -> Unit = {
-        FilterChip(
+    FilterChip(
             selected = selected,
             onClick = onClick,
             enabled = enabled,
@@ -477,18 +477,7 @@ fun TsuyomiToggleChip(
                     )
                 }
             },
-        )
-    }
-    if (useCompact) {
-        Box(
-            modifier = modifier.heightIn(min = 48.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            chip()
-        }
-    } else {
-        chip()
-    }
+    )
 }
 
 @Composable

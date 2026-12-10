@@ -583,9 +583,10 @@ private fun DetailTitle(
     onDismissPopup: () -> Unit = {},
     onLineCountChanged: (Int) -> Unit = {},
 ) {
+    val eInk = LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK
     var collapsedOverflows by remember(titleText) { mutableStateOf(false) }
     var lastDismissUptimeMs by remember(titleText) { androidx.compose.runtime.mutableLongStateOf(0L) }
-    val titleStyle = MaterialTheme.typography.titleLarge.copy(lineHeight = 25.sp)
+    val titleStyle = MaterialTheme.typography.titleLarge.copy(lineHeight = if (eInk) 27.sp else 25.sp)
     val actionLabel = stringResource(if (expanded) R.string.book_collapse_full_title else R.string.book_expand_full_title)
     val expansionState = stringResource(if (expanded) R.string.book_title_expanded else R.string.book_title_collapsed)
     val density = LocalDensity.current
@@ -611,29 +612,47 @@ private fun DetailTitle(
         }
     }
     Box(Modifier.fillMaxWidth()) {
-        if (expanded && pageExpanded) {
+        if (eInk) {
+            val showToggle = collapsedOverflows || expanded
             val iconSize = with(density) { titleStyle.fontSize.toDp() }
-            TsuyomiMeasuredTextPager(
-                text = titleText,
-                modifier = Modifier.fillMaxWidth().heightIn(min = DetailTitleToggleTarget)
-                    .padding(end = DetailTitleToggleTarget).testTag("detail-title-flow"),
-                style = titleStyle,
-                fillViewport = false,
-                alwaysShowPageControls = false,
-            )
-            Box(
-                modifier = Modifier.align(Alignment.BottomEnd)
-                    .size(DetailTitleToggleTarget)
-                    .semantics { stateDescription = expansionState }
-                    .clickable(role = Role.Button, onClick = onToggleExpanded)
-                    .testTag("detail-title-overflow"),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = TsuyomiIcons.Info,
-                    contentDescription = actionLabel,
-                    modifier = Modifier.size(iconSize),
+            if (expanded && pageExpanded) {
+                TsuyomiMeasuredTextPager(
+                    text = titleText,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = DetailTitleToggleTarget)
+                        .padding(end = DetailTitleToggleTarget).testTag("detail-title-flow"),
+                    style = titleStyle,
+                    fillViewport = false,
+                    alwaysShowPageControls = false,
                 )
+            } else {
+                Text(
+                    text = titleText,
+                    modifier = Modifier.fillMaxWidth()
+                        .padding(end = if (showToggle) DetailTitleToggleTarget else 0.dp)
+                        .testTag("detail-title-flow"),
+                    maxLines = if (expanded) Int.MAX_VALUE else 2,
+                    overflow = TextOverflow.Ellipsis,
+                    onTextLayout = { result ->
+                        if (!expanded) collapsedOverflows = result.hasVisualOverflow
+                    },
+                    style = titleStyle,
+                )
+            }
+            if (showToggle) {
+                Box(
+                    modifier = Modifier.align(Alignment.BottomEnd)
+                        .size(DetailTitleToggleTarget)
+                        .semantics { stateDescription = expansionState }
+                        .clickable(role = Role.Button, onClick = onToggleExpanded)
+                        .testTag("detail-title-overflow"),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = TsuyomiIcons.Info,
+                        contentDescription = actionLabel,
+                        modifier = Modifier.size(iconSize),
+                    )
+                }
             }
         } else {
             Text(
@@ -871,7 +890,6 @@ internal fun DetailTagActionsModule(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = TsuyomiSpacing.Md)
-                    .testTag("detail-tag-region")
                     .testTag("detail-tag-module"),
                 minHorizontalGap = TsuyomiSpacing.Sm,
                 verticalGap = if (hasClickableTags) 0.dp else TsuyomiSpacing.Sm,
@@ -1240,14 +1258,36 @@ internal fun DetailFailure(
     onUseOfflineCache: () -> Unit,
     onOpenVerification: () -> Unit,
     modifier: Modifier,
+    fullScreen: Boolean = false,
 ) {
-    org.tsuyomi.core.ui.components.StateView(
-        kind = org.tsuyomi.core.ui.components.TsuyomiStateKind.ERROR,
-        title = state.message ?: stringResource(R.string.book_source_failure),
-        actionLabel = state.retryLabel ?: stringResource(if (state.verificationRequired) R.string.book_open_verification else R.string.book_retry),
-        onAction = if (state.verificationRequired) onOpenVerification else onRetry,
-        secondaryActionLabel = if (state.offlineCacheAvailable) stringResource(R.string.book_offline) else null,
-        onSecondaryAction = if (state.offlineCacheAvailable) onUseOfflineCache else null,
-        modifier = modifier,
-    )
+    val title = state.message ?: stringResource(R.string.book_source_failure)
+    val actionLabel = state.retryLabel ?: stringResource(if (state.verificationRequired) R.string.book_open_verification else R.string.book_retry)
+    val onAction = if (state.verificationRequired) onOpenVerification else onRetry
+    if (fullScreen) {
+        org.tsuyomi.core.ui.components.StateView(
+            kind = org.tsuyomi.core.ui.components.TsuyomiStateKind.ERROR,
+            title = title,
+            actionLabel = actionLabel,
+            onAction = onAction,
+            secondaryActionLabel = if (state.offlineCacheAvailable) stringResource(R.string.book_offline) else null,
+            onSecondaryAction = if (state.offlineCacheAvailable) onUseOfflineCache else null,
+            modifier = modifier,
+        )
+    } else {
+        Column(
+            modifier = modifier.padding(TsuyomiSpacing.Lg),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text(title)
+            TsuyomiButton(text = actionLabel, onClick = onAction, style = TsuyomiButtonStyle.TEXT)
+            if (state.offlineCacheAvailable) {
+                TsuyomiButton(
+                    text = stringResource(R.string.book_offline),
+                    onClick = onUseOfflineCache,
+                    style = TsuyomiButtonStyle.TEXT,
+                )
+            }
+        }
+    }
 }

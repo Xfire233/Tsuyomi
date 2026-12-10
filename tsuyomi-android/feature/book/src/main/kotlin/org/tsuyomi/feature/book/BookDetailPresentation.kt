@@ -360,6 +360,7 @@ internal fun StandardBookDetailScreen(
                 onUseOfflineCache = onUseOfflineCache,
                 onOpenVerification = onOpenVerification,
                 modifier = contentModifier,
+                fullScreen = true,
             )
             else -> StateView(
                 kind = TsuyomiStateKind.LOADING,

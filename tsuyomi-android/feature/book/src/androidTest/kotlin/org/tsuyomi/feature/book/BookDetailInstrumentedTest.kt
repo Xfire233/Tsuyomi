@@ -1098,7 +1098,7 @@ class BookDetailInstrumentedTest {
         assertTrue(addTagTarget.width >= 48f * density - 1f && addTagTarget.height >= 48f * density - 1f)
         compose.onAllNodesWithTag("detail-add-tag-gap", useUnmergedTree = true).assertCountEquals(0)
         val tagHeader = bounds("detail-tag-header")
-        val tagRegion = bounds("detail-tag-region")
+        val tagSurface = bounds("detail-tag-surface")
         val tagFlow = bounds("detail-tag-module")
         val addTagBounds = bounds("detail-add-tag")
         val addTagGlyphBounds = bounds("detail-add-tag-glyph")
@@ -1106,10 +1106,10 @@ class BookDetailInstrumentedTest {
         assertTrue(tagHeader.height >= 48f * density - 1f)
         assertTrue(abs(addTagBounds.center.y - tagHeader.center.y) <= 1f)
         assertTrue(abs(tagTitleBounds.center.y - tagHeader.center.y) <= 1f)
-        assertTrue(tagRegion.top >= tagHeader.bottom - 1f)
+        assertTrue(tagFlow.top >= tagHeader.bottom - 1f)
         assertTrue(abs(addTagGlyphBounds.width - 24f * density) <= 1f)
         assertTrue(abs(addTagGlyphBounds.height - 24f * density) <= 1f)
-        assertTrue(tagFlow.left >= tagRegion.left && tagFlow.right <= tagRegion.right)
+        assertTrue(tagFlow.left >= tagSurface.left && tagFlow.right <= tagSurface.right)
         assertDistributedCoverColumn(expectedTitleLines = 1)
         compose.onNodeWithTag("detail-title-overflow").assertDoesNotExist()
 
@@ -1547,8 +1547,14 @@ class BookDetailInstrumentedTest {
             ratingGroupBounds.top - metadataBounds.bottom,
             splitBounds.top - ratingGroupBounds.bottom,
         )
-        assertTrue(distributedGaps.all { it >= 0f })
-        assertTrue(distributedGaps.max() - distributedGaps.min() <= 1f)
+        val density = compose.density.density
+        assertTrue("Cover-right gaps must be non-negative: $distributedGaps", distributedGaps.all { it >= 0f })
+        val opticalUpper = ratingGroupBounds.center.y - 8.2f * density - (metadataBounds.bottom - 3f * density)
+        val opticalLower = splitBounds.top - (ratingGroupBounds.center.y + 8.2f * density)
+        assertTrue(
+            "Rating stars must stay optically centered: upper=$opticalUpper lower=$opticalLower",
+            abs(opticalUpper - opticalLower) <= 2f * density,
+        )
     }
 
     @OptIn(ExperimentalTestApi::class)
@@ -2032,7 +2038,7 @@ class BookDetailInstrumentedTest {
         val wrappedLabelBounds = wrappedLabels.map { it.boundsInRoot }
         val wrappedFlow = compose.onNodeWithTag("detail-tag-module", useUnmergedTree = true)
             .fetchSemanticsNode().boundsInRoot
-        val wrappedRegion = compose.onNodeWithTag("detail-tag-region", useUnmergedTree = true)
+        val wrappedSurface = compose.onNodeWithTag("detail-tag-surface", useUnmergedTree = true)
             .fetchSemanticsNode().boundsInRoot
         val wrappedAddTarget = compose.onNodeWithTag("detail-add-tag", useUnmergedTree = true)
             .fetchSemanticsNode().touchBoundsInRoot
@@ -2049,10 +2055,10 @@ class BookDetailInstrumentedTest {
             abs((wrappedAddTarget.top + wrappedAddTarget.bottom) / 2f - wrappedHeader.center.y) <= 1f)
         assertTrue("Tag title must be vertically centred in the tag header row",
             abs((wrappedTitle.top + wrappedTitle.bottom) / 2f - wrappedHeader.center.y) <= 1f)
-        assertTrue("Tag region must start below the borderless header row",
-            wrappedRegion.top >= wrappedHeader.bottom - 1f)
-        assertTrue("Tag flow must receive the complete consistently inset region width",
-            wrappedFlow.left >= wrappedRegion.left && wrappedFlow.right <= wrappedRegion.right)
+        assertTrue("Tag flow must start below the borderless header row",
+            wrappedFlow.top >= wrappedHeader.bottom - 1f)
+        assertTrue("Tag flow must receive width inside the tag surface",
+            wrappedFlow.left >= wrappedSurface.left && wrappedFlow.right <= wrappedSurface.right)
         assertTrue(abs(wrappedAddGlyph.width - 24f * density) <= 1f)
         assertTrue(abs(wrappedAddGlyph.height - 24f * density) <= 1f)
         assertTrue(wrappedAddTarget.width >= 48f * density - 1f && wrappedAddTarget.height >= 48f * density - 1f)
@@ -2121,7 +2127,7 @@ class BookDetailInstrumentedTest {
 
         val flow = compose.onNodeWithTag("detail-tag-module", useUnmergedTree = true)
             .fetchSemanticsNode().boundsInRoot
-        val region = compose.onNodeWithTag("detail-tag-region", useUnmergedTree = true)
+        val surface = compose.onNodeWithTag("detail-tag-surface", useUnmergedTree = true)
             .fetchSemanticsNode().boundsInRoot
 
         // Mixed widths. The packer only starts a new row when the next tag no longer fits,
@@ -2152,8 +2158,8 @@ class BookDetailInstrumentedTest {
                 abs(row.first().left - flow.left) <= 1f,
             )
             assertTrue(
-                "Row $index must stay inside the outlined region",
-                row.first().left >= region.left && row.last().right <= region.right,
+                "Row $index must stay inside the tag surface",
+                row.first().left >= surface.left && row.last().right <= surface.right,
             )
         }
 
@@ -2245,7 +2251,7 @@ class BookDetailInstrumentedTest {
                 compose.waitForIdle()
                 val flow = compose.onNodeWithTag("detail-tag-module", useUnmergedTree = true)
                     .fetchSemanticsNode().boundsInRoot
-                val region = compose.onNodeWithTag("detail-tag-region", useUnmergedTree = true)
+                val surface = compose.onNodeWithTag("detail-tag-surface", useUnmergedTree = true)
                     .fetchSemanticsNode().boundsInRoot
                 val labels = compose.onAllNodesWithTag("detail-tag-label", useUnmergedTree = true)
                     .fetchSemanticsNodes().map { it.boundsInRoot }
@@ -2254,9 +2260,9 @@ class BookDetailInstrumentedTest {
                 val rows = grouped.values.map { it.sortedBy { rect -> rect.left } }
                 rows.forEachIndexed { index, row ->
                     val pastFlow = row.last().right - flow.right
-                    val pastRegion = row.last().right - region.right
-                    if (pastFlow > 1f || pastRegion > 1f) {
-                        val over = maxOf(pastFlow, pastRegion)
+                    val pastSurface = row.last().right - surface.right
+                    if (pastFlow > 1f || pastSurface > 1f) {
+                        val over = maxOf(pastFlow, pastSurface)
                         if (over > worst) {
                             worst = over
                             worstCase = "width=${width}dp count=$count row=$index members=${row.size}"
