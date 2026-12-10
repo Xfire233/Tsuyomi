@@ -365,6 +365,7 @@ class ControlledWebLoginSession(
     private var finishedGeneration: Long? = null
     private var mainFrameFailed = false
     private var mainFrameUrl: String? = null
+    private var failedMainFrameUrl: String? = null
     private var inChallengeTransition = false
     private val verifiedPageNavigation = VerifiedPageNavigationTracker()
 
@@ -425,6 +426,7 @@ class ControlledWebLoginSession(
                     pendingInitialUrl = null
                     pendingBindVerifiedPage = false
                     mainFrameFailed = true
+                    failedMainFrameUrl = null
                     retireDocument()
                     verifiedPageNavigation.clear()
                     try {
@@ -522,6 +524,7 @@ class ControlledWebLoginSession(
                     mainFrameGeneration++
                     retireDocument()
                     mainFrameFailed = false
+                    failedMainFrameUrl = null
                     val target = Uri.parse(url)
                     val upgraded = upgradeDeclaredHttpsNavigation(
                         target,
@@ -574,6 +577,7 @@ class ControlledWebLoginSession(
                     if (webView !== view || !active) return
                     if (request.isForMainFrame) {
                         mainFrameFailed = true
+                        failedMainFrameUrl = allowedDocumentUrl(request.url.toString()) ?: mainFrameUrl ?: lastStartedUrl
                         verifiedPageNavigation.clear()
                         retireDocument()
                     }
@@ -623,11 +627,14 @@ class ControlledWebLoginSession(
                     val observed = allowedDocumentUrl(view.url)
                     val pageUrl = resolveChallengeCallbackUrl(allowedDocumentUrl(url), observed) ?: return
                     if (observed != pageUrl) return
+                    // Ignore Chromium's trailing onPageFinished for a main-frame transport error retired in onReceivedError.
+                    if (mainFrameFailed && mainFrameUrl == null && pageUrl == failedMainFrameUrl) return
                     if (mainFrameUrl != pageUrl) {
                         // BFCache back/forward navigation may deliver onPageFinished without onPageStarted.
                         mainFrameGeneration++
                         retireDocument()
                         mainFrameFailed = false
+                        failedMainFrameUrl = null
                         sameUrlReload = false
                         lastStartedUrl = pageUrl
                         mainFrameUrl = pageUrl
@@ -846,6 +853,7 @@ class ControlledWebLoginSession(
         pendingVerifiedPageLoad = true
         sameUrlReload = previousCommittedUrl == normalizedRequest
         retireDocument()
+        failedMainFrameUrl = null
         val epoch = documentEpoch
         view.stopLoading()
         verifiedPageNavigation.clear()
@@ -928,6 +936,7 @@ class ControlledWebLoginSession(
                     webView = null
                     active = false
                     retireDocument()
+                    failedMainFrameUrl = null
                     failPendingCaptures()
                     try {
                         try {
