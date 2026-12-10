@@ -477,12 +477,17 @@ fun ManualVerificationRoute(
         } ?: return@LaunchedEffect
         if (!current()) return@LaunchedEffect
         val useVerifiedPage = useVerifiedPageCurrent ?: return@LaunchedEffect
-        verificationWork = currentCoroutineContext()[Job]
-        snapshotWorking = true
-        try {
-            consumePage(approvedPage, useVerifiedPage, pageCurrent = ::current, foregroundCurrent = ::current)
-        } finally {
-            snapshotWorking = false
+        // Hand off on the route scope so clearing webView inside consumePage does not cancel
+        // this webView-keyed LaunchedEffect across suspending completion work.
+        scope.launch(Dispatchers.Main.immediate) {
+            if (!current() || bookWorking || snapshotWorking) return@launch
+            verificationWork = currentCoroutineContext()[Job]
+            snapshotWorking = true
+            try {
+                consumePage(approvedPage, useVerifiedPage, pageCurrent = ::current, foregroundCurrent = ::current)
+            } finally {
+                snapshotWorking = false
+            }
         }
     }
     LaunchedEffect(session, webView, automaticRenewal, automaticAborted, lifecycle) {

@@ -1714,8 +1714,9 @@ class ManualVerificationHandoffInstrumentedTest {
         }
         waitForText("连续滚动")
         waitForText("展开全部设置")
-        composeRule.onNodeWithText("连续滚动").performClick()
         composeRule.onNodeWithText("连续滚动").assertIsSelected()
+        composeRule.onNodeWithText("分页").performClick()
+        composeRule.onNodeWithText("分页").assertIsSelected()
         composeRule.onNodeWithText("展开全部设置").performClick()
         waitForText("排版")
         waitForText("页面")
@@ -1727,7 +1728,8 @@ class ManualVerificationHandoffInstrumentedTest {
         expandedSliderWidths.forEachIndexed { index, width ->
             assertTrue(width >= compactSliderWidths[index] + 32f * density)
         }
-        composeRule.onNodeWithText("页面").performScrollTo().assertIsDisplayed()
+        // Custom hex inputs moved under 页面 (theme == custom), so scroll to the bottom 设备 group.
+        composeRule.onNodeWithText("设备").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag(typographySliderTags.first()).assertIsNotDisplayed()
         composeRule.onNodeWithText("排版").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("reader-settings-content").performTouchInput {
@@ -1751,7 +1753,7 @@ class ManualVerificationHandoffInstrumentedTest {
 
         pressBack()
         waitForText("展开全部设置")
-        waitForText("分页")
+        composeRule.onNodeWithText("分页").assertIsSelected()
         quickActionTags.forEach { tag -> composeRule.onNodeWithTag(tag).assertIsDisplayed() }
         typographySliderTags.forEach { tag -> composeRule.onNodeWithTag(tag).assertIsDisplayed() }
         composeRule.onNodeWithTag("reader-full-settings-groups").assertDoesNotExist()

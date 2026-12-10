@@ -1237,6 +1237,48 @@ def configure_emulator(
         )
         if result.returncode != 0:
             raise RunnerError(f"Could not configure owned emulator setting {namespace}/{key}; see {log}")
+    # Restarting zygote leaves prior netIds in netd; when both cellular (100) and Wi-Fi (101)
+    # collide with EEXIST, ConnectivityService stays at "Active default network: none" until
+    # Wi-Fi reconnects on the next netId.
+    net_started = time.monotonic()
+    net_deadline = net_started + 30.0
+    wifi_cycled = False
+    last_default = "unknown"
+    while True:
+        conn = adb(tools, serial, ("shell", "dumpsys", "connectivity"), env=env, log=log)
+        if conn.returncode != 0:
+            raise RunnerError(f"Could not inspect owned emulator connectivity; see {log}")
+        match = re.search(r"Active default network:\s*(\S+)", conn.output)
+        last_default = match.group(1) if match else "missing"
+        if last_default.isdigit():
+            break
+        now = time.monotonic()
+        if now >= net_deadline:
+            raise RunnerError(
+                f"Owned emulator had no active default network after zygote restart (last={last_default!r}); see {log}"
+            )
+        if not wifi_cycled and now - net_started >= 6.0:
+            wifi_cycled = True
+            disable = adb(tools, serial, ("shell", "svc", "wifi", "disable"), env=env, log=log)
+            if disable.returncode != 0:
+                raise RunnerError(f"Could not disable owned emulator Wi-Fi; see {log}")
+            rules = adb(tools, serial, ("shell", "ip", "rule", "list"), env=env, log=log)
+            if rules.returncode != 0:
+                raise RunnerError(f"Could not inspect owned emulator ip rules; see {log}")
+            stale_ids = sorted({
+                int(mark, 16) & 0xFFFF
+                for mark in re.findall(r"\bfwmark\s+0x([0-9a-fA-F]+)/0x[0-9a-fA-F]*ffff\b", rules.output)
+                if int(mark, 16) & 0xFFFF >= 100
+            })
+            for net_id in stale_ids:
+                destroyed = adb(tools, serial, ("shell", "ndc", "network", "destroy", str(net_id)), env=env, log=log)
+                out = destroyed.output.strip()
+                if destroyed.returncode != 0 and "No such file or directory" not in out:
+                    raise RunnerError(f"Could not destroy orphaned netd network {net_id}: {out!r}; see {log}")
+            enable = adb(tools, serial, ("shell", "svc", "wifi", "enable"), env=env, log=log)
+            if enable.returncode != 0:
+                raise RunnerError(f"Could not enable owned emulator Wi-Fi; see {log}")
+        time.sleep(1.0)
 
 
 def device_evidence(
