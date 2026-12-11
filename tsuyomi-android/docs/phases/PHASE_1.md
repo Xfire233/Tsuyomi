@@ -37,7 +37,7 @@ The original local component histories are retained only in ignored private bund
 - Emulator 37.1.11.0
 - API 29 default x86_64 image
 
-`tools/Doctor.ps1` passed and refreshed ignored `local.properties` from the environment SDK root. `tools/avd/Create-ReviewAvds.ps1` parsed successfully as PowerShell.
+Historical setup evidence only: the local SDK diagnostic passed and refreshed ignored `local.properties` from the environment SDK root. The local AVD creation script passed a PowerShell parse check; that result was not AVD execution evidence. Neither helper is a current prerequisite.
 
 ## Automated verification
 

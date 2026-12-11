@@ -17,7 +17,7 @@ case "$1" in
         python3 -m unittest tools/check_repository_test.py
         python3 -m unittest tools/android_ci_plan_test.py
         python3 tools/check_repository.py
-        python3 -m unittest discover -s .agents/skills/tsuyomi-android-review/scripts -p '*_test.py'
+        python3 -m unittest discover -s tools/ui_review -p '*_test.py'
         ;;
     protocol)
         cd ./tsuyomi-protocol

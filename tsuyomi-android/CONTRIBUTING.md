@@ -3,7 +3,7 @@
 
 # Contributing to Tsuyomi for Android
 
-Start with the [monorepo contribution guide](../CONTRIBUTING.md). Android Studio is optional; command-line builds use the checked-in Gradle Wrapper. OMP, MCP servers, assistant roles and private maintainer devices are not required.
+Start with the [monorepo contribution guide](../CONTRIBUTING.md). Android Studio is optional; command-line builds use the checked-in Gradle Wrapper.
 
 ## Build from source
 
@@ -66,7 +66,7 @@ Select changed and directly coupled local tasks using [G5 execution scope/contex
 
 For affected source SDK/forum work, use the current `:source:extension-manager:testDebugUnitTest` selectors `SourceHomeTraversalTest` and `SourceProjectionJsonCodecTest`, `:reader:engine:test` selector `ForumReaderControllerTest`, and `:app:testDebugUnitTest` selector `ForumCacheCodecTest`. Home restoration is a direct selected request, not an option-proof/bootstrap lane. The production consumer selectors and frozen-provider prerequisites remain in the [extension-manager guide](source/extension-manager/README.md); select only the directly affected tests under G5, not all listed tasks by default.
 
-For UI work, follow [`UI_CONSTITUTION.md`](docs/design/UI_CONSTITUTION.md) and [`UI_ATLAS.md`](docs/design/UI_ATLAS.md); the [review policy](../.agents/skills/tsuyomi-android-review/review-policy.json) selects active/deferred profiles. The repository [review procedure](../.agents/skills/tsuyomi-android-review/SKILL.md) can be read directly without installing an assistant. Equivalent IDE/SDK tools may supply the required evidence; record tool versions and device facts. Human qualitative approval remains separate from tests.
+For UI work, follow the [UI Constitution](docs/design/UI_CONSTITUTION.md) and [UI Atlas review procedure](docs/design/UI_ATLAS.md), which points to the current policy and the applicable G4 technical review and G5 verification requirements. Equivalent IDE/SDK tools may supply the required evidence; record tool versions and device facts. Human qualitative approval remains separate from tests.
 
 Use a disposable emulator for instrumentation that clears fixture data. Keep it separate from a persistent real-service review candidate or personal installation. Record the actual device identity, API, image, display settings and WebView version; another developer need not possess the maintainer's named AVD or private test account. Required protected GitHub checks remain independent final admission.
 
@@ -93,7 +93,7 @@ The optional `managed_device_pilot` manual workflow input still selects the non-
 
 ## Local API 29 runner
 
-The local runner is an optional fast reproduction/preflight tool for contributors with a compatible emulator host. `--mode high` selects a resource mode; `--build` selects planner-backed preflight, while focused selectors below provide diagnosis. Execution permission, required original process/order, changed-candidate local-first admission and failure recovery belong to [G5](docs/process/QUALITY_GATES.md#assistant-local-execution-authorization), not runner flags. `--mode low` is rejected, including for `--prepare-only`; `--mode ci` is reserved for GitHub Actions. Optional assistant resource presets are described in [`TOOLING.md`](../TOOLING.md#execution-resource-modes).
+The local runner is an optional fast reproduction/preflight tool for contributors with a compatible emulator host. `--mode high` selects a resource mode; `--build` selects planner-backed preflight, while focused selectors below provide diagnosis. Execution permission, required original process/order, changed-candidate local-first admission and failure recovery belong to [G5](docs/process/QUALITY_GATES.md#assistant-local-execution-authorization), not runner flags. `--mode low` is rejected, including for `--prepare-only`; `--mode ci` is reserved for GitHub Actions.
 
 Install SDK command-line tools, emulator, platform-tools and the exact image from [`android_api29_profile.json`](../tools/android_api29_profile.json). The profile currently uses an x86_64 API 29 image; do not assume native support on ARM hosts. Linux requires usable KVM; Windows requires supported emulator acceleration. Hosted Linux CI owns the protected baseline, not a claim of identical Windows/macOS execution. If your host cannot run this image, document the limit and rely on hosted checks for that lane; do not substitute another image and call it equivalent.
 

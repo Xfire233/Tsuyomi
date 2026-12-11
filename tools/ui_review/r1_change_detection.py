@@ -9,11 +9,17 @@ import hashlib
 import json
 import re
 import subprocess
+import sys
 
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
+REPOSITORY_IMPORT_ROOT = Path(__file__).resolve().parents[2]
+if str(REPOSITORY_IMPORT_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPOSITORY_IMPORT_ROOT))
+
+from tools.check_repository import violates_policy
 from r1_report import REPORT_SCHEMA, ReportBuildContext, build_report
 
 SUPPORTED_BASELINE_SCHEMAS = {
@@ -21,31 +27,21 @@ SUPPORTED_BASELINE_SCHEMAS = {
     "tsuyomi-r1-change-report-v1",
     "tsuyomi-r1-baseline-v1",
 }
-SKILL_ROOT = Path(".agents/skills/tsuyomi-android-review")
-CATALOG_PATH = SKILL_ROOT / "review-node-catalog.json"
+REVIEW_ROOT = Path("tools/ui_review")
+CATALOG_PATH = REVIEW_ROOT / "review-node-catalog.json"
+LEGACY_CATALOG_PATH = ".agents/skills/tsuyomi-android-review/review-node-catalog.json"
 CATALOG_SCHEMA = "tsuyomi-review-node-catalog-v1"
-POLICY_PATH = SKILL_ROOT / "review-policy.json"
+POLICY_PATH = REVIEW_ROOT / "review-policy.json"
 POLICY_SCHEMA = "tsuyomi-android-review-policy-v1"
 WORKFLOW_FILES = {
-    Path(".github/workflows/repository-quality.yml"),
-    Path("AGENTS.md"),
-    Path(".github/workflows/android-quality.yml"),
-    Path("CONTRIBUTING.md"),
-    Path("WORKSPACE.md"),
-    Path("DOCUMENTATION.md"),
-    Path("TOOLING.md"),
+    ".github/workflows/repository-quality.yml",
+    ".github/workflows/android-quality.yml",
+    "CONTRIBUTING.md",
+    "DOCUMENTATION.md",
+    "tools/ci-quality.sh",
+    "tools/check_repository.py",
 }
-EXCLUDED_DIRECTORIES = {
-    "build",
-    ".local",
-    ".gradle",
-    ".idea",
-    ".kotlin",
-    ".cxx",
-    ".externalNativeBuild",
-    "node_modules",
-    "__pycache__",
-}
+EXCLUDED_DIRECTORIES = {"screenshotTestDebug", "__pycache__"}
 
 
 def sha256_bytes(value: bytes) -> str:
@@ -133,40 +129,21 @@ def load_review_policy(repo_root: Path) -> tuple[dict, str]:
 def find_repo_root(start: Path) -> Path:
     current = start.resolve()
     for candidate in (current, *current.parents):
-        if (candidate / "tsuyomi-android").is_dir() and (candidate / "WORKSPACE.md").is_file():
+        if (candidate / "tsuyomi-android").is_dir() and (candidate / POLICY_PATH).is_file():
             return candidate
     raise SystemExit("Could not locate the Tsuyomi monorepo root")
 
 
-def is_scoped_android_file(path: Path, android_root: Path) -> bool:
-    relative = path.relative_to(android_root)
-    if any(part in EXCLUDED_DIRECTORIES or part == "screenshotTestDebug" for part in relative.parts):
-        return False
-    relative_text = relative.as_posix()
-    if path.name == "local.properties" or path.suffix == ".pyc":
-        return False
-    if path.name.startswith("tsuyomi-atlas-review-bundle"):
-        return False
-    return path.is_file()
-
-
 def collect_files(repo_root: Path) -> dict[str, str]:
-    android_root = repo_root / "tsuyomi-android"
+    result = run_git(repo_root, "ls-files", "--cached", "--others", "--exclude-standard", "-z")
+    if result.returncode != 0:
+        raise SystemExit("Could not enumerate Review Graph inputs from Git")
     files: dict[str, str] = {}
-    for path in sorted(android_root.rglob("*")):
-        if is_scoped_android_file(path, android_root):
-            files[path.relative_to(repo_root).as_posix()] = sha256_file(path)
-
-    for relative in sorted(WORKFLOW_FILES):
-        path = repo_root / relative
-        if path.is_file():
-            files[relative.as_posix()] = sha256_file(path)
-
-    skill_root = repo_root / SKILL_ROOT
-    if skill_root.is_dir():
-        for path in sorted(skill_root.rglob("*")):
-            if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc":
-                files[path.relative_to(repo_root).as_posix()] = sha256_file(path)
+    for relative in sorted(set(git_paths(result.stdout))):
+        if is_review_scope_path(relative):
+            path = repo_root / relative
+            if path.is_file():
+                files[relative] = sha256_file(path)
     return files
 
 
@@ -177,22 +154,15 @@ def is_review_build_identity_path(path: str) -> bool:
         CATALOG_PATH.as_posix(),
     }:
         return True
-    if not normalized.startswith("tsuyomi-android/"):
+    if not normalized.startswith("tsuyomi-android/") or not is_review_scope_path(normalized):
         return False
-    relative = normalized[len("tsuyomi-android/"):]
-    parts = relative.split("/")
-    if any(part in EXCLUDED_DIRECTORIES or part == "screenshotTestDebug" for part in parts[:-1]):
-        return False
-    name = parts[-1]
-    if name == "local.properties":
-        return False
+    name = normalized.rsplit("/", 1)[-1]
     if "/docs/" in normalized:
         return False
     if any(marker in normalized for marker in (
         "/src/test/",
         "/src/androidTest/",
         "/src/screenshotTest/",
-        "/src/screenshotTestDebug/",
     )):
         return False
     if normalized.endswith((
@@ -216,8 +186,6 @@ def is_review_build_identity_path(path: str) -> bool:
     if "/parser-js/" in normalized:
         parser_relative = normalized.split("/parser-js/", 1)[1]
         parser_parts = parser_relative.split("/")
-        if "node_modules" in parser_parts[:-1]:
-            return False
         if any(part in {"test", "tests", "__tests__"} for part in parser_parts[:-1]):
             return False
         if name.endswith((
@@ -331,9 +299,9 @@ def cross_cutting_nodes(normalized: str, groups: ReviewNodeGroups) -> set[str]:
 def classify_review_contract(normalized: str, groups: ReviewNodeGroups) -> Classification | None:
     if normalized == CATALOG_PATH.as_posix():
         return "contract", groups.all, ["review scope authority changed"]
-    if normalized.startswith(SKILL_ROOT.as_posix() + "/"):
-        return "workflow", available_nodes(groups, "X06"), ["project review skill changed"]
-    if normalized in {path.as_posix() for path in WORKFLOW_FILES}:
+    if normalized.startswith(REVIEW_ROOT.as_posix() + "/"):
+        return "workflow", available_nodes(groups, "X06"), ["public review tooling changed"]
+    if normalized in WORKFLOW_FILES:
         return "workflow", available_nodes(groups, "X06"), ["repository Android workflow changed"]
     if normalized.endswith((
         "docs/design/UI_ATLAS.md",
@@ -449,7 +417,14 @@ def baseline_files(data: dict) -> dict[str, str]:
     files = data.get("files")
     if not isinstance(files, dict):
         raise SystemExit("Baseline must contain a top-level 'files' hash map")
-    return {str(path): str(value) for path, value in files.items()}
+    public_files = {
+        path.replace("\\", "/"): str(value)
+        for path, value in files.items()
+        if is_review_scope_path(path)
+    }
+    if LEGACY_CATALOG_PATH in files:
+        public_files.setdefault(CATALOG_PATH.as_posix(), str(files[LEGACY_CATALOG_PATH]))
+    return public_files
 
 
 def baseline_build_id(data: dict) -> str | None:
@@ -499,21 +474,14 @@ class ChangeAnalysis:
 
 def is_review_scope_path(path: str) -> bool:
     normalized = path.replace("\\", "/")
-    if normalized in {item.as_posix() for item in WORKFLOW_FILES}:
+    if normalized in WORKFLOW_FILES:
         return True
-    if normalized.startswith(SKILL_ROOT.as_posix() + "/"):
-        return "__pycache__" not in normalized and not normalized.endswith(".pyc")
-    prefix = "tsuyomi-android/"
-    if not normalized.startswith(prefix):
+    if not normalized.startswith(("tsuyomi-android/", REVIEW_ROOT.as_posix() + "/")):
         return False
-    relative = normalized[len(prefix):]
-    parts = relative.split("/")
-    if any(part in EXCLUDED_DIRECTORIES or part == "screenshotTestDebug" for part in parts):
+    relative = Path(normalized)
+    if violates_policy(relative) or EXCLUDED_DIRECTORIES.intersection(relative.parts[:-1]):
         return False
-    name = parts[-1]
-    if name == "local.properties" or name.endswith(".pyc"):
-        return False
-    return not name.startswith("tsuyomi-atlas-review-bundle")
+    return not relative.name.endswith(".pyc") and not relative.name.startswith("tsuyomi-atlas-review-bundle")
 
 
 def run_git(repo_root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
@@ -524,6 +492,10 @@ def run_git(repo_root: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
         stderr=subprocess.PIPE,
         check=False,
     )
+
+
+def git_paths(output: bytes) -> Iterable[str]:
+    return filter(None, output.decode().split("\0"))
 
 
 def resolve_merge_base(repo_root: Path, requested_ref: str | None) -> str | None:
@@ -548,22 +520,25 @@ def load_git_baseline(
     if merge_base is None:
         return None
 
-    changed = run_git(repo_root, "diff", "--no-renames", "--name-only", merge_base, "--")
-    untracked = run_git(repo_root, "ls-files", "--others", "--exclude-standard")
+    changed = run_git(repo_root, "diff", "--no-renames", "--name-only", "-z", merge_base, "--")
+    untracked = run_git(repo_root, "ls-files", "--others", "--exclude-standard", "-z")
     if changed.returncode != 0 or untracked.returncode != 0:
         if requested_ref is not None:
             raise SystemExit("Could not derive Review Graph scope from Git")
         return None
 
     paths = {
-        line.strip()
+        path
         for output in (changed.stdout, untracked.stdout)
-        for line in output.decode(errors="replace").splitlines()
-        if line.strip() and is_review_scope_path(line.strip())
+        for path in git_paths(output)
+        if is_review_scope_path(path)
     }
     files = dict(current_files)
     for path in paths:
         previous = run_git(repo_root, "show", f"{merge_base}:{path}")
+        if previous.returncode != 0 and path == CATALOG_PATH.as_posix():
+            # The catalog moved unchanged; read its historical Git blob, not a local skill copy.
+            previous = run_git(repo_root, "show", f"{merge_base}:{LEGACY_CATALOG_PATH}")
         if previous.returncode == 0:
             files[path] = sha256_bytes(previous.stdout)
         else:
@@ -690,6 +665,10 @@ def main() -> int:
     current_files = collect_files(repo_root)
     current_build_id = compute_review_build_id(current_files)
     baseline = load_baseline(args, repo_root, current_files)
+    # The recorded ID is evidence provenance; compare both inventories under the current rules.
+    build_identity_changed = (
+        baseline.build_id is not None and compute_review_build_id(baseline.files) != current_build_id
+    )
     analysis = detect_changes(baseline.files, current_files, node_ids)
     add_synthetic_changes(analysis, baseline.data is not None, args.force_full_review, node_ids)
     report = build_report(
@@ -705,6 +684,7 @@ def main() -> int:
             catalog_version=catalog_version,
             current_files=current_files,
             current_build_id=current_build_id,
+            build_identity_changed=build_identity_changed,
             review_policy=review_policy,
             review_policy_path=POLICY_PATH.as_posix(),
             review_policy_hash=review_policy_hash,
