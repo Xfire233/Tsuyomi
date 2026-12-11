@@ -11,12 +11,12 @@ Unique owners:
 
 | Fact | Owner |
 |---|---|
-| Product-visible UI behavior | `UI_CONSTITUTION.md` |
-| Review node IDs, states, operations and checks | `.agents/skills/tsuyomi-android-review/review-node-catalog.json` |
-| Current profiles, stages and online lanes | `.agents/skills/tsuyomi-android-review/review-policy.json` |
-| Review execution procedure | `.agents/skills/tsuyomi-android-review/SKILL.md` |
-| Device recipes and evidence fields | `docs/verification/AVD_MATRIX.md` |
-| Phase scope and authorization conditions | `docs/phases/PHASE_4.md` |
+| Product-visible UI behavior | [UI Constitution](UI_CONSTITUTION.md) |
+| Review node IDs, states, operations and checks | [Review Graph catalog](../../../tools/ui_review/review-node-catalog.json) |
+| Current profiles, stages and online lanes | [Review policy](../../../tools/ui_review/review-policy.json) |
+| Review execution and authorization | [UI-R1 below](#ui-r1-impact-report) and [Quality Gates G4](../process/QUALITY_GATES.md#g4-independent-technical-review) / [G5](../process/QUALITY_GATES.md#g5-verification) |
+| Device recipes and evidence fields | [AVD Matrix](../verification/AVD_MATRIX.md) |
+| Phase scope and authorization conditions | [Phase 4](../phases/PHASE_4.md) |
 
 A successful test or screenshot is evidence only. Human review, implementation authorization, canonical replacement, remote writes, merge and release remain separate decisions.
 
@@ -36,7 +36,19 @@ The standalone catalog contains 28 stable nodes:
 - `M01–M07`: More/settings/data.
 - `X01–X06`: cross-cutting capabilities.
 
-Do not copy node operations or checklists into this document, Phase documents, Skills or handoffs. [G5's affected-change proof](../process/QUALITY_GATES.md#tier-2--affected-change-proof) owns direct affected-node selection for settled low-risk fixes and the UI-R1 trigger for shared, cross-surface or unknown impact. Routine fixes do not require a full graph. Conservative full impact accounting is not execution permission or a pass of retained restoration obligations.
+Do not copy node operations or checklists into other documents. [G5's affected-change proof](../process/QUALITY_GATES.md#tier-2--affected-change-proof) owns direct affected-node selection for settled low-risk fixes and when to use UI-R1. Conservative full impact accounting is not execution permission or a pass of retained restoration obligations.
+
+### UI-R1 impact report
+
+When G5 selects UI-R1, run it from the repository root with Python 3.11+ and the actual comparison baseline:
+
+```sh
+python tools/ui_review/r1_change_detection.py --base-ref origin/main --output .local/ai-reviews/r1.json
+```
+
+Replace `origin/main` with the actual checkpoint or target ref; use `--baseline .local/ai-reviews/previous-r1.json` instead if that report is the exact prior input. Omit the baseline options only when the default `origin/main` or `main` merge-base is correct. Use `--force-full-review` only for explicitly requested full impact accounting.
+
+The report identifies the source baseline, build ID, policy hash, affected nodes and evidence lanes without changing review progress. For review-infrastructure changes without product UI changes, record the scoped impact and stop without a product build or device pass. Selected but unexecuted required evidence remains `PENDING`; a report is not runtime proof or approval.
 
 ## Evidence ownership
 
@@ -47,8 +59,8 @@ One observable claim has one owner:
 | Pure logic or state transition | JVM/contract test |
 | Android lifecycle, Room, navigation, gesture or process restoration | Focused instrumentation/Journey |
 | Deterministic static geometry or copy | Production screenshot assertion |
-| Bounds, semantics, focusability or overlap | Android CLI layout tree/diff |
-| System bars, IME, drag/drop or real-window composition | Isolated AVD interaction plus one Android CLI capture when visual judgment matters |
+| Bounds, semantics, focusability or overlap | Android CLI layout tree/diff or equivalent SDK/IDE inspection |
+| System bars, IME, drag/drop or real-window composition | Isolated AVD interaction plus one native-size PNG when visual judgment matters |
 | Long-reading comfort, trust, wording quality, brand judgment or TalkBack experience | Human review |
 
 Do not run a Journey, screenshot, hierarchy dump and manual replay to prove the same deterministic fact. Use another owner only when the first owner lacks the required capability or reports a concrete failure.
@@ -82,17 +94,7 @@ B02 ruby evidence follows UI_CONSTITUTION §14 item9: exercise equal, nested and
 
 ## Active Standard device
 
-Routine production UI review uses the active profile selected by `review-policy.json`. The retained Standard phone baseline is:
-
-```text
-API 29
-portrait 1080×2400
-420 dpi
-fontScale 1.0
-zh-CN
-```
-
-Verify effective size, density, orientation, locale and font scale before capture. A Pixel 2 default 1080×1920 device or an unverified temporary `wm` override is not equivalent. Landscape, split-screen, large-font and forced-window checks are additional affected-state evidence.
+Choose the active profile from the [review policy](../../../tools/ui_review/review-policy.json) and use the [AVD Matrix portrait baseline](../verification/AVD_MATRIX.md#policy-选择的竖屏基线). Record actual physical size, density, orientation, locale and font scale before capture. An AVD name or a temporary size override cannot substitute for the declared physical geometry. Landscape, split-screen, large-font and forced-window checks are additional affected-state evidence.
 
 E-ink execution follows the current pause/major-UI boundary in `UI_CONSTITUTION.md` and the selection in `review-policy.json`. Active means available for conditional assessment, not mandatory independent validation: without a major UI change affecting E-ink, skip its functional verification. A qualifying change selects only necessary authorized affected evidence, not full restoration. Frozen profiles retain only their allowed direct-change checks; an E-ink source change alone cannot bypass the current trigger. Historical initial-restoration exits remain deferred and unpassed, not current Standard/local-reading execution prerequisites; an E-ink completion/readiness claim still requires scope-bound physical-device and human evidence. No skipped check becomes a pass.
 

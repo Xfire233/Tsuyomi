@@ -3,7 +3,9 @@
 
 # Contributing
 
-Tsuyomi's monorepo contains independently versioned Android and protocol components; extensions are maintained in the independent `Chachaanteng/tsuyomi-extensions` repository.
+Tsuyomi's monorepo contains two independently versioned components: the [Android host](tsuyomi-android/CONTRIBUTING.md) and the [platform-neutral protocol](tsuyomi-protocol/CONTRIBUTING.md), which owns schemas, fixtures, Host API and transfer contracts, and conformance. Source extensions are maintained in the independent [Chachaanteng/tsuyomi-extensions](https://github.com/Chachaanteng/tsuyomi-extensions) repository.
+
+Use the [documentation registry](DOCUMENTATION.md) to locate the owner of a decision and the [repository governance](tsuyomi-android/docs/process/REPOSITORY_GOVERNANCE.md) for cross-repository change order, version tags, and rollback.
 
 ## Change boundaries
 
@@ -12,17 +14,18 @@ Tsuyomi's monorepo contains independently versioned Android and protocol compone
 - Android changes preserve module dependency direction, API 29 behavior, shared Standard/E-ink business state, and the option-applicability rules.
 - Cross-component changes update affected Android/protocol consumers atomically; cross-repository extension integration pins an immutable commit and artifact digest. Host builds must not require an extension sibling checkout. Do not leave temporary shims, dual parsers, aliases or dead settings.
 
-## Public quality evidence
+## Public inputs and local files
 
-Test source, deterministic fixtures, screenshot goldens, and GitHub Actions remain versioned so contributors and F-Droid reviewers can reproduce behavior. Generated reports, APKs, local screenshots, emulator state, credentials, and local automation/assistant files must remain ignored.
+Shared contracts, checks and workflows, test source, sanitized deterministic fixtures, and screenshot goldens stay versioned so contributors, CI, and F-Droid reviewers can reproduce behavior.
+
+Keep personal assistant instructions and Skills, MCP configuration, memory and handoffs, editor settings, and workstation-specific tooling and state ignored. Generated reports, APKs, local screenshots, emulator state, and credentials also stay ignored. A clean checkout with the documented toolchain must build and run public checks without private files, pre-existing home-directory configuration, or a maintainer's named device or test account. Keep authorized release signing and live or human acceptance separate from routine builds and CI.
 
 ## Review and pull requests
 
 - Discuss substantial behavior, architecture or dependency changes in an issue before implementation. Describe scope, risks, verification and the rollback boundary; small fixes and documentation changes do not need a separate planning ceremony.
 - Follow the affected [Android](tsuyomi-android/CONTRIBUTING.md) or [protocol](tsuyomi-protocol/CONTRIBUTING.md) guide. Include the relevant commands, results and environmental limitations in the PR; mark unexecuted checks explicitly.
-- UI changes follow the product contracts and evidence requirements in [`UI_ATLAS.md`](tsuyomi-android/docs/design/UI_ATLAS.md). The versioned [review policy](.agents/skills/tsuyomi-android-review/review-policy.json) selects active/deferred profiles. Human visual/accessibility approval is not supplied by CI or an assistant.
+- UI changes follow the [UI Constitution](tsuyomi-android/docs/design/UI_CONSTITUTION.md) and the [evidence procedure in UI Atlas](tsuyomi-android/docs/design/UI_ATLAS.md). Human visual/accessibility approval is not supplied by CI or an assistant.
 - Required GitHub checks and maintainer review govern merge. A local check does not replace protected hosted checks, and contributors must not update screenshot references merely to make a failure pass.
-- OMP, named assistant roles, Skills discovery, MCP servers, private memory and a maintainer's local handoff are not contribution prerequisites. Optional assistant integration is documented in [`TOOLING.md`](TOOLING.md); ordinary contributors can use their own editor and tools.
 
 ## Checks
 
@@ -39,7 +42,7 @@ When changing repository tooling, CI planning or the review workflow, also run t
 
 ```text
 python -m unittest tools/check_repository_test.py tools/android_ci_plan_test.py
-python -m unittest discover -s .agents/skills/tsuyomi-android-review/scripts -p "*_test.py"
+python -m unittest discover -s tools/ui_review -p "*_test.py"
 ```
 
 For protocol changes, run from `tsuyomi-protocol`:

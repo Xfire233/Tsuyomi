@@ -13,8 +13,8 @@ import sys
 from typing import Iterable, Mapping
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-TOOLING_PATH = Path("TOOLING.md")
 DOCUMENTATION_PATH = Path("DOCUMENTATION.md")
+REVIEW_POLICY_PATH = Path("tools/ui_review/review-policy.json")
 GRADLE_RESOURCE_RUNNERS = (
     (
         Path("tsuyomi-android/tools/Run-Gradle-Low.bat"),
@@ -25,56 +25,6 @@ GRADLE_RESOURCE_RUNNERS = (
         ("NUMBER_OF_PROCESSORS", "--parallel", "resource mode: HIGH"),
     ),
 )
-PROJECT_SKILLS_ROOT = Path(".agents/skills")
-TOOLING_RESOURCE_FIELDS = (
-    "owner",
-    "trigger",
-    "preconditions",
-    "method",
-    "output",
-    "do not use",
-    "fallback",
-    "health check",
-    "scope",
-    "completion",
-)
-# Built-in and user-scoped resources cannot be discovered from a contributor's
-# checkout. Project Skills are instead inventoried from their canonical directory.
-TOOLING_NATIVE_RESOURCES = (
-    "read",
-    "glob",
-    "grep",
-    "LSP",
-    "ask",
-    "todo",
-    "multi_tool_use.parallel",
-    "task",
-    "eval",
-    "edit",
-    "write",
-    "ast_edit",
-    "bash",
-    "hub",
-    "debug",
-    "Mnemopi memory",
-    "web_search",
-    "Browser",
-    "image_gen",
-    "xd://report_issue",
-    "Gradle Wrapper",
-    "tools/android_api29.py",
-    "Repository policy / REUSE",
-)
-TOOLING_USER_SKILLS = (
-    "android-cli",
-    "frontend-design",
-    "screenshot",
-    "smell-check",
-    "find-skills",
-    "to-spec",
-)
-TOOLING_MCP_RESOURCES = ("context7", "uiautomator2", "node_repl", "websearch", "grep_app")
-PROJECT_SKILL_REQUIRED_SECTIONS = ("when to use", "do not use", "required inputs")
 DOCUMENTATION_RESOURCE_FIELDS = (
     "role / purpose",
     "trigger",
@@ -83,14 +33,9 @@ DOCUMENTATION_RESOURCE_FIELDS = (
     "completion / stop",
     "lifecycle",
 )
-REGISTRY_FIELD_ALIASES = {
-    "owner/state": "owner",
-}
-ACTIVE_TOOLING_DOCS = (
-    Path("WORKSPACE.md"),
+REVIEW_POLICY_DOCS = (
     Path("CONTRIBUTING.md"),
-    Path("TOOLING.md"),
-    Path("DOCUMENTATION.md"),
+    DOCUMENTATION_PATH,
     Path("tsuyomi-android/docs/process/QUALITY_GATES.md"),
     Path("tsuyomi-android/docs/verification/AVD_MATRIX.md"),
     Path("tsuyomi-android/docs/design/UI_ATLAS.md"),
@@ -104,30 +49,54 @@ FORBIDDEN_PARTS = {
     "build",
     "dist",
     "coverage",
+    "reports",
+    "test-results",
+    "artifacts",
+    "screenshots",
     "node_modules",
     ".gradle",
     ".kotlin",
     ".idea",
+    ".fleet",
+    ".run",
+    ".vscode",
     ".externalNativeBuild",
     ".cxx",
     ".local",
     ".claude",
+    ".smell-check",
     ".ai",
     ".agents",
     ".cursor",
     ".windsurf",
+    ".codex",
+    ".gemini",
+    ".opencode",
+    ".omp",
+    ".mnemopi",
 }
 FORBIDDEN_NAMES = {
     "local.properties",
     "keystore.properties",
     ".mcp.json",
+    ".mcp.local.json",
+    ".smell-check.toml",
+    ".cursorrules",
+    ".windsurfrules",
     "AGENTS.md",
     "AGENTS.local.md",
+    "CLAUDE.md",
+    "CLAUDE.local.md",
+    "GEMINI.md",
+    "GEMINI.local.md",
+    "PowerShellEditorServices.json",
     "g",
     "id_rsa",
     "id_ed25519",
 }
 FORBIDDEN_SUFFIXES = {
+    ".code-workspace",
+    ".iml",
     ".hprof",
     ".jks",
     ".keystore",
@@ -140,6 +109,13 @@ FORBIDDEN_SUFFIXES = {
     ".bundle",
     ".log",
     ".trace",
+}
+FORBIDDEN_LOCAL_PATHS = {
+    Path("TOOLING.md"),
+    Path("WORKSPACE.md"),
+    Path("tsuyomi-android/tools/Doctor.ps1"),
+    Path("tsuyomi-android/tools/avd/Create-ReviewAvds.ps1"),
+    Path("tsuyomi-android/tools/avd/Start-CanonicalAvd.ps1"),
 }
 
 PUBLIC_HXP_FIXTURES = frozenset({
@@ -178,21 +154,7 @@ def retired_android_prototype_violations(repo_root: Path = REPO_ROOT) -> list[st
     return violations
 
 
-def frozen_profile_screenshot_violations(repo_root: Path = REPO_ROOT) -> list[str]:
-    policy_path = repo_root / ".agents/skills/tsuyomi-android-review/review-policy.json"
-    if not policy_path.is_file():
-        return []
-    try:
-        policy = json.loads(policy_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return []
-    eink_frozen = any(
-        item.get("profile") == "EINK" and item.get("status") == "FROZEN"
-        for item in policy.get("deferredProfiles", [])
-    )
-    if not eink_frozen:
-        return []
-
+def _frozen_profile_screenshot_violations(repo_root: Path) -> list[str]:
     violations: list[str] = []
     android_root = repo_root / "tsuyomi-android"
     if not android_root.is_dir():
@@ -213,21 +175,7 @@ def frozen_profile_screenshot_violations(repo_root: Path = REPO_ROOT) -> list[st
     return violations
 
 
-def frozen_profile_instrumentation_violations(repo_root: Path = REPO_ROOT) -> list[str]:
-    policy_path = repo_root / ".agents/skills/tsuyomi-android-review/review-policy.json"
-    if not policy_path.is_file():
-        return []
-    try:
-        policy = json.loads(policy_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return []
-    eink_frozen = any(
-        item.get("profile") == "EINK" and item.get("status") == "FROZEN"
-        for item in policy.get("deferredProfiles", [])
-    )
-    if not eink_frozen:
-        return []
-
+def _frozen_profile_instrumentation_violations(repo_root: Path) -> list[str]:
     violations: list[str] = []
     android_root = repo_root / "tsuyomi-android"
     if not android_root.is_dir():
@@ -318,9 +266,9 @@ def automated_attribution_violations(range_spec: str | None, repo_root: Path = R
     ]
 
 
-def git_visible_paths() -> list[Path]:
+def git_visible_paths(repo_root: Path = REPO_ROOT) -> list[Path]:
     result = subprocess.run(
-        ["git", "-C", str(REPO_ROOT), "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+        ["git", "-C", str(repo_root), "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
         check=True,
         capture_output=True,
     )
@@ -338,74 +286,42 @@ def is_public_hxp_fixture(path: Path) -> bool:
     return path in PUBLIC_HXP_FIXTURES
 
 
-def is_public_project_skill(path: Path) -> bool:
-    return path.parts[:2] == (".agents", "skills") and len(path.parts) >= 4
-
-
-def has_forbidden_part(path: Path) -> bool:
-    return any(
-        part in FORBIDDEN_PARTS and not (part == ".agents" and is_public_project_skill(path))
-        for part in path.parts
-    )
-
-
-
 def violates_policy(path: Path) -> bool:
     return (
-        has_forbidden_part(path)
+        any(part in FORBIDDEN_PARTS for part in path.parts)
+        or path in FORBIDDEN_LOCAL_PATHS
         or path.name in FORBIDDEN_NAMES
         or (path.suffix.lower() in FORBIDDEN_SUFFIXES and not is_public_hxp_fixture(path))
-        or path.name.endswith(".prompt.md")
+        or path.name.endswith((".prompt.md", ".run.xml"))
         or ".transcript." in path.name
         or (path.name.startswith(".env") and path.name != ".env.example")
     )
 
-def skill_frontmatter_name(text: str) -> str | None:
-    lines = text.splitlines()
-    if not lines or lines[0].strip() != "---":
-        return None
-    for line in lines[1:]:
-        if line.strip() == "---":
-            return None
-        if line.startswith("name:"):
-            return line.removeprefix("name:").strip().strip('"\'') or None
-    return None
+
+def documentation_inventory_paths(repo_root: Path, paths: Iterable[Path]) -> list[Path]:
+    direct_roots = {
+        Path("."),
+        Path("tsuyomi-android"),
+        Path("tsuyomi-protocol"),
+        Path("tsuyomi-android/source/quickjs-runtime/src/main/cpp/quickjs-ng"),
+    }
+    recursive_roots = (Path(".github"), Path("tsuyomi-android/docs"), Path("tsuyomi-protocol/docs"))
+    return sorted(
+        (
+            path for path in paths
+            if path.suffix == ".md"
+            and (path.parent in direct_roots or any(path.is_relative_to(root) for root in recursive_roots))
+            and not violates_policy(path)
+            and (repo_root / path).is_file()
+        ),
+        key=lambda path: path.as_posix(),
+    )
 
 
-def documentation_inventory_paths(repo_root: Path) -> list[Path]:
-    paths: set[Path] = set()
-    for path in repo_root.glob("*.md"):
-        if path.is_file() and path.name not in FORBIDDEN_NAMES:
-            paths.add(path.relative_to(repo_root))
-    for component in ("tsuyomi-android", "tsuyomi-protocol"):
-        root = repo_root / component
-        if root.is_dir():
-            paths.update(
-                path.relative_to(repo_root)
-                for path in root.glob("*.md")
-                if path.is_file() and path.name not in FORBIDDEN_NAMES
-            )
-    for relative_root in (
-        Path(".github"),
-        Path("tsuyomi-android/docs"),
-        Path("tsuyomi-protocol/docs"),
-    ):
-        root = repo_root / relative_root
-        if root.is_dir():
-            paths.update(path.relative_to(repo_root) for path in root.rglob("*.md") if path.is_file())
-    skills_root = repo_root / PROJECT_SKILLS_ROOT
-    if skills_root.is_dir():
-        paths.update(path.relative_to(repo_root) for path in skills_root.glob("*/SKILL.md") if path.is_file())
-    vendored_docs = repo_root / "tsuyomi-android/source/quickjs-runtime/src/main/cpp/quickjs-ng"
-    if vendored_docs.is_dir():
-        paths.update(path.relative_to(repo_root) for path in vendored_docs.glob("*.md") if path.is_file())
-    return sorted(paths, key=lambda path: path.as_posix())
-
-def markdown_registry_records(text: str, identity: str) -> list[dict[str, str]]:
-    """Read responsibility tables by named fields, independent of their headings."""
+def markdown_document_records(text: str) -> list[dict[str, str]]:
+    """Read document responsibility tables by named fields, independent of their headings."""
     records: list[dict[str, str]] = []
     headers: list[str] = []
-    responsibility_fields = DOCUMENTATION_RESOURCE_FIELDS if identity == "document" else TOOLING_RESOURCE_FIELDS
     lines = text.splitlines()
     for index, line in enumerate(lines):
         stripped = line.strip()
@@ -415,10 +331,9 @@ def markdown_registry_records(text: str, identity: str) -> list[dict[str, str]]:
         normalized = [" ".join(cell.casefold().split()) for cell in cells]
         next_line = lines[index + 1].strip() if index + 1 < len(lines) else ""
         if re.fullmatch(r"\|[\s:|\-]+\|", next_line):
-            candidate_headers = [REGISTRY_FIELD_ALIASES.get(cell, cell) for cell in normalized]
             headers = (
-                candidate_headers
-                if identity in candidate_headers and any(field in candidate_headers for field in responsibility_fields)
+                normalized
+                if "document" in normalized and any(field in normalized for field in DOCUMENTATION_RESOURCE_FIELDS)
                 else []
             )
             continue
@@ -431,84 +346,48 @@ def markdown_registry_records(text: str, identity: str) -> list[dict[str, str]]:
     return records
 
 
-def missing_registry_fields(record: Mapping[str, str], fields: Iterable[str]) -> list[str]:
-    return [field for field in fields if not record.get(field, "").strip()]
-
-
-def documentation_governance_violations(repo_root: Path = REPO_ROOT) -> list[str]:
+def documentation_governance_violations(
+    repo_root: Path = REPO_ROOT, *, candidate_paths: Iterable[Path] | None = None
+) -> list[str]:
     registry_path = repo_root / DOCUMENTATION_PATH
     try:
         registry_text = registry_path.read_text(encoding="utf-8")
     except OSError as error:
         return [f"{DOCUMENTATION_PATH.as_posix()}: cannot read documentation registry: {error}"]
 
+    public_files = set(git_visible_paths(repo_root) if candidate_paths is None else candidate_paths)
     violations: list[str] = []
     document_rows: dict[str, list[dict[str, str]]] = {}
-    for record in markdown_registry_records(registry_text, "document"):
-        path_cell = record.get("document", "")
+    for record in markdown_document_records(registry_text):
+        path_cell = record["document"]
         match = re.fullmatch(r"`([^`]+)`", path_cell)
         if match is None:
             violations.append(f"{DOCUMENTATION_PATH.as_posix()}: malformed document path cell {path_cell!r}")
             continue
         relative_text = match.group(1)
         document_rows.setdefault(relative_text, []).append(record)
-        missing = missing_registry_fields(record, DOCUMENTATION_RESOURCE_FIELDS)
+        missing = [field for field in DOCUMENTATION_RESOURCE_FIELDS if not record.get(field, "").strip()]
         if missing:
             violations.append(
                 f"{DOCUMENTATION_PATH.as_posix()}: {relative_text} missing responsibility fields: {', '.join(missing)}"
             )
-        if not (repo_root / relative_text).is_file():
-            violations.append(f"{DOCUMENTATION_PATH.as_posix()}: registered document does not exist: {relative_text}")
+        relative = Path(relative_text)
+        if violates_policy(relative):
+            violations.append(f"{DOCUMENTATION_PATH.as_posix()}: registered document is local-only: {relative_text}")
+        elif relative not in public_files or not (repo_root / relative).is_file():
+            violations.append(f"{DOCUMENTATION_PATH.as_posix()}: registered document is not a public file: {relative_text}")
 
     for relative_text, rows in document_rows.items():
         if len(rows) > 1:
             violations.append(f"{relative_text}: document has {len(rows)} responsibility rows")
-    for relative in documentation_inventory_paths(repo_root):
+    for relative in documentation_inventory_paths(repo_root, public_files):
         if relative.as_posix() not in document_rows:
             violations.append(f"{relative.as_posix()}: document is not registered in {DOCUMENTATION_PATH.as_posix()}")
     return violations
 
-def tooling_governance_violations(repo_root: Path = REPO_ROOT) -> list[str]:
+
+def gradle_resource_runner_violations(repo_root: Path = REPO_ROOT) -> list[str]:
     violations: list[str] = []
-    tooling_path = repo_root / TOOLING_PATH
-    try:
-        tooling_text = tooling_path.read_text(encoding="utf-8")
-    except OSError as error:
-        return [f"{TOOLING_PATH.as_posix()}: cannot read canonical tooling registry: {error}"]
-
-    records_by_name: dict[str, list[tuple[str, dict[str, str]]]] = {}
-    for identity, label in (("resource", "native tool"), ("skill", "Skill"), ("server", "MCP")):
-        for record in markdown_registry_records(tooling_text, identity):
-            resource = record.get(identity, "").strip("`")
-            if not resource:
-                violations.append(f"{TOOLING_PATH.as_posix()}: {label} record has no resource name")
-                continue
-            records_by_name.setdefault(resource, []).append((identity, record))
-            missing = missing_registry_fields(record, TOOLING_RESOURCE_FIELDS)
-            if missing:
-                violations.append(
-                    f"{TOOLING_PATH.as_posix()}: `{resource}` {label} record is incomplete: {', '.join(missing)}"
-                )
-            if identity == "skill":
-                for owner_path in re.findall(r"`(\.agents/skills/[^`]+)`", record.get("owner", "")):
-                    expected = (PROJECT_SKILLS_ROOT / resource).as_posix()
-                    if owner_path != expected or not (repo_root / owner_path / "SKILL.md").is_file():
-                        violations.append(
-                            f"{TOOLING_PATH.as_posix()}: `{resource}` has stale or mismatched project Skill owner {owner_path}"
-                        )
-
-    for resource, records in records_by_name.items():
-        if len(records) > 1:
-            violations.append(f"{TOOLING_PATH.as_posix()}: `{resource}` has {len(records)} canonical resource records")
-    for identity, label, resources in (
-        ("resource", "native tool", TOOLING_NATIVE_RESOURCES),
-        ("skill", "Skill", TOOLING_USER_SKILLS),
-        ("server", "MCP", TOOLING_MCP_RESOURCES),
-    ):
-        for resource in resources:
-            if not any(family == identity for family, _ in records_by_name.get(resource, [])):
-                violations.append(f"{TOOLING_PATH.as_posix()}: `{resource}` is missing its {label} record")
-
     for relative_runner_path, required_markers in GRADLE_RESOURCE_RUNNERS:
         resource_runner_path = repo_root / relative_runner_path
         try:
@@ -524,109 +403,86 @@ def tooling_governance_violations(repo_root: Path = REPO_ROOT) -> list[str]:
                     f"{relative_runner_path.as_posix()}: missing required resource mode marker {marker}"
                 )
 
-    dynamic_policy_values: list[tuple[str, str]] = []
-    skills_root = repo_root / PROJECT_SKILLS_ROOT
-    if skills_root.is_dir():
-        for skill_dir in sorted(path for path in skills_root.iterdir() if path.is_dir()):
-            skill_path = skill_dir / "SKILL.md"
-            relative_skill = skill_path.relative_to(repo_root).as_posix()
-            if not skill_path.is_file():
-                violations.append(f"{relative_skill}: project Skill is missing SKILL.md")
-                continue
-            skill_text = skill_path.read_text(encoding="utf-8")
-            declared_name = skill_frontmatter_name(skill_text)
-            if declared_name != skill_dir.name:
-                violations.append(
-                    f"{relative_skill}: frontmatter name {declared_name!r} must match directory {skill_dir.name!r}"
-                )
-            registry_path = (PROJECT_SKILLS_ROOT / skill_dir.name).as_posix()
-            registrations = [
-                record for family, record in records_by_name.get(skill_dir.name, []) if family == "skill"
-            ]
-            if not registrations:
-                violations.append(f"{relative_skill}: project Skill is not registered in {TOOLING_PATH.as_posix()}")
-            elif any(f"`{registry_path}`" not in record.get("owner", "") for record in registrations):
-                violations.append(f"{relative_skill}: project Skill registration must name its canonical owner {registry_path}")
-            sections = {
-                match.group(1).strip().rstrip("#").strip().casefold()
-                for line in skill_text.splitlines()
-                if (match := re.match(r"^#{1,6}\s+(.+)$", line))
-            }
-            for section in PROJECT_SKILL_REQUIRED_SECTIONS:
-                if section not in sections:
-                    violations.append(f"{relative_skill}: missing required trigger section {section}")
+    return violations
 
-            policy_path = skill_dir / "review-policy.json"
-            if policy_path.is_file():
-                relative_policy = policy_path.relative_to(repo_root).as_posix()
-                try:
-                    policy = json.loads(policy_path.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError) as error:
-                    violations.append(f"{relative_policy}: invalid policy JSON: {error}")
-                    continue
-                dynamic_values = (
-                    policy.get("mode"),
-                    policy.get("phase4Milestone"),
-                    policy.get("nodeExecution", {}).get("activeStage"),
-                )
-                dynamic_policy_values.extend(
-                    (relative_policy, value)
-                    for value in dynamic_values
-                    if isinstance(value, str) and value
-                )
-                for value in dynamic_values:
-                    if isinstance(value, str) and value and value in skill_text:
-                        violations.append(
-                            f"{relative_skill}: copies dynamic policy value {value!r} from {relative_policy}"
-                        )
-                for key in ("activeNodeCount", "activeSurfaceCount", "activeRouteStateObligationCount"):
-                    if key in skill_text:
-                        violations.append(f"{relative_skill}: copies dynamic policy field {key}")
 
-    obsolete_skill_path = (Path("tools") / "skills" / "tsuyomi-android-review").as_posix()
-    governed_docs = (*ACTIVE_TOOLING_DOCS, PROJECT_SKILLS_ROOT / "tsuyomi-android-review" / "SKILL.md")
-    for relative in governed_docs:
+def android_review_policy_violations(repo_root: Path = REPO_ROOT) -> list[str]:
+    policy_label = REVIEW_POLICY_PATH.as_posix()
+    try:
+        policy = json.loads((repo_root / REVIEW_POLICY_PATH).read_text(encoding="utf-8"))
+    except OSError as error:
+        return [f"{policy_label}: cannot read Android review policy: {error}"]
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        return [f"{policy_label}: invalid policy JSON: {error}"]
+    if not isinstance(policy, dict):
+        return [f"{policy_label}: policy must be a JSON object"]
+
+    deferred = policy.get("deferredProfiles")
+    if not isinstance(deferred, list) or any(
+        not isinstance(item, dict)
+        or not isinstance(item.get("profile"), str)
+        or not item["profile"].strip()
+        or ("status" in item and not isinstance(item["status"], str))
+        for item in deferred
+    ):
+        return [f"{policy_label}: deferredProfiles must be a list of profile records"]
+
+    node_execution = policy.get("nodeExecution")
+    dynamic_values = {
+        "mode": policy.get("mode"),
+        "phase4Milestone": policy.get("phase4Milestone"),
+        "nodeExecution.activeStage": node_execution.get("activeStage") if isinstance(node_execution, dict) else None,
+    }
+    for field, value in dynamic_values.items():
+        if not isinstance(value, str) or not value.strip():
+            return [f"{policy_label}: {field} must be a nonempty string"]
+
+    violations: list[str] = []
+    obsolete_roots = (".agents/skills/tsuyomi-android-review/", "tools/skills/tsuyomi-android-review/")
+    for relative in REVIEW_POLICY_DOCS:
         path = repo_root / relative
         if not path.is_file():
             continue
         text = path.read_text(encoding="utf-8")
-        if obsolete_skill_path in text:
-            violations.append(f"{relative.as_posix()}: references obsolete Skill path {obsolete_skill_path}")
-        for relative_policy, value in dynamic_policy_values:
+        for obsolete in obsolete_roots:
+            if obsolete in text:
+                violations.append(f"{relative.as_posix()}: references obsolete Android review path {obsolete}")
+        for value in dynamic_values.values():
             if value in text:
-                violations.append(
-                    f"{relative.as_posix()}: copies dynamic policy value {value!r} from {relative_policy}"
-                )
+                violations.append(f"{relative.as_posix()}: copies dynamic policy value {value!r} from {policy_label}")
+
+    if any(item["profile"] == "EINK" and item.get("status") == "FROZEN" for item in deferred):
+        violations.extend(_frozen_profile_screenshot_violations(repo_root))
+        violations.extend(_frozen_profile_instrumentation_violations(repo_root))
     return violations
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    paths = paths_in_scope(git_visible_paths(), args.scope)
-    artifact_violations = sorted(str(path) for path in paths if violates_policy(path))
-    tooling_violations = tooling_governance_violations()
-    documentation_violations = documentation_governance_violations()
+    candidate_paths = git_visible_paths()
+    paths = paths_in_scope(candidate_paths, args.scope)
+    artifact_violations = sorted(path.as_posix() for path in paths if violates_policy(path))
+    gradle_violations = gradle_resource_runner_violations()
+    documentation_violations = documentation_governance_violations(candidate_paths=candidate_paths)
     prototype_violations = retired_android_prototype_violations()
-    frozen_screenshot_violations = frozen_profile_screenshot_violations()
-    frozen_instrumentation_violations = frozen_profile_instrumentation_violations()
+    review_policy_violations = android_review_policy_violations()
     commit_range = args.commit_range or commit_range_from_environment(os.environ)
     attribution_violations = automated_attribution_violations(commit_range)
     if (
         artifact_violations
-        or tooling_violations
+        or gradle_violations
         or documentation_violations
         or prototype_violations
-        or frozen_screenshot_violations
-        or frozen_instrumentation_violations
+        or review_policy_violations
         or attribution_violations
     ):
         if artifact_violations:
             print(f"Forbidden repository artifacts in scope {args.scope}:", file=sys.stderr)
             for violation in artifact_violations:
                 print(f"- {violation}", file=sys.stderr)
-        if tooling_violations:
-            print("Tooling governance violations:", file=sys.stderr)
-            for violation in tooling_violations:
+        if gradle_violations:
+            print("Gradle resource runner violations:", file=sys.stderr)
+            for violation in gradle_violations:
                 print(f"- {violation}", file=sys.stderr)
         if documentation_violations:
             print("Documentation governance violations:", file=sys.stderr)
@@ -636,13 +492,9 @@ def main(argv: list[str] | None = None) -> int:
             print("Retired Android prototype violations:", file=sys.stderr)
             for violation in prototype_violations:
                 print(f"- {violation}", file=sys.stderr)
-        if frozen_screenshot_violations:
-            print("Frozen Android profile screenshot violations:", file=sys.stderr)
-            for violation in frozen_screenshot_violations:
-                print(f"- {violation}", file=sys.stderr)
-        if frozen_instrumentation_violations:
-            print("Frozen Android profile instrumentation violations:", file=sys.stderr)
-            for violation in frozen_instrumentation_violations:
+        if review_policy_violations:
+            print("Android review policy violations:", file=sys.stderr)
+            for violation in review_policy_violations:
                 print(f"- {violation}", file=sys.stderr)
         if attribution_violations:
             print(f"Automated attribution in {commit_range}:", file=sys.stderr)
@@ -650,11 +502,10 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"- {violation}", file=sys.stderr)
         return 1
     print(f"Repository artifact policy passed for {len(paths)} candidate files in scope {args.scope}.")
-    print("Tooling governance policy passed.")
+    print("Gradle resource runner policy passed.")
     print("Documentation governance policy passed.")
     print("Retired Android prototype policy passed.")
-    print("Frozen Android profile screenshot policy passed.")
-    print("Frozen Android profile instrumentation policy passed.")
+    print("Android review policy passed.")
     print(
         "Automated attribution policy passed."
         if commit_range

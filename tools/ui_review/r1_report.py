@@ -25,6 +25,7 @@ class ReportBuildContext:
     catalog_version: int
     current_files: dict[str, str]
     current_build_id: str
+    build_identity_changed: bool
     review_policy: dict[str, Any]
     review_policy_path: str
     review_policy_hash: str
@@ -165,9 +166,7 @@ def _baseline_section(context: ReportBuildContext) -> dict[str, Any]:
 def _current_section(context: ReportBuildContext) -> dict[str, Any]:
     return {
         "buildId": context.current_build_id,
-        "buildIdentityChanged": (
-            context.baseline_build_id is not None and context.baseline_build_id != context.current_build_id
-        ),
+        "buildIdentityChanged": context.build_identity_changed,
         "reviewCatalogVersion": context.catalog_version,
         "reviewNodeCount": len(context.node_ids),
     }

@@ -205,6 +205,7 @@ class ReportBuilderTest(unittest.TestCase):
             catalog_version=5,
             current_files={"Reader.kt": "sha256"},
             current_build_id="current-build",
+            build_identity_changed=True,
             review_policy={
                 "mode": "phase4a-production-standard-first",
                 "activeProfiles": ["STANDARD"],
@@ -221,7 +222,7 @@ class ReportBuilderTest(unittest.TestCase):
                     "deferredStages": [],
                 },
             },
-            review_policy_path=".agents/skills/tsuyomi-android-review/review-policy.json",
+            review_policy_path="tools/ui_review/review-policy.json",
             review_policy_hash="policy-sha256",
         )
 

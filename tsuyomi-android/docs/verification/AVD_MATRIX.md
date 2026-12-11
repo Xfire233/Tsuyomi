@@ -8,41 +8,41 @@
 - Android API：29
 - system image：`system-images;android-29;default;x86_64`
 - ABI：`x86_64`
-- device template：`pixel_2`（只提供基础硬件字段，显示参数由脚本覆盖）
+- device template：`pixel_2`（仅作为基础硬件模板，物理显示参数按下方配方设置）
 - locale：`zh-CN`
 - navigation：three-button 与 keyboard/DPAD 场景均验证
 - Disposable CI AVD 与迁移证据可 wipe/cold boot 并 clean-install；不得依赖 snapshot 应用状态。此清理规则绝不适用于持久候选或 canonical 实机/覆盖安装验收：这些受保护状态必须保留同一 APK 签名身份、应用数据与获准 session，禁止 `-wipe-data`、clean-install 或清凭据 fixture setup/instrumentation。
-- `tools/avd/Start-CanonicalAvd.ps1` 是 Windows PowerShell 专用的可选启动器，要求已安装 Android SDK Emulator 且设置 `ANDROID_SDK_ROOT` 或 `ANDROID_HOME`。来源验证沿用用户已配置的网络路径（含系统代理、TUN 与 Fake-IP），不要求切换公网 DNS、停用代理或另行信任映射；本矩阵不授权修改主机／设备 VPN、代理或 DNS。常规 Android 贡献不依赖 canonical AVD、私人网络设置或此启动器。
+- 来源验证沿用用户已配置的网络路径（含系统代理、TUN 与 Fake-IP），不要求切换公网 DNS、停用代理或另行信任映射；本矩阵不授权修改主机／设备 VPN、代理或 DNS。常规 Android 贡献不依赖 canonical AVD 或私人网络设置。
 
 SDK package 和 emulator 的实际 revision 必须记录在 `docs/phases/PHASE_N.md`；升级 revision 会使受影响运行期证据失效。需要重跑的必需证据保持 `PENDING`，升级／失效本身不授予 assistant 额外执行权限。
 
 ## AVD 配方
 
-| 名称 | portrait physical size | density | RAM | graphics | 用途 |
+| 设备配方 | portrait physical size | density | RAM | graphics | 用途 |
 |---|---:|---:|---:|---|---|
-| `Tsuyomi_API29` | `1080×2400` | `420 dpi` | `1536 MB` | software/auto, no device frame dependency | 标准手机 |
-| `Tsuyomi_EInk_API29` | `1264×1680` | `240 dpi` | `1536 MB` | software/auto, no vendor waveform claim | E-ink 几何与交互模拟 |
+| Standard | `1080×2400` | `420 dpi` | `1536 MB` | software/auto, no device frame dependency | 标准手机 |
+| E-ink | `1264×1680` | `240 dpi` | `1536 MB` | software/auto, no vendor waveform claim | E-ink 几何与交互模拟 |
 
 E-ink AVD 只证明 Android/Compose profile 行为，不证明实体面板 ghosting、waveform 或全刷能力。发布 E-ink 声明仍需物理设备证据。
 
 ## Policy 选择的竖屏基线
 
-运行期证据需求由 `.agents/skills/tsuyomi-android-review/review-policy.json`、UI Constitution 和 UI-R1 识别；assistant 本地执行一律先遵循 [`QUALITY_GATES.md` 的唯一授权边界](../process/QUALITY_GATES.md#assistant-local-execution-authorization)，默认只有 changed/directly coupled production-app proof 和一个指定 AVD。active、UI-R1 selection 或历史首次恢复模式均不授权增加测试、矩阵或 AVD。E-ink 当前暂停／重大 UI 触发规则由 UI Constitution 独占；无符合条件的重大 UI 变化就跳过功能验证，符合时只选获准的最小受影响路径。首次恢复完整范围及物理／人工出口延期未完成，不作为当前 Standard／本地阅读执行前置，不得记为通过。以下是获准执行后的设备记录要求；skill 不是贡献前置工具：
+运行期证据需求由 [review policy](../../../tools/ui_review/review-policy.json)、[UI Constitution](../design/UI_CONSTITUTION.md) 和适用的 [UI-R1 报告](../design/UI_ATLAS.md#ui-r1-impact-report)识别；本地工具与设备授权由 [G5](../process/QUALITY_GATES.md#assistant-local-execution-authorization) 拥有。E-ink 暂停／重大 UI 触发规则由 UI Constitution 独占。下表仅描述获准执行后的记录要求，Standard baseline 的 `font_scale` 为 `1.0`。
 
-| Profile | AVD | 物理分辨率与方向 | 最低证据 |
-|---|---|---|---|
-| `STANDARD`（active 且本次获准设备证据时） | `Tsuyomi_API29` | `1080×2400` portrait | 受影响用户流完成；记录 `wm size`、`wm density`、方向、`font_scale` 和至少一张截图 SHA-256 |
-| `EINK`（符合 Constitution 重大 UI 触发且本次获准设备证据时） | `Tsuyomi_EInk_API29` | `1264×1680` portrait | 完成选定受影响路径；记录设备事实和必要截图 SHA-256；E-ink readiness 声明另需物理面板证据 |
+| Profile | 物理分辨率与方向 | 最低证据 |
+|---|---|---|
+| `STANDARD`（active 且本次获准设备证据时） | `1080×2400` portrait | 受影响用户流完成；记录 `wm size`、`wm density`、方向、`font_scale` 和至少一张截图 SHA-256 |
+| `EINK`（符合 Constitution 重大 UI 触发且本次获准设备证据时） | `1264×1680` portrait | 完成选定受影响路径；记录设备事实和必要截图 SHA-256；E-ink readiness 声明另需物理面板证据 |
 
 要求独立 portrait 记录的 profile，不能用另一 profile、同一 AVD 内切换、Layoutlib golden、横屏、分屏或其他分辨率冒充。一个指定 AVD 的局部通过不关闭完整 Phase／首次恢复； retained 验收／readiness 记录仍延期未完成。无重大 UI 变化时跳过的增量 E-ink 检查记不需要，不记通过。`FROZEN`/deferred profile 只保留必要且获准的 direct-change 最小检查，并仍受 Constitution 当前边界约束；首次恢复 retained matrix 不授权绕过暂停，也不成为当前 Standard／本地阅读执行前置。
 
-`tools/avd/Create-ReviewAvds.ps1` 是 Windows PowerShell 专用创建器，要求 Android SDK command-line tools（`avdmanager.bat`）、对应 API 29 x86_64 system image，并设置 `ANDROID_SDK_ROOT` 或 `ANDROID_HOME`。表中名称是 recipe 示例，不要求创建同名设备；启动和复用既有指定 AVD 不逐次请示。只有在现有指定 AVD 之外创建编号不同的额外 AVD，才须维护者直接确认；不得以缺失设备、`-Force` 或 recipe 对齐为由删除／重建他人或持久设备。其他平台可按同一规格创建获准的 disposable AVD；输入一致不意味着跨平台执行等价或 CI parity。
+获准创建的 disposable AVD 可用当前平台的 Android SDK 命令行工具或 IDE，按同一硬件和镜像配方配置。名称自选，记录实际名称，不以名称判定所有权或几何。复用、额外创建和清理按 G5；不得为对齐配方而删除／重建他人或持久设备。相同输入不等于跨平台执行等价或 CI parity。自动化 CI 设备使用 [Android 贡献指南中的公开运行器](../../CONTRIBUTING.md#local-api-29-runner)。
 
 ## Assistant device ownership and cleanup
 
 [`QUALITY_GATES.md`](../process/QUALITY_GATES.md#assistant-local-execution-authorization) owns authorization, preservation, cleanup and the single artifact-bound human target. For an authorized device task:
 
-1. Record preexisting AVD names, running serial-to-name bindings, owners and the designated target before changes. Report unexpected extra AVDs; do not stop/delete them without owner confirmation. Record temporary versus explicitly retained ownership separately.
+1. Record preexisting AVD names, running serial-to-name bindings, owners and the designated target before changes. Bind the serial using `adb -s <serial> emu avd name`, not a remembered port. Report unexpected extra AVDs; do not stop/delete them without owner confirmation. Record temporary versus explicitly retained ownership separately.
 2. Bind each mapped production route/state/action and observed result to the designated AVD/profile and exact source/build/APK SHA-256, including the installed APK identity. Record prior physical/override display facts, density, orientation and font scale before an authorized scenario; restore any task-applied changes on success, failure or cancellation.
 3. Preserve persistent/canonical installed APK signing, app data and authorized dedicated-account sessions. Do not wipe, clean-install or run credential-clearing fixture instrumentation there. Before handoff, leave exactly one designated retained candidate frozen with its exact installed APK, route/state and reusable session; stop automation/input and background state changes on it. A second development device is not a second human target.
 4. In terminal cleanup for success, failure or cancellation, stop each task-owned temporary emulator **and delete its AVD**; record both outcomes and any cleanup blocker. Do not leave one running/stopped for potential reuse or pending human review. Retaining a candidate requires explicit owner designation; do not silently promote a disposable automation AVD. Leave other owners' persistent/canonical devices untouched.
@@ -67,10 +67,10 @@ CI fixture、migration、security 与 screenshot assertions 均是 planner-selec
 ```text
 emulator -version
 sdkmanager --list_installed
-adb shell wm size
-adb shell wm density
-adb shell settings get system font_scale
-adb shell getprop ro.build.version.sdk
+adb -s <serial> shell wm size
+adb -s <serial> shell wm density
+adb -s <serial> shell settings get system font_scale
+adb -s <serial> shell getprop ro.build.version.sdk
 ```
 
 `wm size` 必须核对**物理**分辨率；只有 Override size 与表格一致，不能把物理尺寸不同的 AVD 当作当前 profile。窄窗测试前记录是否存在覆盖值及其原值；结束后原先无覆盖值就执行 `wm size reset`，否则恢复原覆盖值，再读取 `wm size` 并实际点击模拟器右侧和底部。不得将物理 1080×1920 的 Pixel 2 固定“恢复”为 1080×2400：ADB 注入可能正常，但模拟器窗口的键盘和按钮会出现触控死区。

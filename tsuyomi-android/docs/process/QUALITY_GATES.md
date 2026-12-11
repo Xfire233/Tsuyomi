@@ -50,8 +50,8 @@ Implementation/merge authorization result
 - persisted/effective/capability 状态；
 - 安全、隐私、E-ink、无障碍、离线和失败边界；
 - 回退时允许丢弃和必须保留的数据。
-- Android UI/交互改动按 G5 Tier 2 选择受影响节点和证据；已知 owner 的低风险小修复可直接引用相关节点/状态，不强制全图 UI-R1。`.agents/skills/tsuyomi-android-review/SKILL.md` 提供匹配分支的可选操作指南，不是前置工具；影响报告不授予执行或人工批准。
-- Every explicit user design correction or supersession is reconciled into the owning active contract in the same work session, then propagated to the affected Review Graph obligation and highest observable regression seam. Chat, private memory, issue drafts, prototype comments and screenshots are not sufficient standalone persistence. Optional continuity practices are described in [`DESIGN_MEMORY_WORKFLOW.md`](DESIGN_MEMORY_WORKFLOW.md).
+- Android UI/交互改动按 [G5 Tier 2](#tier-2--affected-change-proof) 选择受影响节点和证据；UI-R1 命令及证据归属见 [UI Atlas](../design/UI_ATLAS.md#ui-r1-impact-report)。
+- Reconcile explicit user design corrections and supersessions into the owning contract and its affected evidence according to the [design-intake procedure](DESIGN_MEMORY_WORKFLOW.md#design-intake-transaction).
 
 ### G2. Design
 
@@ -127,12 +127,12 @@ For configured assistant execution, the maintainer's latest explicit direction t
 #### Tier 1 — Fast edit loop
 
 - Android Studio editor/gutter、Compose Preview、Live Edit/Apply Changes、Layout Inspector 和针对性 debugger 只回答当前编辑问题，不形成 gate evidence。诊断先复用现有已脱敏阶段日志（source read 见 SOURCES 的 diagnostics owner）；只有普通诊断无法回答具体运行时状态问题时才使用 targeted debugger，不默认 JDI 反射/暂停协程。受 debugger 暂停干扰的时延不是性能证据。
-- 使用已签入的 `.run/` Gradle configuration 或 Gradle tool window 的精确 module task；Gradle Wrapper 仍拥有 compiler/lint/test 结论。
+- 从 Gradle Wrapper 或 IDE 的 Gradle tool window 选择已获准的精确 module task；Gradle Wrapper 仍拥有 compiler/lint/test 结论。
 - 不运行全项目 model discovery、全 Android suite、AVD 重建或重复截图。
 
 #### Tier 2 — Affected-change proof
 
-1. 已定、已知 owner 的低风险 UI 小修复直接在摘要引用受影响 Review Graph 节点/状态及证据 owner，不强制 UI-R1 或全图遍历。共享 UI/跨面变更、影响不明或明确请求 impact report 时，由 `UI-R1` 使用显式 baseline 或正确 Git merge-base 识别 owning nodes、cross-cutting capabilities 和 evidence lanes；保守全图只用于真实全局/未知影响或明确完整审阅，不因普通修复/流程文档变更自动触发。影响选择不是本地执行授权，未执行的必需证据仍为 `PENDING`。
+1. 已定、已知 owner 的低风险 UI 小修复直接在摘要引用受影响 Review Graph 节点/状态及证据 owner，不强制 UI-R1 或全图遍历。共享 UI/跨面变更、影响不明、审查基础设施变更或明确请求 impact report 时，使用 [UI-R1](../design/UI_ATLAS.md#ui-r1-impact-report) 的实际 baseline 识别 owning nodes、cross-cutting capabilities 和 evidence lanes；保守全图只用于真实全局/未知影响或明确完整审阅。仅审查基础设施且无产品 UI 变更时，只记录报告中的受影响范围，不据此构建或运行设备。影响选择不是本地执行授权，未执行的必需证据仍为 `PENDING`。
 2. `tools/android_ci_plan.py` 将 changed paths 映射为精确 build、lint、JVM、screenshot、instrumentation 与 dependency-lock tasks。已知 module 不得自动扩张到全 Android；未知 Android source 或无有效 Git base 才使用保守全集计划，该 fallback 不授予 assistant 本地全量执行权限。
 3. Gradle 一次构建受影响 production target；普通验证和 CI admission 不得使用 `--write-locks`。只有 dependency input 改变时才在独立的本地 maintenance 步骤更新 lock，再以干净 worktree 运行一次普通 strict verification 证明提交结果。CI 直接验证提交中的 lock；先重写 lock 再重复构建既掩盖输入事实，也浪费 admission 时间。
 4. 运行实际证明：Bug 的已有失败观察作为基线，修复验证回到原受影响终点，不为确认用户报告而重跑失败；UI 用 production semantics/layout/behavior、受影响 screenshot assertion 和必要 AVD interaction；持久化/安全按实际改变的失败路径覆盖 API 下界、重建、隔离、删除和错误；协议使用受影响 valid/invalid fixtures 与 conformance。帖子读取的终点是正文与相关图片，不是 HTTP200 或 Detail；多个消费端分别覆盖其受影响终点，不设固定一个 E2E 上限，也不以无关证明缺失阻断已完成路径。
@@ -141,7 +141,7 @@ For configured assistant execution, the maintainer's latest explicit direction t
 #### Bounded failure escalation
 
 - Before running Gradle or a device Journey, apply the [assistant local authorization boundary](#assistant-local-execution-authorization) and its exact change-to-evidence mapping. A test merely existing in the same class or module never expands scope.
-- 选择适合当前主机的资源配置。仓库保留的 `Run-Gradle-High.bat` / `Run-Gradle-Low.bat` 是 Windows 本地包装器，不是跨平台要求；HIGH 使用全部逻辑处理器、Gradle daemon 复用及增量/build/configuration cache 编译，设备 instrumentation 仍串行，同一 checkout 不得并发启动 Gradle。LOW 是不运行本地 CI 的默认模式；资源模式不改变验证授权。普通贡献者可依赖托管 CI，不需配置 OMP 或专用工作站；其他主机可用原生工具执行获准任务，但不宣称与 Windows 环境或性能等价。
+- 选择适合当前主机的资源配置。仓库保留的 `Run-Gradle-High.bat` / `Run-Gradle-Low.bat` 是 Windows 本地包装器，不是跨平台要求；HIGH 使用全部逻辑处理器、Gradle daemon 复用及增量/build/configuration cache 编译，设备 instrumentation 仍串行，同一 checkout 不得并发启动 Gradle。LOW 是不运行本地 CI 的默认模式；资源模式不改变验证授权。普通贡献者可依赖托管 CI；其他主机可用原生工具执行获准任务，但不宣称与 Windows 环境或性能等价。
 - Start at the smallest failing reproduction through the original entrypoint. Classify the blocker at the lowest existing seam as environment, input, fixture, oracle or product; reuse the owning command/test/helper and preserve immutable inputs and raw outputs. A new helper is not a parallel verification product or release prerequisite. Execute an adjacent state sequence only when its direct coupling is demonstrated and that sequence is explicitly authorized; there is no automatic focused → Journey group → full class/suite ladder. A late suite failure returns to the smallest failing seam, not an immediate rerun of the same suite.
 - The same failure signature appearing in two independent Journeys suggests inspecting a common helper, lifecycle/synchronization path and state owner; it does not prove a harness cause. Stop broad reruns and discriminate environment/fixture/oracle defects from product defects before repairing the actual blocker. Do not change production behavior merely to make the harness idle, suppress the error or rewrite immutable input/golden to manufacture a pass.
 - A focused pass followed by a class-order failure is a context discrepancy to diagnose, not proof of leaked state or permission to widen product scope. Trace readiness, persisted state, cancellation and the original same-process/order consumers. Test-only helper changes require renewed evidence at affected seams and, when already authorized admission requires it, the corresponding original-context gate; an isolated pass or union of retained runs does not close that gate. A broader run outside the grant still needs explicit authorization.
@@ -163,7 +163,7 @@ For configured assistant execution, the maintainer's latest explicit direction t
 
 最低验证类别保持不变，但由 planner 选择对应 tasks：production assemble、affected lint、affected JVM/unit、affected screenshot validation、affected instrumentation，以及 repository policy/REUSE。跨组件 admission 另加 protocol `npm ci && npm test`、extensions build/fixture/package determinism 和根仓库检查。
 
-Android 项目运行期证据按当前 `.agents/skills/tsuyomi-android-review/review-policy.json` 与 owning contract 选择；policy 定义需求，不授予本地执行权限。active 不意味着每次局部修改都新增独立设备轮次。Phase／首次完整恢复要求的每个 profile 独立 API 29 portrait 记录仍须绑定同一目标 head、物理分辨率、density、方向、font scale、用户流结果和截图 SHA-256；横屏、分屏、golden 或单一 AVD 切换 profile 不能冒充该记录。当前最小本地授权未覆盖的必需记录保持 `PENDING`，不能因仅验证一个 AVD 就宣称完整恢复或 Phase 通过。
+Android 项目运行期证据按当前 [review policy](../../../tools/ui_review/review-policy.json) 与 owning contract 选择；policy 定义需求，不授予本地执行权限。active 不意味着每次局部修改都新增独立设备轮次。Phase／首次完整恢复要求的每个 profile 独立 API 29 portrait 记录仍须绑定同一目标 head、物理分辨率、density、方向、font scale、用户流结果和截图 SHA-256；横屏、分屏、golden 或单一 AVD 切换 profile 不能冒充该记录。当前最小本地授权未覆盖的必需记录保持 `PENDING`，不能因仅验证一个 AVD 就宣称完整恢复或 Phase 通过。
 
 Disposable CI/migration evidence alone may use wipe data, cold boot or clean install. Persistent candidates retain installed state, app data, signing identity and authorized dedicated-account sessions across automation and human review; never run credential-clearing fixture setup/instrumentation or wipe them. Opt-in fixture-retention flags are diagnostic conveniences, not standalone acceptance obligations. Use the one retained human target and cleanup rules above; no separate fixture walkthrough/visual round or second human candidate is scheduled. The maintainer's restricted candidate/account is not a routine contributor prerequisite, and overlapping iteration does not itself authorize another device or replacement of a daily canonical.
 
@@ -190,7 +190,7 @@ Required workflow 的 path detection 必须使用仓库根锚点（例如 `git -
 
 每个 Phase 结束后更新复盘：问题、根因、源头修复、自动防线、横向/纵向扩展。能复用于未来 Phase 的结论必须进入本文件、架构规则或贡献规则，不能只留在聊天记录。
 
-Design-memory checkpoints are useful continuity aids, not contribution gates: stable decisions enter the owning versioned contract; coherent deferred implementation packages may be published through the repository's `to-spec` workflow when appropriate; private semantic memory and local handoff state never replace public authority or evidence.
+Durable decisions and deferred-work records follow [the design decision procedure](DESIGN_MEMORY_WORKFLOW.md), not a separate contribution gate.
 
 ### Package-review prevention checklist
 
