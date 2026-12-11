@@ -15,8 +15,9 @@ param(
     [Parameter(Mandatory = $true)][string]$SourceRevision,
     [string]$UnsignedApk,
     [string]$OutputDirectory,
-    [string]$KeyDirectory = (Join-Path $env:USERPROFILE '.tsuyomi\signing\android-release'),
-    [string]$JavaHome = 'C:\Program Files\Java\jdk-17',
+    [Parameter(Mandatory = $true)][string]$KeyDirectory,
+    [string]$JavaHome = $env:JAVA_HOME,
+    [string]$AndroidSdk = $env:ANDROID_HOME,
     [string]$ExpectedCertificate = '0be46968ea9f184b8a5857334d4e4d46eb67ea14b0601c07a5fa3b07f00a7bb7'
 )
 
@@ -26,7 +27,10 @@ Set-StrictMode -Version Latest
 $androidRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $repoRoot = (Resolve-Path (Join-Path $androidRoot '..')).Path
 
-$sdkBuildToolsRoot = Join-Path $env:LOCALAPPDATA 'Android\Sdk\build-tools'
+if (-not $JavaHome) { throw 'Specify -JavaHome or set JAVA_HOME to a JDK installation.' }
+if (-not $AndroidSdk) { $AndroidSdk = $env:ANDROID_SDK_ROOT }
+if (-not $AndroidSdk) { throw 'Specify -AndroidSdk or set ANDROID_HOME or ANDROID_SDK_ROOT.' }
+$sdkBuildToolsRoot = Join-Path $AndroidSdk 'build-tools'
 if (-not (Test-Path -LiteralPath $sdkBuildToolsRoot -PathType Container)) { throw "Android build-tools are unavailable: $sdkBuildToolsRoot" }
 $buildTools = Get-ChildItem -LiteralPath $sdkBuildToolsRoot -Directory |
     Where-Object { $_.Name -match '^\d+(\.\d+)*$' } |
@@ -156,7 +160,7 @@ $receipt = [ordered]@{
     alignment16KiBVerified = $true
     buildTools = $buildTools.Name
     signatureVerification = $verification.Trim()
-    keyCustody = 'Private key and password stay outside the worktree under the maintainer profile; Windows-user-bound DPAPI is not off-machine recovery custody.'
+    keyCustody = 'Signing key location was supplied explicitly; Windows-user-bound DPAPI is not off-machine recovery custody.'
     phoneAcceptance = 'PENDING: the user accepts the exact published artifact on their own phone; no acceptance is implied by this receipt.'
 }
 $receiptJson = $receipt | ConvertTo-Json -Depth 5

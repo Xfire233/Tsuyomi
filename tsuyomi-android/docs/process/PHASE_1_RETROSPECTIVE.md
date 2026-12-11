@@ -31,8 +31,8 @@ Phase 1 的功能目标已达到，但过程中暴露出一个共同缺陷：若
 | `lockAllConfigurations()` 没有任何 lockfile | 声明了策略但未执行解析图写入和稳定性检查 | 为全部模块及 included build 生成 lock state | CI 重写 locks 后要求无 diff；依赖 PR 独立同步 checksum/notice |
 | 第三方声明声称无依赖 | 贡献规则没有进入 quality gate 必过项 | 登记所有直接 runtime/test/build/CI 依赖及固定版本/许可证/用途 | 依赖变更模板与 CI；notice、lock、verification metadata 同步 |
 | 初始组件目录没有托管 CI、不可变公开基线或 Phase 证据 | 实现先于仓库治理，评审结论未绑定公开可验证版本 | 增加根 CI/PR 模板、Phase 证据、SemVer/CHANGELOG 和干净 Monorepo 基线规则 | protected main/required checks 在首次推送后配置；Phase 文档记录 Monorepo tag、组件版本与制品哈希 |
-| AVD 只存在本机手工配置 | 分辨率被记录，但 image/tool revision/reset 输入不可重建 | 版本化 AVD matrix、Doctor 和创建脚本 | Phase 证据记录 sdk/emulator revision、wipe/cold boot、设备输出与截图哈希 |
-| 工作区硬编码用户 SDK 路径并遗留 `g` junction/hprof | 临时诊断没有 clean-tree 禁入流程 | 移除硬编码和临时项；Doctor 从环境变量生成本地配置 | `tools/check_repository.py` 与 CI 禁止本地状态、秘密和构建制品 |
+| AVD 只存在本机手工配置 | 分辨率被记录，但 image/tool revision/reset 输入不可重建 | 该阶段记录了 AVD matrix，并用当时的本地诊断及创建脚本辅助配置 | Phase 证据记录 sdk/emulator revision、wipe/cold boot、设备输出与截图哈希；当前配方见 [AVD Matrix](../verification/AVD_MATRIX.md) |
+| 工作区硬编码用户 SDK 路径并遗留 `g` junction/hprof | 临时诊断没有 clean-tree 禁入流程 | 移除硬编码和临时项；当时由本地诊断脚本从环境变量生成本地配置 | `tools/check_repository.py` 与 CI 禁止本地状态、秘密和构建制品 |
 
 ## 纵向分析：一条能力必须贯穿所有层
 

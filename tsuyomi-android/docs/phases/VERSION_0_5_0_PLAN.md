@@ -9,7 +9,7 @@
 - 版本目标：**恢复全应用黑白 E-ink；加入 EPUB、TXT、MOBI、AZW3 本地阅读**。四种格式均保留；维护者明确将彩屏原色支持顺延，不作为本版交付或验收目标。
 - 研究基线：主仓库 `e9c97c04e99d692b5cc5eacee13bc31696906b9c`。当前公开应用是 `0.3.0-beta.5`／versionCode `7`，Room schema `13`，transfer 输出 `v5`，最低 Android API `29`。
 - 状态：**2026-10-06 维护者明确授权开始实施；2026-10-09 暂停 E-ink 改善与首次恢复执行，继续 Standard／本地阅读功能验证。** 15 项主决策与 3 项条件补充已协调到各自契约；四格式与原全局黑白范围保留，不把暂停或局部成功写成完整验收。具体 parser／kernel 由 P0 实证选定，不把候选比较当作运行能力。
-- 当前执行遵循 [UI Constitution](../design/UI_CONSTITUTION.md) 的暂停／重大 UI 触发边界及 [review policy](../../../.agents/skills/tsuyomi-android-review/review-policy.json)；历史首次恢复授权不强制当前 Standard／本地阅读补跑 E-ink。原恢复出口延期未完成，不生成 human ACCEPT、golden approval 或真实面板质量通过。真机由维护者手动操作；canonical APK／AVD、真实网站写入、提交、推送、PR、合并、正式签名和发布仍需另行明确授权。
+- 当前执行遵循 [UI Constitution](../design/UI_CONSTITUTION.md) 的暂停／重大 UI 触发边界及 [review policy](../../../tools/ui_review/review-policy.json)；历史首次恢复授权不强制当前 Standard／本地阅读补跑 E-ink。原恢复出口延期未完成，不生成 human ACCEPT、golden approval 或真实面板质量通过。真机由维护者手动操作；canonical APK／AVD、真实网站写入、提交、推送、PR、合并、正式签名和发布仍需另行明确授权。
 - **2026-10-09 真实语料修复授权：** 在已完成八原文件调查之后，维护者要求全部文件在 Tsuyomi 正常呈现并立即开始修复。范围包括 EPUB 拒绝和 SVG 封面、图像型固定版式漫画与阅读方向／缩放／恢复、大合集安全准入与跳转、AZW3 保护误判、MOBI Android 导入及 KF8 性能、作者／兼容说明和删除后的页面恢复。允许在既有指定工作设备上构建替换候选并逐书验证，保留数据和输入原字节；不扩展为新设备、独立夹具验收、发布或人工接受。当前暂停的 E-ink 完整恢复不重启；重大 Reader UI 变化按 Constitution 评估最小受影响证据。
 - **2026-10-09 当前候选人工反馈检查点：** 维护者反馈当前候选人工验收基本通过，绑定下述最终封面修复候选 APK `0e4c94723bf589519039323caa8dbe4f921ec261c111ca5fbeaaef55c151a78b`。这更新了此前尚未收到人工反馈的状态，但不扩展为全部未执行场景、完整0.5.0、真实E-ink面板或CI准入通过；未单独授予扩大测试、提交、推送、PR、合并或发布权限。下列候选技术证据及旧失败记录保留原范围。
 - **2026-10-09 完整工作包审阅后整改授权：** 独立 Standards／Spec 审阅发现删除与迟到导入、Reader 结构／工作预算和协议一致性、已导入原书按需重开及 parser 许可打包问题。维护者明确选择本轮完成这些整改，包括既有原书所有者中的有界已验证解析目录、旧记录／损坏／恢复时重新准入，并允许针对已确认缺陷的限定行为回归；不新增产品功能或扩大设备矩阵。另行批准 HIGH 部分本地准入：现有 planner 的22项非golden构建检查与15个instrumentation模块套件（含既有强制EINK回归），仅一个临时API29自动化AVD且结束必清理；已知Windows受阻的4项golden及完整线上保护检查仍待独立证据。冻结人工候选保持不变；本授权不等于整改完成、完整本地CI通过、EINK恢复／人类验收或提交发布许可。
@@ -387,7 +387,7 @@ P1 是共同前置。原 P2／P3 并行安排在 2026-10-09 被暂停决定收�
 - [E-ink architecture](../architecture/EINK.md)、[ADR 0014](../adr/0014-global-eink-display-profile.md)、[Reader architecture](../architecture/READER.md)、[ADR 0015](../adr/0015-unified-reader-document-and-layout.md)：全局 profile／刷新边界、统一 Reader、语义定位与切换。
 - [ADR 0009](../adr/0009-stable-identity-and-progress.md)、[Data](../architecture/DATA.md)、[Shelves](../architecture/SHELVES.md)、[Modules](../architecture/MODULES.md)：身份、进度、存储与 owner。
 - [ReaderDocument v1/v2](../../../tsuyomi-protocol/docs/reader-document-v1.md)、[transfer v5](../../../tsuyomi-protocol/docs/transfer-v5.md)／[v6 schema](../../../tsuyomi-protocol/schemas/tsuyomi-transfer-v6.schema.json)：旧输入保持闭合兼容，当前结构化文档／本地身份输出由新版本契约独占；Room v14 的迁移与消费者同步实施。
-- [UI Atlas](../design/UI_ATLAS.md)、[AVD Matrix](../verification/AVD_MATRIX.md)、[review policy](../../../.agents/skills/tsuyomi-android-review/review-policy.json)、[Review Graph catalog](../../../.agents/skills/tsuyomi-android-review/review-node-catalog.json)：实际面证据、active／frozen 与去重职责。
+- [UI Atlas](../design/UI_ATLAS.md)、[AVD Matrix](../verification/AVD_MATRIX.md)、[review policy](../../../tools/ui_review/review-policy.json)、[Review Graph catalog](../../../tools/ui_review/review-node-catalog.json)：实际面证据、active／frozen 与去重职责。
 
 ### 上游 pinned research（研究输入与已选运行路线分别记录）
 

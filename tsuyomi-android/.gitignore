@@ -15,8 +15,9 @@ local.properties
 .vscode/
 .fleet/
 .run/
-!/.run/
-!/.run/*.run.xml
+*.run.xml
+*.code-workspace
+PowerShellEditorServices.json
 
 Thumbs.db
 desktop.ini
@@ -54,6 +55,10 @@ keystore.properties
 *.dump
 *.hierarchy
 .smell-check/
+.smell-check.toml
+/tools/Doctor.ps1
+/tools/avd/Create-ReviewAvds.ps1
+/tools/avd/Start-CanonicalAvd.ps1
 
 # Local UI review bundles remain ignored; review implementation lives in production.
 **/tsuyomi-atlas-review-bundle*.json
@@ -63,11 +68,21 @@ keystore.properties
 .mcp.json
 .ai/
 .agents/
+.codex/
+.gemini/
+.opencode/
 .cursor/
 .windsurf/
 .omp/
 .mnemopi/
+.mcp.local.json
+.cursorrules
+.windsurfrules
 AGENTS.md
 AGENTS.local.md
+CLAUDE.md
+CLAUDE.local.md
+GEMINI.md
+GEMINI.local.md
 *.prompt.md
 *.transcript.*
