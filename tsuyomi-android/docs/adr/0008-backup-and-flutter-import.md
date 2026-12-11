@@ -51,11 +51,16 @@ Original archive v1 is a closed ZIP containing `manifest.bin`, the exact v6 `tra
 
 Bounds: 512 total ZIP entries (at most 510 originals), 32 MiB per original and transfer JSON, 256 KiB manifest, 512 MiB total expanded content, 513 MiB archive file, compression ratio at most 200. Export stores originals without compression; import verifies every selected byte fingerprint and stages recoverable file/Room admission. Identical bytes under distinct publication IDs stay independent; an existing ID with different bytes is a conflict and never overwritten. Credentials, provider paths, resource permission and cache/layout state are excluded.
 
+### Account-scoped mirrors and unchanged Transfer v6
+
+The lightweight export and the archive's embedded `transfer.json` retain the v6 shape and existing local-user-data selection. [DATA](../architecture/DATA.md#transfer-v6-selection) owns the selection: a mirror observation alone selects neither a book nor a shelf. Explicit local entries (including non-pins with local annotations or Read Later), independent bookmarks and local publications remain portable. Do not export inactive or active account membership or convert a mirror into a manual shelf. Restore is a local operation, not account reassociation.
+
 ## Rejected alternatives
 
 - One universal backup containing all state: rejected because portability and complete recovery have incompatible secrecy requirements.
 - Preserve arbitrary legacy blobs for later use: rejected because opaque state creates security and compatibility debt.
 - Import and immediately synchronize source state: rejected because a local restore must not cause remote mutations.
+- Export all mirrored catalogue records or reconstruct site shelves from a transfer: rejected because offline observation is not local membership or portable account authority.
 - Import legacy cookies or account state: rejected because the legacy backup is not a trusted credential-transfer container and the new application has an independent identity.
 
 ## Migration impact
@@ -70,3 +75,4 @@ Legacy IDs are converted to `(sourceId, remoteBookId)`. Valid locator data takes
 - Native credential backup cannot be produced without explicit opt-in and encryption.
 - Bookmark export/import preserves exact semantic locations and non-pinned status, distinguishes positions in one chapter, remains idempotent, migrates legacy chapter marks honestly to degraded chapter starts, preserves existing marks when old formats omit them, and never transfers content or credentials.
 - Requested dual-page mode survives transfer and narrow-window import without being rewritten as the temporary effective single-page mode.
+- The Room transfer seam must prove that an untouched mirror member is not emitted, while an explicit pin, non-pin annotation, or independent bookmark remains portable under the unchanged v6 shape. Manual membership still requires a pin and restore does not claim or mutate any website account.

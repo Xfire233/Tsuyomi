@@ -1,0 +1,429 @@
+{
+  "notice": "Synthetic only. Schema validation does not prove runtime recovery or live network media isolation.",
+  "cases": [
+    {
+      "name": "descriptor",
+      "valid": true,
+      "value": {
+        "schemaVersion": 2,
+        "sourceId": "org.tsuyomi.yamibo",
+        "queryKinds": [
+          "keyword",
+          "title",
+          "fullText",
+          "author",
+          "bookId",
+          "bookUrl"
+        ],
+        "filters": [
+          {
+            "id": "period",
+            "label": "\u671f\u95f4",
+            "scope": "common",
+            "options": [
+              {
+                "value": "all",
+                "label": "all"
+              },
+              {
+                "value": "day",
+                "label": "day"
+              },
+              {
+                "value": "week",
+                "label": "week"
+              },
+              {
+                "value": "month",
+                "label": "month"
+              },
+              {
+                "value": "year",
+                "label": "year"
+              }
+            ],
+            "defaultValue": "all"
+          }
+        ],
+        "authorRequiresId": true,
+        "directoryAvailable": false,
+        "automaticReadRecovery": true
+      }
+    },
+    {
+      "name": "request",
+      "valid": true,
+      "value": {
+        "schemaVersion": 2,
+        "sourceId": "org.tsuyomi.yamibo",
+        "requestId": "page-1",
+        "kind": "author",
+        "value": "\u4f5c\u8005",
+        "authorId": "42",
+        "filters": {
+          "period": "all"
+        },
+        "cursor": null
+      }
+    },
+    {
+      "name": "public-cdn-page",
+      "valid": true,
+      "value": {
+        "schemaVersion": 2,
+        "sourceId": "org.tsuyomi.yamibo",
+        "requestId": "page-1",
+        "items": [
+          {
+            "sourceId": "org.tsuyomi.yamibo",
+            "remoteBookId": "123",
+            "title": "\u6d4b\u8bd5\u5c0f\u8bf4",
+            "author": "\u4f5c\u8005",
+            "canonicalUrl": "https://bbs.yamibo.com/thread-123-1-1.html",
+            "authorReference": {
+              "sourceId": "org.tsuyomi.yamibo",
+              "id": "42",
+              "name": "\u4f5c\u8005"
+            },
+            "cover": null
+          }
+        ],
+        "nextCursor": "opaque-page-2"
+      }
+    },
+    {
+      "name": "get-read",
+      "valid": true,
+      "value": {
+        "request": {
+          "url": "https://bbs.yamibo.com/search.php?mod=forum",
+          "method": "GET",
+          "decode": "utf-8",
+          "cache": "network-only"
+        },
+        "semantics": "read-only",
+        "automaticReadRecovery": true
+      }
+    },
+    {
+      "name": "post-read",
+      "valid": true,
+      "value": {
+        "request": {
+          "url": "https://bbs.yamibo.com/search.php?mod=forum",
+          "method": "POST",
+          "decode": "utf-8",
+          "cache": "network-only",
+          "form": {
+            "query": "controlled"
+          }
+        },
+        "semantics": "read-only",
+        "automaticReadRecovery": true
+      }
+    },
+    {
+      "name": "second-step",
+      "valid": true,
+      "value": {
+        "kind": "request",
+        "request": {
+          "request": {
+            "url": "https://bbs.yamibo.com/search.php?mod=forum",
+            "method": "POST",
+            "decode": "utf-8",
+            "cache": "network-only",
+            "form": {
+              "query": "controlled"
+            }
+          },
+          "semantics": "read-only",
+          "automaticReadRecovery": true
+        }
+      }
+    },
+    {
+      "name": "old-version",
+      "valid": false,
+      "value": {
+        "schemaVersion": 1,
+        "sourceId": "org.tsuyomi.yamibo",
+        "queryKinds": [
+          "keyword",
+          "title",
+          "fullText",
+          "author",
+          "bookId",
+          "bookUrl"
+        ],
+        "filters": [
+          {
+            "id": "period",
+            "label": "\u671f\u95f4",
+            "scope": "common",
+            "options": [
+              {
+                "value": "all",
+                "label": "all"
+              },
+              {
+                "value": "day",
+                "label": "day"
+              },
+              {
+                "value": "week",
+                "label": "week"
+              },
+              {
+                "value": "month",
+                "label": "month"
+              },
+              {
+                "value": "year",
+                "label": "year"
+              }
+            ],
+            "defaultValue": "all"
+          }
+        ],
+        "authorRequiresId": true,
+        "directoryAvailable": false,
+        "automaticReadRecovery": true
+      }
+    },
+    {
+      "name": "missing-recovery",
+      "valid": false,
+      "value": {
+        "schemaVersion": 2,
+        "sourceId": "org.tsuyomi.yamibo",
+        "queryKinds": [
+          "keyword",
+          "title",
+          "fullText",
+          "author",
+          "bookId",
+          "bookUrl"
+        ],
+        "filters": [
+          {
+            "id": "period",
+            "label": "\u671f\u95f4",
+            "scope": "common",
+            "options": [
+              {
+                "value": "all",
+                "label": "all"
+              },
+              {
+                "value": "day",
+                "label": "day"
+              },
+              {
+                "value": "week",
+                "label": "week"
+              },
+              {
+                "value": "month",
+                "label": "month"
+              },
+              {
+                "value": "year",
+                "label": "year"
+              }
+            ],
+            "defaultValue": "all"
+          }
+        ],
+        "authorRequiresId": true,
+        "directoryAvailable": false
+      }
+    },
+    {
+      "name": "mutation-semantic",
+      "valid": false,
+      "value": {
+        "request": {
+          "url": "https://bbs.yamibo.com/search.php?mod=forum",
+          "method": "GET",
+          "decode": "utf-8",
+          "cache": "network-only"
+        },
+        "semantics": "mutation",
+        "automaticReadRecovery": true
+      }
+    },
+    {
+      "name": "quoted-recovery",
+      "valid": false,
+      "value": {
+        "request": {
+          "url": "https://bbs.yamibo.com/search.php?mod=forum",
+          "method": "GET",
+          "decode": "utf-8",
+          "cache": "network-only"
+        },
+        "semantics": "read-only",
+        "automaticReadRecovery": "true"
+      }
+    },
+    {
+      "name": "get-body",
+      "valid": false,
+      "value": {
+        "request": {
+          "url": "https://bbs.yamibo.com/search.php?mod=forum",
+          "method": "GET",
+          "decode": "utf-8",
+          "cache": "network-only",
+          "form": {
+            "query": "controlled"
+          }
+        },
+        "semantics": "read-only",
+        "automaticReadRecovery": true
+      }
+    },
+    {
+      "name": "head-read",
+      "valid": false,
+      "value": {
+        "request": {
+          "url": "https://bbs.yamibo.com/search.php?mod=forum",
+          "method": "HEAD",
+          "decode": "utf-8",
+          "cache": "network-only"
+        },
+        "semantics": "read-only",
+        "automaticReadRecovery": true
+      }
+    },
+    {
+      "name": "two-bodies",
+      "valid": false,
+      "value": {
+        "request": {
+          "url": "https://bbs.yamibo.com/search.php?mod=forum",
+          "method": "POST",
+          "decode": "utf-8",
+          "cache": "network-only",
+          "form": {
+            "query": "controlled"
+          },
+          "utf8Body": "controlled"
+        },
+        "semantics": "read-only",
+        "automaticReadRecovery": true
+      }
+    },
+    {
+      "name": "unknown-purpose",
+      "valid": false,
+      "value": {
+        "schemaVersion": 2,
+        "sourceId": "org.tsuyomi.yamibo",
+        "requestId": "page-1",
+        "items": [
+          {
+            "sourceId": "org.tsuyomi.yamibo",
+            "remoteBookId": "123",
+            "title": "\u6d4b\u8bd5\u5c0f\u8bf4",
+            "author": "\u4f5c\u8005",
+            "canonicalUrl": "https://bbs.yamibo.com/thread-123-1-1.html",
+            "authorReference": {
+              "sourceId": "org.tsuyomi.yamibo",
+              "id": "42",
+              "name": "\u4f5c\u8005"
+            },
+            "cover": {
+              "url": "https://cdn.example/cover.png",
+              "purpose": "private"
+            }
+          }
+        ],
+        "nextCursor": "opaque-page-2"
+      }
+    },
+    {
+      "name": "null-purpose",
+      "valid": false,
+      "value": {
+        "schemaVersion": 2,
+        "sourceId": "org.tsuyomi.yamibo",
+        "requestId": "page-1",
+        "items": [
+          {
+            "sourceId": "org.tsuyomi.yamibo",
+            "remoteBookId": "123",
+            "title": "\u6d4b\u8bd5\u5c0f\u8bf4",
+            "author": "\u4f5c\u8005",
+            "canonicalUrl": "https://bbs.yamibo.com/thread-123-1-1.html",
+            "authorReference": {
+              "sourceId": "org.tsuyomi.yamibo",
+              "id": "42",
+              "name": "\u4f5c\u8005"
+            },
+            "cover": {
+              "url": "https://cdn.example/cover.png",
+              "purpose": null
+            }
+          }
+        ],
+        "nextCursor": "opaque-page-2"
+      }
+    },
+    {
+      "name": "new-wire-public-default",
+      "valid": true,
+      "value": {
+        "schemaVersion": 2,
+        "sourceId": "org.tsuyomi.yamibo",
+        "requestId": "page-1",
+        "items": [
+          {
+            "sourceId": "org.tsuyomi.yamibo",
+            "remoteBookId": "123",
+            "title": "\u6d4b\u8bd5\u5c0f\u8bf4",
+            "author": "\u4f5c\u8005",
+            "canonicalUrl": "https://bbs.yamibo.com/thread-123-1-1.html",
+            "authorReference": {
+              "sourceId": "org.tsuyomi.yamibo",
+              "id": "42",
+              "name": "\u4f5c\u8005"
+            },
+            "cover": {
+              "url": "https://cdn.example/cover.png"
+            }
+          }
+        ],
+        "nextCursor": "opaque-page-2"
+      }
+    },
+    {
+      "name": "old-media-field",
+      "valid": false,
+      "value": {
+        "schemaVersion": 2,
+        "sourceId": "org.tsuyomi.yamibo",
+        "requestId": "page-1",
+        "items": [
+          {
+            "sourceId": "org.tsuyomi.yamibo",
+            "remoteBookId": "123",
+            "title": "\u6d4b\u8bd5\u5c0f\u8bf4",
+            "author": "\u4f5c\u8005",
+            "canonicalUrl": "https://bbs.yamibo.com/thread-123-1-1.html",
+            "authorReference": {
+              "sourceId": "org.tsuyomi.yamibo",
+              "id": "42",
+              "name": "\u4f5c\u8005"
+            },
+            "cover": null,
+            "coverUrl": "https://cdn.example/cover.png"
+          }
+        ],
+        "nextCursor": "opaque-page-2"
+      }
+    }
+  ]
+}

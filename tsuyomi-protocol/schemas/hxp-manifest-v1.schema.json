@@ -17,7 +17,8 @@
       "properties": {
         "name": { "type": "string", "minLength": 1, "maxLength": 128 },
         "summary": { "type": "string", "minLength": 1, "maxLength": 512 },
-        "homepage": { "type": "string", "format": "uri" }
+        "homepage": { "type": "string", "format": "uri" },
+        "icon": { "type": "string", "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$))[A-Za-z0-9._/-]+\\.svg$", "maxLength": 512 }
       }
     },
     "hostApi": {
@@ -99,9 +100,17 @@
         "updateCheck": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["version", "origin", "method", "path", "parameters"],
+          "required": ["version"],
+          "oneOf": [
+            { "required": ["origin", "method", "path", "parameters"], "properties": { "origin": true, "method": true, "path": true, "parameters": true, "nativeRouting": false } },
+            { "required": ["nativeRouting"], "properties": { "nativeRouting": true, "origin": false, "method": false, "path": false, "parameters": false, "referrerPath": false } }
+          ],
           "properties": {
             "version": { "const": 2 },
+            "nativeRouting": {
+              "type": "object", "additionalProperties": false, "required": ["version"],
+              "properties": { "version": { "const": 1 } }
+            },
             "origin": { "$ref": "#/$defs/httpsOrigin" },
             "method": { "const": "GET" },
             "path": { "type": "string", "pattern": "^/[^?#]{0,1023}$" },

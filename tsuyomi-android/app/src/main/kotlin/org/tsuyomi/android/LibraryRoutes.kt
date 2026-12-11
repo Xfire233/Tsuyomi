@@ -37,10 +37,12 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.tsuyomi.shared.librarydomain.LibraryEntry
 import org.tsuyomi.core.media.api.CoverUiState
+import org.tsuyomi.feature.library.BatchUnfavoriteEligibility
 import org.tsuyomi.feature.library.CollectionRuleScreen
 import org.tsuyomi.feature.library.SmartConditionDraft
 import org.tsuyomi.feature.library.SmartDraftNode
@@ -68,12 +70,14 @@ internal fun NavGraphBuilder.libraryRoutes(
     resumeReading: suspend (LibraryEntry) -> Boolean,
     openBookDetail: suspend (LibraryEntry) -> Boolean,
     onCoverVisibility: (LibraryEntry, Boolean) -> Unit,
-    openRemoteDestination: suspend (LibraryEntry, LibraryDropDestination.RemoteMirror) -> Unit,
+    prepareRemoteDestination: (LibraryEntry, LibraryDropDestination.RemoteMirror) -> (suspend () -> String?),
     onManualUpdate: () -> Unit,
     onCancelUpdate: () -> Unit,
     onOpenUpdateSettings: () -> Unit,
     onIgnoreUpdate: suspend (org.tsuyomi.shared.librarydomain.UnresolvedUpdate) -> org.tsuyomi.shared.librarydomain.UpdateUndo?,
     onUndoUpdate: suspend (org.tsuyomi.shared.librarydomain.UpdateUndo) -> Unit,
+    batchUnfavoriteEligibility: ((LibraryUiState, String?) -> BatchUnfavoriteEligibility?) = { _, _ -> null },
+    onRemoveSelectionWithRemote: ((alsoUnfavoriteRemote: Boolean, failureMessage: String, changedMessage: String, forceRootScope: Boolean, onRemoved: () -> Unit) -> Unit)? = null,
 ) {
     libraryHomeRoute(
         navController,
@@ -83,17 +87,19 @@ internal fun NavGraphBuilder.libraryRoutes(
         onCoverVisibility,
         resumeReading,
         openBookDetail,
-        openRemoteDestination,
+        prepareRemoteDestination,
         onManualUpdate,
         onCancelUpdate,
         onOpenUpdateSettings,
         onIgnoreUpdate,
         onUndoUpdate,
+        batchUnfavoriteEligibility,
+        onRemoveSelectionWithRemote,
     )
     collectionBookPickerRoute(navController, controller, coverState, onCoverVisibility)
     librarySearchRoute(navController, controller, coverState, onCoverVisibility, openBookDetail)
-    libraryNodeRoutes(navController, controller, coverState, onCoverVisibility, openBookDetail, openRemoteDestination, chrome)
-    libraryTagsRoutes(navController, controller, coverState, onCoverVisibility, openBookDetail, openRemoteDestination)
+    libraryNodeRoutes(navController, controller, coverState, onCoverVisibility, openBookDetail, prepareRemoteDestination, chrome, batchUnfavoriteEligibility, onRemoveSelectionWithRemote)
+    libraryTagsRoutes(navController, controller, coverState, onCoverVisibility, openBookDetail, prepareRemoteDestination, chrome, batchUnfavoriteEligibility, onRemoveSelectionWithRemote)
     collectionRuleRoutes(navController, controller)
 }
 
@@ -105,14 +111,17 @@ private fun NavGraphBuilder.libraryHomeRoute(
     onCoverVisibility: (LibraryEntry, Boolean) -> Unit,
     resumeReading: suspend (LibraryEntry) -> Boolean,
     openBookDetail: suspend (LibraryEntry) -> Boolean,
-    openRemoteDestination: suspend (LibraryEntry, LibraryDropDestination.RemoteMirror) -> Unit,
+    prepareRemoteDestination: (LibraryEntry, LibraryDropDestination.RemoteMirror) -> (suspend () -> String?),
     onManualUpdate: () -> Unit,
     onCancelUpdate: () -> Unit,
     onOpenUpdateSettings: () -> Unit,
     onIgnoreUpdate: suspend (org.tsuyomi.shared.librarydomain.UnresolvedUpdate) -> org.tsuyomi.shared.librarydomain.UpdateUndo?,
     onUndoUpdate: suspend (org.tsuyomi.shared.librarydomain.UpdateUndo) -> Unit,
+    batchUnfavoriteEligibility: ((LibraryUiState, String?) -> BatchUnfavoriteEligibility?) = { _, _ -> null },
+    onRemoveSelectionWithRemote: ((alsoUnfavoriteRemote: Boolean, failureMessage: String, changedMessage: String, forceRootScope: Boolean, onRemoved: () -> Unit) -> Unit)? = null,
 ) {
     appDestination(Routes.Library, instantPopEnter = true) { backStackEntry ->
+        LibrarySelectionBackHandler(navController, backStackEntry, controller)
         val scope = rememberCoroutineScope()
         val failureMessage = stringResource(R.string.library_read_failure_safe)
         val changedMessage = stringResource(R.string.collection_delete_changed)
@@ -121,12 +130,19 @@ private fun NavGraphBuilder.libraryHomeRoute(
             controller.reload(failureMessage)
         }
         val rootState = controller.rootScreenState()
+        val primaryTabStates = controller.primaryTabStates()
         Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
-            chrome(Routes.Library, backStackEntry, rootState)
             LibraryScreen(
                 state = rootState,
+                topBar = { displayedTab ->
+                    val headerState = if (rootState.selectionKind != null) rootState
+                        else primaryTabStates[displayedTab] ?: rootState
+                    chrome(Routes.Library, backStackEntry, headerState)
+                },
+                onDropRejected = controller::reportRemoteDestinationFailure,
+                onDismissRefreshFailure = controller::dismissRefreshFailure,
                 modifier = Modifier.weight(1f),
-                primaryTabStates = controller.primaryTabStates(),
+                primaryTabStates = primaryTabStates,
                 collections = controller.collections,
                 showNavigationNodes = true,
                 coverState = coverState,
@@ -153,7 +169,7 @@ private fun NavGraphBuilder.libraryHomeRoute(
                     controller.openOrToggleEntry(entry)
                     scope.launch(Dispatchers.Main.immediate) {
                         if (controller.state.filter == SystemLibraryFilter.CONTINUE && entry.sourceAvailable) {
-                            if (!resumeReading(entry)) openBookDetail(entry)
+                            if (!resumeReading(entry) && navController.currentBackStackEntry === backStackEntry) openBookDetail(entry)
                         } else {
                             openBookDetail(entry)
                         }
@@ -167,7 +183,7 @@ private fun NavGraphBuilder.libraryHomeRoute(
                 onLongPressCollection = controller::longPressCollection,
                 onToggleCollectionSelection = controller::toggleCollectionSelection,
                 onDropBooks = { payload, destination ->
-                    handleLibraryDrop(controller, scope, failureMessage, true, payload, destination, openRemoteDestination)
+                    handleLibraryDrop(controller, scope, failureMessage, true, payload, destination, prepareRemoteDestination)
                 },
                 onViewportChanged = { viewport ->
                     controller.updateViewport(viewport.firstVisibleIndex, viewport.firstVisibleOffset)
@@ -200,6 +216,19 @@ private fun NavGraphBuilder.libraryHomeRoute(
                 onRemoveSelection = { scope.launch {
                     controller.removeSelection(failureMessage, changedMessage)
                 } },
+                batchUnfavoriteEligibility = batchUnfavoriteEligibility(rootState, null),
+                batchUnfavoriteReport = controller.batchUnfavoriteReport,
+                batchUnfavoriteInFlight = controller.batchUnfavoriteInFlight,
+                onDismissBatchUnfavoriteReport = controller::dismissBatchUnfavoriteReport,
+                onRemoveSelectionWithRemote = { alsoRemote ->
+                    if (onRemoveSelectionWithRemote != null) {
+                        onRemoveSelectionWithRemote(alsoRemote, failureMessage, changedMessage, false) {}
+                    } else {
+                        scope.launch {
+                            controller.removeSelection(failureMessage, changedMessage)
+                        }
+                    }
+                },
             )
         }
     }
@@ -267,8 +296,10 @@ private fun NavGraphBuilder.libraryNodeRoutes(
     coverState: @Composable (LibraryEntry) -> CoverUiState,
     onCoverVisibility: (LibraryEntry, Boolean) -> Unit,
     openBookDetail: suspend (LibraryEntry) -> Boolean,
-    openRemoteDestination: suspend (LibraryEntry, LibraryDropDestination.RemoteMirror) -> Unit,
+    prepareRemoteDestination: (LibraryEntry, LibraryDropDestination.RemoteMirror) -> (suspend () -> String?),
     chrome: @Composable (String, NavBackStackEntry, LibraryUiState?) -> Unit,
+    batchUnfavoriteEligibility: ((LibraryUiState, String?) -> BatchUnfavoriteEligibility?) = { _, _ -> null },
+    onRemoveSelectionWithRemote: ((alsoUnfavoriteRemote: Boolean, failureMessage: String, changedMessage: String, forceRootScope: Boolean, onRemoved: () -> Unit) -> Unit)? = null,
 ) {
     appDestination(Routes.LibrarySystem) { backStackEntry ->
         val failureMessage = stringResource(R.string.library_read_failure_safe)
@@ -287,6 +318,7 @@ private fun NavGraphBuilder.libraryNodeRoutes(
         }
     }
     appDestination(Routes.LibraryCollection, instantPopExit = true) { backStackEntry ->
+        LibrarySelectionBackHandler(navController, backStackEntry, controller)
         // Keep an outgoing destination's own projection until NavHost removes its whole layer.
         var childState by remember(backStackEntry.id) { mutableStateOf(controller.state) }
         if (navController.currentBackStackEntryAsState().value?.id == backStackEntry.id) {
@@ -306,6 +338,8 @@ private fun NavGraphBuilder.libraryNodeRoutes(
             chrome(Routes.LibraryCollection, backStackEntry, childState)
             LibraryScreen(
                 state = childState,
+                onDropRejected = controller::reportRemoteDestinationFailure,
+                onDismissRefreshFailure = controller::dismissRefreshFailure,
                 modifier = Modifier.weight(1f),
                 collections = controller.collections,
                 currentCollectionId = collectionId,
@@ -326,7 +360,7 @@ private fun NavGraphBuilder.libraryNodeRoutes(
                 onLongPressCollection = controller::longPressCollection,
                 onToggleCollectionSelection = controller::toggleCollectionSelection,
                 onDropBooks = { payload, destination ->
-                    handleLibraryDrop(controller, scope, failureMessage, true, payload, destination, openRemoteDestination)
+                    handleLibraryDrop(controller, scope, failureMessage, true, payload, destination, prepareRemoteDestination)
                 },
                 reorderEnabled = childState.sortMode == org.tsuyomi.feature.library.LibrarySortMode.CUSTOM &&
                     childState.filter == SystemLibraryFilter.ALL &&
@@ -358,6 +392,24 @@ private fun NavGraphBuilder.libraryNodeRoutes(
                     val deletingCurrent = collectionId in controller.deletionPreview?.selectedIds.orEmpty()
                     if (controller.removeSelection(failureMessage, changedMessage) && deletingCurrent) navController.navigateUp()
                 } },
+                batchUnfavoriteEligibility = batchUnfavoriteEligibility(childState, collectionId),
+                batchUnfavoriteReport = controller.batchUnfavoriteReport,
+                batchUnfavoriteInFlight = controller.batchUnfavoriteInFlight,
+                onDismissBatchUnfavoriteReport = controller::dismissBatchUnfavoriteReport,
+                onRemoveSelectionWithRemote = { alsoRemote ->
+                    val deletingCurrent = collectionId in controller.deletionPreview?.selectedIds.orEmpty()
+                    if (onRemoveSelectionWithRemote != null) {
+                        onRemoveSelectionWithRemote(alsoRemote, failureMessage, changedMessage, false) {
+                            if (deletingCurrent) navController.navigateUp()
+                        }
+                    } else {
+                        scope.launch(Dispatchers.Main.immediate) {
+                            if (controller.removeSelection(failureMessage, changedMessage) && deletingCurrent) {
+                                navController.navigateUp()
+                            }
+                        }
+                    }
+                },
             )
         }
     }
@@ -369,7 +421,10 @@ private fun NavGraphBuilder.libraryTagsRoutes(
     coverState: @Composable (LibraryEntry) -> CoverUiState,
     onCoverVisibility: (LibraryEntry, Boolean) -> Unit,
     openBookDetail: suspend (LibraryEntry) -> Boolean,
-    openRemoteDestination: suspend (LibraryEntry, LibraryDropDestination.RemoteMirror) -> Unit,
+    prepareRemoteDestination: (LibraryEntry, LibraryDropDestination.RemoteMirror) -> (suspend () -> String?),
+    chrome: @Composable (String, NavBackStackEntry, LibraryUiState?) -> Unit,
+    batchUnfavoriteEligibility: ((LibraryUiState, String?) -> BatchUnfavoriteEligibility?) = { _, _ -> null },
+    onRemoveSelectionWithRemote: ((alsoUnfavoriteRemote: Boolean, failureMessage: String, changedMessage: String, forceRootScope: Boolean, onRemoved: () -> Unit) -> Unit)? = null,
 ) {
     appDestination(Routes.LibraryTags) {
         LibraryTagsScreen(
@@ -380,44 +435,87 @@ private fun NavGraphBuilder.libraryTagsRoutes(
         )
     }
     appDestination(Routes.LibraryTagBooks) { backStackEntry ->
-        val ownership = runCatching {
-            LibraryTagOwnership.valueOf(backStackEntry.arguments?.getString("ownership").orEmpty())
-        }.getOrDefault(LibraryTagOwnership.LOCAL)
-        val sourceId = backStackEntry.arguments?.getString("sourceId").orEmpty().takeUnless { it == "_" }
-        val tag = backStackEntry.arguments?.getString("tag").orEmpty()
+        LibrarySelectionBackHandler(navController, backStackEntry, controller)
+        val tagArgs = backStackEntry.libraryTagRouteArgs()
         val scope = rememberCoroutineScope()
         val failureMessage = stringResource(R.string.library_read_failure_safe)
-        LibraryScreen(
-            state = controller.tagProjection(ownership, sourceId, tag),
-            coverState = coverState,
-            onCoverVisibility = onCoverVisibility,
-            showNavigationNodes = false,
-            onOpenCollection = {},
-            onOpenBook = { entry ->
-                controller.openOrToggleEntry(entry)
-                scope.launch(Dispatchers.Main.immediate) { openBookDetail(entry) }
-            },
-            onRetry = { scope.launch { controller.reload(failureMessage) } },
-            onLongPressBook = controller::longPressBook,
-            onToggleBookSelection = controller::toggleBookSelection,
-            onLongPressCollection = controller::longPressCollection,
-            onToggleCollectionSelection = controller::toggleCollectionSelection,
-            onDropBooks = { payload, destination ->
-                handleLibraryDrop(controller, scope, failureMessage, false, payload, destination, openRemoteDestination)
-            },
-            reorderEnabled = false,
-            onDismissSelectionDialog = controller::dismissSelectionDialog,
-            onCreateCollectionFromSelection = { title -> scope.launch {
-                controller.createCollectionFromSelection(title, failureMessage)
-            } },
-            onAddSelectionToCollection = { id -> scope.launch {
-                controller.addSelectionToCollection(id, failureMessage)
-            } },
-            onRemoveSelection = { scope.launch { controller.removeSelection(failureMessage) } },
-            collections = controller.collections,
-        )
+        val changedMessage = stringResource(R.string.collection_delete_changed)
+        val tagState = controller.tagProjection(tagArgs.ownership, tagArgs.sourceId, tagArgs.normalizedTag)
+        Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+            chrome(Routes.LibraryTagBooks, backStackEntry, tagState)
+            LibraryScreen(
+                state = tagState,
+                onDropRejected = controller::reportRemoteDestinationFailure,
+                onDismissRefreshFailure = controller::dismissRefreshFailure,
+                coverState = coverState,
+                onCoverVisibility = onCoverVisibility,
+                showNavigationNodes = false,
+                onOpenCollection = {},
+                onOpenBook = { entry ->
+                    controller.openOrToggleEntry(entry)
+                    scope.launch(Dispatchers.Main.immediate) { openBookDetail(entry) }
+                },
+                onRetry = { scope.launch { controller.reload(failureMessage) } },
+                onLongPressBook = controller::longPressBook,
+                onToggleBookSelection = controller::toggleBookSelection,
+                onLongPressCollection = controller::longPressCollection,
+                onToggleCollectionSelection = controller::toggleCollectionSelection,
+                onDropBooks = { payload, destination ->
+                    handleLibraryDrop(controller, scope, failureMessage, false, payload, destination, prepareRemoteDestination, forceRootScope = true)
+                },
+                reorderEnabled = false,
+                onDismissSelectionDialog = controller::dismissSelectionDialog,
+                onCreateCollectionFromSelection = { title -> scope.launch {
+                    controller.createCollectionFromSelection(title, failureMessage)
+                } },
+                onAddSelectionToCollection = { id -> scope.launch {
+                    controller.addSelectionToCollection(id, failureMessage)
+                } },
+                onRemoveSelection = { scope.launch { controller.removeSelection(failureMessage, changedMessage, forceRootScope = true) } },
+                batchUnfavoriteEligibility = batchUnfavoriteEligibility(tagState, null),
+                batchUnfavoriteReport = controller.batchUnfavoriteReport,
+                batchUnfavoriteInFlight = controller.batchUnfavoriteInFlight,
+                onDismissBatchUnfavoriteReport = controller::dismissBatchUnfavoriteReport,
+                onRemoveSelectionWithRemote = { alsoRemote ->
+                    if (onRemoveSelectionWithRemote != null) {
+                        onRemoveSelectionWithRemote(alsoRemote, failureMessage, changedMessage, true) {}
+                    } else {
+                        scope.launch {
+                            controller.removeSelection(failureMessage, changedMessage, forceRootScope = true)
+                        }
+                    }
+                },
+                collections = controller.collections,
+            )
+        }
     }
 }
+
+@Composable
+private fun LibrarySelectionBackHandler(
+    navController: NavHostController,
+    backStackEntry: NavBackStackEntry,
+    controller: LibraryFlowController,
+) {
+    val isCurrent = navController.currentBackStackEntryAsState().value?.id == backStackEntry.id
+    BackHandler(enabled = isCurrent && controller.state.selectionKind != null) {
+        controller.clearSelection()
+    }
+}
+
+internal data class LibraryTagRouteArgs(
+    val ownership: LibraryTagOwnership,
+    val sourceId: String?,
+    val normalizedTag: String,
+)
+
+internal fun NavBackStackEntry.libraryTagRouteArgs(): LibraryTagRouteArgs = LibraryTagRouteArgs(
+    ownership = runCatching {
+        LibraryTagOwnership.valueOf(arguments?.getString("ownership").orEmpty())
+    }.getOrDefault(LibraryTagOwnership.LOCAL),
+    sourceId = arguments?.getString("sourceId").orEmpty().takeUnless { it == "_" },
+    normalizedTag = arguments?.getString("tag").orEmpty(),
+)
 
 internal fun LibraryFlowController.tagProjection(
     ownership: LibraryTagOwnership,
@@ -437,7 +535,7 @@ internal fun LibraryFlowController.tagProjection(
     isRootProjection = false,
 )
 
-private fun LibraryFlowController.tagSourceLabels(): Map<String, String> =
+internal fun LibraryFlowController.tagSourceLabels(): Map<String, String> =
     state.mirrorShortcuts
         .filter { it.targetId == null }
         .associate { it.sourceId to it.label } + sourceTagLabels
@@ -451,7 +549,8 @@ private fun handleLibraryDrop(
     allowLibraryReorder: Boolean,
     payload: LibraryDragPayload,
     destination: LibraryDropDestination,
-    openRemoteDestination: suspend (LibraryEntry, LibraryDropDestination.RemoteMirror) -> Unit,
+    prepareRemoteDestination: (LibraryEntry, LibraryDropDestination.RemoteMirror) -> (suspend () -> String?),
+    forceRootScope: Boolean = false,
 ) {
     when (payload) {
         is LibraryDragPayload.Books -> when (destination) {
@@ -474,9 +573,19 @@ private fun handleLibraryDrop(
                     }
                 }
             }
-            is LibraryDropDestination.RemoteMirror -> payload.identities.singleOrNull()?.let { identity ->
-                controller.state.entries.firstOrNull { it.book.identity == identity }?.let { entry ->
-                    scope.launch(Dispatchers.Main.immediate) { openRemoteDestination(entry, destination) }
+            is LibraryDropDestination.RemoteMirror -> {
+                val identity = payload.identities.singleOrNull()
+                val entry = controller.fullLocalEntries().firstOrNull { it.book.identity == identity }
+                if (entry == null) controller.reportRemoteDestinationFailure(failureMessage)
+                else {
+                    val open = try { prepareRemoteDestination(entry, destination) }
+                    catch (_: Exception) { controller.reportRemoteDestinationFailure(failureMessage); null }
+                    if (open != null) scope.launch(Dispatchers.Main.immediate) {
+                        val failure = try { open() }
+                        catch (cancelled: CancellationException) { throw cancelled }
+                        catch (_: Exception) { failureMessage }
+                        failure?.let(controller::reportRemoteDestinationFailure)
+                    }
                 }
             }
             is LibraryDropDestination.Root,
@@ -484,8 +593,15 @@ private fun handleLibraryDrop(
             LibraryDropDestination.RemoteRemove,
             -> Unit
             LibraryDropDestination.Remove -> {
-                controller.prepareDraggedBooks(payload.identities)
-                controller.requestSelectionDialog(LibrarySelectionDialog.CONFIRM_REMOVE)
+                val eligible = if (forceRootScope) {
+                    controller.hasApplicableLocalRemoval(payload.identities, filter = SystemLibraryFilter.ALL, collectionId = null)
+                } else {
+                    controller.hasApplicableLocalRemoval(payload.identities)
+                }
+                if (eligible) {
+                    controller.prepareDraggedBooks(payload.identities)
+                    controller.requestSelectionDialog(LibrarySelectionDialog.CONFIRM_REMOVE)
+                }
             }
         }
         is LibraryDragPayload.Shortcut -> when (destination) {
@@ -581,6 +697,8 @@ private fun NavGraphBuilder.collectionBookPickerRoute(
             ),
             collections = emptyList(),
             showNavigationNodes = false,
+            onDropRejected = controller::reportRemoteDestinationFailure,
+            onDismissRefreshFailure = controller::dismissRefreshFailure,
             onOpenCollection = {},
             onOpenBook = { book -> owner.edit { current ->
                 current.copy(selectedBooks = current.selectedBooks.toggle(book.book.identity))

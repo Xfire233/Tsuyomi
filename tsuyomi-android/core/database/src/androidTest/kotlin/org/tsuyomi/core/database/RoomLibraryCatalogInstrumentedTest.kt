@@ -123,9 +123,8 @@ class RoomLibraryCatalogInstrumentedTest {
         repository.setReadLater(identity, true)
         assertTrue(repository.collectionEntries("favorites").isEmpty())
         assertTrue(repository.manualCollectionIds(identity).isEmpty())
-        assertTrue(runCatching { repository.addManualMembership("favorites", identity) }.isFailure)
-
-        assertTrue(repository.addToLibrary(book))
+        assertTrue(repository.addManualMembership("favorites", identity))
+        assertFalse(repository.addToLibrary(book))
         val restored = requireNotNull(repository.libraryEntry(identity))
         assertTrue(restored.localMembership)
         assertEquals(addedAt, restored.libraryAddedAt)

@@ -19,6 +19,8 @@ class AppNavigationTest {
             Routes.CollectionBookPicker to Routes.Library,
             Routes.CollectionRule to Routes.Library,
             Routes.LibrarySearch to Routes.Library,
+            Routes.LibraryMirror to Routes.Library,
+            Routes.LibraryMirrorFolder to Routes.Library,
             Routes.Reader to Routes.Browse,
             Routes.Transfer to Routes.More,
             Routes.Library to Routes.Library,
@@ -31,13 +33,19 @@ class AppNavigationTest {
     fun sourceOwnershipIncludesBrowseAndEveryNestedSourceRoute() {
         listOf(
             Routes.Browse,
+            Routes.SourceHome,
             Routes.Search,
             Routes.Detail,
             Routes.Reader,
             Routes.Verification,
-            Routes.RemoteLibrary,
         ).forEach { route -> assertTrue(route, routeOwnsSourceFlow(route)) }
-        listOf(Routes.Library, Routes.LibrarySearch, Routes.Transfer).forEach { route ->
+        listOf(
+            Routes.Library,
+            Routes.LibrarySearch,
+            Routes.LibraryMirror,
+            Routes.LibraryMirrorFolder,
+            Routes.Transfer,
+        ).forEach { route ->
             assertFalse(route, routeOwnsSourceFlow(route))
         }
     }
@@ -45,14 +53,14 @@ class AppNavigationTest {
     @Test
     fun restorationTargetsRemainSemanticAndRouteSpecific() {
         mapOf(
-            Routes.Search to SourceRestorationTarget.SEARCH,
             Routes.Detail to SourceRestorationTarget.DETAIL,
             Routes.Reader to SourceRestorationTarget.READER,
-            Routes.RemoteLibrary to SourceRestorationTarget.SEARCH,
+            Routes.LibraryMirror to SourceRestorationTarget.SESSION,
+            Routes.LibraryMirrorFolder to SourceRestorationTarget.SESSION,
         ).forEach { (route, expectedTarget) ->
             assertEquals(route, expectedTarget, restorationTargetForRoute(route))
         }
-        listOf(Routes.Browse, Routes.Library, Routes.LibrarySearch).forEach { route ->
+        listOf(Routes.Search, Routes.Browse, Routes.Library, Routes.LibrarySearch).forEach { route ->
             assertNull(route, restorationTargetForRoute(route))
         }
     }

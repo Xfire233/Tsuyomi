@@ -1,0 +1,1255 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tsuyomi.org/schemas/source-policy-v1.schema.json",
+  "title": "Tsuyomi authenticated companion source policy v1",
+  "description": "Unreleased revision 2: generic native read admission, trusted raw-body parsing and one-use extension-built mutation requests. No site-specific native extraction or parser engine.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "sourceId",
+    "home",
+    "account",
+    "history",
+    "favorites",
+    "forum",
+    "revision"
+  ],
+  "properties": {
+    "recognizedBookUrls": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "routes"
+      ],
+      "properties": {
+        "version": {
+          "const": 1
+        },
+        "routes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/bookUrlRule"
+          }
+        }
+      }
+    },
+    "nativeReads": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "routes"
+      ],
+      "properties": {
+        "version": {
+          "const": 1
+        },
+        "routes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "oneOf": [
+              {
+                "$ref": "#/$defs/nativeReadRoute"
+              },
+              {
+                "$ref": "#/$defs/chapterReadRoute"
+              }
+            ]
+          }
+        }
+      }
+    },
+    "schemaVersion": {
+      "const": 1
+    },
+    "sourceId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[a-z][a-z0-9]*(?:[.-][a-z0-9]+)+$"
+    },
+    "home": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "version"
+          ],
+          "properties": {
+            "version": {
+              "const": 2
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "account": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "version",
+            "read"
+          ],
+          "properties": {
+            "version": {
+              "const": 1
+            },
+            "read": {
+              "$ref": "#/$defs/readRule"
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "history": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "version",
+            "read"
+          ],
+          "properties": {
+            "version": {
+              "const": 1
+            },
+            "read": {
+              "$ref": "#/$defs/readRule"
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "favorites": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "version",
+            "topology",
+            "read",
+            "add",
+            "remove"
+          ],
+          "properties": {
+            "version": {
+              "const": 1
+            },
+            "nativeRouting": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "version"
+              ],
+              "properties": {
+                "version": {
+                  "const": 1
+                }
+              }
+            },
+            "writeIdentity": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "version",
+                "mode"
+              ],
+              "properties": {
+                "version": {
+                  "const": 1
+                },
+                "mode": {
+                  "const": "credential-bound"
+                }
+              }
+            },
+            "topology": {
+              "const": "flat"
+            },
+            "read": {
+              "$ref": "#/$defs/readRule"
+            },
+            "add": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/favoriteSequence"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "remove": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/favoriteSequence"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "forum": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "version",
+            "modes",
+            "navigationVersion",
+            "pageVersion",
+            "ownerCatalogueCandidates",
+            "limits"
+          ],
+          "properties": {
+            "version": {
+              "const": 1
+            },
+            "modes": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 2,
+              "items": {
+                "enum": [
+                  "owner",
+                  "replies"
+                ]
+              },
+              "uniqueItems": true
+            },
+            "navigationVersion": {
+              "const": 1
+            },
+            "pageVersion": {
+              "enum": [
+                1,
+                2,
+                3
+              ]
+            },
+            "ownerCatalogueCandidates": {
+              "type": "boolean"
+            },
+            "limits": {
+              "$ref": "#/$defs/forumLimits"
+            }
+          },
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "pageVersion": { "const": 1 }
+                }
+              },
+              "then": {
+                "properties": {
+                  "limits": {
+                    "type": "object",
+                    "properties": {
+                      "maxCandidates": { "type": "integer", "maximum": 256 }
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "revision": {
+      "const": 2
+    }
+  },
+  "$defs": {
+    "bookUrlPathValue": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "value"
+          ],
+          "properties": {
+            "kind": {
+              "const": "literal"
+            },
+            "value": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._~-]{1,128}$"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "prefix",
+            "suffix"
+          ],
+          "properties": {
+            "kind": {
+              "const": "bookId"
+            },
+            "prefix": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._~-]{0,64}$"
+            },
+            "suffix": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._~-]{0,64}$"
+            }
+          }
+        }
+      ]
+    },
+    "bookUrlQueryValue": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "value"
+          ],
+          "properties": {
+            "kind": {
+              "const": "literal"
+            },
+            "value": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._~-]{1,64}$"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "bookId"
+            }
+          }
+        }
+      ]
+    },
+    "bookUrlRule": {
+      "description": "Host-only recognition of one canonical positive numeric book ID (1-20 decimal digits). No request, JavaScript permission, regex, secret or egress reservation. Exactly one bookId token total; companion credential/write path families excluded semantically.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "origin",
+        "path",
+        "query"
+      ],
+      "properties": {
+        "origin": {
+          "type": "string",
+          "maxLength": 2048,
+          "pattern": "^https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?$"
+        },
+        "path": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": {
+            "$ref": "#/$defs/bookUrlPathValue"
+          }
+        },
+        "query": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 32,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "value"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9._~-]{1,64}$"
+              },
+              "value": {
+                "$ref": "#/$defs/bookUrlQueryValue"
+              }
+            }
+          }
+        }
+      }
+    },
+    "filterValue": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "id",
+        "defaultValue"
+      ],
+      "properties": {
+        "kind": {
+          "const": "filterValue"
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,64}$"
+        },
+        "defaultValue": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,64}$"
+        }
+      }
+    },
+    "nativeReadRoute": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "operation",
+        "read",
+        "filters"
+      ],
+      "properties": {
+        "operation": {
+          "enum": [
+            "home.read",
+            "search.read",
+            "search.author",
+            "detail.read",
+            "directory.read",
+            "update.check",
+            "forum.page",
+            "forum.resolve",
+            "forum.boundary"
+          ]
+        },
+        "searchKinds": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 2,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "keyword",
+              "tag"
+            ]
+          }
+        },
+        "searchValue": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9._~\\-\\p{L}\\p{N}]+$"
+        },
+        "read": {
+          "$ref": "#/$defs/readRule"
+        },
+        "filters": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 16,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "value",
+              "defaultValue"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9._-]{1,64}$"
+              },
+              "value": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9._-]{1,64}$"
+              },
+              "defaultValue": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9._-]{1,64}$"
+              }
+            }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "operation": {
+                "const": "search.read"
+              }
+            },
+            "required": [
+              "operation"
+            ]
+          },
+          "then": {
+            "properties": {
+              "searchKinds": true,
+              "searchValue": true
+            },
+            "required": [
+              "searchKinds",
+              "searchValue"
+            ]
+          },
+          "else": {
+            "properties": {
+              "searchKinds": false,
+              "searchValue": false
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "operation": {
+                "const": "search.author"
+              }
+            },
+            "required": [
+              "operation"
+            ]
+          },
+          "then": {
+            "properties": {
+              "filters": {
+                "type": "array",
+                "maxItems": 0
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "operation": {
+                "const": "update.check"
+              }
+            },
+            "required": [
+              "operation"
+            ]
+          },
+          "then": {
+            "properties": {
+              "filters": {
+                "type": "array",
+                "maxItems": 0
+              },
+              "read": {
+                "type": "object",
+                "properties": {
+                  "redirects": {
+                    "type": "array",
+                    "maxItems": 0
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
+    "literal": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "value"
+      ],
+      "properties": {
+        "kind": {
+          "const": "literal"
+        },
+        "value": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 1024
+        }
+      }
+    },
+    "binding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "name",
+        "type"
+      ],
+      "properties": {
+        "kind": {
+          "const": "binding"
+        },
+        "name": {
+          "enum": [
+            "bookId",
+            "recordId",
+            "accountId",
+            "authorId",
+            "cursor",
+            "page",
+            "threadId",
+            "ownerId",
+            "pid",
+            "action",
+            "chapterId"
+          ]
+        },
+        "type": {
+          "enum": [
+            "id",
+            "positiveInteger",
+            "cursor",
+            "action"
+          ]
+        }
+      }
+    },
+    "value": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/literal"
+        },
+        {
+          "$ref": "#/$defs/binding"
+        },
+        {
+          "$ref": "#/$defs/filterValue"
+        }
+      ]
+    },
+    "fieldValue": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/literal"
+        },
+        {
+          "$ref": "#/$defs/binding"
+        }
+      ]
+    },
+    "segment": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "value"
+          ],
+          "properties": {
+            "kind": {
+              "const": "literal"
+            },
+            "value": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._~\\-\\p{L}\\p{N}]+$"
+            }
+          }
+        },
+        {
+          "$ref": "#/$defs/binding"
+        },
+        {
+          "$ref": "#/$defs/filterValue"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "parts"
+          ],
+          "properties": {
+            "kind": {
+              "const": "template"
+            },
+            "parts": {
+              "type": "array",
+              "minItems": 2,
+              "maxItems": 8,
+              "items": {
+                "$ref": "#/$defs/templatePart"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "templatePart": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/binding"
+        },
+        {
+          "$ref": "#/$defs/filterValue"
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "value"
+          ],
+          "properties": {
+            "kind": {
+              "const": "literal"
+            },
+            "value": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[A-Za-z0-9._~-]+$"
+            }
+          }
+        }
+      ]
+    },
+    "queryField": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "value",
+        "presence"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9._~-]+$"
+        },
+        "value": {
+          "$ref": "#/$defs/value"
+        },
+        "presence": {
+          "enum": [
+            "required",
+            "when-present"
+          ]
+        }
+      }
+    },
+    "uri": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "origin",
+        "path",
+        "query",
+        "queryEncoding"
+      ],
+      "properties": {
+        "origin": {
+          "type": "string",
+          "maxLength": 2048,
+          "pattern": "^https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?$"
+        },
+        "path": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 32,
+          "items": {
+            "$ref": "#/$defs/segment"
+          }
+        },
+        "query": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 32,
+          "items": {
+            "$ref": "#/$defs/queryField"
+          }
+        },
+        "queryEncoding": {
+          "enum": [
+            "utf-8",
+            "gb18030",
+            "big5-hkscs"
+          ]
+        }
+      }
+    },
+    "body": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "encoding",
+        "fields"
+      ],
+      "properties": {
+        "encoding": {
+          "enum": [
+            "urlencoded-utf8",
+            "urlencoded-gb18030",
+            "urlencoded-big5-hkscs",
+            "multipart-utf8"
+          ]
+        },
+        "fields": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "value"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "pattern": "^[A-Za-z0-9._~-]+(?:\\[\\])?$(?![\\s\\S])"
+              },
+              "value": {
+                "$ref": "#/$defs/fieldValue"
+              }
+            }
+          }
+        }
+      }
+    },
+    "redirect": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "method",
+        "destination"
+      ],
+      "properties": {
+        "method": {
+          "const": "GET"
+        },
+        "destination": {
+          "$ref": "#/$defs/uri"
+        }
+      }
+    },
+    "requestRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "origin",
+        "path",
+        "query",
+        "queryEncoding",
+        "method",
+        "body",
+        "headers",
+        "decode",
+        "cache",
+        "referrer",
+        "redirects"
+      ],
+      "properties": {
+        "origin": {
+          "type": "string",
+          "maxLength": 2048,
+          "pattern": "^https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?$"
+        },
+        "path": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 32,
+          "items": {
+            "$ref": "#/$defs/segment"
+          }
+        },
+        "query": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 32,
+          "items": {
+            "$ref": "#/$defs/queryField"
+          }
+        },
+        "queryEncoding": {
+          "enum": [
+            "utf-8",
+            "gb18030",
+            "big5-hkscs"
+          ]
+        },
+        "method": {
+          "enum": [
+            "GET",
+            "POST"
+          ]
+        },
+        "body": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/body"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "headers": {
+          "type": "array",
+          "maxItems": 0
+        },
+        "decode": {
+          "enum": [
+            "auto",
+            "utf-8",
+            "gb18030",
+            "big5-hkscs"
+          ]
+        },
+        "cache": {
+          "const": "network-only"
+        },
+        "referrer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/uri"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "redirects": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 5,
+          "items": {
+            "$ref": "#/$defs/redirect"
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "GET"
+              }
+            },
+            "required": [
+              "method"
+            ]
+          },
+          "then": {
+            "properties": {
+              "body": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "readRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "origin",
+        "path",
+        "query",
+        "queryEncoding",
+        "method",
+        "body",
+        "headers",
+        "decode",
+        "cache",
+        "referrer",
+        "redirects"
+      ],
+      "properties": {
+        "accept": {
+          "enum": [
+            "application/json",
+            "text/html",
+            "text/plain",
+            "text/html,application/xhtml+xml"
+          ]
+        },
+        "origin": {
+          "type": "string",
+          "maxLength": 2048,
+          "pattern": "^https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?$"
+        },
+        "path": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 32,
+          "items": {
+            "$ref": "#/$defs/segment"
+          }
+        },
+        "query": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 32,
+          "items": {
+            "$ref": "#/$defs/queryField"
+          }
+        },
+        "queryEncoding": {
+          "enum": [
+            "utf-8",
+            "gb18030",
+            "big5-hkscs"
+          ]
+        },
+        "method": {
+          "const": "GET"
+        },
+        "body": {
+          "type": "null"
+        },
+        "headers": {
+          "type": "array",
+          "maxItems": 0
+        },
+        "decode": {
+          "enum": [
+            "auto",
+            "utf-8",
+            "gb18030",
+            "big5-hkscs"
+          ]
+        },
+        "cache": {
+          "const": "network-only"
+        },
+        "referrer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/uri"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "redirects": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 5,
+          "items": {
+            "$ref": "#/$defs/redirect"
+          }
+        }
+      }
+    },
+    "preflight": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "request",
+        "nonMutating"
+      ],
+      "properties": {
+        "request": {
+          "$ref": "#/$defs/requestRule"
+        },
+        "nonMutating": {
+          "const": true
+        }
+      }
+    },
+    "mutationRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "origin",
+        "method"
+      ],
+      "properties": {
+        "origin": {
+          "type": "string",
+          "maxLength": 2048,
+          "pattern": "^https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?$"
+        },
+        "method": {
+          "enum": [
+            "GET",
+            "POST"
+          ]
+        }
+      }
+    },
+    "favoriteSequence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "stateRead",
+        "verifyRead",
+        "preflight",
+        "mutate",
+        "maxMutations"
+      ],
+      "properties": {
+        "stateRead": {
+          "$ref": "#/$defs/readRule"
+        },
+        "verifyRead": {
+          "$ref": "#/$defs/readRule"
+        },
+        "preflight": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/preflight"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mutate": {
+          "$ref": "#/$defs/mutationRule"
+        },
+        "maxMutations": {
+          "const": 1
+        }
+      }
+    },
+    "forumLimits": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "maxCandidates",
+        "maxDistinctPagesPerBuild",
+        "maxPhysicalPagesPerSpan",
+        "maxPostsPerOperation",
+        "maxNormalizedBytesPerOperation",
+        "deadlineMs"
+      ],
+      "properties": {
+        "maxCandidates": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4096
+        },
+        "maxDistinctPagesPerBuild": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256
+        },
+        "maxPhysicalPagesPerSpan": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 128
+        },
+        "maxPostsPerOperation": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2000
+        },
+        "maxNormalizedBytesPerOperation": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16777216
+        },
+        "deadlineMs": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 120000
+        }
+      }
+    },
+    "chapterReadRoute": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "operation",
+        "read",
+        "filters"
+      ],
+      "properties": {
+        "operation": {
+          "const": "chapter.read"
+        },
+        "filters": {
+          "type": "array",
+          "maxItems": 0
+        },
+        "read": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "origin",
+            "method",
+            "decode",
+            "cache"
+          ],
+          "properties": {
+            "origin": {
+              "type": "string",
+              "maxLength": 2048,
+              "pattern": "^https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?$"
+            },
+            "method": {
+              "enum": [
+                "GET",
+                "POST"
+              ]
+            },
+            "decode": {
+              "enum": [
+                "auto",
+                "utf-8",
+                "gb18030",
+                "big5-hkscs"
+              ]
+            },
+            "cache": {
+              "const": "network-only"
+            }
+          }
+        }
+      }
+    }
+  }
+}

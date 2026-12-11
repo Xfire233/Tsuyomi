@@ -30,6 +30,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
@@ -37,9 +38,11 @@ import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -58,12 +61,21 @@ fun TsuyomiCoverGridCard(
     cover: @Composable BoxScope.() -> Unit,
     modifier: Modifier = Modifier,
     titleInsideCover: Boolean = false,
+    showTitleOverlay: Boolean = true,
+    supportingContent: (@Composable () -> Unit)? = null,
+    editorialTopOverlayInset: Dp = 0.dp,
 ) {
     val layout = currentCoverCardLayout()
     val eInk = LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK
     val cardContent: @Composable ColumnScope.() -> Unit = {
         if (titleInsideCover || layout.usesWideTitleLane) {
-            TsuyomiCoverCardContent(title, supportingText, cover)
+            TsuyomiCoverCardContent(
+                title,
+                supportingText,
+                cover,
+                showTitleOverlay = showTitleOverlay,
+                editorialTopOverlayInset = editorialTopOverlayInset,
+            )
         } else {
             val titleStyle = MaterialTheme.typography.titleSmall
             val supportingStyle = MaterialTheme.typography.labelSmall
@@ -101,6 +113,12 @@ fun TsuyomiCoverGridCard(
                 }
             }
         }
+        supportingContent?.let { content ->
+            Column(
+                Modifier.fillMaxWidth().padding(TsuyomiSpacing.Sm),
+                verticalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Xs),
+            ) { content() }
+        }
     }
     if (eInk) {
         TsuyomiCard(
@@ -116,6 +134,51 @@ fun TsuyomiCoverGridCard(
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
             content = cardContent,
         )
+    }
+}
+
+/** Cover-leading list geometry with one Material row action and content-driven metadata height. */
+@Composable
+fun TsuyomiCoverListRow(
+    title: String,
+    onClick: () -> Unit,
+    cover: @Composable BoxScope.() -> Unit,
+    modifier: Modifier = Modifier,
+    supportingContent: (@Composable () -> Unit)? = null,
+) {
+    TsuyomiSelectableRow(
+        selected = false,
+        onClick = onClick,
+        onLongClick = null,
+        modifier = modifier.heightIn(min = 48.dp),
+        contentModifier = Modifier.padding(vertical = TsuyomiSpacing.Sm),
+        verticalAlignment = Alignment.Top,
+    ) {
+        Layout(
+            modifier = Modifier.fillMaxWidth(),
+            content = {
+                Box(content = cover)
+                Column(verticalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Xs)) {
+                    Text(title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    supportingContent?.invoke()
+                }
+            },
+        ) { measurables, constraints ->
+            val coverWidth = minOf(80.dp.roundToPx(), constraints.maxWidth)
+            val textStart = minOf(coverWidth + TsuyomiSpacing.Md.roundToPx(), constraints.maxWidth)
+            val textWidth = constraints.maxWidth - textStart
+            // Measure the real wrapped text at its final width, not FlowRow's estimated intrinsic height.
+            val metadata = measurables[1].measure(constraints.copy(
+                minWidth = textWidth,
+                maxWidth = textWidth,
+                minHeight = maxOf(constraints.minHeight, 112.dp.roundToPx()).coerceAtMost(constraints.maxHeight),
+            ))
+            val artwork = measurables[0].measure(Constraints.fixed(coverWidth, metadata.height))
+            layout(constraints.maxWidth, metadata.height) {
+                artwork.placeRelative(0, 0)
+                metadata.placeRelative(textStart, 0)
+            }
+        }
     }
 }
 
@@ -142,7 +205,9 @@ fun TsuyomiCoverCardContent(
     cover: @Composable BoxScope.() -> Unit,
     modifier: Modifier = Modifier,
     metadataModifier: Modifier = Modifier,
+    showTitleOverlay: Boolean = true,
     artworkOverlay: @Composable BoxScope.() -> Unit = {},
+    editorialTopOverlayInset: Dp = 0.dp,
 ) {
     val layout = currentCoverCardLayout()
     if (!layout.usesWideTitleLane) {
@@ -152,9 +217,23 @@ fun TsuyomiCoverCardContent(
                 .aspectRatio(layout.gridAspectRatio)
                 .clipToBounds(),
         ) {
-            cover()
-            artworkOverlay()
-            TsuyomiCoverTitleOverlay(title, supportingText, modifier = metadataModifier)
+            if (showTitleOverlay) {
+                cover()
+                artworkOverlay()
+                TsuyomiCoverTitleOverlay(title, supportingText, modifier = metadataModifier)
+            } else {
+                CompositionLocalProvider(
+                    LocalEditorialCoverSlot provides EditorialCoverSlot(
+                        title = title,
+                        supportingText = supportingText,
+                        metadataModifier = metadataModifier,
+                        topOverlayInset = editorialTopOverlayInset,
+                    ),
+                ) {
+                    cover()
+                }
+                artworkOverlay()
+            }
         }
         return
     }

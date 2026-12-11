@@ -171,18 +171,72 @@ def collect_files(repo_root: Path) -> dict[str, str]:
 
 
 def is_review_build_identity_path(path: str) -> bool:
-    if path in {
+    normalized = path.replace("\\", "/")
+    if normalized in {
         "tsuyomi-android/docs/design/UI_CONSTITUTION.md",
         CATALOG_PATH.as_posix(),
     }:
         return True
-    if not path.startswith("tsuyomi-android/"):
+    if not normalized.startswith("tsuyomi-android/"):
         return False
-    if "/docs/" in path:
+    relative = normalized[len("tsuyomi-android/"):]
+    parts = relative.split("/")
+    if any(part in EXCLUDED_DIRECTORIES or part == "screenshotTestDebug" for part in parts[:-1]):
         return False
-    if any(marker in path for marker in ("/src/test/", "/src/androidTest/", "/src/screenshotTest/")):
+    name = parts[-1]
+    if name == "local.properties":
         return False
-    return path.endswith((".kt", ".kts", ".java", ".xml", ".toml", ".properties", ".lockfile"))
+    if "/docs/" in normalized:
+        return False
+    if any(marker in normalized for marker in (
+        "/src/test/",
+        "/src/androidTest/",
+        "/src/screenshotTest/",
+        "/src/screenshotTestDebug/",
+    )):
+        return False
+    if normalized.endswith((
+        ".kt",
+        ".kts",
+        ".java",
+        ".xml",
+        ".toml",
+        ".properties",
+        ".lockfile",
+        ".pro",
+        ".c",
+        ".cc",
+        ".cpp",
+        ".cxx",
+        ".h",
+        ".hpp",
+        ".cmake",
+    )) or name == "CMakeLists.txt":
+        return True
+    if "/parser-js/" in normalized:
+        parser_relative = normalized.split("/parser-js/", 1)[1]
+        parser_parts = parser_relative.split("/")
+        if "node_modules" in parser_parts[:-1]:
+            return False
+        if any(part in {"test", "tests", "__tests__"} for part in parser_parts[:-1]):
+            return False
+        if name.endswith((
+            ".test.js",
+            ".test.mjs",
+            ".test.cjs",
+            ".test.ts",
+            ".test.mts",
+            ".spec.js",
+            ".spec.mjs",
+            ".spec.cjs",
+            ".spec.ts",
+            ".spec.mts",
+        )):
+            return False
+        return normalized.endswith((".js", ".mjs", ".cjs", ".ts", ".mts", ".json"))
+    if any(marker in normalized for marker in ("/src/main/res/", "/src/main/assets/", "/src/main/jniLibs/")):
+        return True
+    return False
 
 
 def compute_review_build_id(current_files: dict[str, str]) -> str:

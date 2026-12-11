@@ -29,10 +29,12 @@ class RemoteMirrorMembershipTest {
     }
 
     @Test
-    fun missingMembershipRemainsUnknownWhenNoTargetsExist() {
+    fun missingMembershipRemainsUnknownWithoutAnExplicitDefault() {
         val book = book("unclassified", null)
 
         assertEquals(listOf(book), normalizeRemoteTargetMembership(listOf(book), emptyList()))
+        val ordinary = listOf(RemoteTarget("42", "Later", null, "folder"))
+        assertEquals(listOf(book), normalizeRemoteTargetMembership(listOf(book), ordinary))
     }
 
     private fun book(remoteBookId: String, targetId: String?) = SourceBookSummary(

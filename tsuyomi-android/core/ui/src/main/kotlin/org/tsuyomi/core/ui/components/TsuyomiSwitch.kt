@@ -38,6 +38,7 @@ import org.tsuyomi.core.ui.theme.TsuyomiMotion
 import org.tsuyomi.core.ui.theme.instantMotion
 
 import org.tsuyomi.core.ui.theme.activeAccent
+import org.tsuyomi.core.ui.theme.checkedSwitchColors
 private val TrackWidth = 52.dp
 private val TrackHeight = 32.dp
 private val ThumbRadius = 12.dp
@@ -128,9 +129,10 @@ fun TsuyomiSwitchVisual(
             thumbColor = scheme.outlineVariant
         }
         checked -> {
-            trackColor = scheme.secondaryContainer
-            trackBorderColor = scheme.outline
-            thumbColor = scheme.activeAccent
+            val (track, stroke, thumb) = scheme.checkedSwitchColors()
+            trackColor = track
+            trackBorderColor = stroke
+            thumbColor = thumb
         }
         else -> {
             trackColor = scheme.surfaceVariant
@@ -147,10 +149,11 @@ fun TsuyomiSwitchVisual(
     Canvas(modifier = modifier.then(semanticsModifier).size(TrackWidth, TrackHeight)) {
         val cornerRadius = CornerRadius(TrackHeight.toPx() / 2f)
         drawRoundRect(color = trackColor, cornerRadius = cornerRadius)
+        val strokeWidth = if (eInk) TrackBorder.toPx() else 1.5.dp.toPx()
         drawRoundRect(
             color = trackBorderColor,
             cornerRadius = cornerRadius,
-            style = Stroke(width = TrackBorder.toPx()),
+            style = Stroke(width = strokeWidth),
         )
         val minCenter = ThumbPadding.toPx() + ThumbRadius.toPx()
         val maxCenter = size.width - ThumbPadding.toPx() - ThumbRadius.toPx()

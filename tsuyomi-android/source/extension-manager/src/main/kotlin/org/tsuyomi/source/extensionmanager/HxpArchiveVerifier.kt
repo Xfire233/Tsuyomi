@@ -8,6 +8,9 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.util.zip.ZipEntry
+import java.text.Normalizer
+import java.util.Locale
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import org.apache.commons.compress.archivers.zip.ZipFile
@@ -18,7 +21,7 @@ import org.erdtman.jcs.JsonCanonicalizer
 
 class HxpArchiveVerifier(
     private val publisherKeys: PublisherKeyResolver,
-    private val hostApiVersion: SemanticVersion = SemanticVersion.parse("1.2.0"),
+    private val hostApiVersion: SemanticVersion = SUPPORTED_HOST_API_VERSION,
     private val limits: HxpArchiveLimits = HxpArchiveLimits(),
 ) {
     fun verify(file: File): VerifiedHxpPackage {
@@ -54,6 +57,10 @@ class HxpArchiveVerifier(
                 while (enumeration.hasMoreElements()) {
                     val entry = enumeration.nextElement()
                     if (names.size >= limits.maxFileCount) fail(HxpVerificationError.TOO_MANY_FILES)
+                    rejectPolicyAlias(entry.name)
+                    if (entry.name == SourcePolicyV1.ASSET_PATH && entry.size > SourcePolicyV1.MAX_BYTES) {
+                        fail(HxpVerificationError.CAPABILITY_POLICY_VIOLATION)
+                    }
                     if (!isSafeArchivePath(entry.name) || entry.isDirectory || !names.add(entry.name)) {
                         fail(HxpVerificationError.INVALID_ARCHIVE_ENTRY)
                     }
@@ -118,6 +125,10 @@ class HxpArchiveVerifier(
                 val entry = enumeration.nextElement()
                 val name = entry.name
                 if (entries.size >= limits.maxFileCount) fail(HxpVerificationError.TOO_MANY_FILES)
+                rejectPolicyAlias(name)
+                if (name == SourcePolicyV1.ASSET_PATH && entry.size > SourcePolicyV1.MAX_BYTES) {
+                    fail(HxpVerificationError.CAPABILITY_POLICY_VIOLATION)
+                }
                 if (!isSafeArchivePath(name) || entry.isDirectory || entries.containsKey(name)) {
                     fail(HxpVerificationError.INVALID_ARCHIVE_ENTRY)
                 }
@@ -168,19 +179,40 @@ class HxpArchiveVerifier(
                 JsonObject(manifest.files.mapValues { JsonPrimitive(it.value) }).toString(),
             ).encodedUTF8
             if (sha256(canonicalFiles) != manifest.contentDigest) fail(HxpVerificationError.INTEGRITY_MISMATCH)
+            fun verifiedPackage(publisher: PublisherKey?): VerifiedHxpPackage {
+                val authenticatedPublisher = publisher?.let { HxpPublisherIdentity.Signed(it.keyId, it.fingerprint) }
+                val sourcePolicy = entries[SourcePolicyV1.ASSET_PATH]?.let {
+                    SourcePolicyV1Parser.parse(it, manifest, authenticatedPublisher)
+                }
+                val icon = manifest.icon?.let { iconPath ->
+                    val iconBytes = entries[iconPath] ?: fail(HxpVerificationError.MISSING_REQUIRED_FILE)
+                    HxpMonochromeSvgIconParser.parse(iconBytes)
+                }
+                if (manifest.capabilities.updateCheck?.nativeRouting != null && sourcePolicy == null) {
+                    fail(HxpVerificationError.CAPABILITY_POLICY_VIOLATION)
+                }
+                val manifestJson = if (sourcePolicy != null) Json.parseToJsonElement(
+                    parsed.canonicalBytes.toString(StandardCharsets.UTF_8),
+                ) as JsonObject else null
+                return VerifiedHxpPackage(
+                    manifest = manifest,
+                    packageSha256 = packageSha256,
+                    publisherFingerprint = publisher?.fingerprint,
+                    publisherTrust = publisher?.trust ?: PublisherTrust.LOCAL_UNSIGNED,
+                    archiveBytes = archiveBytes,
+                    entryModuleBytes = entries.getValue(manifest.entry),
+                    sourcePolicy = sourcePolicy,
+                    icon = icon,
+                    canonicalCapabilitiesJson = manifestJson?.get("capabilities")?.toString(),
+                    canonicalResourceLimitsJson = manifestJson?.get("resourceLimits")?.toString(),
+                )
+            }
 
             if (manifest.publisherKeyId == null) {
                 if (publisherKeys.isGloballyRevokedPackage(packageSha256)) {
                     fail(HxpVerificationError.REVOKED_PACKAGE)
                 }
-                return VerifiedHxpPackage(
-                    manifest = manifest,
-                    packageSha256 = packageSha256,
-                    publisherFingerprint = null,
-                    publisherTrust = PublisherTrust.LOCAL_UNSIGNED,
-                    archiveBytes = archiveBytes,
-                    entryModuleBytes = entries.getValue(manifest.entry),
-                )
+                return verifiedPackage(publisher = null)
             }
             val signature = entries[SIGNATURE] ?: fail(HxpVerificationError.MISSING_REQUIRED_FILE)
             if (signature.size != 64) fail(HxpVerificationError.INVALID_SIGNATURE)
@@ -196,14 +228,7 @@ class HxpArchiveVerifier(
             if (!verifyEd25519(publisher.publicKey, signedMessage, signature)) {
                 fail(HxpVerificationError.INVALID_SIGNATURE)
             }
-            return VerifiedHxpPackage(
-                manifest = manifest,
-                packageSha256 = packageSha256,
-                publisherFingerprint = publisher.fingerprint,
-                publisherTrust = publisher.trust,
-                archiveBytes = archiveBytes,
-                entryModuleBytes = entries.getValue(manifest.entry),
-            )
+            return verifiedPackage(publisher)
         }
     }
 
@@ -224,10 +249,36 @@ class HxpArchiveVerifier(
             }.verifySignature(signature)
         }.getOrDefault(false)
 
-    private companion object {
-        const val MANIFEST = "manifest.json"
-        const val SIGNATURE = "signature.ed25519"
-        val SIGNATURE_PREFIX = "tsuyomi-hxp-v1\u0000".toByteArray(StandardCharsets.US_ASCII)
+    private fun rejectPolicyAlias(name: String) {
+        if (name == SourcePolicyV1.ASSET_PATH) return
+        var normalized = Normalizer.normalize(name, Normalizer.Form.NFKC).replace('\\', '/')
+        // ZIP names are not URIs. Percent spelling may never alias the reserved asset either.
+        repeat(2) {
+            normalized = POLICY_PERCENT_ESCAPE.replace(normalized) {
+                it.groupValues[1].toInt(16).toChar().toString()
+            }
+        }
+        val segments = mutableListOf<String>()
+        normalized.split('/').forEach {
+            when (it) {
+                "", "." -> Unit
+                ".." -> if (segments.isNotEmpty()) segments.removeAt(segments.lastIndex)
+                else -> segments.add(it)
+            }
+        }
+        if (segments.joinToString("/").lowercase(Locale.ROOT) == SourcePolicyV1.ASSET_PATH) {
+            fail(HxpVerificationError.INVALID_ARCHIVE_ENTRY)
+        }
+    }
+
+    companion object {
+        /** Current host support shared by package admission, consent rechecks and catalog UI. */
+        val SUPPORTED_HOST_API_VERSION: SemanticVersion = SemanticVersion.parse("1.6.0")
+
+        private const val MANIFEST = "manifest.json"
+        private const val SIGNATURE = "signature.ed25519"
+        private val SIGNATURE_PREFIX = "tsuyomi-hxp-v1\u0000".toByteArray(StandardCharsets.US_ASCII)
+        private val POLICY_PERCENT_ESCAPE = Regex("%([0-9a-fA-F]{2})")
     }
 }
 

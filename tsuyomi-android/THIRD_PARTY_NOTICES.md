@@ -25,6 +25,7 @@ Direct dependencies and checked-in build tools are recorded below. Current versi
 | actions/checkout | 4.2.2 (`11bd71901bbe5b1630ceea73d27597364c9af683`) | MIT | GitHub Actions source checkout only |
 | REUSE Tool | 6.2.0 | GPL-3.0-or-later | local/CI license validation only; not distributed |
 | Kotlinx Coroutines | 1.10.2 | Apache-2.0 | application runtime and tests |
+| [OkHttp](https://lysine.dev/okhttp/) | 5.5.1 | Apache-2.0 | host HTTP/TLS execution and admitted connection pooling; source authority and Cookie custody remain host-owned; see [root provenance](../THIRD_PARTY_NOTICES.md#direct-dependencies-and-build-tools) |
 | Compose Preview Screenshot Testing | 0.0.1-alpha15 | Apache-2.0 | AGP9-compatible screenshot test tooling only |
 | AndroidX Test runner/JUnit extension/Espresso | 1.7.0 / 1.3.0 / 3.7.0 | Apache-2.0 | instrumentation tests only |
 | JUnit 4 | 4.13.2 | EPL-1.0 | JVM tests only; not shipped in the APK |

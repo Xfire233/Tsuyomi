@@ -43,6 +43,7 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.performTouchInput
+import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -68,6 +69,7 @@ class BrowseScreenInstrumentedTest {
             DisplayEnvironmentProvider(standardEnvironment) {
                 MaterialTheme {
                     BrowseScreen(
+                        managementRevision = 0L,
                         state = BrowseUiState.Empty,
                         installedSources = listOf(
                             BrowseInstalledSource(
@@ -185,6 +187,7 @@ class BrowseScreenInstrumentedTest {
                 CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 2f)) {
                     TsuyomiTheme {
                         BrowseScreen(
+                            managementRevision = 0L,
                             state = state,
                             installedSources = emptyList(),
                             catalog = catalog,
@@ -250,6 +253,7 @@ class BrowseScreenInstrumentedTest {
             DisplayEnvironmentProvider(standardEnvironment) {
                 TsuyomiTheme {
                     BrowseScreen(
+                        managementRevision = 0L,
                         state = BrowseUiState.Empty,
                         installedSources = listOf(source),
                         catalog = BrowseCatalogState(),
@@ -272,6 +276,9 @@ class BrowseScreenInstrumentedTest {
         composeRule.onNodeWithText("进入来源").performClick()
         composeRule.onNodeWithTag("browse-source-identity-${source.sourceId}").performClick()
         composeRule.onNodeWithContentDescription("更多 示例来源 操作").performClick()
+        composeRule.runOnIdle {
+            assertEquals(List(2) { BrowseSourceAction.OpenHome(source.sourceId) }, sourceActions)
+        }
         composeRule.onNodeWithText("搜索此来源").performClick()
         composeRule.onNodeWithText("搜索此来源").assertDoesNotExist()
         composeRule.onNodeWithContentDescription("更多 示例来源 操作").performClick()
@@ -282,9 +289,10 @@ class BrowseScreenInstrumentedTest {
         composeRule.onNodeWithText(source.sourceId).assertIsDisplayed()
         composeRule.onNodeWithText("版本").assertIsDisplayed()
         composeRule.onNodeWithText(source.summary).assertIsDisplayed()
-        composeRule.onNodeWithText("来源主页").assertIsDisplayed()
-        composeRule.onNodeWithText("网站收藏读取").assertIsDisplayed()
-        composeRule.onNodeWithText("登录验证").assertIsDisplayed()
+        // Source options now precede the capabilities; the scrollable dialog must expose them.
+        for (capability in listOf("来源主页", "网站收藏读取", "登录验证")) {
+            composeRule.onNodeWithText(capability).performScrollTo().assertIsDisplayed()
+        }
         composeRule.onNodeWithText("关闭").performClick()
         assertEquals(
             listOf(
@@ -310,6 +318,7 @@ class BrowseScreenInstrumentedTest {
             DisplayEnvironmentProvider(standardEnvironment) {
                 TsuyomiTheme {
                     BrowseScreen(
+                        managementRevision = 0L,
                         state = BrowseUiState.Empty,
                         installedSources = listOf(source),
                         catalog = BrowseCatalogState(),
@@ -353,6 +362,7 @@ class BrowseScreenInstrumentedTest {
                 CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 2f)) {
                     TsuyomiTheme {
                         BrowseScreen(
+                            managementRevision = 0L,
                             state = BrowseUiState.Empty,
                             installedSources = listOf(source),
                             catalog = BrowseCatalogState(),
@@ -389,6 +399,7 @@ class BrowseScreenInstrumentedTest {
             DisplayEnvironmentProvider(standardEnvironment) {
                 TsuyomiTheme {
                     BrowseScreen(
+                        managementRevision = 0L,
                         state = BrowseUiState.Approval(
                             sourceName = "迁移来源",
                             sourceId = "org.tsuyomi.source.migration",
@@ -447,6 +458,7 @@ class BrowseScreenInstrumentedTest {
             DisplayEnvironmentProvider(standardEnvironment) {
                 TsuyomiTheme {
                     BrowseScreen(
+                        managementRevision = 37L,
                         state = BrowseUiState.Empty,
                         installedSources = listOf(source),
                         catalog = BrowseCatalogState(),
@@ -470,7 +482,7 @@ class BrowseScreenInstrumentedTest {
         composeRule.onNodeWithContentDescription("更多 可卸载来源 操作").performClick()
         composeRule.onNodeWithText("卸载来源").performClick()
         composeRule.onNodeWithText("卸载来源").performClick()
-        assertEquals(listOf(BrowseSourceAction.Uninstall(source.sourceId)), actions)
+        assertEquals(listOf(BrowseSourceAction.Uninstall(source.sourceId, 37L)), actions)
     }
 
     @Test
@@ -480,6 +492,7 @@ class BrowseScreenInstrumentedTest {
             DisplayEnvironmentProvider(standardEnvironment) {
                 TsuyomiTheme {
                     BrowseScreen(
+                        managementRevision = 0L,
                         state = BrowseUiState.Approval(
                             sourceName = "第三方来源",
                             sourceId = "org.tsuyomi.source.third-party",
@@ -520,6 +533,7 @@ class BrowseScreenInstrumentedTest {
             DisplayEnvironmentProvider(standardEnvironment) {
                 TsuyomiTheme {
                     BrowseScreen(
+                        managementRevision = 0L,
                         state = BrowseUiState.Approval(
                             sourceName = "本地候选",
                             sourceId = "org.tsuyomi.wenku8",
@@ -594,6 +608,7 @@ class BrowseScreenInstrumentedTest {
             DisplayEnvironmentProvider(einkEnvironment) {
                 TsuyomiTheme(einkEnvironment) {
                     BrowseScreen(
+                        managementRevision = 0L,
                         state = state,
                         installedSources = emptyList(),
                         catalog = BrowseCatalogState(),
@@ -643,6 +658,7 @@ class BrowseScreenInstrumentedTest {
             DisplayEnvironmentProvider(standardEnvironment) {
                 TsuyomiTheme {
                     BrowseScreen(
+                        managementRevision = 0L,
                         state = BrowseUiState.Installed("本地候选", "0.2.38", BrowsePublisherIdentity.LOCAL_UNSIGNED),
                         installedSources = listOf(source),
                         catalog = BrowseCatalogState(),
@@ -671,6 +687,7 @@ class BrowseScreenInstrumentedTest {
             DisplayEnvironmentProvider(standardEnvironment) {
                 TsuyomiTheme {
                     BrowseScreen(
+                        managementRevision = 0L,
                         state = BrowseUiState.Approval(
                             sourceName = "官方来源",
                             sourceId = "org.tsuyomi.wenku8",
@@ -698,10 +715,31 @@ class BrowseScreenInstrumentedTest {
         }
 
         composeRule.onNodeWithText("确认安装").assertIsNotEnabled()
-        composeRule.onNodeWithText("此前安装的本地未签名来源已经卸载", substring = true)
+        composeRule.onNode(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Checkbox))
             .performScrollTo().assertIsDisplayed().assertIsOff().performClick().assertIsOn()
         composeRule.onNodeWithText("确认安装").performScrollTo().assertIsEnabled().performClick()
         assertEquals(listOf(Triple(false, true, false)), approvals)
+    }
+
+    @Test
+    fun signedPolicyUpdateDisclosesChangedReadsWithoutInventingAddedCapabilities() {
+        composeRule.setContent {
+            DisplayEnvironmentProvider(standardEnvironment) {
+                TsuyomiTheme {
+                    BrowseScreen(managementRevision = 0L, state = BrowseUiState.Approval(sourceName = "Modern source",
+                        sourceId = "org.tsuyomi.source.yamibo", version = "1.0.0", publisherFingerprint = "ab".repeat(32),
+                        capabilities = emptyList(), resourceLimitIncreases = emptyList(), isDowngrade = false,
+                        changedOperationScopes = listOf("source-home:read", "source-content:read"), policyChanged = true),
+                        installedSources = emptyList(), catalog = BrowseCatalogState(), onRequestImport = {},
+                        onApproveInstall = { _, _, _ -> }, onApproveUnsigned = { _, _, _ -> },
+                        onDismissApproval = {}, onDismissFailure = {}, onCatalogAction = {}, onSourceAction = {})
+                }
+            }
+        }
+        composeRule.onNodeWithText("展开授权差异", substring = true).performScrollTo().performClick()
+        composeRule.onNodeWithText("读取范围变更：来源首页").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("读取范围变更：书籍详情、目录与正文（只读）").performScrollTo().assertIsDisplayed()
+        composeRule.onAllNodesWithText("新增：", substring = true).assertCountEquals(0)
     }
 
     @Test
@@ -713,6 +751,7 @@ class BrowseScreenInstrumentedTest {
             DisplayEnvironmentProvider(standardEnvironment) {
                 TsuyomiTheme {
                     BrowseScreen(
+                        managementRevision = 0L,
                         state = BrowseUiState.PublisherKeyRequired(
                             keyId = "publisher-key-7",
                             problem = "未配置此发布者公钥",
@@ -764,6 +803,7 @@ class BrowseScreenInstrumentedTest {
             DisplayEnvironmentProvider(standardEnvironment) {
                 TsuyomiTheme {
                     BrowseScreen(
+                        managementRevision = 0L,
                         state = BrowseUiState.Empty,
                         installedSources = emptyList(),
                         catalog = BrowseCatalogState(
@@ -800,18 +840,30 @@ class BrowseScreenInstrumentedTest {
             repositoryName = "官方书库",
             official = true,
         ).copy(installedVersion = "0.2.38", updateAvailable = true, identityConflict = true)
+        val normalUpdate = catalogItem(
+            sourceId = "org.tsuyomi.source.signed",
+            name = "可更新的来源",
+            repositoryId = source.repositoryId,
+            repositoryName = source.repositoryName,
+            official = true,
+        ).copy(installedVersion = "0.9.0", updateAvailable = true)
         val actions = mutableListOf<BrowseCatalogAction>()
         composeRule.setContent {
             DisplayEnvironmentProvider(standardEnvironment) {
                 TsuyomiTheme {
                     BrowseScreen(
+                        managementRevision = 0L,
                         state = BrowseUiState.Installed("Wenku8", "0.2.38", BrowsePublisherIdentity.LOCAL_UNSIGNED),
-                        installedSources = listOf(installedSource(
-                            sourceId = source.sourceId,
-                            name = "Wenku8",
-                            homeAvailable = true,
-                        ).copy(publisherIdentity = BrowsePublisherIdentity.LOCAL_UNSIGNED)),
-                        catalog = BrowseCatalogState(status = BrowseCatalogStatus.READY, items = listOf(source)),
+                        installedSources = listOf(
+                            installedSource(source.sourceId, source.name, homeAvailable = true).copy(
+                                version = requireNotNull(source.installedVersion),
+                                publisherIdentity = BrowsePublisherIdentity.LOCAL_UNSIGNED,
+                            ),
+                            installedSource(normalUpdate.sourceId, normalUpdate.name, homeAvailable = true).copy(
+                                version = requireNotNull(normalUpdate.installedVersion),
+                            ),
+                        ),
+                        catalog = BrowseCatalogState(status = BrowseCatalogStatus.READY, items = listOf(source, normalUpdate)),
                         onRequestImport = {},
                         onApproveInstall = { _, _, _ -> },
                         onApproveUnsigned = { _, _, _ -> error("Unexpected unsigned approval") },
@@ -825,10 +877,23 @@ class BrowseScreenInstrumentedTest {
         }
 
         composeRule.onNodeWithText("可安装").performClick()
-        composeRule.onNodeWithText("需先卸载当前来源").assertIsDisplayed().assertIsNotEnabled()
-        composeRule.onNodeWithText("Wenku8").performClick()
-        composeRule.onNodeWithText("仓库中的已签名包不能直接覆盖", substring = true).assertIsDisplayed()
-        assertEquals(emptyList<BrowseCatalogAction>(), actions)
+        composeRule.onNodeWithTag("browse-catalog-install-${source.repositoryId}-${source.sourceId}")
+            .assertIsDisplayed().assertIsNotEnabled().performTouchInput { click() }
+        composeRule.runOnIdle { assertEquals(emptyList<BrowseCatalogAction>(), actions) }
+        // A native tap on the disabled install region may open the containing details row.
+        if (!composeRule.onNodeWithText("来源详情").isDisplayed()) {
+            composeRule.onNodeWithText(source.name).performClick()
+        }
+        composeRule.onNodeWithText(source.publisherFingerprint).performScrollTo().assertIsDisplayed()
+        val conflictGuidance = InstrumentationRegistry.getInstrumentation().targetContext
+            .getString(R.string.browse_catalog_identity_conflict_message)
+        composeRule.onNodeWithText(conflictGuidance).performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("关闭").performClick()
+        composeRule.onNodeWithTag("browse-catalog-install-${normalUpdate.repositoryId}-${normalUpdate.sourceId}")
+            .assertIsEnabled().performTouchInput { click() }
+        composeRule.runOnIdle {
+            assertEquals(listOf(BrowseCatalogAction.Install(normalUpdate.sourceId, normalUpdate.repositoryId)), actions)
+        }
     }
 
     @Test
@@ -847,6 +912,7 @@ class BrowseScreenInstrumentedTest {
             DisplayEnvironmentProvider(standardEnvironment) {
                 TsuyomiTheme {
                     BrowseScreen(
+                        managementRevision = 0L,
                         state = state,
                         installedSources = emptyList(),
                         catalog = BrowseCatalogState(),
@@ -900,6 +966,7 @@ class BrowseScreenInstrumentedTest {
             DisplayEnvironmentProvider(standardEnvironment) {
                 TsuyomiTheme {
                     BrowseScreen(
+                        managementRevision = 0L,
                         state = BrowseUiState.Empty,
                         installedSources = emptyList(),
                         catalog = catalog,
@@ -966,6 +1033,7 @@ class BrowseScreenInstrumentedTest {
             DisplayEnvironmentProvider(standardEnvironment) {
                 TsuyomiTheme {
                     BrowseScreen(
+                        managementRevision = 0L,
                         state = BrowseUiState.Empty,
                         installedSources = emptyList(),
                         catalog = catalog,
@@ -1005,6 +1073,95 @@ class BrowseScreenInstrumentedTest {
         composeRule.onNodeWithText("移除仓库").performClick()
         composeRule.onNodeWithText("关闭").assertIsDisplayed()
         assertEquals(listOf(BrowseCatalogAction.RemoveSubscription("third-party")), actions)
+    }
+
+    @Test
+    fun unavailableSourceIsRemovalOnlyAndConfirmationKeepsExactOriginalTarget() {
+        unavailableSourceManagement(standardEnvironment)
+    }
+
+    @Test
+    fun einkUnavailableSourceIsRemovalOnlyAndConfirmationCanBeCancelled() {
+        unavailableSourceManagement(standardEnvironment.copy(
+            preferences = standardEnvironment.preferences.copy(displayPreference = DisplayPreference.EINK),
+            effectiveProfile = DisplayProfile.EINK,
+            decisionReason = DisplayDecisionReason.MANUAL_EINK,
+            motionPolicy = MotionPolicy.INSTANT,
+        ))
+    }
+
+    private fun unavailableSourceManagement(environment: DisplayEnvironment) {
+        val sourceId = "org.tsuyomi.source.unavailable"
+        var unavailable by mutableStateOf(listOf(sourceId))
+        var installed by mutableStateOf(emptyList<BrowseInstalledSource>())
+        var state by mutableStateOf<BrowseUiState>(BrowseUiState.Empty)
+        var revision by mutableStateOf(11L)
+        val actions = mutableListOf<BrowseSourceAction>()
+        composeRule.setContent {
+            DisplayEnvironmentProvider(environment) {
+                TsuyomiTheme(environment) {
+                    BrowseScreen(
+                        state = state,
+                        installedSources = installed,
+                        unavailableSourceIds = unavailable,
+                        managementRevision = revision,
+                        catalog = BrowseCatalogState(),
+                        onRequestImport = { error("Unavailable source is not an empty installation") },
+                        onApproveInstall = { _, _, _ -> error("Unavailable source cannot activate") },
+                        onApproveUnsigned = { _, _, _ -> error("Unavailable source cannot activate") },
+                        onDismissApproval = {}, onDismissFailure = { state = BrowseUiState.Empty }, onCatalogAction = {},
+                        onSourceAction = { actions += it },
+                    )
+                }
+            }
+        }
+        composeRule.onNodeWithText(sourceId).assertIsDisplayed()
+        composeRule.onNodeWithText("此来源当前不可用").assertIsDisplayed()
+        listOf("进入来源", "搜索此来源", "网站收藏", "来源信息", "启用来源", "允许拉取网站收藏", "尚无可用内容源")
+            .forEach { composeRule.onAllNodesWithText(it).assertCountEquals(0) }
+        composeRule.onNodeWithText("卸载来源").performClick()
+        composeRule.onNodeWithText("取消").performClick()
+        assertTrue(actions.isEmpty())
+        composeRule.onNodeWithText("卸载来源").performClick()
+        composeRule.runOnIdle {
+            unavailable = emptyList()
+            installed = listOf(installedSource(sourceId, "替换后的已验证来源", homeAvailable = true))
+            revision = 12L
+        }
+        // A newly verified replacement must not substitute its name or revision into the open dialog.
+        composeRule.onNodeWithText("卸载“$sourceId”后，书架中的书籍与阅读进度会保留；该来源的在线内容将暂时不可用。").assertIsDisplayed()
+        composeRule.onNodeWithText("卸载来源").performClick()
+        assertEquals(listOf(BrowseSourceAction.Uninstall(sourceId, 11L)), actions)
+        composeRule.runOnIdle {
+            state = BrowseUiState.Failure(BrowseInstallFailure.EXPIRED_APPROVAL, staleUninstallSourceId = sourceId)
+        }
+        composeRule.onNodeWithText("未卸载“$sourceId”：来源列表已更新。请刷新列表后重新打开该来源的卸载确认。").assertIsDisplayed()
+        composeRule.onAllNodesWithText("重新选择文件").assertCountEquals(0)
+        composeRule.onNodeWithText("关闭提示").performClick()
+        composeRule.onNodeWithText("替换后的已验证来源").assertIsDisplayed()
+    }
+
+    @Test
+    fun committedRemovalCleanupFailureDoesNotOfferAnInstallRetryOrClaimArchivePreserved() {
+        var importRequests = 0
+        var dismissals = 0
+        composeRule.setContent {
+            DisplayEnvironmentProvider(standardEnvironment) {
+                TsuyomiTheme {
+                    BrowseScreen(state = BrowseUiState.Failure(BrowseInstallFailure.INSTALL,
+                        removedSourceId = "org.tsuyomi.source.removed"), managementRevision = 2L,
+                        installedSources = emptyList(), catalog = BrowseCatalogState(),
+                        onRequestImport = { importRequests++ }, onApproveInstall = { _, _, _ -> },
+                        onApproveUnsigned = { _, _, _ -> }, onDismissApproval = {}, onDismissFailure = { dismissals++ },
+                        onCatalogAction = {}, onSourceAction = {})
+                }
+            }
+        }
+        composeRule.onNodeWithText("来源“org.tsuyomi.source.removed”已卸载；后续清理未完成。书籍、阅读进度与已保存的登录凭据仍保留。").assertIsDisplayed()
+        composeRule.onAllNodesWithText("重新选择文件").assertCountEquals(0)
+        composeRule.onNodeWithText("关闭提示").performClick()
+        assertEquals(0, importRequests)
+        assertEquals(1, dismissals)
     }
 
     private companion object {

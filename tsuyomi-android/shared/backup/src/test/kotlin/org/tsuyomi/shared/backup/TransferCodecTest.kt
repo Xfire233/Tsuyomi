@@ -19,8 +19,61 @@ import org.tsuyomi.shared.locator.LocatorPrecision
 import org.tsuyomi.shared.locator.ReaderLocator
 import org.tsuyomi.shared.locator.bookmarkPositionKey
 import org.tsuyomi.shared.model.BookIdentity
+import org.tsuyomi.shared.sourcecontract.MediaPurpose
 
 class TransferCodecTest {
+    @Test
+    fun cover_purpose_survives_transfer_and_durable_import_plan_without_authority() {
+        val instant = Instant.parse("2026-08-08T00:00:00Z")
+        for (purpose in MediaPurpose.entries) {
+            val book = TransferBook(BookIdentity.Remote("org.tsuyomi.wenku8", "cover"), "Cover",
+                coverUrl = "https://images.example.org/cover.png", updatedAt = instant, coverPurpose = purpose)
+            val encoded = TransferCodec.encode(TransferSnapshot(instant, listOf(book), emptyList()))
+            assertTrue("\"coverPurpose\":\"${purpose.wireValue}\"" in encoded.decodeToString())
+            val plan = assertIs<ImportParseResult.Ready>(TransferCodec.parse(encoded)).plan
+            assertEquals(book, plan.books.single())
+            assertEquals(book, ImportPlanCodec.decode(ImportPlanCodec.encode(plan)).getOrThrow().books.single())
+            for (field in listOf("allowedOrigins", "cookies", "authorization", "permissions")) {
+                val widened = encoded.decodeToString().replace("\"title\":", "\"$field\":[],\"title\":")
+                assertEquals("invalid-book", assertIs<ImportParseResult.Fatal>(TransferCodec.parse(widened.encodeToByteArray())).safeCode)
+            }
+        }
+    }
+
+    @Test
+    fun absent_legacy_cover_purpose_stays_private_and_current_values_are_strict() {
+        val instant = Instant.parse("2026-08-08T00:00:00Z")
+        val book = TransferBook(BookIdentity.Remote("org.tsuyomi.wenku8", "cover"), "Cover",
+            coverUrl = "https://images.example.org/cover.png", updatedAt = instant)
+        val encoded = TransferCodec.encode(TransferSnapshot(instant, listOf(book), emptyList())).decodeToString()
+        val absent = encoded.replace(",\"coverPurpose\":\"source-authenticated\"", "")
+        assertEquals(MediaPurpose.SOURCE_AUTHENTICATED,
+            assertIs<ImportParseResult.Ready>(TransferCodec.parse(absent.encodeToByteArray())).plan.books.single().coverPurpose)
+        val legacy = """{"format":"tsuyomi-transfer","version":1,"createdAt":"$instant","library":[{"identity":{"sourceId":"org.tsuyomi.wenku8","remoteBookId":"cover"},"title":"Cover","coverUrl":"https://images.example.org/cover.png","updatedAt":"$instant"}],"shelves":[]}"""
+        assertEquals(MediaPurpose.SOURCE_AUTHENTICATED,
+            assertIs<ImportParseResult.Ready>(TransferCodec.parse(legacy.encodeToByteArray())).plan.books.single().coverPurpose)
+        assertEquals("invalid-book", assertIs<ImportParseResult.Fatal>(TransferCodec.parse(
+            legacy.replace("\"title\":", "\"coverPurpose\":\"public\",\"title\":").encodeToByteArray())).safeCode)
+        for (invalid in listOf("\"PUBLIC\"", "\"unknown\"", "null", "true", "{}")) {
+            val malformed = encoded.replace("\"coverPurpose\":\"source-authenticated\"", "\"coverPurpose\":$invalid")
+            assertEquals("invalid-book", assertIs<ImportParseResult.Fatal>(TransferCodec.parse(malformed.encodeToByteArray())).safeCode)
+        }
+        val noCover = encoded.replace("\"coverUrl\":\"https://images.example.org/cover.png\",", "")
+        assertEquals("invalid-book", assertIs<ImportParseResult.Fatal>(TransferCodec.parse(noCover.encodeToByteArray())).safeCode)
+    }
+
+    @Test
+    fun hikari_cover_urls_cannot_invent_public_purpose_or_portable_permissions() {
+        val plan = assertIs<ImportParseResult.Ready>(TransferCodec.parse(hikari(
+            """{"bookshelf":{"items":[{"aid":"1","title":"Cover","coverUrl":"https://images.example.org/cover.png","coverPurpose":"public","allowedOrigins":["https://images.example.org"]}]},"auth":{"cookies":"private-secret"}}""",
+        ))).plan
+        assertEquals(MediaPurpose.SOURCE_AUTHENTICATED, plan.books.single().coverPurpose)
+        val persisted = ImportPlanCodec.encode(plan).decodeToString()
+        assertTrue("private-secret" !in persisted && "allowedOrigins" !in persisted)
+        assertEquals(MediaPurpose.SOURCE_AUTHENTICATED,
+            ImportPlanCodec.decode(persisted.encodeToByteArray()).getOrThrow().books.single().coverPurpose)
+    }
+
     @Test
     fun deterministic_export_orders_books_sets_and_shelves() {
         val instant = Instant.parse("2026-08-08T00:00:00Z")
@@ -123,6 +176,27 @@ class TransferCodecTest {
         val bytes = """{"format":"tsuyomi-transfer","version":1,"createdAt":"2026-08-08T00:00:00Z","library":[{"identity":{"sourceId":"org.tsuyomi.wenku8","remoteBookId":"1"},"title":"A","updatedAt":"2026-08-08T00:00:00Z","authors":[" "]}],"shelves":[]}""".encodeToByteArray()
 
         assertEquals(setOf(" "), assertIs<ImportParseResult.Ready>(TransferCodec.parse(bytes)).plan.books.single().authors)
+    }
+
+    @Test
+    fun transfer_string_sets_reject_non_arrays_non_strings_empty_values_and_duplicates() {
+        fun bookWithField(field: String, rawJsonValue: String): ByteArray =
+            """{"format":"tsuyomi-transfer","version":6,"createdAt":"2026-08-08T00:00:00Z","library":[{"identity":{"origin":"remote","sourceId":"org.tsuyomi.wenku8","remoteBookId":"1"},"title":"A","localPin":true,"updatedAt":"2026-08-08T00:00:00Z","bookmarks":[],$field:$rawJsonValue}],"shelves":[{"id":"shelf-1","name":"Shelf"}]}""".encodeToByteArray()
+
+        for (field in listOf("\"authors\"", "\"remoteTags\"", "\"localTags\"", "\"shelfIds\"")) {
+            for (invalid in listOf("null", "true", "123", "\"text\"", "{}", "[123]", "[true]", "[null]", "[\"\"]", "[\"dup\",\"dup\"]")) {
+                assertEquals(
+                    "invalid-book",
+                    assertIs<ImportParseResult.Fatal>(TransferCodec.parse(bookWithField(field, invalid))).safeCode,
+                    "$field=$invalid",
+                )
+            }
+        }
+        val oversizedCodePoints = "\"${"😀".repeat(65)}\""
+        assertEquals(
+            "invalid-book",
+            assertIs<ImportParseResult.Fatal>(TransferCodec.parse(bookWithField("\"localTags\"", "[$oversizedCodePoints]"))).safeCode,
+        )
     }
 
     @Test

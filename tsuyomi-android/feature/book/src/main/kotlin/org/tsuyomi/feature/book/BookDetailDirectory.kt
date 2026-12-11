@@ -4,6 +4,7 @@
  */
 package org.tsuyomi.feature.book
 
+import android.content.res.Resources
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -23,6 +24,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
@@ -30,6 +36,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -42,13 +49,25 @@ import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.unit.dp
 import org.tsuyomi.core.ui.icons.TsuyomiIcons
 import org.tsuyomi.core.ui.theme.TsuyomiSpacing
+import org.tsuyomi.core.display.DisplayProfile
+import org.tsuyomi.core.display.LocalDisplayEnvironment
+import org.tsuyomi.core.ui.theme.accentContainer
+import org.tsuyomi.core.ui.theme.accentRowHighlight
+import org.tsuyomi.core.ui.theme.onAccentRowHighlight
+import org.tsuyomi.core.ui.theme.activeAccent
+import org.tsuyomi.core.ui.theme.instantMotion
+import org.tsuyomi.core.ui.theme.onAccentContainer
+import org.tsuyomi.core.ui.theme.rememberSystemReducedMotion
+import org.tsuyomi.core.ui.theme.tsuyomiAnimateFloatAsState
 import org.tsuyomi.core.ui.components.TsuyomiToggleChip
 import org.tsuyomi.core.ui.components.TsuyomiIconButton
 import org.tsuyomi.core.ui.components.TsuyomiButton
 import org.tsuyomi.core.ui.components.TsuyomiButtonStyle
 import org.tsuyomi.core.ui.components.TsuyomiCheckboxRow
 import org.tsuyomi.core.ui.components.TsuyomiTriStateCheckboxRow
+import org.tsuyomi.core.ui.components.TsuyomiDialog
 import org.tsuyomi.shared.sourcecontract.ReaderNavigationTarget
+import org.tsuyomi.shared.sourcecontract.SourceDirectoryUnit
 
 @Composable
 internal fun DetailVolumeHeader(
@@ -56,27 +75,36 @@ internal fun DetailVolumeHeader(
     chapterCount: Int,
     expanded: Boolean,
     onToggle: () -> Unit,
+    unit: SourceDirectoryUnit = SourceDirectoryUnit.CHAPTER,
 ) {
+    val environment = LocalDisplayEnvironment.current
+    val instant = environment.instantMotion || rememberSystemReducedMotion()
+    val chevronAngle = tsuyomiAnimateFloatAsState(if (expanded) 0f else -90f, instant, "volumeChevron")
     val state = stringResource(if (expanded) R.string.book_volume_expanded else R.string.book_volume_collapsed)
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(role = Role.Button, onClick = onToggle)
-            .heightIn(min = 52.dp)
-            .padding(start = TsuyomiSpacing.Md + 20.dp + TsuyomiSpacing.Sm, end = TsuyomiSpacing.Xs)
+            .heightIn(min = 48.dp)
+            .padding(start = TsuyomiSpacing.Md, end = TsuyomiSpacing.Xs)
             .semantics { stateDescription = state },
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(title, modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
         Text(
-            stringResource(R.string.book_chapter_count, chapterCount),
+            title,
+            modifier = Modifier.weight(1f),
+            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+            color = MaterialTheme.colorScheme.onSurface,
+        )
+        Text(
+            stringResource(if (unit == SourceDirectoryUnit.PAGE) R.string.book_page_count else R.string.book_chapter_count, chapterCount),
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Icon(
             imageVector = TsuyomiIcons.Disclosure,
             contentDescription = null,
-            modifier = Modifier.size(48.dp).padding(12.dp).rotate(if (expanded) 0f else -90f),
+            modifier = Modifier.size(48.dp).padding(12.dp).rotate(chevronAngle),
             tint = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
@@ -90,9 +118,14 @@ internal fun DetailDirectoryHeader(
     descending: Boolean,
     onToggleUnreadOnly: () -> Unit,
     onToggleOrder: () -> Unit,
+    unit: SourceDirectoryUnit = SourceDirectoryUnit.CHAPTER,
 ) {
     val filterStateDescription = stringResource(
-        if (unreadOnly) R.string.book_unread_filter_active else R.string.book_unread_filter_all,
+        when {
+            unreadOnly -> R.string.book_unread_filter_active
+            unit == SourceDirectoryUnit.PAGE -> R.string.book_unread_filter_all_pages
+            else -> R.string.book_unread_filter_all
+        },
     )
     FlowRow(
         modifier = Modifier
@@ -118,7 +151,7 @@ internal fun DetailDirectoryHeader(
                 style = MaterialTheme.typography.titleMedium,
             )
             Text(
-                stringResource(R.string.book_chapter_count, totalChapters),
+                stringResource(if (unit == SourceDirectoryUnit.PAGE) R.string.book_page_count else R.string.book_chapter_count, totalChapters),
                 modifier = Modifier.padding(start = TsuyomiSpacing.Sm),
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -141,10 +174,54 @@ internal fun DetailDirectoryHeader(
                     if (descending) R.string.book_order_descending else R.string.book_order_ascending,
                 ),
                 onClick = onToggleOrder,
+                enabled = totalChapters > 0,
                 modifier = Modifier.size(48.dp),
             )
         }
     }
+}
+
+@Composable
+fun unavailableChaptersNotice(ranges: List<IntRange>): String {
+    val first = LocalResources.current.chapterRangeLabel(ranges.first())
+    return if (ranges.size > 1) {
+        stringResource(R.string.book_unavailable_chapter_ranges_notice, first, ranges.size)
+    } else {
+        stringResource(R.string.book_unavailable_chapters_notice, first)
+    }
+}
+
+@Composable
+internal fun DetailUnavailableChapters(directory: BookDirectory) {
+    val ranges = directory.unavailableChapterRanges
+    if (ranges.isEmpty()) return
+    var detailsOpen by rememberSaveable(directory.identity.storageKey) { mutableStateOf(false) }
+    val detailsFocus = remember { FocusRequester() }
+    TsuyomiButton(
+        text = stringResource(R.string.book_unavailable_chapters_details),
+        onClick = { detailsOpen = true },
+        style = TsuyomiButtonStyle.TEXT,
+        modifier = Modifier.padding(horizontal = TsuyomiSpacing.Md).focusRequester(detailsFocus),
+    )
+    if (detailsOpen) {
+        val resources = LocalResources.current
+        val advice = stringResource(R.string.book_unavailable_chapters_advice)
+        val details = remember(resources, ranges, advice) {
+            ranges.joinToString(separator = "\n", postfix = "\n\n$advice") { resources.chapterRangeLabel(it) }
+        }
+        TsuyomiDialog(
+            onDismissRequest = { detailsOpen = false },
+            title = stringResource(R.string.book_unavailable_chapters_title),
+            text = details,
+            restoreFocusTo = detailsFocus,
+        )
+    }
+}
+
+private fun Resources.chapterRangeLabel(range: IntRange): String = if (range.first == range.last) {
+    getString(R.string.book_unavailable_chapter_number, range.first)
+} else {
+    getString(R.string.book_unavailable_chapter_range, range.first, range.last)
 }
 
 @Composable
@@ -163,16 +240,23 @@ internal fun DetailModuleHeader(icon: ImageVector, title: String) {
 }
 
 @Composable
-internal fun DetailChapterRow(item: DetailChapterItem, onSelectChapter: (ReaderNavigationTarget) -> Unit) {
+internal fun DetailChapterRow(item: DetailChapterItem, onSelectChapter: (ReaderNavigationTarget) -> Unit,
+    cacheState: DetailCacheState) {
+    val downloaded = item.downloaded || cacheState.chapters[item.chapter.contentId] == DetailChapterCachePhase.CACHED
     val status = buildList {
         if (item.updated) add(stringResource(R.string.book_chapter_updated))
         item.read?.let { add(stringResource(if (it) R.string.book_chapter_read else R.string.book_chapter_unread)) }
-        if (item.downloaded) add(stringResource(R.string.book_chapter_downloaded))
+        if (downloaded) add(stringResource(R.string.book_chapter_downloaded))
         if (item.current) add(stringResource(R.string.book_chapter_current))
     }.joinToString("，")
+    val eInk = LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        color = if (item.current) MaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.surface,
+        color = when {
+            !item.current -> MaterialTheme.colorScheme.surface
+            eInk -> MaterialTheme.colorScheme.surfaceVariant
+            else -> MaterialTheme.colorScheme.accentRowHighlight
+        },
     ) {
         Row(
             modifier = Modifier
@@ -191,11 +275,19 @@ internal fun DetailChapterRow(item: DetailChapterItem, onSelectChapter: (ReaderN
                 item.chapter.title,
                 modifier = Modifier.weight(1f),
                 style = MaterialTheme.typography.bodyMedium.copy(
-                    fontWeight = if (item.read == true) FontWeight.Normal else FontWeight.Medium,
+                    fontWeight = when {
+                        item.current -> FontWeight.Bold
+                        item.read == true -> FontWeight.Normal
+                        else -> FontWeight.Medium
+                    },
                 ),
-                color = if (item.read == true) MaterialTheme.colorScheme.outline else MaterialTheme.colorScheme.onSurface,
+                color = when {
+                    item.current && !eInk -> MaterialTheme.colorScheme.onAccentRowHighlight
+                    item.read == true -> MaterialTheme.colorScheme.outline
+                    else -> MaterialTheme.colorScheme.onSurface
+                },
             )
-            if (item.downloaded) {
+            if (downloaded) {
                 Icon(
                     TsuyomiIcons.Downloaded,
                     contentDescription = stringResource(R.string.book_chapter_downloaded),
@@ -206,12 +298,13 @@ internal fun DetailChapterRow(item: DetailChapterItem, onSelectChapter: (ReaderN
                 Surface(
                     modifier = Modifier.padding(start = TsuyomiSpacing.Xs),
                     shape = MaterialTheme.shapes.small,
-                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    color = if (eInk) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.accentContainer,
+                    contentColor = if (eInk) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onAccentRowHighlight,
                 ) {
                     Text(
                         stringResource(R.string.book_current_badge),
                         modifier = Modifier.padding(horizontal = TsuyomiSpacing.Sm, vertical = 2.dp),
-                        style = MaterialTheme.typography.labelSmall,
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
                     )
                 }
             }
@@ -221,12 +314,18 @@ internal fun DetailChapterRow(item: DetailChapterItem, onSelectChapter: (ReaderN
 
 @Composable
 internal fun DetailChapterMarker(item: DetailChapterItem) {
+    val eInk = LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK
     Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
         when {
-            item.updated -> Box(Modifier.size(8.dp).background(MaterialTheme.colorScheme.error, CircleShape))
-            item.read == false -> Box(Modifier.size(8.dp).background(MaterialTheme.colorScheme.primary, CircleShape))
+            item.current && !eInk -> Box(
+                Modifier
+                    .size(width = 3.dp, height = 20.dp)
+                    .background(MaterialTheme.colorScheme.activeAccent, androidx.compose.foundation.shape.RoundedCornerShape(99.dp)),
+            )
+            item.updated -> Box(Modifier.size(8.dp).background(if (eInk) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.activeAccent, CircleShape))
+            item.read == false -> Box(Modifier.size(6.dp).background(if (eInk) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f), CircleShape))
             item.read == true -> Unit
-            else -> Box(Modifier.size(8.dp).border(1.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape))
+            else -> Box(Modifier.size(6.dp).border(1.dp, MaterialTheme.colorScheme.outlineVariant, CircleShape))
         }
     }
 }
@@ -237,9 +336,12 @@ internal fun DetailCacheSelectionToolbar(
     selectableChapterIds: Set<String>,
     onCacheAction: (DetailCacheAction) -> Unit,
     focusRequester: FocusRequester,
+    hasReadableChapters: Boolean,
 ) {
     val selectedInScope = cacheState.selectedChapterIds.count { it in selectableChapterIds }
-    val selectedCount = cacheState.selectedChapterIds.count { cacheState.chapters[it] != DetailChapterCachePhase.CACHED }
+    val selectedCount = if (hasReadableChapters) {
+        cacheState.selectedChapterIds.count { cacheState.chapters[it] != DetailChapterCachePhase.CACHED }
+    } else 0
     val selectionState = when {
         selectedInScope == 0 -> ToggleableState.Off
         selectedInScope == selectableChapterIds.size -> ToggleableState.On

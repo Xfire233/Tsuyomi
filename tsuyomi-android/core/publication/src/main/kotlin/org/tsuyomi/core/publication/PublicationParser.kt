@@ -19,6 +19,7 @@ import java.util.IdentityHashMap
 import java.util.LinkedHashMap
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.CancellationException
 import org.tsuyomi.shared.librarydomain.LocalPublicationFormat
 import org.tsuyomi.shared.locator.DocumentIdentity
 import org.tsuyomi.shared.model.BookIdentity
@@ -31,6 +32,8 @@ import org.tsuyomi.shared.sourcecontract.ReaderLinkTarget
 import org.tsuyomi.shared.sourcecontract.ReaderResourceRef
 import org.tsuyomi.shared.sourcecontract.ReaderAnchorTarget
 import org.tsuyomi.shared.sourcecontract.inlineSpans
+import org.tsuyomi.shared.sourcecontract.ReaderSpan
+import org.tsuyomi.shared.sourcecontract.MAX_READER_NESTED_BLOCKS
 import org.tsuyomi.shared.sourcecontract.nestedBlocks
 
 private const val MAX_ARCHIVE_BYTES = 32L * 1024 * 1024
@@ -113,24 +116,61 @@ internal class EpubPublicationParser(
         return publication(record, catalog)
     }
 
-    private fun publication(record: PublicationAdmissionRecord, catalog: EpubCatalog): ParsedPublication = ParsedPublication(
-        publicationId = publicationId,
-        format = LocalPublicationFormat.EPUB,
-        originalSha256 = source.sha256,
-        originalSizeBytes = source.sizeBytes,
-        contentRevision = record.contentRevision,
-        options = PublicationOptions(),
-        metadata = catalog.metadata,
-        sections = catalog.sections,
-        tableOfContents = catalog.toc,
-        resources = catalog.resources,
-        compatibility = record.compatibility,
-        presentation = if (catalog.fixedSequence != null) ReaderDocumentPresentation.FIXED_IMAGE
-            else ReaderDocumentPresentation.REFLOWABLE,
-        admissionRecord = record,
-        loadSectionBlock = { contentId, identity, check -> loadSection(catalog, contentId, identity, check) },
-        openResourceStream = { reference, check -> openResource(catalog, reference, check) },
-    )
+    private fun publication(record: PublicationAdmissionRecord, catalog: EpubCatalog): ParsedPublication {
+        val resources = LinkedHashMap(catalog.resourcesByPath)
+        val segmentTargets = LinkedHashMap(catalog.segmentByFragment)
+        val segments = if (catalog.segmentedFixed) catalog.plans.values.mapIndexed { index, _ ->
+            PublicationSectionSegment(index, catalog.sections.single().contentId, "page:$index:0")
+        } else emptyList()
+        fun load(contentId: String, identity: DocumentIdentity, range: IntRange?, check: () -> Unit): ReaderDocument =
+            synchronized(resources) {
+                val stagedResources = LinkedHashMap(resources)
+                val stagedTargets = LinkedHashMap(segmentTargets)
+                val document = if (catalog.segmentedFixed) {
+                    loadFixedWindow(catalog, stagedResources, stagedTargets, contentId, identity, range ?: 0..0, check)
+                } else loadSection(catalog, stagedResources, contentId, identity, check)
+                checkCancelled(check)
+                resources.putAll(stagedResources)
+                segmentTargets.putAll(stagedTargets)
+                document
+            }
+        if (findings.isEmpty()) record.compatibility.findings.forEach { finding ->
+            retainFinding("${finding.code}\u0000${finding.contentId}\u0000${finding.blockId}", finding)
+        }
+        return ParsedPublication(
+            publicationId = publicationId,
+            format = LocalPublicationFormat.EPUB,
+            originalSha256 = source.sha256,
+            originalSizeBytes = source.sizeBytes,
+            contentRevision = record.contentRevision,
+            options = PublicationOptions(),
+            metadata = catalog.metadata,
+            sections = catalog.sections,
+            tableOfContents = catalog.toc,
+            resources = catalog.resources,
+            compatibility = record.compatibility,
+            presentation = if (catalog.fixedSequence != null || catalog.plans.values.all { it.fixedLayout })
+                ReaderDocumentPresentation.FIXED_IMAGE else ReaderDocumentPresentation.REFLOWABLE,
+            admissionRecord = record,
+            loadSectionBlock = { contentId, identity, check -> load(contentId, identity, null, check) },
+            openResourceStream = { reference, check -> synchronized(resources) { openResource(resources, reference, check) } },
+            resourceRecords = { synchronized(resources) { resources.values.toList() } },
+            compatibilityReport = { synchronized(resources) { compatibilityReport(findings.values) } },
+            sectionSegments = segments,
+            resolveSegment = { blockId, fragment -> synchronized(resources) {
+                val ordinal = fragment?.let(segmentTargets::get) ?: when {
+                    blockId?.startsWith("image:") == true || blockId?.startsWith("segment:") == true ->
+                        blockId.substringAfter(':').substringBefore(':').toIntOrNull()
+                    fragment?.startsWith("page:") == true -> fragment.substringAfter(':').substringBefore(':').toIntOrNull()
+                    else -> null
+                }
+                ordinal?.takeIf { it in segments.indices }
+            } },
+            loadSegmentBlock = if (catalog.segmentedFixed) { contentId, identity, range, check ->
+                load(contentId, identity, range, check)
+            } else null,
+        )
+    }
 
     fun recoverCover(
         cancelled: () -> Unit,
@@ -187,6 +227,7 @@ internal class EpubPublicationParser(
             val manifestItem = manifest.byPath[item.path]
                 ?: fail(PublicationFailureCode.MISSING_SPINE_ITEM)
             if (manifestItem.mediaType !in XHTML_TYPES) fail(PublicationFailureCode.UNSUPPORTED_SPINE_CONTENT)
+            if (!archive.has(item.path)) fail(PublicationFailureCode.MISSING_SPINE_ITEM)
             val contentId = sectionContentId(index, item.path)
             if (contentIdByPath.put(item.path, contentId) != null) {
                 fail(PublicationFailureCode.AMBIGUOUS_ARCHIVE, "Two spine entries resolve to one document path.")
@@ -199,156 +240,45 @@ internal class EpubPublicationParser(
         val resourceByPath = LinkedHashMap<String, PublicationResourceRecord>()
         val cover = resolveCover(metadataNode, manifest)
         val coverRef = cover?.let { resolveManifestResource(it, archive, resourceByPath, PublicationResourceRole.COVER, cancelled) }
-        if (coverRef is ReaderResourceRef.RemoteHttps) {
-            issue("EXTERNAL_HTTPS_RESOURCE_DISABLED", PublicationCompatibilitySeverity.RESOURCE_DISABLED,
-                "The cover is an HTTPS resource and remains disabled until this publication receives an explicit grant.")
+        // Resource bodies, stylesheets and anchors belong to the requested section, not admission.
+        val plans = sectionPlans.map { plan -> plan.copy(title = sectionTitles[plan.contentId] ?: metadata.title) }
+        val segmentedFixed = plans.all { it.fixedLayout }
+        val segmentByFragment = LinkedHashMap<String, Int>()
+        val indexByContentId = plans.mapIndexed { index, plan -> plan.contentId to index }.toMap()
+        val canonicalContentId = plans.first().contentId
+        fun fixedToc(entry: PublicationTocEntry): PublicationTocEntry {
+            val ordinal = indexByContentId.getValue(entry.contentId)
+            val fragment = entry.fragment?.let { fixedFragmentAlias(entry.contentId, it) } ?: "page:$ordinal:0"
+            segmentByFragment[fragment] = ordinal
+            return entry.copy(contentId = canonicalContentId, fragment = fragment, children = entry.children.map(::fixedToc))
         }
-        val plans = ArrayList<SectionPlan>(sectionPlans.size)
-        val anchorsByPath = LinkedHashMap<String, Map<String, ReaderAnchorTarget>>()
-        val links = ArrayList<ReaderLinkTarget.Internal>()
-        val stylesheetCatalog = StylesheetCatalog()
-        val fixedImages = LinkedHashMap<String, List<ReaderBlock.Image>>()
-        var totalXmlText = 0L
-        var totalXmlNodes = 0L
-        var totalBlocks = 0L
-        var totalAnchors = 0L
-        for (initial in sectionPlans) {
-            checkCancelled(cancelled)
-            val xmlBudget = PublicationXmlBudget()
-            val xhtml = parseXmlEntry(archive, initial.path, xmlBudget, cancelled)
-            totalXmlText += xmlBudget.textCharacters
-            totalXmlNodes += xmlBudget.nodes
-            if (totalXmlText > MAX_CATALOG_XML_TEXT || totalXmlNodes > MAX_CATALOG_XML_NODES) {
-                fail(PublicationFailureCode.XML_LIMIT)
+        val canonicalToc = if (segmentedFixed) {
+            val represented = toc.flatten().mapTo(HashSet()) { it.contentId }
+            toc.map(::fixedToc) + plans.filter { it.contentId !in represented }.map { plan ->
+                fixedToc(PublicationTocEntry(plan.title, plan.contentId, titleIsAuthored = false))
             }
-            if (xhtml.name != "html" || xhtml.namespace != XHTML_NAMESPACE) fail(PublicationFailureCode.MALFORMED_XML,
-                "A spine document is not XHTML.")
-            val body = xhtml.descendants().firstOrNull { it.name == "body" && it.namespace == XHTML_NAMESPACE }
-                ?: fail(PublicationFailureCode.MALFORMED_XML, "An XHTML spine document has no body.")
-            reportInertHeadContent(xhtml)
-            val stylesheets = loadStylesheets(xhtml, initial.path, manifest, archive, stylesheetCatalog, cancelled)
-            val section = PublicationMarkupSection(
-                contentId = initial.contentId,
-                body = body,
-                stylesheets = stylesheets,
-                resolveLink = { raw ->
-                    val target = resolveHref(initial.path, raw)
-                    if (target.external) {
-                        val https = externalHttps(target)
-                        if (https != null) ReaderLinkTarget.ExternalHttps(https) else null
-                    } else {
-                        val targetContentId = contentIdByPath[target.path]
-                        if (targetContentId == null) null else ReaderLinkTarget.Internal(
-                            targetContentId,
-                            target.fragment.takeIf(String::isNotEmpty),
-                        )
-                    }
-                },
-                resolveImage = { raw -> resolveImage(raw, initial.path, manifest, archive, resourceByPath, cancelled) },
-            )
-            val normalized = normalizer.normalize(section, cancelled)
-            normalized.findings.forEach { finding ->
-                retainFinding("${finding.code}\u0000${finding.contentId}\u0000${finding.blockId}", finding)
-            }
-            val content = normalized.blocks.ifEmpty {
-                listOf(ReaderBlock.Unsupported("empty-section", "empty-section", "This section contains no readable content."))
-            }
-            totalBlocks += indexInternalLinks(content, links)
-            totalAnchors += normalized.anchors.size
-            if (totalBlocks > MAX_CATALOG_BLOCKS || totalAnchors > MAX_CATALOG_ANCHORS) {
-                fail(PublicationFailureCode.BLOCK_LIMIT)
-            }
-            if (initial.fixedLayout) {
-                if (content.all { it is ReaderBlock.Image && it.resource is ReaderResourceRef.Local }) {
-                    fixedImages[initial.contentId] = content.filterIsInstance<ReaderBlock.Image>()
-                } else {
-                    issue("FIXED_LAYOUT_REFLOWED", PublicationCompatibilitySeverity.DEGRADED,
-                        "A fixed-layout section with non-image content is retained in the native reflowable Reader.")
-                }
-            }
-            anchorsByPath[initial.path] = normalized.anchors
-            val htmlTitle = xhtml.descendants().firstOrNull { it.name == "title" }?.let { collapse(it.textContent()) }
-            val title = sectionTitles[initial.contentId]
-                ?: normalized.firstHeading
-                ?: htmlTitle?.takeIf(String::isNotEmpty)
-                ?: metadata.title
-            plans += initial.copy(title = title, anchors = normalized.anchors)
-        }
-        val pathByContentId = contentIdByPath.entries.associate { it.value to it.key }
-        for (target in links) validateInternalTarget(target, pathByContentId, anchorsByPath)
-        val resolvedToc = validateToc(toc, pathByContentId, anchorsByPath)
-        val fixedSequence = if (plans.all { it.fixedLayout } && fixedImages.size == plans.size)
-            fixedImageSequence(plans, fixedImages) else null
-        val sections = if (fixedSequence == null) plans.mapIndexed { index, plan ->
-            PublicationSection(plan.contentId, plan.title, index, plan.linear, plan.anchors)
-        } else listOf(PublicationSection(fixedSequence.contentId, metadata.title, 0, anchors = fixedSequence.anchors))
+        } else toc
         return EpubCatalog(
             metadata.copy(cover = coverRef),
-            sections,
-            fixedSequence?.let { remapFixedToc(resolvedToc, plans, it) } ?: resolvedToc,
-            if (fixedSequence == null) plans.associateBy(SectionPlan::contentId)
-                else mapOf(fixedSequence.contentId to plans.first()),
+            if (segmentedFixed) listOf(PublicationSection(canonicalContentId, metadata.title, 0))
+                else plans.mapIndexed { index, plan -> PublicationSection(plan.contentId, plan.title, index, plan.linear) },
+            canonicalToc,
+            plans.associateBy(SectionPlan::contentId),
             contentIdByPath,
             manifest,
             resourceByPath.toMap(),
             resourceByPath.values.toList(),
             readingDirection,
-            fixedSequence,
+            fixedSequence = null,
+            lazySections = true,
+            segmentByFragment = segmentByFragment,
         )
     }
 
-    private fun fixedImageSequence(
-        plans: List<SectionPlan>,
-        sections: Map<String, List<ReaderBlock.Image>>,
-    ): FixedImageSequence {
-        val images = ArrayList<ReaderBlock.Image>()
-        val anchors = LinkedHashMap<String, ReaderAnchorTarget>()
-        val targets = LinkedHashMap<String, FixedSectionTarget>()
-        for ((sectionOrdinal, plan) in plans.withIndex()) {
-            val originalImages = sections.getValue(plan.contentId)
-            val blockIds = HashMap<String, String>(originalImages.size)
-            for ((imageOrdinal, image) in originalImages.withIndex()) {
-                if (images.size >= MAX_FIXED_IMAGES) fail(PublicationFailureCode.BLOCK_LIMIT)
-                val blockId = "image:$sectionOrdinal:$imageOrdinal"
-                val anchor = "page:$sectionOrdinal:$imageOrdinal"
-                blockIds[image.blockId] = blockId
-                images += image.copy(blockId = blockId, anchorId = anchor)
-                anchors[anchor] = ReaderAnchorTarget(blockId, 0)
-            }
-            val fragments = LinkedHashMap<String, String>()
-            for ((fragment, target) in plan.anchors) {
-                val alias = "fragment:" + sha256("${plan.contentId}\u0000$fragment".toByteArray(StandardCharsets.UTF_8)).take(32)
-                val blockId = blockIds[target.blockId] ?: fail(PublicationFailureCode.MISSING_ANCHOR)
-                anchors[alias] = ReaderAnchorTarget(blockId, target.codePointOffset)
-                fragments[fragment] = alias
-            }
-            if (anchors.size > MAX_FIXED_ANCHORS) fail(PublicationFailureCode.BLOCK_LIMIT)
-            targets[plan.contentId] = FixedSectionTarget("page:$sectionOrdinal:0", fragments)
-        }
-        return FixedImageSequence(plans.first().contentId, images, anchors, targets)
-    }
-
-    private fun remapFixedToc(
-        toc: List<PublicationTocEntry>,
-        plans: List<SectionPlan>,
-        sequence: FixedImageSequence,
-    ): List<PublicationTocEntry> {
-        fun remap(entry: PublicationTocEntry): PublicationTocEntry {
-            val target = sequence.targets.getValue(entry.contentId)
-            val fragment = entry.fragment?.let { target.fragments[it] ?: fail(PublicationFailureCode.MISSING_ANCHOR) }
-                ?: target.startAnchor
-            return entry.copy(contentId = sequence.contentId, fragment = fragment, children = entry.children.map(::remap))
-        }
-        val authoredSections = toc.flatten().mapTo(HashSet()) { it.contentId }
-        val missingPages = plans.filter { it.contentId !in authoredSections }.map { plan ->
-            PublicationTocEntry(plan.title, sequence.contentId, sequence.targets.getValue(plan.contentId).startAnchor)
-        }
-        // Preserve the authored hierarchy/order verbatim; omitted pages remain directly navigable.
-        return toc.map(::remap) + missingPages
-    }
 
     private fun loadSection(
         catalog: EpubCatalog,
+        resources: LinkedHashMap<String, PublicationResourceRecord>,
         contentId: String,
         identity: DocumentIdentity,
         cancelled: () -> Unit,
@@ -362,36 +292,196 @@ internal class EpubPublicationParser(
             return document
         }
         val plan = catalog.plans[contentId] ?: fail(PublicationFailureCode.MISSING_SPINE_ITEM)
-        return withArchive(source, cancelled) { archive ->
-            val xml = parseXmlEntry(archive, plan.path, cancelled = cancelled)
-            if (xml.name != "html" || xml.namespace != XHTML_NAMESPACE) fail(PublicationFailureCode.MALFORMED_XML)
-            val body = xml.descendants().firstOrNull { it.name == "body" && it.namespace == XHTML_NAMESPACE }
-                ?: fail(PublicationFailureCode.MALFORMED_XML)
-            val section = PublicationMarkupSection(
-                contentId,
-                body,
-                loadStylesheets(xml, plan.path, catalog.manifest, archive, StylesheetCatalog(), cancelled),
-                resolveLink = { raw -> resolveReaderLink(raw, plan.path, catalog.contentIdByPath) },
-                resolveImage = { raw -> resolveReaderImage(raw, plan.path, catalog) },
-            )
-            val normalized = normalizer.normalize(section, cancelled)
-            if (normalized.anchors != plan.anchors) fail(PublicationFailureCode.INVALID_ORIGINAL,
-                "EPUB anchors changed after admission.")
-            val blocks = normalized.blocks.ifEmpty {
-                listOf(ReaderBlock.Unsupported("empty-section", "empty-section", "This section contains no readable content."))
+        return withArchive(source, cancelled) { archive -> loadSpineSection(catalog, resources, plan, identity, archive, cancelled) }
+    }
+
+    private fun loadSpineSection(
+        catalog: EpubCatalog,
+        resources: LinkedHashMap<String, PublicationResourceRecord>,
+        plan: SectionPlan,
+        identity: DocumentIdentity,
+        archive: BoundedArchive,
+        cancelled: () -> Unit,
+    ): ReaderDocument {
+        val contentId = plan.contentId
+        val xml = parseXmlEntry(archive, plan.path, cancelled = cancelled)
+        if (xml.name != "html" || xml.namespace != XHTML_NAMESPACE) fail(PublicationFailureCode.MALFORMED_XML)
+        val body = xml.descendants().firstOrNull { it.name == "body" && it.namespace == XHTML_NAMESPACE }
+            ?: fail(PublicationFailureCode.MALFORMED_XML)
+        reportInertHeadContent(xml)
+        val section = PublicationMarkupSection(
+            contentId,
+            body,
+            loadStylesheets(xml, plan.path, catalog.manifest, archive, StylesheetCatalog(), cancelled),
+            resolveLink = { raw -> resolveReaderLink(raw, plan.path, catalog.contentIdByPath) },
+            resolveImage = { raw -> resolveImage(raw, plan.path, catalog.manifest, archive, resources, cancelled) },
+        )
+        val normalized = normalizer.normalize(section, cancelled)
+        if (!catalog.lazySections && normalized.anchors != plan.anchors) fail(PublicationFailureCode.INVALID_ORIGINAL,
+            "EPUB anchors changed after admission.")
+        val blocks = normalized.blocks.ifEmpty {
+            listOf(ReaderBlock.Unsupported("empty-section", "empty-section", "This section contains no readable content."))
+        }
+        val links = ArrayList<ReaderLinkTarget.Internal>()
+        indexInternalLinks(blocks, links)
+        for (target in links) {
+            if (target.contentId == contentId && target.fragment != null && target.fragment !in normalized.anchors) {
+                fail(PublicationFailureCode.MISSING_ANCHOR, "An internal link names an absent fragment in this section.")
             }
-            ReaderDocument(identity, plan.title, blocks, normalized.anchors, readingDirection = catalog.readingDirection,
-                kind = org.tsuyomi.shared.sourcecontract.ReaderDocumentKind.CHAPTER)
+        }
+        fun validateTargets(entries: List<PublicationTocEntry>) {
+            for (entry in entries) {
+                checkCancelled(cancelled)
+                if (entry.contentId == contentId && entry.fragment != null && entry.fragment !in normalized.anchors) {
+                    fail(PublicationFailureCode.MISSING_ANCHOR, "A TOC link names an absent fragment in this section.")
+                }
+                validateTargets(entry.children)
+            }
+        }
+        if (!catalog.segmentedFixed) validateTargets(catalog.toc)
+        val imageOnly = plan.fixedLayout && blocks.all { it is ReaderBlock.Image && it.resource is ReaderResourceRef.Local }
+        if (plan.fixedLayout && !imageOnly) {
+            issue("FIXED_LAYOUT_REFLOWED", PublicationCompatibilitySeverity.DEGRADED,
+                "A fixed-layout section with non-image content is retained in the native reflowable Reader.")
+        }
+        val title = if (catalog.lazySections) catalog.authoredTitles[contentId] ?: normalized.firstHeading
+            ?: xml.descendants().firstOrNull { it.name == "title" }?.let { collapse(it.textContent()) }?.takeIf(String::isNotEmpty)
+            ?: plan.title else plan.title
+        val document = ReaderDocument(identity, title, blocks, normalized.anchors,
+            presentation = if (imageOnly) ReaderDocumentPresentation.FIXED_IMAGE else ReaderDocumentPresentation.REFLOWABLE,
+            readingDirection = catalog.readingDirection,
+            kind = org.tsuyomi.shared.sourcecontract.ReaderDocumentKind.CHAPTER)
+        checkCancelled(cancelled)
+        normalized.findings.forEach { finding ->
+            retainFinding("${finding.code}\u0000${finding.contentId}\u0000${finding.blockId}", finding)
+        }
+        return document
+    }
+
+    private fun loadFixedWindow(
+        catalog: EpubCatalog,
+        resources: LinkedHashMap<String, PublicationResourceRecord>,
+        targets: LinkedHashMap<String, Int>,
+        contentId: String,
+        identity: DocumentIdentity,
+        range: IntRange,
+        cancelled: () -> Unit,
+    ): ReaderDocument {
+        checkCancelled(cancelled)
+        checkIdentity(catalog, contentId, identity)
+        val plans = catalog.plans.values.toList()
+        if (contentId != catalog.sections.single().contentId || range.isEmpty() || range.first < 0 || range.last >= plans.size) {
+            fail(PublicationFailureCode.MISSING_SPINE_ITEM)
+        }
+        val blocks = ArrayList<ReaderBlock>()
+        val anchors = LinkedHashMap<String, ReaderAnchorTarget>()
+        var nestedCount = 0
+        var imageCount = 0
+        return withArchive(source, cancelled) { archive ->
+            for (ordinal in range) {
+                checkCancelled(cancelled)
+                val plan = plans[ordinal]
+                val raw = loadSpineSection(catalog, resources, plan, identity, archive, cancelled)
+                val projected = projectFixedSegment(raw, catalog, plan.contentId, ordinal, targets, cancelled)
+                blocks += projected.first
+                anchors.putAll(projected.second)
+                nestedCount += projected.first.sumOf { it.nestedBlocks().size }
+                imageCount += projected.first.sumOf { root -> root.nestedBlocks().count { it is ReaderBlock.Image } }
+                if (nestedCount > MAX_READER_NESTED_BLOCKS || imageCount > MAX_FIXED_IMAGES || anchors.size > MAX_FIXED_ANCHORS) {
+                    fail(PublicationFailureCode.BLOCK_LIMIT)
+                }
+                if (targets.size > MAX_CATALOG_LINKS) fail(PublicationFailureCode.BLOCK_LIMIT)
+            }
+            for (entry in catalog.toc.flatten()) {
+                checkCancelled(cancelled)
+                val targetOrdinal = entry.fragment?.let(targets::get) ?: continue
+                if (targetOrdinal in range && entry.fragment !in anchors) {
+                    fail(PublicationFailureCode.MISSING_ANCHOR, "A fixed-layout TOC link names an absent fragment in this segment.")
+                }
+            }
+            checkCancelled(cancelled)
+            ReaderDocument(identity, catalog.metadata.title, blocks, anchors,
+                if (blocks.all { it is ReaderBlock.Image && it.resource is ReaderResourceRef.Local }) ReaderDocumentPresentation.FIXED_IMAGE
+                    else ReaderDocumentPresentation.REFLOWABLE,
+                catalog.readingDirection, org.tsuyomi.shared.sourcecontract.ReaderDocumentKind.CHAPTER)
         }
     }
 
-    private fun openResource(
+    private fun projectFixedSegment(
+        raw: ReaderDocument,
         catalog: EpubCatalog,
+        originalContentId: String,
+        ordinal: Int,
+        targets: MutableMap<String, Int>,
+        cancelled: () -> Unit,
+    ): Pair<List<ReaderBlock>, Map<String, ReaderAnchorTarget>> {
+        val ids = HashMap<String, String>()
+        var imageOrdinal = 0
+        for (root in raw.blocks) for (block in root.nestedBlocks()) {
+            checkCancelled(cancelled)
+            ids[block.blockId] = if (block is ReaderBlock.Image) "image:$ordinal:${imageOrdinal++}"
+                else "segment:$ordinal:" + sha256(block.blockId.toByteArray(StandardCharsets.UTF_8)).take(32)
+        }
+        fun alias(fragment: String): String = fixedFragmentAlias(originalContentId, fragment).also { targets[it] = ordinal }
+        fun note(id: String): String = "note:$ordinal:" + sha256(id.toByteArray(StandardCharsets.UTF_8)).take(32)
+        fun spans(values: List<ReaderSpan>): List<ReaderSpan> = values.map { span ->
+            val kind = when (val kind = span.kind) {
+                is ReaderInlineKind.NoteReference -> kind.copy(noteId = note(kind.noteId))
+                is ReaderInlineKind.Link -> {
+                    val target = kind.target as? ReaderLinkTarget.Internal
+                    val targetOrdinal = target?.let { catalog.indexByContentId[it.contentId] }
+                    if (target == null || targetOrdinal == null) kind else {
+                        val fragment = target.fragment?.let { fixedFragmentAlias(target.contentId, it) } ?: "page:$targetOrdinal:0"
+                        targets[fragment] = targetOrdinal
+                        ReaderInlineKind.Link(ReaderLinkTarget.Internal(catalog.sections.single().contentId, fragment))
+                    }
+                }
+                else -> kind
+            }
+            if (kind == span.kind) span else span.copy(kind = kind)
+        }
+        fun project(block: ReaderBlock): ReaderBlock {
+            checkCancelled(cancelled)
+            val id = ids.getValue(block.blockId)
+            val anchor = block.anchorId?.let(::alias)
+            return when (block) {
+                is ReaderBlock.Paragraph -> block.copy(blockId = id, anchorId = anchor, spans = spans(block.spans))
+                is ReaderBlock.Heading -> block.copy(blockId = id, anchorId = anchor, spans = spans(block.spans))
+                is ReaderBlock.Image -> block.copy(blockId = id, anchorId = if (raw.presentation == ReaderDocumentPresentation.FIXED_IMAGE)
+                    "page:$ordinal:${id.substringAfterLast(':')}" else anchor)
+                is ReaderBlock.Divider -> block.copy(blockId = id, anchorId = anchor)
+                is ReaderBlock.Quote -> block.copy(blockId = id, anchorId = anchor, spans = spans(block.spans))
+                is ReaderBlock.Listing -> block.copy(blockId = id, anchorId = anchor, items = block.items.map { item ->
+                    item.copy(itemId = "segment:$ordinal:" + sha256(item.itemId.toByteArray(StandardCharsets.UTF_8)).take(32), blocks = item.blocks.map(::project))
+                })
+                is ReaderBlock.Note -> block.copy(blockId = id, anchorId = anchor, noteId = note(block.noteId), blocks = block.blocks.map(::project))
+                is ReaderBlock.Table -> block.copy(blockId = id, anchorId = anchor, rows = block.rows.map { row ->
+                    row.copy(cells = row.cells.map { cell -> cell.copy(spans = spans(cell.spans)) })
+                })
+                is ReaderBlock.Post -> block.copy(blockId = id, anchorId = anchor, postId = "segment:$ordinal:${block.postId}", blocks = block.blocks.map(::project))
+                is ReaderBlock.Unsupported -> block.copy(blockId = id, anchorId = anchor)
+            }
+        }
+        val blocks = raw.blocks.map(::project)
+        val anchors = LinkedHashMap<String, ReaderAnchorTarget>()
+        anchors["page:$ordinal:0"] = ReaderAnchorTarget(blocks.first().blockId, 0)
+        if (raw.presentation == ReaderDocumentPresentation.FIXED_IMAGE) {
+            blocks.forEachIndexed { index, block -> anchors["page:$ordinal:$index"] = ReaderAnchorTarget(block.blockId, 0) }
+        }
+        raw.anchors.forEach { (fragment, target) -> anchors[alias(fragment)] = target.copy(blockId = ids.getValue(target.blockId)) }
+        return blocks to anchors
+    }
+
+    private fun fixedFragmentAlias(contentId: String, fragment: String): String =
+        "fragment:" + sha256("$contentId\u0000$fragment".toByteArray(StandardCharsets.UTF_8)).take(32)
+
+    private fun openResource(
+        resources: Map<String, PublicationResourceRecord>,
         reference: ReaderResourceRef.Local,
         cancelled: () -> Unit,
     ): InputStream {
         if (reference.publicationId != publicationId) fail(PublicationFailureCode.MISSING_RESOURCE)
-        val resource = catalog.resourcesByPath.entries.firstOrNull { it.value.reference == reference }
+        val resource = resources.entries.firstOrNull { it.value.reference == reference }
             ?: fail(PublicationFailureCode.MISSING_RESOURCE)
         val archive = BoundedArchive.open(source, cancelled)
         try {
@@ -654,7 +744,7 @@ internal class EpubPublicationParser(
             val target = item.href?.let { resolveHref(item.basePath, it) }
             if (target == null || target.external) {
                 if (target?.external == true) fail(PublicationFailureCode.EXTERNAL_RESOURCE_DENIED)
-                if (children.isNotEmpty()) children.first().copy(title = item.title, children = children)
+                if (children.isNotEmpty()) children.first().copy(title = item.title, children = children, titleIsAuthored = item.title.isNotEmpty())
                 else {
                     issue("TOC_ENTRY_WITHOUT_TARGET", PublicationCompatibilitySeverity.DEGRADED,
                         "A table-of-contents label without a target was omitted.")
@@ -664,7 +754,7 @@ internal class EpubPublicationParser(
                 val contentId = contentIds[target.path] ?: fail(PublicationFailureCode.MISSING_SPINE_ITEM,
                     "A table-of-contents target is not present in the spine.")
                 PublicationTocEntry(item.title.ifEmpty { "Section" }, contentId,
-                    target.fragment.takeIf(String::isNotEmpty), children)
+                    target.fragment.takeIf(String::isNotEmpty), children, titleIsAuthored = item.title.isNotEmpty())
             }
         }
         return resolve(raw)
@@ -690,38 +780,9 @@ internal class EpubPublicationParser(
         return navMap.elements("navPoint").map(::parsePoint)
     }
 
-    private fun validateToc(
-        entries: List<PublicationTocEntry>,
-        pathByContentId: Map<String, String>,
-        anchorsByPath: Map<String, Map<String, ReaderAnchorTarget>>,
-    ): List<PublicationTocEntry> {
-        fun walk(item: PublicationTocEntry): PublicationTocEntry {
-            val path = pathByContentId[item.contentId]
-                ?: fail(PublicationFailureCode.MISSING_SPINE_ITEM)
-            if (item.fragment != null && item.fragment !in anchorsByPath[path].orEmpty()) {
-                fail(PublicationFailureCode.MISSING_ANCHOR, "A TOC link names an absent fragment.")
-            }
-            return item.copy(children = item.children.map(::walk))
-        }
-        return entries.map(::walk)
-    }
 
-    private fun validateInternalTarget(
-        target: ReaderLinkTarget.Internal,
-        pathByContentId: Map<String, String>,
-        anchorsByPath: Map<String, Map<String, ReaderAnchorTarget>>,
-    ) {
-        val path = pathByContentId[target.contentId]
-            ?: fail(PublicationFailureCode.MISSING_SPINE_ITEM)
-        if (target.fragment != null && target.fragment !in anchorsByPath[path].orEmpty()) {
-            fail(PublicationFailureCode.MISSING_ANCHOR, "An internal link names an absent fragment.")
-        }
-    }
-
-    private fun indexInternalLinks(blocks: List<ReaderBlock>, targets: MutableList<ReaderLinkTarget.Internal>): Long {
-        var nestedCount = 0L
+    private fun indexInternalLinks(blocks: List<ReaderBlock>, targets: MutableList<ReaderLinkTarget.Internal>) {
         for (root in blocks) for (block in root.nestedBlocks()) {
-            nestedCount++
             for (span in block.inlineSpans()) {
                 val link = span.kind as? ReaderInlineKind.Link ?: continue
                 val target = link.target as? ReaderLinkTarget.Internal ?: continue
@@ -729,7 +790,6 @@ internal class EpubPublicationParser(
                 targets += target
             }
         }
-        return nestedCount
     }
 
     private fun resolveReaderLink(raw: String, basePath: String, contentIds: Map<String, String>): ReaderLinkTarget? {
@@ -739,16 +799,6 @@ internal class EpubPublicationParser(
         return ReaderLinkTarget.Internal(contentId, target.fragment.takeIf(String::isNotEmpty))
     }
 
-    private fun resolveReaderImage(raw: String, basePath: String, catalog: EpubCatalog): ReaderResourceRef? {
-        val target = resolveHref(basePath, raw)
-        if (target.external) {
-            val mediaType = mediaTypeFromUrl(target.externalUrl.orEmpty()) ?: return null
-            return validRemoteImage(target.externalUrl.orEmpty(), mediaType)?.let(ReaderResourceRef::RemoteHttps)
-        }
-        val item = catalog.manifest.byPath[target.path] ?: fail(PublicationFailureCode.MISSING_RESOURCE)
-        return catalog.resourcesByPath[target.path]?.reference
-            ?: fail(PublicationFailureCode.MISSING_RESOURCE, "Image resource was not admitted during publication indexing.")
-    }
 
     private fun reportInertHeadContent(root: PublicationMarkupElement) {
         for (element in root.descendants()) {
@@ -951,7 +1001,18 @@ internal class EpubPublicationParser(
         val resources: List<PublicationResourceRecord>,
         val readingDirection: ReaderReadingDirection,
         val fixedSequence: FixedImageSequence?,
-    )
+        val lazySections: Boolean = false,
+        val segmentByFragment: Map<String, Int> = emptyMap(),
+    ) {
+        val segmentedFixed: Boolean = lazySections && plans.isNotEmpty() && plans.values.all { it.fixedLayout }
+        val indexByContentId: Map<String, Int> = contentIdByPath.values.mapIndexed { index, id -> id to index }.toMap()
+        val authoredTitles: Map<String, String> = LinkedHashMap<String, String>().apply {
+            fun retain(entries: List<PublicationTocEntry>) {
+                for (entry in entries) { putIfAbsent(entry.contentId, entry.title); retain(entry.children) }
+            }
+            retain(toc)
+        }
+    }
     private data class RawToc(val title: String, val href: String?, val basePath: String, val children: List<RawToc>)
     private data class ResolvedHref(
         val canonical: String,
@@ -974,10 +1035,6 @@ internal class EpubPublicationParser(
         private const val MAX_IMAGE_PIXELS = 50_000_000L
         private const val MAX_STYLESHEET_BYTES = 256 * 1024
         private const val MAX_TOTAL_STYLESHEET_BYTES = 1024 * 1024
-        private const val MAX_CATALOG_XML_TEXT = 64L * 1024 * 1024
-        private const val MAX_CATALOG_XML_NODES = 2_000_000L
-        private const val MAX_CATALOG_BLOCKS = 1_000_000L
-        private const val MAX_CATALOG_ANCHORS = 250_000L
         private const val MAX_CATALOG_LINKS = 250_000
         private const val MAX_FIXED_IMAGES = 20_000
         private const val MAX_FIXED_ANCHORS = 50_000
@@ -1124,6 +1181,8 @@ private class BoundedArchive private constructor(
                 orderedEntries += item
             }
         } catch (error: PublicationParseException) {
+            throw error
+        } catch (error: CancellationException) {
             throw error
         } catch (error: Exception) {
             throw PublicationParseException(PublicationFailureCode.INVALID_ARCHIVE, cause = error)
@@ -1317,10 +1376,3 @@ private fun PublicationMarkupElement.descendants(): List<PublicationMarkupElemen
     }
     visit(this@descendants)
 }
-private fun internalLinksForCompatibility(blocks: List<ReaderBlock>): List<ReaderLinkTarget.Internal> =
-    blocks.flatMap(ReaderBlock::nestedBlocks).flatMap { block ->
-        block.inlineSpans().mapNotNull { span ->
-            val link = span.kind as? ReaderInlineKind.Link ?: return@mapNotNull null
-            link.target as? ReaderLinkTarget.Internal
-        }
-    }

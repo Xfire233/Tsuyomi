@@ -33,6 +33,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -41,16 +42,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.semantics.error
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import org.tsuyomi.core.ui.components.InfoBanner
 import org.tsuyomi.core.ui.components.TsuyomiCheckboxRow
+import org.tsuyomi.core.ui.components.SettingsSwitchRow
 import org.tsuyomi.core.ui.components.TsuyomiDialog
 import org.tsuyomi.core.ui.components.InlineStatus
 import org.tsuyomi.core.ui.components.StateView
@@ -62,6 +66,7 @@ import org.tsuyomi.core.ui.components.TsuyomiOverflowAction
 import org.tsuyomi.core.ui.components.TsuyomiStateKind
 import org.tsuyomi.core.ui.components.TsuyomiTopBar
 import org.tsuyomi.core.ui.components.TsuyomiSplitButton
+import org.tsuyomi.core.ui.components.TsuyomiSplitButtonStyle
 import org.tsuyomi.core.ui.components.TsuyomiTabOption
 import org.tsuyomi.core.ui.components.TsuyomiTabRow
 import org.tsuyomi.core.ui.components.TsuyomiTextField
@@ -77,6 +82,7 @@ import org.tsuyomi.core.ui.components.TsuyomiMeasuredTextPager
 import org.tsuyomi.core.ui.components.rememberTsuyomiMeasuredPagerState
 
 enum class BrowsePublisherIdentity { SIGNED, LOCAL_UNSIGNED }
+enum class BrowseSessionChoice { TRANSFER, CLEAR }
 
 sealed interface BrowseUiState {
     data object Empty : BrowseUiState
@@ -95,6 +101,12 @@ sealed interface BrowseUiState {
         val publisherIdentity: BrowsePublisherIdentity = BrowsePublisherIdentity.SIGNED,
         val requiresUnsignedIdentityTransition: Boolean = false,
         val requiresSignedIdentityTransition: Boolean = false,
+        val changedOperationScopes: List<String> = emptyList(),
+        val policyChanged: Boolean = false,
+        val requiresSessionChoice: Boolean = false,
+        val sessionScope: String = "",
+        val canTransferSession: Boolean = true,
+        val previousSessionPublisher: String? = null,
     ) : BrowseUiState
     data class PublisherKeyRequired(val keyId: String, val problem: String? = null) : BrowseUiState
     data class Installed(
@@ -105,6 +117,8 @@ sealed interface BrowseUiState {
     data class Failure(
         val reason: BrowseInstallFailure,
         val repositoryInstall: BrowseCatalogAction.Install? = null,
+        val removedSourceId: String? = null,
+        val staleUninstallSourceId: String? = null,
     ) : BrowseUiState
 }
 
@@ -117,6 +131,13 @@ data class BrowseInstalledSource(
     val remoteLibraryAvailable: Boolean,
     val verificationAvailable: Boolean,
     val publisherIdentity: BrowsePublisherIdentity = BrowsePublisherIdentity.SIGNED,
+    val effectiveCapabilities: Set<String> = emptySet(),
+    val sourceEnabled: Boolean = true,
+    val favoritesPullEnabled: Boolean = true,
+    val optionsLoaded: Boolean = true,
+    val optionsWorking: Boolean = false,
+    val optionsError: Boolean = false,
+    val icon: ImageVector? = null,
 )
 
 enum class BrowseInstallFailure {
@@ -204,7 +225,7 @@ sealed interface BrowseSourceAction {
     data class OpenHome(val sourceId: String) : BrowseSourceAction
     data class Search(val sourceId: String) : BrowseSourceAction
     data class OpenRemoteLibrary(val sourceId: String) : BrowseSourceAction
-    data class Uninstall(val sourceId: String) : BrowseSourceAction
+    data class Uninstall(val sourceId: String, val managementRevision: Long) : BrowseSourceAction
 }
 
 private enum class BrowseSection {
@@ -254,27 +275,35 @@ fun BrowseScreen(
     onDismissApproval: () -> Unit,
     onDismissFailure: () -> Unit,
     installedSources: List<BrowseInstalledSource>,
+    managementRevision: Long,
     modifier: Modifier = Modifier,
+    unavailableSourceIds: List<String> = emptyList(),
     catalog: BrowseCatalogState,
     onCatalogAction: (BrowseCatalogAction) -> Unit,
     onSourceAction: (BrowseSourceAction) -> Unit,
     onProvidePublisherKey: (String) -> Unit = {},
     onDismissPublisherKey: () -> Unit = {},
+    onSourceOptionChange: (sourceId: String, enabled: Boolean, favoritesPull: Boolean) -> Unit = { _, _, _ -> },
+    onSessionChoice: (BrowseSessionChoice) -> Unit = {},
 ) {
 
     BrowseScreenContent(
         state = state,
         installedSources = installedSources,
+        unavailableSourceIds = unavailableSourceIds,
+        managementRevision = managementRevision,
         catalog = catalog,
         onRequestImport = onRequestImport,
         onCatalogAction = onCatalogAction,
         onSourceAction = onSourceAction,
+        onSourceOptionChange = onSourceOptionChange,
         onApproveInstall = onApproveInstall,
         onApproveUnsigned = onApproveUnsigned,
         onDismissApproval = onDismissApproval,
         onDismissFailure = onDismissFailure,
         onProvidePublisherKey = onProvidePublisherKey,
         onDismissPublisherKey = onDismissPublisherKey,
+        onSessionChoice = onSessionChoice,
         modifier = modifier,
     )
 }
@@ -283,16 +312,20 @@ fun BrowseScreen(
 private fun BrowseScreenContent(
     state: BrowseUiState,
     installedSources: List<BrowseInstalledSource>,
+    unavailableSourceIds: List<String>,
+    managementRevision: Long,
     catalog: BrowseCatalogState,
     onRequestImport: () -> Unit,
     onCatalogAction: (BrowseCatalogAction) -> Unit,
     onSourceAction: (BrowseSourceAction) -> Unit,
+    onSourceOptionChange: (String, Boolean, Boolean) -> Unit,
     onApproveInstall: (Boolean, Boolean, Boolean) -> Unit,
     onApproveUnsigned: (Boolean, Boolean, Boolean) -> Unit,
     onDismissApproval: () -> Unit,
     onDismissFailure: () -> Unit,
     onProvidePublisherKey: (String) -> Unit,
     onDismissPublisherKey: () -> Unit,
+    onSessionChoice: (BrowseSessionChoice) -> Unit,
     modifier: Modifier,
 ) {
     var selectedKey by rememberSaveable { mutableStateOf(BrowseSection.INSTALLED.name) }
@@ -302,7 +335,9 @@ private fun BrowseScreenContent(
     val catalogScrollState = rememberLazyListState()
     var catalogQuery by rememberSaveable { mutableStateOf("") }
     var detailsSourceId by rememberSaveable { mutableStateOf<String?>(null) }
-    var uninstallSourceId by rememberSaveable { mutableStateOf<String?>(null) }
+    // Confirmation authority is ephemeral: recreation must request a new target/revision.
+    var uninstallSourceId by remember { mutableStateOf<String?>(null) }
+    var uninstallRevision by remember { mutableLongStateOf(0L) }
     var repositoryManagerVisible by rememberSaveable { mutableStateOf(false) }
     var pendingRemovalRepositoryId by rememberSaveable { mutableStateOf<String?>(null) }
     val repositoryManagerFocusRequester = remember { FocusRequester() }
@@ -329,7 +364,7 @@ private fun BrowseScreenContent(
         )
         when (state) {
             is BrowseUiState.Approval -> Column(Modifier.weight(1f).then(if (LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK) Modifier else Modifier.verticalScroll(rememberScrollState()))) {
-                ApprovalSourceCard(state, onApproveInstall, onApproveUnsigned, onDismissApproval)
+                ApprovalSourceCard(state, onApproveInstall, onApproveUnsigned, onDismissApproval, onSessionChoice)
                 Spacer(Modifier.height(TsuyomiSpacing.Lg))
             }
             is BrowseUiState.PublisherKeyRequired -> PublisherKeyRequiredCard(
@@ -342,9 +377,11 @@ private fun BrowseScreenContent(
                 BrowseSection.INSTALLED -> InstalledSourcesContent(
                     state = state,
                     installedSources = installedSources,
+                    unavailableSourceIds = unavailableSourceIds,
                     onRequestImport = onRequestImport,
                     onSourceAction = onSourceAction,
-                    onRequestUninstall = { uninstallSourceId = it },
+                    onSourceOptionChange = onSourceOptionChange,
+                    onRequestUninstall = { uninstallSourceId = it; uninstallRevision = managementRevision },
                     scrollState = installedScrollState,
                     detailsSourceId = installedDetailsSourceId,
                     onDetailsSourceIdChange = { installedDetailsSourceId = it },
@@ -375,9 +412,9 @@ private fun BrowseScreenContent(
     }
     uninstallSourceId?.let { sourceId ->
         InstalledSourceUninstallDialog(
-            source = installedSources.firstOrNull { it.sourceId == sourceId },
+            sourceId = sourceId,
             onConfirm = {
-                onSourceAction(BrowseSourceAction.Uninstall(sourceId))
+                onSourceAction(BrowseSourceAction.Uninstall(sourceId, uninstallRevision))
                 uninstallSourceId = null
             },
             onDismiss = { uninstallSourceId = null },
@@ -430,15 +467,17 @@ private fun BrowseScreenContent(
 private fun InstalledSourcesContent(
     state: BrowseUiState,
     installedSources: List<BrowseInstalledSource>,
+    unavailableSourceIds: List<String>,
     onRequestImport: () -> Unit,
     onSourceAction: (BrowseSourceAction) -> Unit,
+    onSourceOptionChange: (String, Boolean, Boolean) -> Unit,
     onRequestUninstall: (String) -> Unit,
     scrollState: LazyListState,
     detailsSourceId: String?,
     onDetailsSourceIdChange: (String?) -> Unit,
     modifier: Modifier,
 ) {
-    if (installedSources.isEmpty()) {
+    if (installedSources.isEmpty() && unavailableSourceIds.isEmpty()) {
         if (state is BrowseUiState.Preparing) {
             StateView(
                 kind = TsuyomiStateKind.LOADING,
@@ -460,14 +499,19 @@ private fun InstalledSourcesContent(
     }
 
     if (LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK) {
-        TsuyomiMeasuredPager(itemCount = installedSources.size, itemKey = { installedSources[it].sourceId }, modifier = modifier.fillMaxSize(),
+        TsuyomiMeasuredPager(itemCount = installedSources.size + unavailableSourceIds.size,
+            itemKey = { installedSources.getOrNull(it)?.sourceId ?: unavailableSourceIds[it - installedSources.size] }, modifier = modifier.fillMaxSize(),
             itemContent = { index ->
-                val source = installedSources[index]
-                InstalledSourceRow(source, { onSourceAction(BrowseSourceAction.Search(source.sourceId)) },
+                val source = installedSources.getOrNull(index)
+                if (source == null) {
+                    val sourceId = unavailableSourceIds[index - installedSources.size]
+                    UnavailableSourceRow(sourceId) { onRequestUninstall(sourceId) }
+                } else InstalledSourceRow(source, { onSourceAction(BrowseSourceAction.Search(source.sourceId)) },
                     { onSourceAction(BrowseSourceAction.OpenHome(source.sourceId)) }, { onSourceAction(BrowseSourceAction.OpenRemoteLibrary(source.sourceId)) },
                     { onDetailsSourceIdChange(source.sourceId) }, { onRequestUninstall(source.sourceId) })
             })
     } else {
+    val showSourceIcons = installedSources.any { it.icon != null }
     LazyColumn(
         modifier = modifier,
         state = scrollState,
@@ -485,7 +529,11 @@ private fun InstalledSourcesContent(
                 onOpenRemoteLibrary = { onSourceAction(BrowseSourceAction.OpenRemoteLibrary(source.sourceId)) },
                 onOpenDetails = { onDetailsSourceIdChange(source.sourceId) },
                 onRequestUninstall = { onRequestUninstall(source.sourceId) },
+                showLeadingIcon = showSourceIcons,
             )
+        }
+        items(unavailableSourceIds, key = { it }, contentType = { "unavailable-source" }) { sourceId ->
+            UnavailableSourceRow(sourceId) { onRequestUninstall(sourceId) }
         }
     }
     }
@@ -493,6 +541,7 @@ private fun InstalledSourcesContent(
         InstalledSourceDetailsDialog(
             source = source,
             onDismiss = { onDetailsSourceIdChange(null) },
+            onSourceOptionChange = onSourceOptionChange,
         )
     }
 }
@@ -506,10 +555,11 @@ private fun InstallMutationBanner(
 ) {
     val text = when (state) {
         is BrowseUiState.Preparing -> stringResource(R.string.browse_install_progress, state.fileName)
-        is BrowseUiState.Failure -> stringResource(
-            R.string.browse_install_failure_banner,
-            installFailureMessage(state.reason),
-        )
+        is BrowseUiState.Failure -> when {
+            state.staleUninstallSourceId != null -> stringResource(R.string.browse_source_uninstall_stale, state.staleUninstallSourceId)
+            state.removedSourceId != null -> stringResource(R.string.browse_source_removed_cleanup_failed, state.removedSourceId)
+            else -> stringResource(R.string.browse_install_failure_banner, installFailureMessage(state.reason))
+        }
         else -> return
     }
     val failure = state as? BrowseUiState.Failure
@@ -526,6 +576,11 @@ private fun InstallMutationBanner(
             failure?.let { failed ->
                 val repositoryInstall = failed.repositoryInstall
                 when {
+                    failed.removedSourceId != null || failed.staleUninstallSourceId != null -> TsuyomiButton(
+                        text = stringResource(R.string.browse_dismiss_failure_action),
+                        onClick = onDismissFailure,
+                        style = TsuyomiButtonStyle.TEXT,
+                    )
                     repositoryInstall != null && failed.reason.isRetryableDownloadFailure -> TsuyomiButton(
                         text = stringResource(R.string.browse_retry_download_action),
                         onClick = { onCatalogAction(repositoryInstall) },
@@ -553,6 +608,34 @@ private fun InstallMutationBanner(
 }
 
 @Composable
+private fun UnavailableSourceRow(sourceId: String, onRequestUninstall: () -> Unit) {
+    if (LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK) {
+        TsuyomiMeasuredPager(itemCount = 3, itemKey = { "$sourceId:unavailable:$it" }, fillViewport = false,
+            itemContent = { index -> when (index) {
+                0 -> BrowsePagedText(sourceId)
+                1 -> BrowsePagedText(stringResource(R.string.browse_source_unavailable))
+                else -> TsuyomiButton(stringResource(R.string.browse_source_uninstall_action), onRequestUninstall,
+                    style = TsuyomiButtonStyle.TEXT)
+            } })
+        return
+    }
+    FlowRow(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = TsuyomiSpacing.Md, vertical = TsuyomiSpacing.Xs),
+        horizontalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Sm),
+        verticalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Xs),
+    ) {
+        Column(Modifier.heightIn(min = 48.dp).widthIn(min = 120.dp).weight(1f), verticalArrangement = Arrangement.Center) {
+            Text(sourceId, style = MaterialTheme.typography.titleSmall)
+            Text(stringResource(R.string.browse_source_unavailable), style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        TsuyomiButton(stringResource(R.string.browse_source_uninstall_action), onRequestUninstall,
+            style = TsuyomiButtonStyle.TEXT)
+    }
+    HorizontalDivider(Modifier.padding(horizontal = TsuyomiSpacing.Md))
+}
+
+@Composable
 private fun InstalledSourceRow(
     source: BrowseInstalledSource,
     onSearch: () -> Unit,
@@ -560,13 +643,15 @@ private fun InstalledSourceRow(
     onOpenRemoteLibrary: () -> Unit,
     onOpenDetails: () -> Unit,
     onRequestUninstall: () -> Unit,
+    showLeadingIcon: Boolean = false,
 ) {
-    val primaryAction = if (source.homeAvailable) onOpenHome else onSearch
+    val primaryAction = if (!source.sourceEnabled) onOpenDetails else if (source.homeAvailable) onOpenHome else onSearch
     if (LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK) {
         TsuyomiMeasuredPager(itemCount = 3, itemKey = { "${source.sourceId}:$it" }, fillViewport = false,
             itemContent = { index -> when (index) {
                 0 -> TsuyomiMenuItem(source.name, primaryAction, modifier = Modifier.testTag("browse-source-identity-${source.sourceId}"))
-                1 -> BrowsePagedText(if (source.publisherIdentity == BrowsePublisherIdentity.LOCAL_UNSIGNED) stringResource(R.string.browse_installed_unsigned_version, source.version) else source.version)
+                1 -> BrowsePagedText(if (!source.sourceEnabled) stringResource(R.string.browse_source_disabled)
+                    else if (source.publisherIdentity == BrowsePublisherIdentity.LOCAL_UNSIGNED) stringResource(R.string.browse_installed_unsigned_version, source.version) else source.version)
                 else -> InstalledSourceEntryButton(source, primaryAction, onSearch, onOpenRemoteLibrary, onOpenDetails, onRequestUninstall)
             } })
         return
@@ -578,15 +663,28 @@ private fun InstalledSourceRow(
         horizontalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Sm),
         verticalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Xs),
     ) {
-        Column(
+        Row(
             modifier = Modifier
                 .heightIn(min = 48.dp)
                 .widthIn(min = 120.dp)
                 .weight(1f)
                 .clickable(role = Role.Button, onClick = primaryAction)
                 .testTag("browse-source-identity-${source.sourceId}"),
-            verticalArrangement = Arrangement.Center,
+            horizontalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Md),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
+            if (showLeadingIcon) {
+                Icon(
+                    imageVector = source.icon ?: TsuyomiIcons.Mirror,
+                    contentDescription = null,
+                    modifier = Modifier.size(24.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.Center,
+            ) {
             Text(
                 source.name,
                 style = MaterialTheme.typography.titleSmall,
@@ -604,6 +702,8 @@ private fun InstalledSourceRow(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+            if (!source.sourceEnabled) Text(stringResource(R.string.browse_source_disabled), style = MaterialTheme.typography.bodySmall)
+            }
         }
         InstalledSourceEntryButton(source, primaryAction, onSearch, onOpenRemoteLibrary, onOpenDetails, onRequestUninstall)
     }
@@ -611,12 +711,19 @@ private fun InstalledSourceRow(
 }
 
 @Composable
-private fun InstalledSourceDetailsDialog(source: BrowseInstalledSource, onDismiss: () -> Unit) {
+private fun InstalledSourceDetailsDialog(source: BrowseInstalledSource, onDismiss: () -> Unit,
+    onSourceOptionChange: (String, Boolean, Boolean) -> Unit) {
     if (LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK) {
         val values = listOf(source.name, source.sourceId, source.version, source.summary,
             if (source.publisherIdentity == BrowsePublisherIdentity.LOCAL_UNSIGNED) stringResource(R.string.browse_source_details_unsigned_origin) else "") + sourceCapabilityLabels(source)
         TsuyomiDialog(onDismissRequest = onDismiss, title = stringResource(R.string.browse_source_details_title), dismissLabel = stringResource(R.string.browse_close_action),
-            body = { TsuyomiMeasuredPager(itemCount = values.size, itemKey = { "${source.sourceId}:details:$it" }, itemContent = { BrowsePagedText(values[it]) }, modifier = Modifier.fillMaxWidth().weight(1f, fill = false), fillViewport = false) })
+            body = { TsuyomiMeasuredPager(itemCount = values.size + 3, itemKey = { "${source.sourceId}:details:$it" },
+                itemContent = { index -> when (index) {
+                    0 -> SourceOptionSwitch(source, false, onSourceOptionChange)
+                    1 -> SourceOptionSwitch(source, true, onSourceOptionChange)
+                    2 -> SourceOptionsStatus(source)
+                    else -> BrowsePagedText(values[index - 3])
+                } }, modifier = Modifier.fillMaxWidth().weight(1f, fill = false), fillViewport = false) })
         return
     }
     TsuyomiDialog(
@@ -624,6 +731,9 @@ private fun InstalledSourceDetailsDialog(source: BrowseInstalledSource, onDismis
         title = stringResource(R.string.browse_source_details_title),
         dismissLabel = stringResource(R.string.browse_close_action),
         body = {
+            SourceOptionSwitch(source, false, onSourceOptionChange)
+            SourceOptionSwitch(source, true, onSourceOptionChange)
+            SourceOptionsStatus(source)
             SourceDetailField(stringResource(R.string.browse_source_details_name), source.name)
             SourceDetailField(stringResource(R.string.browse_source_details_id), source.sourceId)
             SourceDetailField(stringResource(R.string.browse_source_details_version), source.version)
@@ -652,6 +762,35 @@ private fun InstalledSourceDetailsDialog(source: BrowseInstalledSource, onDismis
 }
 
 @Composable
+private fun SourceOptionSwitch(source: BrowseInstalledSource, favoritesPull: Boolean,
+    onChange: (String, Boolean, Boolean) -> Unit) {
+    val disabledReason = when {
+        !source.optionsLoaded -> stringResource(R.string.browse_source_options_unavailable)
+        source.optionsWorking -> stringResource(R.string.browse_source_options_working)
+        favoritesPull && !source.remoteLibraryAvailable -> stringResource(R.string.browse_source_favorites_unsupported)
+        else -> null
+    }
+    SettingsSwitchRow(
+        title = stringResource(if (favoritesPull) R.string.browse_source_favorites_pull else R.string.browse_source_enabled),
+        checked = if (favoritesPull) source.favoritesPullEnabled else source.sourceEnabled,
+        onCheckedChange = { onChange(source.sourceId, it, favoritesPull) },
+        summary = stringResource(if (favoritesPull) R.string.browse_source_favorites_pull_summary else R.string.browse_source_enabled_summary),
+        enabled = disabledReason == null,
+        disabledReason = disabledReason,
+    )
+}
+
+@Composable
+private fun SourceOptionsStatus(source: BrowseInstalledSource) {
+    if (source.optionsError) {
+        val message = stringResource(R.string.browse_source_options_failed)
+        Text(message, Modifier.semantics { error(message) }, color = MaterialTheme.colorScheme.error)
+    }
+    if (!source.sourceEnabled) Text(stringResource(R.string.browse_source_disabled))
+    else if (!source.favoritesPullEnabled) Text(stringResource(R.string.browse_source_pull_disabled))
+}
+
+@Composable
 private fun SourceDetailField(label: String, value: String) {
     Text(label, style = MaterialTheme.typography.labelLarge)
     Text(
@@ -668,6 +807,19 @@ private fun sourceCapabilityLabels(source: BrowseInstalledSource): List<String> 
     if (source.homeAvailable) add(stringResource(R.string.browse_source_capabilities_home))
     if (source.remoteLibraryAvailable) add(stringResource(R.string.browse_source_capabilities_remote_library))
     if (source.verificationAvailable) add(stringResource(R.string.browse_source_capabilities_verification))
+    source.effectiveCapabilities.filter { it in setOf("source-account:read", "source-history:read", "source-forum:read", "source-content:read") }
+        .forEach { add(sourceCapabilityLabel(it)) }
+}
+
+@Composable
+private fun sourceCapabilityLabel(value: String): String = when (value) {
+    "source-home:read", "home.read" -> stringResource(R.string.browse_capability_home_read)
+    "source-account:read", "account.read" -> stringResource(R.string.browse_capability_account_read)
+    "source-history:read", "history.read" -> stringResource(R.string.browse_capability_history_read)
+    "remote-library:read", "remote-library:read:flat", "favorites.read" -> stringResource(R.string.browse_capability_favorites_read)
+    "source-forum:read", "forum.page", "forum.resolve" -> stringResource(R.string.browse_capability_forum_read)
+    "source-content:read", "detail.read", "directory.read", "chapter.read" -> stringResource(R.string.browse_capability_content_read)
+    else -> value
 }
 
 @Composable
@@ -1036,8 +1188,7 @@ private fun BrowseCatalogItemRow(
         TsuyomiMeasuredPager(itemCount = 4, itemKey = { "${catalogItemKey(item)}:$it" }, fillViewport = false,
             itemContent = { index -> when (index) {
                 0 -> TsuyomiMenuItem(item.name, onOpenDetails)
-                1 -> BrowsePagedText(stringResource(R.string.browse_catalog_row_metadata, item.version, item.language, item.repositoryName,
-                    stringResource(if (item.official) R.string.browse_catalog_repository_official else R.string.browse_catalog_repository_third_party)))
+                1 -> BrowsePagedText(catalogRowMetadataText(item))
                 2 -> BrowsePagedText(item.summary)
                 else -> TsuyomiButton(stringResource(action.label), onInstall, enabled = action.enabled, style = action.style,
                     modifier = Modifier.testTag("browse-catalog-install-${item.repositoryId}-${item.sourceId}"))
@@ -1059,16 +1210,7 @@ private fun BrowseCatalogItemRow(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    stringResource(
-                        R.string.browse_catalog_row_metadata,
-                        item.version,
-                        item.language,
-                        item.repositoryName,
-                        stringResource(
-                            if (item.official) R.string.browse_catalog_repository_official
-                            else R.string.browse_catalog_repository_third_party,
-                        ),
-                    ),
+                    catalogRowMetadataText(item),
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -1094,6 +1236,24 @@ private fun BrowseCatalogItemRow(
             )
         }
         HorizontalDivider(Modifier.padding(top = TsuyomiSpacing.Sm))
+    }
+}
+
+@Composable
+private fun catalogRowMetadataText(item: BrowseCatalogItem): String {
+    val language = when (item.language.lowercase()) {
+        "zh-cn" -> "简体中文"
+        "zh-tw", "zh-hk" -> "繁体中文"
+        else -> item.language
+    }
+    val provenance = stringResource(
+        if (item.official) R.string.browse_catalog_repository_official
+        else R.string.browse_catalog_repository_third_party,
+    )
+    return if (item.official && item.repositoryName == "官方仓库") {
+        "${item.version} · $language · ${item.repositoryName}"
+    } else {
+        stringResource(R.string.browse_catalog_row_metadata, item.version, language, item.repositoryName, provenance)
     }
 }
 
@@ -1201,7 +1361,7 @@ private fun CatalogDetailField(label: String, value: String) {
 
 @Composable
 private fun InstalledSourceUninstallDialog(
-    source: BrowseInstalledSource?,
+    sourceId: String,
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -1210,7 +1370,7 @@ private fun InstalledSourceUninstallDialog(
         title = stringResource(R.string.browse_source_uninstall_title),
         text = stringResource(
             R.string.browse_source_uninstall_message,
-            source?.name ?: source?.sourceId.orEmpty(),
+            sourceId,
         ),
         confirmLabel = stringResource(R.string.browse_source_uninstall_action),
         onConfirm = onConfirm,
@@ -1348,6 +1508,7 @@ private fun ApprovalSourceCard(
     onApprove: (Boolean, Boolean, Boolean) -> Unit,
     onApproveUnsigned: (Boolean, Boolean, Boolean) -> Unit,
     onDismiss: () -> Unit,
+    onSessionChoice: (BrowseSessionChoice) -> Unit,
 ) {
     val unsigned = state.publisherIdentity == BrowsePublisherIdentity.LOCAL_UNSIGNED
     var expanded by rememberSaveable(state.sourceId, state.version) { mutableStateOf(false) }
@@ -1356,19 +1517,26 @@ private fun ApprovalSourceCard(
     var nonOfficialConfirmed by remember(state.sourceId, state.packageSha256, state.publisherFingerprint) { mutableStateOf(false) }
     var unsignedRiskConfirmed by remember(state.sourceId, state.packageSha256) { mutableStateOf(false) }
     var identityTransitionConfirmed by remember(state.sourceId, state.packageSha256) { mutableStateOf(false) }
+    var sessionChoice by remember(state.sourceId, state.packageSha256) { mutableStateOf<BrowseSessionChoice?>(null) }
+    val chooseSession: (BrowseSessionChoice) -> Unit = { sessionChoice = it; onSessionChoice(it) }
+    val disclosures = buildList {
+        state.capabilities.forEach { add(stringResource(R.string.browse_install_added_capability, sourceCapabilityLabel(it))) }
+        state.changedOperationScopes.forEach { add(stringResource(R.string.browse_install_changed_operation_scope, sourceCapabilityLabel(it))) }
+        if (state.policyChanged && state.changedOperationScopes.isEmpty()) add(stringResource(R.string.browse_install_changed_policy))
+    }
     if (LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK) {
-        val diffCount = if (expanded) state.capabilities.size + state.resourceLimitIncreases.size else 0
-        TsuyomiMeasuredPager(itemCount = 13 + diffCount, itemKey = { "approval:${state.sourceId}:$it" }, modifier = Modifier.fillMaxSize(),
+        val diffCount = if (expanded) disclosures.size + state.resourceLimitIncreases.size else 0
+        TsuyomiMeasuredPager(itemCount = 14 + diffCount, itemKey = { "approval:${state.sourceId}:$it" }, modifier = Modifier.fillMaxSize(),
             itemContent = { index -> when {
                 index == 0 -> BrowsePagedText("${state.sourceName} ${state.version}")
                 index == 1 -> BrowsePagedText(stringResource(if (unsigned) R.string.browse_install_unsigned_candidate_summary else R.string.browse_install_candidate_summary, state.sourceId))
                 index == 2 -> if (unsigned) BrowsePagedText(stringResource(R.string.browse_install_unsigned_warning))
                 index == 3 -> BrowsePagedText(if (unsigned) stringResource(R.string.browse_install_unsigned_digest, state.packageSha256) else state.publisherFingerprint.orEmpty())
-                index == 4 -> TsuyomiButton(stringResource(if (expanded) R.string.browse_install_diff_collapse else R.string.browse_install_diff_expand, state.capabilities.size, state.resourceLimitIncreases.size), { expanded = !expanded })
+                index == 4 -> TsuyomiButton(stringResource(if (expanded) R.string.browse_install_diff_collapse else R.string.browse_install_diff_expand, disclosures.size, state.resourceLimitIncreases.size), { expanded = !expanded })
                 index in 5 until 5 + diffCount -> {
                     val diffIndex = index - 5
-                    BrowsePagedText(if (diffIndex < state.capabilities.size) stringResource(R.string.browse_install_added_capability, state.capabilities[diffIndex])
-                        else stringResource(R.string.browse_install_limit_increase, resourceLimitIncreaseLabel(state.resourceLimitIncreases[diffIndex - state.capabilities.size])))
+                    BrowsePagedText(if (diffIndex < disclosures.size) disclosures[diffIndex]
+                        else stringResource(R.string.browse_install_limit_increase, resourceLimitIncreaseLabel(state.resourceLimitIncreases[diffIndex - disclosures.size])))
                 }
                 else -> when (index - diffCount) {
                     5 -> if (state.isDowngrade) TsuyomiCheckboxRow(checked = downgradeConfirmed, onCheckedChange = { downgradeConfirmed = it }, label = stringResource(R.string.browse_approval_downgrade))
@@ -1376,11 +1544,12 @@ private fun ApprovalSourceCard(
                     7 -> if (state.requiresNonOfficialConsent) TsuyomiCheckboxRow(checked = nonOfficialConfirmed, onCheckedChange = { nonOfficialConfirmed = it }, label = stringResource(R.string.browse_approval_nonofficial), modifier = Modifier.testTag("browse-approval-nonofficial"))
                     8 -> if (unsigned) TsuyomiCheckboxRow(checked = unsignedRiskConfirmed, onCheckedChange = { unsignedRiskConfirmed = it }, label = stringResource(R.string.browse_approval_unsigned_risk), modifier = Modifier.testTag("browse-approval-unsigned-risk"))
                     9 -> if (state.requiresUnsignedIdentityTransition) TsuyomiCheckboxRow(checked = identityTransitionConfirmed, onCheckedChange = { identityTransitionConfirmed = it }, label = stringResource(R.string.browse_approval_unsigned_transition), modifier = Modifier.testTag("browse-approval-unsigned-transition"))
-                    10 -> TsuyomiButton(stringResource(R.string.browse_approval_install_action), {
+                    10 -> if (state.requiresSessionChoice) SignerSessionChoice(state, sessionChoice, chooseSession)
+                    11 -> TsuyomiButton(stringResource(R.string.browse_approval_install_action), {
                         if (unsigned) onApproveUnsigned(downgradeConfirmed, unsignedRiskConfirmed, identityTransitionConfirmed) else onApprove(downgradeConfirmed, legacyMigrationConfirmed, nonOfficialConfirmed)
-                    }, enabled = (!state.isDowngrade || downgradeConfirmed) && (!(state.isLegacyMigration || state.requiresSignedIdentityTransition) || legacyMigrationConfirmed) &&
+                    }, enabled = (!state.requiresSessionChoice || sessionChoice != null) && (!state.isDowngrade || downgradeConfirmed) && (!(state.isLegacyMigration || state.requiresSignedIdentityTransition) || legacyMigrationConfirmed) &&
                         (!state.requiresNonOfficialConsent || nonOfficialConfirmed) && (!unsigned || unsignedRiskConfirmed) && (!state.requiresUnsignedIdentityTransition || identityTransitionConfirmed))
-                    11 -> TsuyomiButton(stringResource(R.string.browse_cancel_action), onDismiss)
+                    12 -> TsuyomiButton(stringResource(R.string.browse_cancel_action), onDismiss)
                     else -> Unit
                 }
             } })
@@ -1456,9 +1625,7 @@ private fun ApprovalSourceCard(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    state.capabilities.forEach { capability ->
-                        Text(stringResource(R.string.browse_install_added_capability, capability))
-                    }
+                    disclosures.forEach { Text(it) }
                     state.resourceLimitIncreases.forEach { increase ->
                         Text(
                             stringResource(
@@ -1510,6 +1677,7 @@ private fun ApprovalSourceCard(
                     )
                 }
             }
+            if (state.requiresSessionChoice) SignerSessionChoice(state, sessionChoice, chooseSession)
             TsuyomiButton(
                 text = stringResource(R.string.browse_approval_install_action),
                 onClick = {
@@ -1517,6 +1685,7 @@ private fun ApprovalSourceCard(
                     else onApprove(downgradeConfirmed, legacyMigrationConfirmed, nonOfficialConfirmed)
                 },
                 enabled = (!state.isDowngrade || downgradeConfirmed) &&
+                    (!state.requiresSessionChoice || sessionChoice != null) &&
                     (!(state.isLegacyMigration || state.requiresSignedIdentityTransition) || legacyMigrationConfirmed) &&
                     (!state.requiresNonOfficialConsent || nonOfficialConfirmed) &&
                     (!unsigned || unsignedRiskConfirmed) &&
@@ -1530,6 +1699,25 @@ private fun ApprovalSourceCard(
                 style = TsuyomiButtonStyle.TEXT,
             )
         }
+    }
+}
+
+@Composable
+private fun SignerSessionChoice(state: BrowseUiState.Approval, choice: BrowseSessionChoice?, choose: (BrowseSessionChoice) -> Unit) {
+    Column {
+        Text(stringResource(R.string.browse_session_scope, state.sessionScope))
+        if (state.canTransferSession) {
+            state.previousSessionPublisher?.let { publisher ->
+                val label = if (publisher == "local-unsigned") stringResource(R.string.browse_source_details_unsigned_origin) else publisher
+                Text(stringResource(R.string.browse_session_transfer_publisher, label))
+            }
+            org.tsuyomi.core.ui.components.TsuyomiRadioRow(stringResource(R.string.browse_session_transfer),
+                choice == BrowseSessionChoice.TRANSFER, { choose(BrowseSessionChoice.TRANSFER) })
+        } else {
+            Text(stringResource(R.string.browse_session_transfer_unavailable))
+        }
+        org.tsuyomi.core.ui.components.TsuyomiRadioRow(stringResource(R.string.browse_session_clear),
+            choice == BrowseSessionChoice.CLEAR, { choose(BrowseSessionChoice.CLEAR) })
     }
 }
 
@@ -1563,6 +1751,12 @@ enum class BrowseResourceLimit {
     NETWORK_CONCURRENT_REQUESTS,
     NETWORK_REQUEST_TIMEOUT_MS,
     NETWORK_RESPONSE_BYTES,
+    FORUM_MAX_CANDIDATES,
+    FORUM_MAX_DISTINCT_PAGES_PER_BUILD,
+    FORUM_MAX_PHYSICAL_PAGES_PER_SPAN,
+    FORUM_MAX_POSTS_PER_OPERATION,
+    FORUM_MAX_NORMALIZED_BYTES_PER_OPERATION,
+    FORUM_DEADLINE_MS,
 }
 
 data class BrowseResourceLimitIncrease(
@@ -1580,6 +1774,12 @@ private fun resourceLimitIncreaseLabel(increase: BrowseResourceLimitIncrease): S
         BrowseResourceLimit.NETWORK_CONCURRENT_REQUESTS -> R.string.browse_approval_limit_concurrent_requests
         BrowseResourceLimit.NETWORK_REQUEST_TIMEOUT_MS -> R.string.browse_approval_limit_request_timeout
         BrowseResourceLimit.NETWORK_RESPONSE_BYTES -> R.string.browse_approval_limit_response_bytes
+        BrowseResourceLimit.FORUM_MAX_CANDIDATES -> R.string.browse_approval_limit_forum_candidates
+        BrowseResourceLimit.FORUM_MAX_DISTINCT_PAGES_PER_BUILD -> R.string.browse_approval_limit_forum_catalogue_pages
+        BrowseResourceLimit.FORUM_MAX_PHYSICAL_PAGES_PER_SPAN -> R.string.browse_approval_limit_forum_span_pages
+        BrowseResourceLimit.FORUM_MAX_POSTS_PER_OPERATION -> R.string.browse_approval_limit_forum_posts
+        BrowseResourceLimit.FORUM_MAX_NORMALIZED_BYTES_PER_OPERATION -> R.string.browse_approval_limit_forum_normalized_bytes
+        BrowseResourceLimit.FORUM_DEADLINE_MS -> R.string.browse_approval_limit_forum_deadline
     },
     increase.activeValue,
     increase.candidateValue,
@@ -1594,11 +1794,12 @@ private fun BrowsePagedText(text: String) {
 private fun InstalledSourceEntryButton(source: BrowseInstalledSource, primaryAction: () -> Unit, onSearch: () -> Unit,
     onOpenRemoteLibrary: () -> Unit, onOpenDetails: () -> Unit, onRequestUninstall: () -> Unit) {
     var expanded by rememberSaveable(source.sourceId) { mutableStateOf(false) }
-    val searchCount = if (source.homeAvailable) 1 else 0
-    val remoteCount = if (source.remoteLibraryAvailable) 1 else 0
-    TsuyomiSplitButton(text = stringResource(R.string.browse_source_enter_action), trailingIcon = TsuyomiIcons.Disclosure,
+    val searchCount = if (source.sourceEnabled && source.homeAvailable) 1 else 0
+    val remoteCount = if (source.sourceEnabled && source.remoteLibraryAvailable) 1 else 0
+    TsuyomiSplitButton(text = stringResource(if (source.sourceEnabled) R.string.browse_source_enter_action else R.string.browse_source_details_title), trailingIcon = TsuyomiIcons.Disclosure,
         trailingDescription = stringResource(R.string.browse_source_more_actions, source.name), onLeadingClick = primaryAction,
         onMenuOpen = {}, menuExpanded = expanded, onMenuExpandedChange = { expanded = it }, leadingEnabled = true,
+        style = TsuyomiSplitButtonStyle.TONAL,
         modifier = Modifier.testTag("browse-source-entry-${source.sourceId}"),
         menuItemCount = searchCount + remoteCount + 2,
         menuItemKey = { index -> when { index < searchCount -> "search"; index < searchCount + remoteCount -> "remote"; index == searchCount + remoteCount -> "details"; else -> "uninstall" } },

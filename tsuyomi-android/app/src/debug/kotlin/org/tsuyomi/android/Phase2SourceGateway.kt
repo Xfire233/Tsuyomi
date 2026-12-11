@@ -9,17 +9,22 @@ import android.provider.Settings
 import android.webkit.WebSettings
 import java.net.URI
 import java.nio.charset.Charset
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import org.tsuyomi.core.network.HostResponseHeaders
 import org.tsuyomi.core.network.HostHttpResponse
 import org.tsuyomi.core.network.HostHttpTransport
+import org.tsuyomi.core.network.HostHttpRequest
+import org.tsuyomi.core.network.HostNativeSingleHandoffTransport
+import org.tsuyomi.core.network.HostPublicResourceTransport
 import org.tsuyomi.core.network.DirectActionTokenRegistry
 import org.tsuyomi.core.network.HostNetworkGateway
 import org.tsuyomi.core.network.HostNetworkError
 import org.tsuyomi.core.network.HostNetworkException
-import org.tsuyomi.core.network.UrlConnectionHostHttpTransport
+import org.tsuyomi.core.network.OkHttpHostHttpTransport
 import org.tsuyomi.shared.sourcecontract.NetworkMethod
 import org.tsuyomi.core.webview.CapturedVerifiedPage
 import org.tsuyomi.source.extensionmanager.VerifiedHxpPackage
@@ -31,7 +36,7 @@ internal object Phase2SourceGateway {
     private val homeRequests = AtomicInteger()
     private val detailRequests = AtomicInteger()
     private val directoryRequests = AtomicInteger()
-    private val chapterRequests = AtomicInteger()
+    private val chapterRequestsById = ConcurrentHashMap<String, AtomicInteger>()
     private val liveTransportRequests = AtomicInteger()
     private val remoteLibraryReads = AtomicInteger()
     private val requireNextHomeVerification = AtomicBoolean()
@@ -42,11 +47,14 @@ internal object Phase2SourceGateway {
     private val shortUpdateBaselineDirectory = AtomicBoolean()
     private val credentialCoverFixture = AtomicReference<ByteArray?>()
     private val beforeCredentialCoverResponse = AtomicReference<(suspend () -> Unit)?>()
-    private val rejectedCredentialCovers = AtomicInteger()
     private val acceptedCredentialCovers = AtomicInteger()
 
+    /** Only the opt-in synthetic POST fixture is recorded; never stores credential headers. */
+    data class SyntheticPostSearchRequest(val sourceId: String, val url: String, val method: NetworkMethod, val body: String?)
+    private val syntheticPostSearchRequests = CopyOnWriteArrayList<SyntheticPostSearchRequest>()
+    fun syntheticPostSearchRequests(): List<SyntheticPostSearchRequest> = syntheticPostSearchRequests.toList()
+
     fun useCredentialCoverFixture(png: ByteArray, beforeResponse: (suspend () -> Unit)? = null) {
-        rejectedCredentialCovers.set(0)
         acceptedCredentialCovers.set(0)
         beforeCredentialCoverResponse.set(beforeResponse)
         credentialCoverFixture.set(png)
@@ -56,7 +64,6 @@ internal object Phase2SourceGateway {
         credentialCoverFixture.set(null)
         beforeCredentialCoverResponse.set(null)
     }
-    fun rejectedCredentialCoverCount(): Int = rejectedCredentialCovers.get()
     fun acceptedCredentialCoverCount(): Int = acceptedCredentialCovers.get()
 
     fun resetOperationCounts() {
@@ -65,7 +72,7 @@ internal object Phase2SourceGateway {
         homeRequests.set(0)
         detailRequests.set(0)
         directoryRequests.set(0)
-        chapterRequests.set(0)
+        chapterRequestsById.clear()
         liveTransportRequests.set(0)
         remoteLibraryReads.set(0)
         requireNextHomeVerification.set(false)
@@ -74,6 +81,7 @@ internal object Phase2SourceGateway {
         websiteMutations.set(0)
         appendedUpdateDirectory.set(false)
         shortUpdateBaselineDirectory.set(false)
+        syntheticPostSearchRequests.clear()
     }
 
     fun remoteLibraryReadCount(): Int = remoteLibraryReads.get()
@@ -84,7 +92,8 @@ internal object Phase2SourceGateway {
     fun homeRequestCount(): Int = homeRequests.get()
     fun detailRequestCount(): Int = detailRequests.get()
     fun directoryRequestCount(): Int = directoryRequests.get()
-    fun chapterRequestCount(): Int = chapterRequests.get()
+    fun chapterRequestCount(): Int = chapterRequestsById.values.sumOf { it.get() }
+    fun chapterRequestCount(chapterId: String): Int = chapterRequestsById[chapterId]?.get() ?: 0
     fun liveTransportRequestCount(): Int = liveTransportRequests.get()
     fun websiteMutationCount(): Int = websiteMutations.get()
     /** Test-only mode remains active through Detail and Reader until reset in the fixture teardown. */
@@ -129,11 +138,18 @@ internal object Phase2SourceGateway {
         context: Context,
         packageInfo: VerifiedHxpPackage,
         directActionTokens: DirectActionTokenRegistry,
-    ): HostNetworkGateway {
-        val liveTransport = UrlConnectionHostHttpTransport()
+    ): HostNetworkGateway = SourceGatewayFactory.create(context, packageInfo, nativeTransport(context, packageInfo), directActionTokens)
+
+    fun nativeTransport(context: Context, packageInfo: VerifiedHxpPackage): HostHttpTransport {
+        val liveTransport = OkHttpHostHttpTransport()
         val transport = HostHttpTransport { request ->
             sourceRequests.incrementAndGet()
             if (request.url.path == "/modules/article/search.php") searchRequests.incrementAndGet()
+            val syntheticPostSearch = packageInfo.manifest.sourceId.value.startsWith("org.tsuyomi.test.wenku8.search") &&
+                request.url.path == "/modules/article/search.php" && request.url.rawQuery == "fixture=read-only-post"
+            if (syntheticPostSearch) syntheticPostSearchRequests += SyntheticPostSearchRequest(
+                packageInfo.manifest.sourceId.value, request.url.toString(), request.method, request.body?.toString(Charsets.UTF_8),
+            )
             if (
                 request.url.path in setOf("/index.php", "/modules/article/toplist.php", "/modules/article/tags.php") ||
                 request.url.path.startsWith("/zt/sugoi/")
@@ -146,9 +162,11 @@ internal object Phase2SourceGateway {
             ) {
                 directoryRequests.incrementAndGet()
             }
-            val chapterRequest = request.url.path == "/modules/article/reader.php" &&
-                request.url.rawQuery.orEmpty().split('&').any { it.startsWith("cid=") }
-            if (chapterRequest) chapterRequests.incrementAndGet()
+            val chapterId = if (request.url.path == "/modules/article/reader.php") {
+                request.url.rawQuery.orEmpty().split('&').firstOrNull { it.startsWith("cid=") }?.removePrefix("cid=")
+            } else null
+            val chapterRequest = chapterId != null
+            if (chapterId != null) chapterRequestsById.computeIfAbsent(chapterId) { AtomicInteger() }.incrementAndGet()
             val priorFailedSearch = priorFailedSearchMarker(context).takeIf { it.isFile }
             if (priorFailedSearch != null) {
                 if (request.method != NetworkMethod.GET || priorFailedSearch.readText() != request.url.toString()) {
@@ -159,7 +177,8 @@ internal object Phase2SourceGateway {
             }
             if (liveTransportMarker(context).isFile) {
                 liveTransportRequests.incrementAndGet()
-                return@HostHttpTransport liveTransport.execute(request)
+                return@HostHttpTransport if (request.nativeAcceptance != null) liveTransport.executeSingleHandoff(request)
+                    else liveTransport.execute(request)
             }
             val coverBytes = credentialCoverFixture.get()
             if (coverBytes != null && request.url.path == "/files/article/image/12/1234/1234s.jpg") {
@@ -173,7 +192,7 @@ internal object Phase2SourceGateway {
                     )
                 }
                 val accepted = request.headers["cookie"].orEmpty().contains("fixture_session=accepted")
-                if (accepted) acceptedCredentialCovers.incrementAndGet() else rejectedCredentialCovers.incrementAndGet()
+                if (accepted) acceptedCredentialCovers.incrementAndGet()
                 beforeCredentialCoverResponse.get()?.invoke()
                 return@HostHttpTransport HostHttpResponse(
                     status = if (accepted) 200 else 401,
@@ -213,6 +232,8 @@ internal object Phase2SourceGateway {
             val shortBaselineDirectoryRequest = request.method == NetworkMethod.GET &&
                 request.url.toString() == APPENDED_DIRECTORY_URL
             val fixture = when {
+                syntheticPostSearch -> if (request.method == NetworkMethod.POST &&
+                    request.headers["cookie"].orEmpty().contains("fixture_session=accepted")) "search.html" else "challenge.html"
                 request.url.path == "/modules/article/addbookcase.php" -> "remote-add-applied.html"
                 request.url.path == "/modules/article/bookcase.php" && request.method == NetworkMethod.POST ->
                     "remote-add-applied.html"
@@ -220,10 +241,17 @@ internal object Phase2SourceGateway {
                     request.url.rawQuery.orEmpty().contains("cursor=page-2") ->
                     "remote-library-page-2.html"
                 request.url.path == "/modules/article/bookcase.php" -> "remote-library-page-1.html"
+                request.method == NetworkMethod.GET && request.url.path == "/modules/article/search.php" &&
+                    request.url.rawQuery.orEmpty().split('&').contains("searchkey=fixture-login-session") ->
+                    if (request.headers["cookie"].orEmpty().contains("fixture_session=accepted")) "search.html" else "login.html"
                 request.url.rawQuery.orEmpty().contains("searchkey=login") -> "login.html"
                 request.url.rawQuery.orEmpty().contains("searchkey=challenge") &&
                     (request.headers["cookie"].isNullOrBlank() ||
-                        request.headers["User-Agent"] != WebSettings.getDefaultUserAgent(context)) -> "challenge.html"
+                        if (SourceGatewayFactory.replayCapturedUserAgentOnNativeTransport(packageInfo)) {
+                            request.headers["User-Agent"] != WebSettings.getDefaultUserAgent(context)
+                        } else {
+                            request.headers["User-Agent"] != null
+                        }) -> "challenge.html"
                 request.url.path == "/index.php" -> "home-index.html"
                 request.url.path == "/zt/sugoi/2026.php" -> "home-sugoi-2026.html"
                 request.url.path in setOf("/modules/article/toplist.php", "/modules/article/tags.php") -> "home.html"
@@ -246,7 +274,19 @@ internal object Phase2SourceGateway {
             }
             fixtureResponse(context, request.url, fixture)
         }
-        return SourceGatewayFactory.create(context, packageInfo, transport, directActionTokens)
+        return object : HostHttpTransport, HostNativeSingleHandoffTransport, HostPublicResourceTransport {
+            override suspend fun execute(request: HostHttpRequest): HostHttpResponse = transport.execute(request)
+            override suspend fun executeSingleHandoff(request: HostHttpRequest): HostHttpResponse {
+                if (!liveTransportMarker(context).isFile) requireNotNull(request.nativeAcceptance).invoke()
+                return transport.execute(request)
+            }
+            override suspend fun executePublicResource(request: HostHttpRequest): HostHttpResponse {
+                require(request.method == NetworkMethod.GET && request.body == null && request.referrer == null &&
+                    request.headers.keys.all { it.equals("Accept", ignoreCase = true) })
+                return if (liveTransportMarker(context).isFile) liveTransport.executePublicResource(request)
+                    else transport.execute(request)
+            }
+        }
     }
 
     fun createSession(

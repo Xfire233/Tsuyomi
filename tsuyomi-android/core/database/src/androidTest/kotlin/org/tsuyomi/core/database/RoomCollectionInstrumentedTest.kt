@@ -4,8 +4,12 @@
  */
 package org.tsuyomi.core.database
 
+import androidx.room.withTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import java.time.Instant
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -16,6 +20,7 @@ import org.junit.runner.RunWith
 import org.tsuyomi.shared.locator.DocumentIdentity
 import org.tsuyomi.shared.locator.ReaderLocator
 import org.tsuyomi.core.database.room.ReadingProgressEntity
+import org.tsuyomi.core.database.room.UnresolvedUpdateEntity
 import org.tsuyomi.shared.librarydomain.CollectionKind
 import org.tsuyomi.shared.librarydomain.LibraryBook
 import org.tsuyomi.shared.librarydomain.LibraryCollection
@@ -23,6 +28,8 @@ import org.tsuyomi.shared.librarydomain.ReadingProgress
 import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.librarydomain.LocalPublicationFormat
 import org.tsuyomi.shared.librarydomain.LocalPublicationMetadata
+import org.tsuyomi.shared.librarydomain.RemoteMirrorBookSnapshot
+import org.tsuyomi.shared.librarydomain.UpdateResultScope
 import org.tsuyomi.shared.smartshelf.MatchMode
 import org.tsuyomi.shared.smartshelf.ProgressState
 import org.tsuyomi.shared.smartshelf.SmartPredicate
@@ -178,6 +185,37 @@ class RoomCollectionInstrumentedTest {
     }
 
     @Test
+    fun smartAuthorContainsMatchesSubstringWithoutMatchingJsonSyntax() = runBlocking {
+        val ada = BookIdentity.Remote("fixture.source", "author-ada")
+        val multi = BookIdentity.Remote("fixture.source", "author-multi")
+        val trailingSlash = BookIdentity.Remote("fixture.source", "author-slash")
+        val empty = BookIdentity.Remote("fixture.source", "author-empty")
+        val literalPercent = BookIdentity.Remote("fixture.source", "author-percent")
+        repository.addToLibrary(LibraryBook(ada, "Ada Book", Instant.EPOCH, Instant.EPOCH, authors = setOf("Ada Lovelace")))
+        repository.addToLibrary(LibraryBook(multi, "Multi Book", Instant.EPOCH, Instant.EPOCH, authors = setOf("Alice", "Bob")))
+        repository.addToLibrary(LibraryBook(trailingSlash, "Slash Book", Instant.EPOCH, Instant.EPOCH, authors = setOf("Foo\\")))
+        repository.addToLibrary(LibraryBook(empty, "Empty Book", Instant.EPOCH, Instant.EPOCH, authors = emptySet()))
+        repository.addToLibrary(LibraryBook(literalPercent, "Percent Book", Instant.EPOCH, Instant.EPOCH, authors = setOf("100%_Author")))
+
+        suspend fun matches(id: String, terms: Set<String>): List<BookIdentity> {
+            repository.createSmartCollection(
+                LibraryCollection(id, CollectionKind.SMART, id, null, 0),
+                SmartRule(root = SmartRuleNode.Predicate(SmartPredicate.AuthorContains(terms))),
+            )
+            return repository.collectionEntries(id).map { it.book.identity }
+        }
+
+        assertEquals(listOf(ada), matches("author-sub", setOf("Ada")))
+        assertEquals(listOf(ada), matches("author-last", setOf("lovelace")))
+        assertEquals(listOf(multi), matches("author-second", setOf("Bob")))
+        assertEquals(listOf(literalPercent), matches("author-like-escape", setOf("100%_")))
+        assertTrue(matches("author-bracket-open", setOf("[")).isEmpty())
+        assertTrue(matches("author-bracket-close", setOf("]")).isEmpty())
+        assertTrue(matches("author-comma", setOf(",")).isEmpty())
+        assertTrue(matches("author-quote", setOf("\"")).isEmpty())
+    }
+
+    @Test
     fun smartRulesIgnoreInvalidProgressAndRejectRulesOverTheSqlArgumentLimit() = runBlocking {
         val identity = BookIdentity.Remote("fixture.source", "invalid-smart-progress")
         repository.addToLibrary(LibraryBook(identity, "Invalid progress", Instant.EPOCH, Instant.EPOCH))
@@ -226,6 +264,70 @@ class RoomCollectionInstrumentedTest {
             }.isFailure,
         )
         assertEquals(null, database.libraryDao().collection("over-budget"))
+    }
+
+    @Test
+    fun smartUpdateRulesUseOnlyAdmittedSourceScopesWithoutSpendingRuleBinds() = runBlocking {
+        val a = UpdateResultScope.Owner("owner-a")
+        val b = UpdateResultScope.Owner("owner-b")
+        val public = UpdateResultScope.Public
+        val own = BookIdentity.Remote("private.source", "own")
+        val other = BookIdentity.Remote("private.source", "other")
+        val open = BookIdentity.Remote("public.source", "open")
+        val crossed = BookIdentity.Remote("public.source", "own")
+        val quarantined = BookIdentity.Remote("public.source", "quarantined")
+        val spoofedPublic = BookIdentity.Remote("private.source", "wrong-public")
+        val unpinned = BookIdentity.Remote("private.source", "unpinned")
+        val pinned = setOf(own, other, open, crossed, quarantined, spoofedPublic)
+        pinned.forEach { repository.addToLibrary(LibraryBook(it, it.remoteBookId, Instant.EPOCH, Instant.EPOCH)) }
+        repository.saveBook(LibraryBook(unpinned, "Unpinned", Instant.EPOCH, Instant.EPOCH))
+        listOf(own to a.key, other to b.key, open to public.key, crossed to a.key,
+            quarantined to "LEGACY_UNOWNED", spoofedPublic to public.key, unpinned to a.key,
+        ).forEach { (book, scope) ->
+            database.updateDao().upsertUnresolved(UnresolvedUpdateEntity(
+                book.sourceId, book.remoteBookId, scope, book.remoteBookId, "anchor",
+                """[{"id":"new","title":"New"}]""", """["new"]""", "[]", null, 1, 0,
+            ))
+        }
+
+        val atom = SmartRuleNode.Predicate(SmartPredicate.HasUnresolvedUpdate)
+        val bothSources = setOf(own.sourceId, open.sourceId)
+        val filters = List(14) {
+            SmartRuleNode.Predicate(SmartPredicate.SourceIn(bothSources + (1..62).map { "unused-$it" }))
+        } + SmartRuleNode.Predicate(SmartPredicate.SourceIn(bothSources + setOf("unused-a", "unused-b")))
+        val positive = SmartRule(root = SmartRuleNode.All(filters + atom))
+        val negative = SmartRule(root = SmartRuleNode.All(filters + SmartRuleNode.Not(atom)))
+        for ((id, rule) in listOf("updates" to positive, "not-updates" to negative)) {
+            assertEquals(900, SmartShelfQueryCompiler.compile(rule, Instant.EPOCH).argCount)
+            repository.createSmartCollection(LibraryCollection(id, CollectionKind.SMART, id, null, 0), rule)
+        }
+        suspend fun members(id: String, scopes: Map<String, UpdateResultScope> = emptyMap()) =
+            repository.collectionEntries(id, updateScopes = scopes).map { it.book.identity }.toSet()
+
+        val ownerA = (1..120).associate { "extra-$it" to a } + mapOf(own.sourceId to a, open.sourceId to public)
+        val ownerB = mapOf(own.sourceId to b, open.sourceId to public)
+        assertEquals(setOf(own, open), members("updates", ownerA))
+        assertEquals(pinned - setOf(own, open), members("not-updates", ownerA))
+        assertEquals(setOf(other, open), members("updates", ownerB))
+        assertEquals(pinned - setOf(other, open), members("not-updates", ownerB))
+        assertEquals(emptySet<BookIdentity>(), members("updates"))
+        assertEquals(pinned, members("not-updates"))
+
+        val concurrentA = async(Dispatchers.Default) { members("updates", ownerA) }
+        val concurrentB = async(Dispatchers.Default) { members("updates", ownerB) }
+        assertEquals(setOf(own, open), concurrentA.await())
+        assertEquals(setOf(other, open), concurrentB.await())
+
+        // Roll back after consuming a scoped query, then reuse the writer with no admitted scopes.
+        val aborted = runCatching {
+            database.withTransaction {
+                assertEquals(setOf(own, open), members("updates", ownerA))
+                throw CancellationException("abort scoped query transaction")
+            }
+        }
+        assertTrue(aborted.exceptionOrNull() is CancellationException)
+        assertEquals(emptySet<BookIdentity>(), members("updates"))
+        assertEquals(setOf(other, open), members("updates", ownerB))
     }
 
     @Test
@@ -329,5 +431,77 @@ class RoomCollectionInstrumentedTest {
         repository.createCollection(LibraryCollection("manual", CollectionKind.MANUAL, "Manual", null, 1))
         assertTrue(runCatching { repository.updateSmartCollection("manual", "Never", replacement) }.isFailure)
         assertEquals(CollectionKind.MANUAL, repository.collections().first { it.collectionId == "manual" }.kind)
+    }
+
+    @Test
+    fun smartShelfIncludesActiveOwnerMirrorMembersDeduplicatesSupportsNormalizedTagsAnd900Args() = runBlocking {
+        val ownerA = "pub/account-a"
+        val ownerB = "pub/account-b"
+        val now = Instant.ofEpochSecond(1_700_000_000L)
+        val bothId = BookIdentity.Remote("src.esj", "both")
+        val mirrorOnlyId = BookIdentity.Remote("src.esj", "mirror-only")
+        val otherOwnerId = BookIdentity.Remote("src.esj", "owner-b-book")
+
+        repository.addToLibrary(LibraryBook(bothId, "Both Local And Mirror", now.minusSeconds(10 * 86_400L), now))
+        repository.saveRemoteMirrorSnapshot(
+            RemoteMirrorReplaceRequest(
+                sourceId = "src.esj",
+                sourceName = "ESJ",
+                books = listOf(
+                    RemoteMirrorBookSnapshot(LibraryBook(bothId, "Both Local And Mirror", now, now), null),
+                    RemoteMirrorBookSnapshot(LibraryBook(mirrorOnlyId, "Mirror Only Unrated", now, now), null),
+                ),
+                targets = emptyList(),
+                updatedAt = now.minusSeconds(2 * 86_400L),
+                durableOwner = ownerA,
+            ),
+        )
+        repository.saveRemoteMirrorSnapshot(
+            RemoteMirrorReplaceRequest(
+                sourceId = "src.esj",
+                sourceName = "ESJ",
+                books = listOf(
+                    RemoteMirrorBookSnapshot(LibraryBook(otherOwnerId, "Owner B Secret", now, now), null),
+                ),
+                targets = emptyList(),
+                updatedAt = now,
+                durableOwner = ownerB,
+            ),
+        )
+        // Untouched mirror-only book can receive unpinned local tags without pinning to root shelf.
+        repository.setLocalTags(mirrorOnlyId, listOf("  ＦｕｌｌＷｉｄｔｈ  Tag "))
+        assertFalse(requireNotNull(repository.libraryEntry(mirrorOnlyId)).localMembership)
+        assertEquals(listOf(bothId), repository.libraryEntries().map { it.book.identity })
+
+        // NOT(RatingBetween(3, 5)) matches unrated mirror-only book (two-valued nullable atomic) and deduplicates `bothId`.
+        val unratedRule = SmartRule(root = SmartRuleNode.Not(SmartRuleNode.Predicate(SmartPredicate.RatingBetween(3.0, 5.0))))
+        repository.createSmartCollection(LibraryCollection("smart-unrated", CollectionKind.SMART, "Unrated", null, 0), unratedRule)
+        val activeA = mapOf("src.esj" to ownerA)
+        assertEquals(setOf(bothId, mirrorOnlyId), repository.collectionEntries("smart-unrated", now, activeMirrorOwners = activeA).map { it.book.identity }.toSet())
+        assertEquals(2, repository.collectionEntries("smart-unrated", now, activeMirrorOwners = activeA).size)
+        // Empty owner scope returns local pins only, never leaking ownerA or ownerB.
+        assertEquals(listOf(bothId), repository.collectionEntries("smart-unrated", now, activeMirrorOwners = emptyMap()).map { it.book.identity })
+
+        // AddedWithinDays(5) uses local added_at (10d ago -> false) for pinned `bothId` and first_observed_at (2d ago -> true) for `mirrorOnlyId`.
+        val recentRule = SmartRule(root = SmartRuleNode.Predicate(SmartPredicate.AddedWithinDays(5)))
+        repository.createSmartCollection(LibraryCollection("smart-recent", CollectionKind.SMART, "Recent", null, 1), recentRule)
+        assertEquals(listOf(mirrorOnlyId), repository.collectionEntries("smart-recent", now, activeMirrorOwners = activeA).map { it.book.identity })
+
+        // Normalized NFKC/lowercase local tag lookup matches unpinned mirror-only book.
+        val tagRule = SmartRule(root = SmartRuleNode.Predicate(SmartPredicate.TagContains(MatchMode.ANY, setOf("fullwidth tag"))))
+        repository.createSmartCollection(LibraryCollection("smart-tag", CollectionKind.SMART, "Tag", null, 2), tagRule)
+        assertEquals(listOf(mirrorOnlyId), repository.collectionEntries("smart-tag", now, activeMirrorOwners = activeA).map { it.book.identity })
+
+        // Full 900-argument rule (14x64 + 4 = 900 args, 16 nodes) succeeds alongside 150 active mirror owners via TEMP table (>999 SQLite param cap).
+        val sourceChunks = ((1..899).map { "pad.$it" } + "src.esj").chunked(64).map {
+            SmartRuleNode.Predicate(SmartPredicate.SourceIn(it.toCollection(linkedSetOf())))
+        }
+        val fullBudgetRule = SmartRule(root = SmartRuleNode.Any(sourceChunks))
+        repository.createSmartCollection(LibraryCollection("smart-900", CollectionKind.SMART, "900", null, 3), fullBudgetRule)
+        val manyOwners = buildMap {
+            put("src.esj", ownerA)
+            for (i in 1..149) put("pad.owner.$i", "pub/owner-$i")
+        }
+        assertEquals(setOf(bothId, mirrorOnlyId), repository.collectionEntries("smart-900", now, activeMirrorOwners = manyOwners).map { it.book.identity }.toSet())
     }
 }

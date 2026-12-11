@@ -7,6 +7,7 @@ package org.tsuyomi.shared.librarydomain
 import java.time.Instant
 import org.tsuyomi.shared.locator.ReaderLocator
 import org.tsuyomi.shared.model.BookIdentity
+import org.tsuyomi.shared.sourcecontract.MediaPurpose
 
 
 enum class LocalPublicationFormat { EPUB, TXT, MOBI, AZW3 }
@@ -72,6 +73,7 @@ data class LibraryBook(
     val status: String? = null,
     val remoteTags: Set<String> = emptySet(),
     val localPublication: LocalPublicationMetadata? = null,
+    val coverPurpose: MediaPurpose = MediaPurpose.SOURCE_AUTHENTICATED,
 ) {
     init {
         require((identity is BookIdentity.Local) == (localPublication != null)) {
@@ -120,6 +122,8 @@ data class LibraryEntry(
     /** Actual successful Reader admission, or a preserved legacy semantic progress capture. */
     val readerVisitedAt: Instant? = null,
     val localMembership: Boolean = true,
+    /** Website-mirror listed revision changed (L042-M25); never appended-chapter evidence. */
+    val sourceMetadataChanged: Boolean = false,
 )
 
 enum class RemoteReconciliationState {
@@ -127,6 +131,8 @@ enum class RemoteReconciliationState {
     IN_FLIGHT,
     CONFIRMED,
     UNRESOLVED,
+    /** A current read released the intent lock; the earlier remote outcome remains unknown. */
+    CURRENT_STATE_OBSERVED,
     CANCELLED,
 }
 
@@ -140,17 +146,29 @@ data class RemoteReconciliationRecord(
     val targetName: String? = null,
     val diagnosticId: String? = null,
     val updatedAtEpochSecond: Long,
-)
+    val packageDigest: String = "",
+    val capabilitySetFingerprint: String = "",
+    val credentialAuthority: String? = null,
+    val credentialStorageRevision: String? = null,
+    val accountId: String? = null,
+    val writeIdentityMode: String? = null,
+    val capturedOwnerGeneration: Long? = null,
+    /** Null denotes unknown historical provenance, not the currently active actor. */
+    val durableOwner: String? = null,
+    val revision: Long = 0,
+) {
+    override fun toString(): String = "RemoteReconciliationRecord(redacted)"
+}
 
 data class SourceRemotePolicy(
     val sourceId: String,
     val trustedPublisherFingerprint: String,
     val capabilitySetFingerprint: String,
     val approvedOrigin: String,
-    val addWritebackEnabled: Boolean,
-    val firstImportPromptDismissed: Boolean,
-    val removeWritebackEnabled: Boolean = false,
-    val moveWritebackEnabled: Boolean = false,
+    val sourceEnabled: Boolean = true,
+    val favoritesPullEnabled: Boolean = true,
+    val sourceEnabledRevision: Long = 0,
+    val favoritesPullRevision: Long = 0,
 )
 
 data class RemoteMirrorBinding(
@@ -173,6 +191,7 @@ data class RemoteMirrorTargetSnapshot(
 data class RemoteMirrorBookSnapshot(
     val book: LibraryBook,
     val targetId: String?,
+    val firstObservedAtEpochSecond: Long? = null,
 ) {
     init {
         require(book.identity is BookIdentity.Remote) { "Remote mirrors cannot contain local publications" }
@@ -183,6 +202,7 @@ data class RemoteMirrorSnapshot(
     val binding: RemoteMirrorBinding,
     val targets: List<RemoteMirrorTargetSnapshot>,
     val books: List<RemoteMirrorBookSnapshot>,
+    val membershipComplete: Boolean = false,
 )
 data class SourceAvailability(
     val sourceId: String,

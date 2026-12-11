@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "sourceId": "org.tsuyomi.yamibo",
+  "requestId": "page-1",
+  "kind": "author",
+  "value": "作者",
+  "authorId": "42",
+  "filters": {
+    "period": "never"
+  },
+  "cursor": null
+}

@@ -11,6 +11,7 @@ path = [
   "tsuyomi-android/app/src/main/res/values/strings.xml",
   "tsuyomi-android/app/src/main/res/values/publications.xml",
   "tsuyomi-android/feature/browse/src/main/res/values/strings.xml",
+  "tsuyomi-android/feature/search/src/main/res/values/strings.xml",
   "tsuyomi-android/app/src/main/res/drawable-nodpi/tsuyomi_launcher_artwork.png",
   "tsuyomi-android/feature/settings/src/main/res/raw/apache_license_2_0.txt",
   "tsuyomi-android/reader/ui/src/main/res/values/strings.xml",
@@ -41,6 +42,7 @@ path = [
   "tsuyomi-android/docs/process/RELEASE_PROCEDURE.md",
   "tsuyomi-android/docs/process/PHASE_2_RETROSPECTIVE.md",
   "tsuyomi-android/docs/phases/VERSION_0_5_0_PLAN.md",
+  "tsuyomi-android/docs/phases/NETWORK_READING_PERFORMANCE_PLAN.md",
   "tsuyomi-android/source/extension-testkit/fixtures/**",
   "tsuyomi-android/app/src/androidTest/assets/repository/*.json",
 ]

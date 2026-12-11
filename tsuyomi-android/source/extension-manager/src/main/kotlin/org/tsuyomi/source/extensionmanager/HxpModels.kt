@@ -5,6 +5,10 @@
 package org.tsuyomi.source.extensionmanager
 
 import java.security.MessageDigest
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import org.erdtman.jcs.JsonCanonicalizer
 import org.tsuyomi.shared.sourcecontract.HttpsOrigin
 import org.tsuyomi.shared.sourcecontract.NetworkMethod
 import org.tsuyomi.shared.sourcecontract.SourceId
@@ -86,8 +90,14 @@ data class HxpUpdateCheckPolicy(
 
 data class HxpUpdateCheckCapability(
     val version: Int,
-    val policy: HxpUpdateCheckPolicy,
-)
+    val policy: HxpUpdateCheckPolicy? = null,
+    val nativeRouting: HxpUpdateCheckNativeRouting? = null,
+) {
+    init { require((policy != null) != (nativeRouting != null)) }
+}
+data class HxpUpdateCheckNativeRouting(val version: Int = 1) {
+    init { require(version == 1) }
+}
 
 enum class RemoteOperation { READ, TARGETS, ADD, REMOVE, MOVE }
 
@@ -141,6 +151,7 @@ data class HxpManifest(
     val displayName: String,
     val summary: String,
     val homepage: String?,
+    val icon: String? = null,
     val hostApiMinInclusive: SemanticVersion,
     val hostApiMaxExclusive: SemanticVersion,
     val entry: String,
@@ -249,12 +260,39 @@ class VerifiedHxpPackage(
     val publisherTrust: PublisherTrust,
     archiveBytes: ByteArray,
     entryModuleBytes: ByteArray,
+    val sourcePolicy: SourcePolicyV1? = null,
+    val icon: HxpMonochromeSvgIcon? = null,
+    /** Exact closed manifest capabilities, captured by the verifier rather than reconstructed. */
+    internal val canonicalCapabilitiesJson: String? = null,
+    internal val canonicalResourceLimitsJson: String? = null,
 ) {
     val publisherIdentity: HxpPublisherIdentity = if (publisherTrust == PublisherTrust.LOCAL_UNSIGNED) {
         require(manifest.publisherKeyId == null && publisherFingerprint == null)
         HxpPublisherIdentity.LocalUnsigned
     } else {
         HxpPublisherIdentity.Signed(requireNotNull(manifest.publisherKeyId), requireNotNull(publisherFingerprint))
+    }
+    val effectiveCapabilities: Set<String> = java.util.Collections.unmodifiableSet(buildSet {
+        if (manifest.capabilities.home.enabled) add("source-home:read")
+        if (manifest.capabilities.updateCheck != null) add("source-update:read")
+        if (manifest.capabilities.remoteLibrary.read) add("remote-library:read")
+        manifest.capabilities.remoteLibrary.writeOperations.forEach { add("remote-library:write:$it") }
+        addAll(sourcePolicy?.effectiveCapabilities.orEmpty())
+    })
+    /** Modern complete grant identity; absent companions keep the historical installer algorithm. */
+    val effectiveGrantFingerprint: String? = sourcePolicy?.let { policy ->
+        val publisher = when (val identity = publisherIdentity) {
+            is HxpPublisherIdentity.Signed -> JsonObject(mapOf(
+                "keyId" to JsonPrimitive(identity.keyId), "fingerprint" to JsonPrimitive(identity.fingerprint),
+            ))
+            HxpPublisherIdentity.LocalUnsigned -> JsonObject(mapOf("localArchiveSha256" to JsonPrimitive(packageSha256)))
+        }
+        sha256(JsonCanonicalizer(JsonObject(mapOf(
+            "publisher" to publisher,
+            "capabilities" to Json.parseToJsonElement(requireNotNull(canonicalCapabilitiesJson)),
+            "resourceLimits" to Json.parseToJsonElement(requireNotNull(canonicalResourceLimitsJson)),
+            "policy" to Json.parseToJsonElement(policy.canonicalJson),
+        )).toString()).encodedUTF8)
     }
     private val storedArchiveBytes = archiveBytes.copyOf()
     private val storedEntryModuleBytes = entryModuleBytes.copyOf()

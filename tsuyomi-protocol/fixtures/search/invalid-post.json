@@ -1,0 +1,6 @@
+{
+  "url": "https://bbs.yamibo.com/search.php?mod=forum",
+  "method": "POST",
+  "decode": "utf-8",
+  "cache": "network-only"
+}

@@ -7,9 +7,12 @@ package org.tsuyomi.core.database
 
 import androidx.room.withTransaction
 import java.time.Instant
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import org.tsuyomi.core.database.room.LibraryDao
 import org.tsuyomi.core.database.room.ReadingProgressEntity
 import org.tsuyomi.shared.locator.DocumentIdentity
+import org.tsuyomi.shared.locator.LocatorPrecision
 import org.tsuyomi.shared.locator.ReaderLocator
 import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.librarydomain.ReadingProgress
@@ -24,38 +27,49 @@ internal class RoomReadingProgressStore(
      * timestamp tie deliberately retains the existing valid record; neither percentage nor offset
      * is used as a tie-breaker because a user may intentionally read backwards.
      */
-    suspend fun saveProgress(incoming: ReadingProgress): ProgressWriteResult {
+    suspend fun saveProgress(incoming: ReadingProgress, admission: (() -> Unit)? = null, preserveExact: Boolean = false): ProgressWriteResult {
         require(incoming.isSemanticallyValid()) { "Invalid semantic progress" }
         val entity = incoming.toEntity()
         return database.withTransaction {
-            when (val existing = dao.progressByIdentityKey(entity.identityKey)) {
+            currentCoroutineContext().ensureActive()
+            admission?.invoke()
+            val result = when (val existing = dao.progressByIdentityKey(entity.identityKey)) {
                 null -> if (dao.insertProgressIfAbsent(entity) != -1L) {
                     ProgressWriteResult.APPLIED
                 } else {
                     ProgressWriteResult.KEPT_EXISTING
                 }
-                else -> if (!existing.isSemanticallyValid()) {
-                    check(dao.replaceProgress(entity) == 1)
-                    ProgressWriteResult.APPLIED
-                } else if (
-                    dao.updateProgressIfNewerByIdentityKey(
-                        identityKey = entity.identityKey,
-                        contentId = entity.contentId,
-                        revision = entity.revision,
-                        blockId = entity.blockId,
-                        textAnchorDigest = entity.textAnchorDigest,
-                        characterOffset = entity.characterOffset,
-                        chapterProgress = entity.chapterProgress,
-                        bookProgress = entity.bookProgress,
-                        updatedAtEpochSecond = entity.updatedAtEpochSecond,
-                        updatedAtNano = entity.updatedAtNano,
-                    ) == 1
-                ) {
-                    ProgressWriteResult.APPLIED
-                } else {
-                    ProgressWriteResult.KEPT_EXISTING
+                else -> {
+                    val existingProgress = existing.toDomainOrNull(incoming.identity)
+                    if (existingProgress == null) {
+                        check(dao.replaceProgress(entity) == 1)
+                        ProgressWriteResult.APPLIED
+                    } else if (preserveExact && incoming.locator.precision != LocatorPrecision.EXACT &&
+                        existingProgress.locator.precision == LocatorPrecision.EXACT) {
+                        ProgressWriteResult.KEPT_EXISTING
+                    } else if (
+                        dao.updateProgressIfNewerByIdentityKey(
+                            identityKey = entity.identityKey,
+                            contentId = entity.contentId,
+                            revision = entity.revision,
+                            blockId = entity.blockId,
+                            textAnchorDigest = entity.textAnchorDigest,
+                            characterOffset = entity.characterOffset,
+                            chapterProgress = entity.chapterProgress,
+                            bookProgress = entity.bookProgress,
+                            updatedAtEpochSecond = entity.updatedAtEpochSecond,
+                            updatedAtNano = entity.updatedAtNano,
+                        ) == 1
+                    ) {
+                        ProgressWriteResult.APPLIED
+                    } else {
+                        ProgressWriteResult.KEPT_EXISTING
+                    }
                 }
             }
+            currentCoroutineContext().ensureActive()
+            admission?.invoke()
+            result
         }
     }
 

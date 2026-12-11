@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "sourceId": "org.tsuyomi.yamibo",
+  "requestId": "page-1",
+  "items": [
+    {
+      "sourceId": "org.tsuyomi.yamibo",
+      "remoteBookId": "123",
+      "title": "测试小说",
+      "author": "作者",
+      "coverUrl": null,
+      "canonicalUrl": "https://bbs.yamibo.com/thread-123-1-1.html",
+      "authorReference": {
+        "sourceId": "org.tsuyomi.esjzone",
+        "id": "42",
+        "name": "作者"
+      }
+    }
+  ],
+  "nextCursor": "opaque-page-2"
+}

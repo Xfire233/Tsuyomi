@@ -1,0 +1,44 @@
+{
+  "schemaVersion": 2,
+  "sourceId": "org.tsuyomi.yamibo",
+  "queryKinds": [
+    "keyword",
+    "title",
+    "fullText",
+    "author",
+    "bookId",
+    "bookUrl"
+  ],
+  "filters": [
+    {
+      "id": "period",
+      "label": "期间",
+      "scope": "common",
+      "options": [
+        {
+          "value": "all",
+          "label": "all"
+        },
+        {
+          "value": "day",
+          "label": "day"
+        },
+        {
+          "value": "week",
+          "label": "week"
+        },
+        {
+          "value": "month",
+          "label": "month"
+        },
+        {
+          "value": "year",
+          "label": "year"
+        }
+      ],
+      "defaultValue": "all"
+    }
+  ],
+  "authorRequiresId": true,
+  "directoryAvailable": false
+}

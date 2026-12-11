@@ -19,6 +19,7 @@
 **/.externalNativeBuild/
 **/.cxx/
 **/.vscode/
+/PowerShellEditorServices.json
 **/.fleet/
 **/.run/
 !tsuyomi-android/.run/

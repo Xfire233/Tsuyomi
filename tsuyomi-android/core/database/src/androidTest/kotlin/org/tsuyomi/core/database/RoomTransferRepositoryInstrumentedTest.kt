@@ -36,6 +36,121 @@ import org.tsuyomi.shared.model.BookIdentity
 @RunWith(AndroidJUnit4::class)
 class RoomTransferRepositoryInstrumentedTest {
     @Test
+    fun prepared_scope_rejects_only_affected_writes_and_room_commit_releases_it_before_preferences() = runBlocking {
+        val database = inMemoryDatabase()
+        try {
+            val library = RoomLibraryRepository(database)
+            val transfer = RoomTransferRepository(database)
+            val affected = BookIdentity.Remote("fixture.source", "imported")
+            val unrelated = BookIdentity.Remote("fixture.source", "unrelated")
+            for (identity in listOf(affected, unrelated)) library.addToLibrary(LibraryBook(identity, identity.remoteBookId, Instant.EPOCH, Instant.EPOCH))
+            library.createCollection(LibraryCollection("target", CollectionKind.MANUAL, "目标", null, 0))
+            library.createCollection(LibraryCollection("other", CollectionKind.MANUAL, "其他", null, 1))
+            val mark = bookmark(affected, "chapter", 1, Instant.EPOCH)
+            val plan = ImportPlan(ImportKind.TSUYOMI_TRANSFER, Instant.ofEpochSecond(10), listOf(
+                TransferBook(affected, "Imported", updatedAt = Instant.ofEpochSecond(10), shelfIds = setOf("target"),
+                    progress = org.tsuyomi.shared.backup.TransferProgress(chapterId = "chapter", chapterProgress = 0.5, updatedAt = Instant.ofEpochSecond(10)),
+                    completedChapterIds = setOf("chapter"), bookmarks = listOf(mark))),
+                emptyList(), null,
+                searchHistory = listOf(org.tsuyomi.shared.backup.SourceSearchHistory("fixture.source", " imported   query ", Instant.EPOCH)),
+                browsingHistory = listOf(org.tsuyomi.shared.backup.SourceBrowsingHistory(affected, Instant.EPOCH)))
+            transfer.prepare("scope", plan, "digest", "scope.json", "{}", Instant.EPOCH)
+
+            assertEquals("imported", library.book(affected)?.title)
+            assertTrue(transfer.isBookIsolated(affected))
+            assertTrue(runCatching { library.setRating(affected, 4) }.isFailure)
+            assertTrue(runCatching { library.saveBook(checkNotNull(library.book(affected)).copy(title = "blocked")) }.isFailure)
+            assertTrue(runCatching { library.setLocalTags(affected, setOf("blocked")) }.isFailure)
+            assertTrue(runCatching { library.saveProgress(org.tsuyomi.shared.librarydomain.ReadingProgress(affected, mark)) }.isFailure)
+            assertTrue(runCatching { library.toggleBookmark(mark) }.isFailure)
+            assertTrue(runCatching { library.markChapterCompleted(affected, "chapter", Instant.EPOCH) }.isFailure)
+            assertTrue(runCatching { library.addManualMembership("target", affected) }.isFailure)
+            assertTrue(runCatching { database.openHelper.writableDatabase.execSQL("UPDATE collections SET title='blocked' WHERE collection_id='target'") }.isFailure)
+            assertTrue(runCatching { database.openHelper.writableDatabase.execSQL("INSERT INTO search_history VALUES ('fixture.source','imported query','imported query',20,0)") }.isFailure)
+            assertTrue(runCatching { database.openHelper.writableDatabase.execSQL("INSERT INTO browsing_history VALUES ('fixture.source','imported',20,0)") }.isFailure)
+            // An unrelated book, another relation/mark/chapter and unrelated history are usable.
+            library.setRating(unrelated, 5)
+            library.saveProgress(org.tsuyomi.shared.librarydomain.ReadingProgress(unrelated, bookmark(unrelated, "reading", 4, Instant.EPOCH)))
+            library.addManualMembership("target", unrelated)
+            library.addManualMembership("other", affected)
+            library.toggleBookmark(bookmark(affected, "chapter", 2, Instant.EPOCH))
+            library.markChapterCompleted(affected, "other-chapter", Instant.EPOCH)
+            database.openHelper.writableDatabase.execSQL("INSERT INTO search_history VALUES ('fixture.source','other query','other query',20,0)")
+            assertEquals(5, library.libraryEntry(unrelated)?.rating)
+
+            transfer.applyRoomPlan("scope", "digest", plan)
+            assertEquals(ImportSessionStatus.ROOM_APPLIED, transfer.pending()?.status)
+            assertFalse(transfer.isBookIsolated(affected))
+            library.setRating(affected, 3)
+            assertEquals(3, library.libraryEntry(affected)?.rating)
+            assertEquals(setOf("chapter", "other-chapter"), library.completedChapterIds(affected).toSet())
+        } finally { database.close() }
+    }
+
+    @Test
+    fun absent_progress_and_bookmark_patch_do_not_isolate_those_objects() = runBlocking {
+        val database = inMemoryDatabase()
+        try {
+            val library = RoomLibraryRepository(database)
+            val identity = BookIdentity.Remote("fixture.source", "metadata-only")
+            library.addToLibrary(LibraryBook(identity, "Before", Instant.EPOCH, Instant.EPOCH))
+            val transfer = RoomTransferRepository(database)
+            val plan = ImportPlan(ImportKind.TSUYOMI_TRANSFER, Instant.EPOCH, listOf(TransferBook(identity, "After", updatedAt = Instant.EPOCH)), emptyList(), null)
+            transfer.prepare("metadata-only", plan, "digest", "metadata-only.json", "{}", Instant.EPOCH)
+            val mark = bookmark(identity, "reading", 9, Instant.ofEpochSecond(20))
+            library.saveProgress(org.tsuyomi.shared.librarydomain.ReadingProgress(identity, mark))
+            library.toggleBookmark(mark)
+            transfer.applyRoomPlan("metadata-only", "digest", plan)
+            assertEquals(mark, library.libraryEntry(identity)?.progress?.locator)
+            assertEquals(listOf(mark), library.bookmarks(identity))
+        } finally { database.close() }
+    }
+
+    @Test
+    fun apply_rollback_retains_scope_and_abort_releases_only_its_own_session() = runBlocking {
+        val database = inMemoryDatabase()
+        try {
+            val identity = BookIdentity.Remote("fixture.source", "rollback")
+            val transfer = RoomTransferRepository(database)
+            val library = RoomLibraryRepository(database)
+            val plan = ImportPlan(ImportKind.TSUYOMI_TRANSFER, Instant.EPOCH,
+                listOf(TransferBook(identity, "Invalid relation", updatedAt = Instant.EPOCH, localPin = false, shelfIds = setOf("target"))),
+                listOf(org.tsuyomi.shared.backup.TransferShelf("target", "Target")), null)
+            transfer.prepare("rollback", plan, "digest", "rollback.json", "{}", Instant.EPOCH)
+            assertTrue(runCatching { transfer.applyRoomPlan("rollback", "digest", plan) }.isFailure)
+            assertEquals(ImportSessionStatus.PREPARED, transfer.pending()?.status)
+            assertTrue(transfer.isBookIsolated(identity))
+            assertFalse(transfer.abort("another", "digest", false))
+            assertTrue(transfer.isBookIsolated(identity))
+            assertTrue(transfer.abort("rollback", "digest", false))
+            assertFalse(transfer.isBookIsolated(identity))
+            library.saveBook(LibraryBook(identity, "Usable", Instant.EPOCH, Instant.EPOCH))
+            assertEquals("Usable", library.book(identity)?.title)
+        } finally { database.close() }
+    }
+
+    @Test
+    fun prepared_isolation_survives_database_reopen_without_application_startup() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val name = "transfer-isolation-${java.util.UUID.randomUUID()}.db"
+        var database = Room.databaseBuilder(context, TsuyomiDatabase::class.java, name).allowMainThreadQueries().build()
+        try {
+            val identity = BookIdentity.Remote("fixture.source", "durable-scope")
+            RoomLibraryRepository(database).addToLibrary(LibraryBook(identity, "Durable", Instant.EPOCH, Instant.EPOCH))
+            val plan = ImportPlan(ImportKind.TSUYOMI_TRANSFER, Instant.EPOCH, listOf(TransferBook(identity, "Imported", updatedAt = Instant.EPOCH)), emptyList(), null)
+            RoomTransferRepository(database).prepare("durable", plan, "digest", "durable.json", "{}", Instant.EPOCH)
+            database.close()
+            database = Room.databaseBuilder(context, TsuyomiDatabase::class.java, name).allowMainThreadQueries().build()
+            val library = RoomLibraryRepository(database)
+            assertTrue(runCatching { library.setRating(identity, 4) }.isFailure)
+            assertEquals("Durable", library.book(identity)?.title)
+            assertTrue(RoomTransferRepository(database).abort("durable", "digest", false))
+            library.setRating(identity, 4)
+            assertEquals(4, library.libraryEntry(identity)?.rating)
+        } finally { database.close(); context.deleteDatabase(name) }
+    }
+
+    @Test
     fun retainedUnpinnedMetadataRoundTripsWithoutRestoringLocalPin() = runBlocking {
         val sourceDatabase = inMemoryDatabase()
         val destinationDatabase = inMemoryDatabase()
@@ -74,6 +189,43 @@ class RoomTransferRepositoryInstrumentedTest {
             destinationDatabase.close()
             sourceDatabase.close()
         }
+    }
+
+    @Test
+    fun mirrorMembershipDoesNotChangeTransferV6Selection() = runBlocking {
+        val database = inMemoryDatabase()
+        try {
+            val library = RoomLibraryRepository(database)
+            val source = "fixture.source"
+            fun book(id: String) = LibraryBook(BookIdentity.Remote(source, id), id, Instant.EPOCH, Instant.EPOCH)
+            val untouched = book("untouched")
+            val pinned = book("pinned")
+            val readLater = book("read-later")
+            val bookmarked = book("bookmarked")
+            val request = RemoteMirrorReplaceRequest(source, "Source",
+                listOf(untouched, pinned, readLater, bookmarked).map { RemoteMirrorBookSnapshot(it, null) },
+                emptyList(), Instant.EPOCH, "mirror-owner-a")
+            library.saveRemoteMirrorSnapshot(request)
+            library.saveRemoteMirrorSnapshot(request.copy(durableOwner = "mirror-owner-b"))
+            assertTrue(library.libraryEntries().isEmpty())
+            library.addToLibrary(pinned)
+            library.setReadLater(readLater, true)
+            library.toggleBookmark(bookmark(bookmarked.identity as BookIdentity.Remote, "chapter", 12, Instant.EPOCH))
+
+            val transfer = RoomTransferRepository(database)
+            val before = transfer.exportSnapshot(Instant.EPOCH, null)
+            val entries = before.library.associateBy { it.identity }
+            assertEquals(setOf(pinned.identity, readLater.identity, bookmarked.identity), entries.keys)
+            assertTrue(entries.getValue(pinned.identity).localPin)
+            assertTrue(entries.getValue(readLater.identity).readLater)
+            assertFalse(entries.getValue(readLater.identity).localPin)
+            assertFalse(entries.getValue(bookmarked.identity).localPin)
+            assertEquals(1, entries.getValue(bookmarked.identity).bookmarks.size)
+            assertTrue(before.shelves.isEmpty())
+            assertFalse(TransferCodec.encode(before).decodeToString().contains("mirror-owner"))
+            library.saveRemoteMirrorSnapshot(request.copy(books = emptyList()))
+            assertEquals(before, transfer.exportSnapshot(Instant.EPOCH, null))
+        } finally { database.close() }
     }
 
     @Test
@@ -250,20 +402,20 @@ class RoomTransferRepositoryInstrumentedTest {
                 localPublication = LocalPublicationMetadata(LocalPublicationFormat.EPUB, "a".repeat(64), 1234, true))
             library.addToLibrary(book)
             library.setSourceAvailability("fixture.source", "1", true, 1)
-            library.ensureRemoteMirrorBinding("fixture.source", "来源")
-            assertTrue(runCatching { library.upsertRemoteMirrorBook(book, null) }.exceptionOrNull() is IllegalArgumentException)
+            val owner = "fixture-owner"
+            library.ensureRemoteMirrorBinding("fixture.source", "来源", owner)
+            assertTrue(runCatching { library.upsertRemoteMirrorBook(book, null, owner) }.exceptionOrNull() is IllegalArgumentException)
             assertTrue(runCatching { RemoteMirrorBookSnapshot(book, null) }.exceptionOrNull() is IllegalArgumentException)
-            assertTrue(runCatching { RemoteLibraryMergeRequest("fixture.source", listOf(book), "1", "capability", 1, Instant.EPOCH) }.exceptionOrNull() is IllegalArgumentException)
-            assertTrue(runCatching { RemoteMutationRequest(book, packageDigest = "package", packageVersion = "1", capabilitySetFingerprint = "capability", registryGeneration = 1, startedAt = Instant.EPOCH) }.exceptionOrNull() is IllegalArgumentException)
-            assertTrue(library.unresolvedReconciliations().isEmpty())
-            assertTrue(requireNotNull(library.remoteMirrorSnapshot("fixture.source")).books.isEmpty())
-            assertFalse(database.updateDao().isBookInUpdateScope("fixture.source", identity.publicationId))
+            assertTrue(runCatching { RemoteMutationRequest(book, packageDigest = "package", packageVersion = "1", capabilitySetFingerprint = "capability", registryGeneration = 1, startedAt = Instant.EPOCH, durableOwner = owner) }.exceptionOrNull() is IllegalArgumentException)
+            assertTrue(library.unresolvedReconciliationsForSource("fixture.source", owner).isEmpty())
+            assertTrue(requireNotNull(library.remoteMirrorSnapshot("fixture.source", owner)).books.isEmpty())
+            assertFalse(database.updateDao().isLocallyPinned("fixture.source", identity.publicationId))
             val remote = BookIdentity.Remote("fixture.source", identity.publicationId)
             library.addToLibrary(LibraryBook(remote, "Remote", Instant.EPOCH, Instant.EPOCH))
-            assertTrue(database.updateDao().isBookInUpdateScope(remote.sourceId, remote.remoteBookId))
+            assertTrue(database.updateDao().isLocallyPinned(remote.sourceId, remote.remoteBookId))
             assertTrue(library.deleteLocalPublication(identity))
             assertEquals(remote, library.libraryEntries().single().book.identity)
-            assertTrue(database.updateDao().isBookInUpdateScope(remote.sourceId, remote.remoteBookId))
+            assertTrue(database.updateDao().isLocallyPinned(remote.sourceId, remote.remoteBookId))
             database.openHelper.writableDatabase.query("PRAGMA foreign_key_check").use { assertEquals(0, it.count) }
         } finally {
             database.close()

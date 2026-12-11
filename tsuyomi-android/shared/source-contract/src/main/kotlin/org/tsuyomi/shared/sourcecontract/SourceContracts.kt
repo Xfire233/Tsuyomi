@@ -107,11 +107,16 @@ data class SourceNetworkResponse(
     val decodeUsed: DecodeMode,
     val cacheState: NetworkCacheState,
     val diagnosticId: String,
+    /** Absolute same-origin Location of an observed, unfollowed redirect; never a fetched URL. */
+    val observedRedirect: String? = null,
+    /** Host-only response disposition; never included in the extension response headers or cache. */
+    val isChallengePage: Boolean = false,
 ) {
     init {
         require(status in 100..599) { "Invalid HTTP status" }
         require((text == null) xor (bytes == null)) { "Response must contain exactly one body representation" }
         require(diagnosticId.matches(Regex("^[A-Za-z0-9_-]{8,128}$"))) { "Invalid diagnostic ID" }
+        require(observedRedirect == null || status in 300..399) { "Observed redirect requires a redirect status" }
     }
 }
 
@@ -121,6 +126,7 @@ enum class SourceErrorCode {
     NETWORK_REDIRECT_DISALLOWED,
     NETWORK_RESPONSE_TOO_LARGE,
     ORIGIN_NOT_GRANTED,
+    ACCESS_DENIED,
     SESSION_REQUIRED,
     VERIFICATION_REQUIRED,
     MALFORMED_SOURCE_RESPONSE,
@@ -128,6 +134,11 @@ enum class SourceErrorCode {
     EXTENSION_RUNTIME_FAILURE,
     EXTENSION_TIMEOUT,
     EXTENSION_CANCELLED,
+    INVALID_SEARCH_INPUT,
+    SEARCH_CURSOR_EXPIRED,
+    RATE_LIMITED,
+    SEARCH_UPGRADE_REQUIRED,
+    SEARCH_RECOVERY_EXPIRED,
 }
 
 data class SourceDiagnostic(
@@ -159,10 +170,13 @@ data class SourceBookSummary(
     val coverUrl: String?,
     val canonicalUrl: String,
     val remoteTargetId: String? = null,
+    val authorReference: SourceAuthorReference? = null,
+    val coverPurpose: MediaPurpose = MediaPurpose.SOURCE_AUTHENTICATED,
 ) {
     init {
         require(title.codePointCount(0, title.length) in 1..512) { "Invalid book title" }
         author?.let { require(it.codePointCount(0, it.length) in 1..256) { "Invalid author" } }
+        require(authorReference == null || authorReference.sourceId == identity.sourceId) { "Author source mismatch" }
         remoteTargetId?.let {
             require(it.isNotBlank() && it.length <= 128) { "Invalid remote target ID" }
         }
@@ -257,6 +271,8 @@ data class RemoteLibraryPage(
     val items: List<SourceBookSummary>,
     val nextCursor: String?,
     val complete: Boolean,
+    /** Whether this page accounts for all membership rows, independent of its paging position. */
+    val membershipComplete: Boolean = true,
 ) {
     init {
         require(nextCursor == null || nextCursor.isNotBlank()) { "Invalid remote cursor" }
@@ -309,6 +325,7 @@ data class SourceBookDetail(
     val tags: List<String>,
     val status: String?,
     val lastUpdatedDate: String? = null,
+    val directoryAvailable: Boolean = true,
 ) {
     init {
         require(tags.size <= 128 && tags.distinct() == tags) { "Invalid tags" }
@@ -336,12 +353,20 @@ data class SourceChapter(
     }
 }
 
+/** Host-owned directory provenance; never decoded from an extension's unversioned directory rows. */
+enum class SourceDirectoryUnit { CHAPTER, PAGE }
+
 data class SourceDirectory(
     val bookIdentity: BookIdentity.Remote,
     val chapters: List<SourceChapter>,
+    val unit: SourceDirectoryUnit = SourceDirectoryUnit.CHAPTER,
+    /** False exposes known members for reading, not a complete observation for History reconciliation. */
+    val complete: Boolean = true,
+    /** Source-listed unavailable chapter numbers, not chapter identities or reading targets. */
+    val unavailableChapterRanges: List<IntRange> = emptyList(),
 ) {
     init {
-        require(chapters.isNotEmpty()) { "Directory cannot be empty" }
+        require(chapters.isNotEmpty() || unavailableChapterRanges.isNotEmpty()) { "Directory cannot be empty" }
         require(chapters.map { it.chapterId }.distinct().size == chapters.size) { "Duplicate chapter identity" }
     }
 }

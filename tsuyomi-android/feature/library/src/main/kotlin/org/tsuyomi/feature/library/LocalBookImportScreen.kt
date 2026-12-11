@@ -182,7 +182,7 @@ fun LocalBookImportScreen(
                 }
                 items(review.headings, key = { "heading-${it.paragraphOrdinal}" }) { heading ->
                     TsuyomiCheckboxRow(
-                        label = stringResource(R.string.local_book_heading_paragraph, heading.paragraphOrdinal),
+                        label = stringResource(R.string.local_book_heading_paragraph, heading.paragraphOrdinal + 1),
                         checked = heading.selected,
                         onCheckedChange = { onAction(LocalBookImportAction.EditHeading(heading.paragraphOrdinal, heading.title, it)) },
                         enabled = !state.busy,
@@ -382,7 +382,7 @@ private fun LocalBookImportMeasuredScreen(
                             itemContent = { index ->
                                 val heading = review.headings[index]
                                 Column {
-                                    TsuyomiCheckboxRow(label = stringResource(R.string.local_book_heading_paragraph, heading.paragraphOrdinal),
+                                    TsuyomiCheckboxRow(label = stringResource(R.string.local_book_heading_paragraph, heading.paragraphOrdinal + 1),
                                         checked = heading.selected, enabled = !state.busy,
                                         onCheckedChange = { onAction(LocalBookImportAction.EditHeading(heading.paragraphOrdinal, heading.title, it)) })
                                     TsuyomiTextField(value = heading.title, label = stringResource(R.string.local_book_heading_title),

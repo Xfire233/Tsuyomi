@@ -49,6 +49,7 @@ internal class LocalPublicationManager(private val application: TsuyomiApplicati
     val originals = PublicationOriginalStore(StorageRoots.from(application))
     val resources = PublicationResourceAccess(application)
     private val recoveryMutex = Mutex()
+    suspend fun <T> withTransferPreparation(action: suspend () -> T): T = recoveryMutex.withLock { action() }
     private var recovered = false
     private val mobiSlot = Semaphore(1)
     private val importInterests = mutableSetOf<ImportInterest>()
@@ -144,6 +145,7 @@ internal class LocalPublicationManager(private val application: TsuyomiApplicati
         recoveryMutex.withLock {
             requireLiveImport(interest)
             val destination = interest.destination ?: throw PublicationStorageException("Import destination is not admitted")
+            check(!application.transferRepository.isBookIsolated(destination)) { "Publication is being restored by a pending import" }
             withContext(NonCancellable) {
                 val current = interest.association?.let { currentAssociation(it) }
                 if (current == null && application.libraryRepository.book(destination) != null) {
@@ -175,21 +177,26 @@ internal class LocalPublicationManager(private val application: TsuyomiApplicati
     }
 
     private val coverlessOriginals = linkedSetOf<Pair<BookIdentity.Local, OriginalCatalogState>>()
-    suspend fun recover() = recoveryMutex.withLock {
-        if (recovered) return@withLock
-        val transferOwnedOriginals = application.transferCoordinator.recoverPendingImport()
-        withContext(Dispatchers.IO) {
-            val books = application.libraryRepository.localPublications()
-            originals.recover(books.catalogOriginals(), transferOwnedOriginals.orEmpty())
-            for (book in books) {
-                val identity = book.identity as BookIdentity.Local
-                val metadata = checkNotNull(book.localPublication)
-                if (metadata.originalAvailable && originals.original(identity.publicationId) == null) {
-                    application.libraryRepository.setLocalOriginalAvailable(identity, false)
+    suspend fun recover() {
+        // Do not join complete cross-store recovery; unrelated books remain readable.
+        application.transferCoordinator.awaitIsolation()
+        recoveryMutex.withLock {
+            if (recovered) return@withLock
+            val transferOwnedOriginals = application.transferCoordinator.pendingPreparedPublicationIds()
+            withContext(Dispatchers.IO) {
+                val books = application.libraryRepository.localPublications()
+                originals.recover(books.catalogOriginals(), transferOwnedOriginals.orEmpty())
+                for (book in books) {
+                    val identity = book.identity as BookIdentity.Local
+                    val metadata = checkNotNull(book.localPublication)
+                    if (metadata.originalAvailable && originals.original(identity.publicationId) == null &&
+                        !application.transferRepository.isBookIsolated(identity)) {
+                        application.libraryRepository.setLocalOriginalAvailable(identity, false)
+                    }
                 }
             }
+            recovered = transferOwnedOriginals == null
         }
-        recovered = transferOwnedOriginals == null
     }
 
     /** Repairs only visible, available EPUBs; successful negative results are bounded to this process/original. */
@@ -200,6 +207,7 @@ internal class LocalPublicationManager(private val application: TsuyomiApplicati
         val expected = metadata.catalogOriginal()
         recover()
         return recoveryMutex.withLock {
+            if (application.transferRepository.isBookIsolated(identity)) return@withLock null
             withContext(Dispatchers.IO) {
                 val context = currentCoroutineContext()
                 val current = application.libraryRepository.book(identity)?.localPublication ?: return@withContext null
@@ -242,6 +250,7 @@ internal class LocalPublicationManager(private val application: TsuyomiApplicati
         caller: LocalOwner? = null,
         onDeleted: ((BookIdentity.Local) -> Unit)? = null,
     ): PublicationDeleteStatus = recoveryMutex.withLock {
+        if (application.transferRepository.isBookIsolated(identity)) return@withLock PublicationDeleteStatus.CATALOG_REJECTED
         if (caller != null && (caller.book.identity != identity || currentLocalOwner(caller) == null)) {
             return@withLock PublicationDeleteStatus.CATALOG_REJECTED
         }

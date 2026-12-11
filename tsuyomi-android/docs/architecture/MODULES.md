@@ -32,6 +32,8 @@ No feature depends on another feature. `shared/*` has no Android UI, Room, WebVi
 
 `reader/engine` owns source-neutral document traversal, locator restore, session revisions, layout keys, cancellation, and bounded page-plan policy. `reader/ui` implements Android text measurement/drawing and Compose surfaces. Neither feature code nor an extension owns rendered page indices or reader persistence.
 
+`feature/reader` may depend directly on `reader/engine` to render immutable forum state and dispatch typed Reader intents. Catalogue verification, spans, semantic progress and cache write fences remain engine-owned; the feature does not derive or persist them.
+
 Phase 4C composition remains at `app`: installed-source leases adapt the signed `update-check-v2` client to the domain probe, and WorkManager/notifications dispatch the core coordinator. Features consume immutable update snapshots and typed actions; neither the scheduler nor node visibility owns update acknowledgements. Update state is local runtime data and remains outside portable transfer. Source request lanes are shared across foreground and background gateway instances so separate clients cannot bypass per-source serialization.
 
 The Gradle scaffold will encode these edges with convention plugins and dependency verification; this document is the source architecture constraint until then.

@@ -5,7 +5,9 @@
 
 package org.tsuyomi.core.database
 
+import android.database.Cursor
 import androidx.room.withTransaction
+import androidx.sqlite.db.SimpleSQLiteQuery
 import java.text.Normalizer
 import java.time.Instant
 import java.util.Locale
@@ -21,15 +23,16 @@ import org.tsuyomi.core.database.room.BookIdentityRow
 import org.tsuyomi.core.database.room.LibraryDao
 import org.tsuyomi.core.database.room.LibraryEntryEntity
 import org.tsuyomi.core.database.room.LocalBookTagEntity
+import org.tsuyomi.core.database.room.ReadingProgressEntity
 import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.librarydomain.LibraryBook
 import org.tsuyomi.shared.librarydomain.LibraryEntry
 import org.tsuyomi.shared.librarydomain.ReadingProgress
-import org.tsuyomi.shared.librarydomain.RemoteReconciliationState
 import org.tsuyomi.shared.librarydomain.LocalPublicationFormat
 import org.tsuyomi.shared.librarydomain.LocalPublicationMetadata
 import org.tsuyomi.shared.librarydomain.LocalTextHeading
 import org.tsuyomi.shared.librarydomain.LocalTextParseOptions
+import org.tsuyomi.shared.sourcecontract.MediaPurpose
 
 internal class RoomLibraryCatalogStore(
     private val database: TsuyomiDatabase,
@@ -45,6 +48,7 @@ internal class RoomLibraryCatalogStore(
                     authorsJson = entity.authorsJson,
                     authorSortKey = entity.authorSortKey,
                     coverUrl = entity.coverUrl,
+                    coverPurpose = entity.coverPurpose,
                     canonicalUrl = entity.canonicalUrl,
                     status = entity.status,
                     remoteTagsJson = entity.remoteTagsJson,
@@ -141,51 +145,154 @@ internal class RoomLibraryCatalogStore(
     suspend fun entriesFor(identities: List<BookIdentityRow>): List<LibraryEntry> =
         identities.mapNotNull { entryFor(it.toIdentity()) }
 
+    internal suspend fun smartShelfEntriesFor(rows: List<SmartShelfMatchRow>): List<LibraryEntry> =
+        rows.mapNotNull { row ->
+            entryFor(
+                identity = row.identity.toIdentity(),
+                mirrorObservedAt = row.firstObservedAtEpochSecond?.let(Instant::ofEpochSecond),
+                inActiveMirror = row.inActiveMirror,
+            )
+        }
+
+    internal suspend fun activeMirrorEntries(activeOwners: Map<String, String>): List<LibraryEntry> {
+        if (activeOwners.none { (sourceId, owner) -> sourceId.isNotBlank() && isQueryableMirrorOwner(owner) }) {
+            return emptyList()
+        }
+        val context = currentCoroutineContext()
+        return database.withTransaction {
+            database.openHelper.writableDatabase.withSmartShelfTempTables(
+                activeMirrorOwners = activeOwners,
+                context = context,
+            ) {
+                database.openHelper.writableDatabase.query(ACTIVE_MIRROR_ENTRIES_QUERY).use { cursor ->
+                    val entries = ArrayList<LibraryEntry>()
+                    var currentKey: String? = null
+                    var currentEntry: LibraryEntry? = null
+                    var currentTags: LinkedHashSet<String>? = null
+                    while (cursor.moveToNext()) {
+                        context.ensureActive()
+                        val key = cursor.getString(0)
+                        if (key != currentKey) {
+                            currentEntry?.let { entries += it.copy(localTags = currentTags.orEmpty()) }
+                            currentKey = key
+                            currentTags = linkedSetOf()
+                            currentEntry = cursor.toActiveMirrorLibraryEntry()
+                        }
+                        if (!cursor.isNull(41)) {
+                            currentTags?.add(cursor.getString(41))
+                        }
+                    }
+                    currentEntry?.let { entries += it.copy(localTags = currentTags.orEmpty()) }
+                    context.ensureActive()
+                    entries
+                }
+            }
+        }
+    }
+
     private suspend fun entryFor(
         identity: BookIdentity,
         readerVisitedAt: Instant? = null,
         knownProgress: ReadingProgress? = null,
+        mirrorObservedAt: Instant? = null,
+        inActiveMirror: Boolean = false,
     ): LibraryEntry? {
         val stored = dao.bookByIdentityKey(identity.storageKey) ?: return null
         val domainBook = stored.toDomain()
         val entry = dao.libraryEntryByIdentityKey(identity.storageKey)
-        if (entry == null && readerVisitedAt == null) return null
+        if (entry == null && readerVisitedAt == null && !inActiveMirror) return null
         val remote = identity as? BookIdentity.Remote
         val availability = remote?.let { dao.sourceAvailability(it.sourceId)?.available == true } ?: false
         val tags = dao.localTagsByIdentityKey(identity.storageKey).mapTo(linkedSetOf()) { it.displayTag }
-        val currentReconciliation = remote?.let {
-            dao.activeReconciliation(it.sourceId, it.remoteBookId) ?: dao.latestReconciliation(it.sourceId, it.remoteBookId)
+        val locallyPinned = entry?.locallyPinned ?: false
+        val entryAddedAt = entry?.let { Instant.ofEpochSecond(it.addedAtEpochSecond, it.addedAtNano.toLong()) }
+        val addedAt = when {
+            locallyPinned && entryAddedAt != null -> entryAddedAt
+            inActiveMirror -> mirrorObservedAt ?: entryAddedAt ?: domainBook.addedAt
+            else -> entryAddedAt ?: domainBook.addedAt
         }
-        val reconciliation = currentReconciliation?.state?.let { runCatching { RemoteReconciliationState.valueOf(it) }.getOrNull() }
         return LibraryEntry(
             book = domainBook,
-            libraryAddedAt = entry?.let { Instant.ofEpochSecond(it.addedAtEpochSecond, it.addedAtNano.toLong()) } ?: domainBook.addedAt,
+            libraryAddedAt = addedAt,
             rating = entry?.rating,
             readLater = entry?.readLater ?: false,
             progress = knownProgress ?: dao.progressByIdentityKey(identity.storageKey)?.toDomainOrNull(identity),
             localTags = tags,
             sourceAvailable = availability,
-            reconciliation = reconciliation,
-            reconciliationOperation = currentReconciliation?.operation,
+            reconciliation = null,
             readerVisitedAt = readerVisitedAt,
-            localMembership = entry?.locallyPinned ?: false,
+            localMembership = locallyPinned,
         )
     }
 
     suspend fun addToLibrary(book: LibraryBook): Boolean = database.withTransaction {
         saveBook(book)
-        val identity = book.identity
+        pinLibraryEntry(book.identity, book.addedAt)
+    }
+
+    suspend fun pinPreviewBook(identity: BookIdentity.Remote, title: String, author: String?, canonicalUrl: String?,
+        now: Instant, admission: suspend () -> Unit): Boolean = database.withTransaction {
+        admission()
+        // INSERT OR IGNORE preserves authoritative metadata already known for this book.
+        dao.insertBook(LibraryBook(identity, title, now, now, author = author, canonicalUrl = canonicalUrl).toEntity())
+        val added = pinLibraryEntry(identity, now)
+        admission()
+        added
+    }
+
+    private suspend fun pinLibraryEntry(identity: BookIdentity, addedAt: Instant): Boolean {
         val inserted = dao.insertLibraryEntry(
             LibraryEntryEntity(
                 identityKey = identity.storageKey,
                 sourceId = (identity as? BookIdentity.Remote)?.sourceId,
                 remoteBookId = (identity as? BookIdentity.Remote)?.remoteBookId,
-                addedAtEpochSecond = book.addedAt.epochSecond,
-                addedAtNano = book.addedAt.nano,
+                addedAtEpochSecond = addedAt.epochSecond,
+                addedAtNano = addedAt.nano,
                 rating = null,
             ),
         )
-        inserted != -1L || dao.pinLibraryEntryByIdentityKey(identity.storageKey) != 0
+        return inserted != -1L || dao.pinLibraryEntryByIdentityKey(identity.storageKey) != 0
+    }
+
+    internal suspend fun ensurePinnedEntry(identity: BookIdentity, now: Instant = Instant.now()): LibraryEntryEntity =
+        database.withTransaction {
+            checkNotNull(dao.bookByIdentityKey(identity.storageKey)) { "Book is not in library" }
+            val existing = dao.libraryEntryByIdentityKey(identity.storageKey)
+            if (existing != null) {
+                if (existing.locallyPinned) return@withTransaction existing
+                dao.pinLibraryEntryByIdentityKey(identity.storageKey)
+            } else {
+                dao.insertLibraryEntry(
+                    LibraryEntryEntity(
+                        identityKey = identity.storageKey,
+                        sourceId = (identity as? BookIdentity.Remote)?.sourceId,
+                        remoteBookId = (identity as? BookIdentity.Remote)?.remoteBookId,
+                        addedAtEpochSecond = now.epochSecond,
+                        addedAtNano = now.nano,
+                        rating = null,
+                        locallyPinned = true,
+                    ),
+                )
+            }
+            checkNotNull(dao.libraryEntryByIdentityKey(identity.storageKey)?.takeIf { it.locallyPinned }) {
+                "Book is not in library"
+            }
+        }
+
+    private suspend fun ensureUnpinnedEntry(identity: BookIdentity, now: Instant = Instant.now()) {
+        checkNotNull(dao.bookByIdentityKey(identity.storageKey)) { "Book is not in library" }
+        if (dao.libraryEntryByIdentityKey(identity.storageKey) != null) return
+        dao.insertLibraryEntry(
+            LibraryEntryEntity(
+                identityKey = identity.storageKey,
+                sourceId = (identity as? BookIdentity.Remote)?.sourceId,
+                remoteBookId = (identity as? BookIdentity.Remote)?.remoteBookId,
+                addedAtEpochSecond = now.epochSecond,
+                addedAtNano = now.nano,
+                rating = null,
+                locallyPinned = false,
+            ),
+        )
     }
 
     suspend fun removeFromLibrary(identity: BookIdentity): Boolean = database.withTransaction {
@@ -213,28 +320,157 @@ internal class RoomLibraryCatalogStore(
         }
     }
 
-    suspend fun setRating(identity: BookIdentity, rating: Int?) {
+    suspend fun setRating(identity: BookIdentity, rating: Int?) = database.withTransaction {
         require(rating == null || rating in 1..5)
+        if (dao.libraryEntryByIdentityKey(identity.storageKey) == null) {
+            checkNotNull(dao.bookByIdentityKey(identity.storageKey)) { "Book is not in library" }
+            if (rating == null) return@withTransaction
+            ensureUnpinnedEntry(identity)
+        }
         check(dao.updateRatingByIdentityKey(identity.storageKey, rating) == 1) { "Book is not in library" }
     }
 
-    suspend fun setReadLater(identity: BookIdentity, readLater: Boolean) {
+    suspend fun setReadLater(identity: BookIdentity, readLater: Boolean) = database.withTransaction {
+        if (dao.libraryEntryByIdentityKey(identity.storageKey) == null) {
+            checkNotNull(dao.bookByIdentityKey(identity.storageKey)) { "Book is not in library" }
+            if (!readLater) return@withTransaction
+            ensureUnpinnedEntry(identity)
+        }
         check(dao.updateReadLaterByIdentityKey(identity.storageKey, readLater) == 1) { "Book is not in library" }
     }
 
     suspend fun setLocalTags(identity: BookIdentity, tags: Collection<String>) = database.withTransaction {
-        check(dao.libraryEntryByIdentityKey(identity.storageKey) != null) { "Book is not in library" }
+        val existing = dao.libraryEntryByIdentityKey(identity.storageKey)
         val normalized = tags.mapNotNull { raw ->
-            val display = raw.trim().replace(Regex("\\s+"), " ").takeIf { it.isNotEmpty() } ?: return@mapNotNull null
-            Normalizer.normalize(display, Normalizer.Form.NFKC).lowercase(Locale.ROOT) to display
+            val key = normalizeTagKey(raw) ?: return@mapNotNull null
+            val display = raw.trim().replace(Regex("\\s+"), " ")
+            key to display
         }.distinctBy { it.first }
         require(normalized.size <= 64)
+        if (existing == null) {
+            checkNotNull(dao.bookByIdentityKey(identity.storageKey)) { "Book is not in library" }
+            if (normalized.isNotEmpty()) {
+                ensureUnpinnedEntry(identity)
+            }
+        }
         dao.deleteLocalTagsByIdentityKey(identity.storageKey)
-        val remote = identity as? BookIdentity.Remote
-        dao.insertLocalTags(normalized.map { (key, display) ->
-            LocalBookTagEntity(identity.storageKey, remote?.sourceId, remote?.remoteBookId, key, display)
-        })
+        if (normalized.isNotEmpty()) {
+            val remote = identity as? BookIdentity.Remote
+            dao.insertLocalTags(normalized.map { (key, display) ->
+                LocalBookTagEntity(identity.storageKey, remote?.sourceId, remote?.remoteBookId, key, display)
+            })
+        }
     }
+}
+
+private val ACTIVE_MIRROR_ENTRIES_QUERY = SimpleSQLiteQuery(
+    """
+    SELECT
+        b.identity_key, b.origin, b.source_id, b.remote_book_id, b.publication_id,
+        b.title, b.authors_json, b.author_sort_key, b.cover_url, b.cover_purpose,
+        b.canonical_url, b.status, b.remote_tags_json,
+        b.source_update_key, b.has_unread_update,
+        b.added_at_epoch_second, b.added_at_nano,
+        b.metadata_updated_at_epoch_second, b.metadata_updated_at_nano,
+        b.local_format, b.local_original_sha256, b.local_original_size_bytes,
+        b.local_original_available, b.local_txt_options_json, b.local_cover_resource_id,
+        active_rm.first_observed_at_epoch_second,
+        le.local_pin, le.added_at_epoch_second, le.added_at_nano, le.rating, le.read_later,
+        COALESCE(sa.available, 0),
+        rp.content_id, rp.revision, rp.block_id, rp.text_anchor_digest,
+        rp.character_offset, rp.chapter_progress, rp.book_progress,
+        rp.updated_at_epoch_second, rp.updated_at_nano,
+        lbt.display_tag
+    FROM (
+        SELECT rmi.source_id, rmi.remote_book_id,
+               MIN(rmi.first_observed_at_epoch_second) AS first_observed_at_epoch_second
+        FROM remote_mirror_items rmi
+        JOIN remote_mirror_bindings rmb
+          ON rmb.source_id = rmi.source_id AND rmb.durable_owner = rmi.durable_owner
+        JOIN temp.${SmartShelfQueryCompiler.ACTIVE_OWNERS_TABLE} ao
+          ON ao.source_id = rmi.source_id AND ao.durable_owner = rmi.durable_owner
+        WHERE rmb.frozen = 0
+        GROUP BY rmi.source_id, rmi.remote_book_id
+    ) active_rm
+    JOIN books b
+      ON b.origin = 'remote' AND b.source_id = active_rm.source_id AND b.remote_book_id = active_rm.remote_book_id
+    LEFT JOIN library_entries le ON le.identity_key = b.identity_key
+    LEFT JOIN source_availability sa ON sa.source_id = b.source_id
+    LEFT JOIN reading_progress rp ON rp.identity_key = b.identity_key
+    LEFT JOIN local_book_tags lbt ON lbt.identity_key = b.identity_key
+    ORDER BY b.title COLLATE NOCASE, b.identity_key, lbt.normalized_tag
+    """.trimIndent(),
+)
+
+private fun Cursor.toActiveMirrorLibraryEntry(): LibraryEntry {
+    val bookEntity = BookEntity(
+        identityKey = getString(0),
+        origin = getString(1),
+        sourceId = if (isNull(2)) null else getString(2),
+        remoteBookId = if (isNull(3)) null else getString(3),
+        publicationId = if (isNull(4)) null else getString(4),
+        title = getString(5),
+        authorsJson = getString(6),
+        authorSortKey = if (isNull(7)) null else getBlob(7),
+        coverUrl = if (isNull(8)) null else getString(8),
+        coverPurpose = getString(9),
+        canonicalUrl = if (isNull(10)) null else getString(10),
+        status = if (isNull(11)) null else getString(11),
+        remoteTagsJson = getString(12),
+        legacySourceUpdateKey = if (isNull(13)) null else getString(13),
+        legacyHasUnreadUpdate = getInt(14) != 0,
+        addedAtEpochSecond = getLong(15),
+        addedAtNano = getInt(16),
+        metadataUpdatedAtEpochSecond = getLong(17),
+        metadataUpdatedAtNano = getInt(18),
+        localFormat = if (isNull(19)) null else getString(19),
+        localOriginalSha256 = if (isNull(20)) null else getString(20),
+        localOriginalSizeBytes = if (isNull(21)) null else getLong(21),
+        localOriginalAvailable = if (isNull(22)) null else getInt(22) != 0,
+        localTxtOptionsJson = if (isNull(23)) null else getString(23),
+        localCoverResourceId = if (isNull(24)) null else getString(24),
+    )
+    val domainBook = bookEntity.toDomain()
+    val identity = domainBook.identity
+    val localMembership = !isNull(26) && getInt(26) == 1
+    val entryAddedAt = if (!isNull(27) && !isNull(28)) {
+        Instant.ofEpochSecond(getLong(27), getInt(28).toLong())
+    } else null
+    val libraryAddedAt = when {
+        localMembership && entryAddedAt != null -> entryAddedAt
+        !isNull(25) -> Instant.ofEpochSecond(getLong(25))
+        entryAddedAt != null -> entryAddedAt
+        else -> domainBook.addedAt
+    }
+    val progress = if (isNull(32)) null else {
+        val remote = identity as? BookIdentity.Remote
+        ReadingProgressEntity(
+            identityKey = identity.storageKey,
+            sourceId = remote?.sourceId,
+            remoteBookId = remote?.remoteBookId,
+            contentId = getString(32),
+            revision = if (isNull(33)) null else getString(33),
+            blockId = if (isNull(34)) null else getString(34),
+            textAnchorDigest = if (isNull(35)) null else getString(35),
+            characterOffset = if (isNull(36)) null else getInt(36),
+            chapterProgress = if (isNull(37)) null else getDouble(37),
+            bookProgress = if (isNull(38)) null else getDouble(38),
+            updatedAtEpochSecond = getLong(39),
+            updatedAtNano = getInt(40),
+        ).toDomainOrNull(identity)
+    }
+    return LibraryEntry(
+        book = domainBook,
+        libraryAddedAt = libraryAddedAt,
+        rating = if (isNull(29)) null else getInt(29),
+        readLater = !isNull(30) && getInt(30) != 0,
+        progress = progress,
+        localTags = emptySet(),
+        sourceAvailable = getInt(31) != 0,
+        reconciliation = null,
+        readerVisitedAt = null,
+        localMembership = localMembership,
+    )
 }
 
 private fun LibraryBook.toEntity(): BookEntity {
@@ -251,6 +487,7 @@ private fun LibraryBook.toEntity(): BookEntity {
         authorsJson = encodeStringSet(canonicalAuthors),
         authorSortKey = authorSortKey(canonicalAuthors),
         coverUrl = coverUrl,
+        coverPurpose = coverPurpose.name,
         canonicalUrl = canonicalUrl,
         status = status,
         remoteTagsJson = encodeStringSet(canonicalStringSet(remoteTags)),
@@ -313,6 +550,7 @@ internal fun BookEntity.toDomain(): LibraryBook {
         author = authors.firstOrNull(),
         authors = authors,
         coverUrl = coverUrl,
+        coverPurpose = MediaPurpose.valueOf(coverPurpose),
         canonicalUrl = canonicalUrl,
         status = status,
         remoteTags = decodeStringSet(remoteTagsJson),
@@ -360,9 +598,14 @@ private fun String.parseTextOptions(): LocalTextParseOptions {
 
 private val storageJson = Json
 
-private fun canonicalStringSet(values: Collection<String>): Set<String> = values.mapNotNull { raw ->
+internal fun normalizeRemoteTagFilter(raw: String): String? =
     Normalizer.normalize(raw, Normalizer.Form.NFKC).replace(Regex("\\s+"), " ").trim().takeIf(String::isNotEmpty)
-}.distinct().sortedWith(::compareUnicodeScalars).toCollection(linkedSetOf())
+
+internal fun normalizeTagKey(raw: String): String? =
+    normalizeRemoteTagFilter(raw)?.lowercase(Locale.ROOT)
+
+private fun canonicalStringSet(values: Collection<String>): Set<String> = values.mapNotNull(::normalizeRemoteTagFilter)
+    .distinct().sortedWith(::compareUnicodeScalars).toCollection(linkedSetOf())
 
 private fun compareUnicodeScalars(left: String, right: String): Int {
     val leftPoints = left.codePoints().iterator()

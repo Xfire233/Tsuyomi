@@ -19,11 +19,13 @@ class InterfacePreferencesResetter(
 ) {
     suspend fun resetToConstitutionDefaults() {
         dataStore.edit { values ->
+            val before = captureImportGuard(values)
             StringKeys.forEach(values::remove)
             BooleanKeys.forEach(values::remove)
             IntKeys.forEach(values::remove)
             DoubleKeys.forEach(values::remove)
             StringSetKeys.forEach(values::remove)
+            requireImportAllowsChanges(before, values)
         }
     }
 
@@ -36,6 +38,7 @@ class InterfacePreferencesResetter(
             stringPreferencesKey("library_website_grouping"),
             stringPreferencesKey("library_root_nodes_v1"),
             stringPreferencesKey("library_tab_presentations_v1"),
+            stringPreferencesKey("source_home_layouts_v1"),
             stringPreferencesKey("reader_flow"),
             stringPreferencesKey("reader_theme"),
             stringPreferencesKey("reader_font_family"),
@@ -48,7 +51,6 @@ class InterfacePreferencesResetter(
             booleanPreferencesKey("library_shortcut_locked"),
             booleanPreferencesKey("library_root_v1_migrated"),
             booleanPreferencesKey("library_show_updates_only"),
-            booleanPreferencesKey("feature_introductions_enabled"),
             booleanPreferencesKey("reader_lock_portrait"),
             booleanPreferencesKey("reader_progress_visible"),
             booleanPreferencesKey("reader_immersive"),
@@ -66,7 +68,6 @@ class InterfacePreferencesResetter(
         )
         val IntKeys = setOf(intPreferencesKey("reader_font_weight"))
         val StringSetKeys = setOf(
-            stringSetPreferencesKey("feature_introduction_seen_versions"),
             stringSetPreferencesKey("reader_flow_overrides_v1"),
         )
     }

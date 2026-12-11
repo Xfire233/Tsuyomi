@@ -16,6 +16,7 @@ import org.tsuyomi.core.files.StorageQuota
 import org.tsuyomi.core.files.StorageRoot
 import org.tsuyomi.core.files.StorageRoots
 import org.tsuyomi.shared.sourcecontract.SourceId
+import kotlinx.coroutines.runBlocking
 
 class HxpArchiveActivationTest {
     @Test
@@ -121,6 +122,35 @@ class HxpArchiveActivationTest {
             restrictedPrepared.candidate.packageSha256,
             restrictedInstaller.readVerifiedActive(SourceId("org.tsuyomi.wenku8"))?.packageSha256,
         )
+    }
+
+    @Test
+    fun interruptedActivationRestoresOldPackageAndProtectedStateAndKeepsJournalUntilRecoveryCompletes() = runBlocking {
+        val first = signedFixture(version = "0.1.0")
+        val next = signedFixture(version = "0.2.0")
+        val verifier = HxpArchiveVerifier(InMemoryPublisherKeyStore(listOf(first.publisher)))
+        val root = Files.createTempDirectory("hxp-activation-recovery").toFile()
+        val installer = newInstaller(root, verifier)
+        val old = installer.prepare(first.writeToTemporaryFile())
+        installer.activate(old, ExtensionInstallApproval.approve(old))
+        val prepared = installer.prepare(next.writeToTemporaryFile())
+        val snapshot = "protected-app-state".encodeToByteArray()
+        installer.beginActivation(prepared, snapshot)
+        installer.activate(prepared, ExtensionInstallApproval.approve(prepared))
+        assertEquals(prepared.candidate.packageSha256, installer.readVerifiedActive(old.candidate.manifest.sourceId)?.packageSha256)
+        val interrupted = runCatching { installer.recoverActivation { _, _ -> error("Interrupted protected-state restore") } }
+        org.junit.Assert.assertTrue(interrupted.isFailure)
+        assertEquals(old.candidate.packageSha256, installer.readVerifiedActive(old.candidate.manifest.sourceId)?.packageSha256)
+        val restarted = newInstaller(root, verifier)
+        var restores = 0
+        org.junit.Assert.assertTrue(restarted.recoverActivation { sourceId, state ->
+            assertEquals(old.candidate.manifest.sourceId, sourceId)
+            org.junit.Assert.assertArrayEquals(snapshot, state)
+            restores++
+        })
+        assertEquals(1, restores)
+        org.junit.Assert.assertFalse(restarted.recoverActivation { _, _ -> error("Finished journal replayed") })
+        assertEquals(old.candidate.packageSha256, restarted.readVerifiedActive(old.candidate.manifest.sourceId)?.packageSha256)
     }
 
     @Test

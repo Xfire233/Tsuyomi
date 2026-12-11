@@ -133,35 +133,37 @@ class RepositoryPolicyTest(unittest.TestCase):
         self.assertEqual([], check_repository.frozen_profile_instrumentation_violations())
 
 class ToolingGovernanceTest(unittest.TestCase):
+    @staticmethod
+    def resource_row(resource: str, owner: str = "owner") -> str:
+        return (
+            f"| `{resource}` | {owner} | trigger | preconditions | method | output | "
+            "exclude | fallback | health | scope | complete |"
+        )
+
     def create_valid_registry(self, root: Path) -> Path:
         tooling = root / "TOOLING.md"
-        scope_rows = tuple(f"| {resource} | scope | complete |" for resource in check_repository.TOOLING_SCOPE_RESOURCES)
-        native_rows = tuple(
-            f"| {resource} | owner | trigger | preconditions | method | output | exclude | fallback | health |"
-            for resource in check_repository.TOOLING_NATIVE_RESOURCES
+        native_rows = tuple(self.resource_row(resource) for resource in check_repository.TOOLING_NATIVE_RESOURCES)
+        skill_rows = (
+            *(self.resource_row(resource) for resource in check_repository.TOOLING_USER_SKILLS),
+            self.resource_row("example", "Project: `.agents/skills/example`"),
         )
-        skill_rows = tuple(
-            f"| {resource} | owner | trigger | preconditions | method | output | exclude | fallback | health |"
-            for resource in check_repository.TOOLING_SKILL_RESOURCES
-        )
-        mcp_rows = tuple(
-            f"| {resource} | owner | trigger | preconditions | method | output | exclude | fallback | health |"
-            for resource in check_repository.TOOLING_MCP_RESOURCES
-        )
-        sections = check_repository.TOOLING_REQUIRED_SECTIONS
-        markers = check_repository.TOOLING_REQUIRED_MARKERS
+        mcp_rows = tuple(self.resource_row(resource) for resource in check_repository.TOOLING_MCP_RESOURCES)
         tooling.write_text(
             "\n".join(
                 (
-                    sections[0], markers[0], markers[1], markers[2],
-                    sections[1],
-                    sections[2],
-                    sections[3], markers[3], *scope_rows,
-                    sections[4], markers[4], *native_rows,
-                    sections[5], markers[5], *skill_rows,
-                    sections[6], markers[6], *mcp_rows,
-                    sections[7], sections[8],
-                    ".agents/skills/example",
+                    "# Integration registry",
+                    "## Built-ins",
+                    "| Resource | Owner | Trigger | Preconditions | Method | Output | Do not use | Fallback | Health check | Scope | Completion |",
+                    "|---|---|---|---|---|---|---|---|---|---|---|",
+                    *native_rows,
+                    "## Capabilities",
+                    "| Skill | Owner | Trigger | Preconditions | Method | Output | Do not use | Fallback | Health check | Scope | Completion |",
+                    "|---|---|---|---|---|---|---|---|---|---|---|",
+                    *skill_rows,
+                    "## Servers",
+                    "| Server | Owner/state | Trigger | Preconditions | Method | Output | Do not use | Fallback | Health check | Scope | Completion |",
+                    "|---|---|---|---|---|---|---|---|---|---|---|",
+                    *mcp_rows,
                 )
             ),
             encoding="utf-8",
@@ -174,7 +176,12 @@ class ToolingGovernanceTest(unittest.TestCase):
         )
         documentation.write_text(
             "\n".join(
-                (*check_repository.DOCUMENTATION_REQUIRED_SECTIONS, *check_repository.DOCUMENTATION_REQUIRED_MARKERS, *document_rows)
+                (
+                    "# Document owners",
+                    "| Document | Role / purpose | Trigger | Method | Scope / exclusions | Completion / stop | Lifecycle |",
+                    "|---|---|---|---|---|---|---|",
+                    *document_rows,
+                )
             ),
             encoding="utf-8",
         )
@@ -221,57 +228,179 @@ class ToolingGovernanceTest(unittest.TestCase):
             violations = check_repository.tooling_governance_violations(root)
             self.assertTrue(any("missing required resource mode marker" in violation for violation in violations))
 
-    def test_every_tool_requires_scope_and_completion(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            self.create_valid_registry(root)
-            tooling = root / "TOOLING.md"
-            tooling.write_text(
-                tooling.read_text(encoding="utf-8").replace("| `read` | scope | complete |", ""),
-                encoding="utf-8",
-            )
-            violations = check_repository.tooling_governance_violations(root)
-            self.assertTrue(any("`read` must have exactly one scope/completion row" in violation for violation in violations))
-
-    def test_each_tool_family_requires_one_complete_record(self) -> None:
-        cases = (
-            (
-                "| `read` | owner | trigger | preconditions | method | output | exclude | fallback | health |",
-                "`read` must have exactly one native tool record",
-            ),
-            (
-                "| `android-cli` | owner | trigger | preconditions | method | output | exclude | fallback | health |",
-                "`android-cli` must have exactly one Skill record",
-            ),
-            (
-                "| `context7` | owner | trigger | preconditions | method | output | exclude | fallback | health |",
-                "`context7` must have exactly one MCP record",
-            ),
-        )
-        for row, expected in cases:
-            with self.subTest(resource=expected):
+    def test_each_tool_family_requires_its_canonical_record(self) -> None:
+        for resource, family in (("read", "native tool"), ("android-cli", "Skill"), ("context7", "MCP")):
+            with self.subTest(resource=resource):
                 with tempfile.TemporaryDirectory() as directory:
                     root = Path(directory)
                     self.create_valid_registry(root)
                     tooling = root / "TOOLING.md"
-                    tooling.write_text(tooling.read_text(encoding="utf-8").replace(row, ""), encoding="utf-8")
+                    tooling.write_text(
+                        tooling.read_text(encoding="utf-8").replace(self.resource_row(resource), ""),
+                        encoding="utf-8",
+                    )
                     violations = check_repository.tooling_governance_violations(root)
-                    self.assertTrue(any(expected in violation for violation in violations))
+                    self.assertTrue(any(f"`{resource}` is missing its {family} record" in item for item in violations))
 
-    def test_native_tool_record_requires_every_field(self) -> None:
+    def test_resource_requires_every_responsibility_field(self) -> None:
+        fields = ("owner", "trigger", "preconditions", "method", "output", "do not use", "fallback", "health check", "scope", "completion")
+        for resource in ("read", "android-cli", "context7"):
+            for index, field in enumerate(fields, 1):
+                with self.subTest(resource=resource, field=field):
+                    with tempfile.TemporaryDirectory() as directory:
+                        root = Path(directory)
+                        self.create_valid_registry(root)
+                        tooling = root / "TOOLING.md"
+                        row = self.resource_row(resource)
+                        cells = row.split("|")
+                        cells[index + 1] = " "
+                        tooling.write_text(tooling.read_text(encoding="utf-8").replace(row, "|".join(cells)), encoding="utf-8")
+                        violations = check_repository.tooling_governance_violations(root)
+                        self.assertTrue(any(f"`{resource}`" in item and f"record is incomplete: {field}" in item for item in violations))
+
+    def test_new_resource_needs_only_one_complete_record(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.create_valid_registry(root)
+            tooling = root / "TOOLING.md"
+            row = self.resource_row("new-capability")
+            tooling.write_text(tooling.read_text(encoding="utf-8") + "\n" + row, encoding="utf-8")
+            self.assertEqual([], check_repository.tooling_governance_violations(root))
+            tooling.write_text(tooling.read_text(encoding="utf-8").replace(row, row.replace("| scope | complete |", "| scope | |")), encoding="utf-8")
+            violations = check_repository.tooling_governance_violations(root)
+            self.assertTrue(any("`new-capability` MCP record is incomplete: completion" in item for item in violations))
+
+    def test_duplicate_resource_records_are_rejected_across_families(self) -> None:
+        for resource in ("read", "android-cli", "context7", "example"):
+            with self.subTest(resource=resource):
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    self.create_valid_registry(root)
+                    tooling = root / "TOOLING.md"
+                    tooling.write_text(tooling.read_text(encoding="utf-8") + "\n" + self.resource_row(resource), encoding="utf-8")
+                    violations = check_repository.tooling_governance_violations(root)
+                    self.assertTrue(any(f"`{resource}` has 2 canonical resource records" in item for item in violations))
+
+    def test_registry_layout_is_not_an_authority_constraint(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.create_valid_registry(root)
+            for filename in ("TOOLING.md", "DOCUMENTATION.md"):
+                path = root / filename
+                changed = []
+                for line in path.read_text(encoding="utf-8").splitlines():
+                    if line.startswith("#"):
+                        changed.append("### Renamed navigation")
+                    elif line.startswith("|"):
+                        cells = [cell.strip() for cell in line.strip("|").split("|")]
+                        # Move the identity column, reorder responsibility fields,
+                        # and permit an extra, optionally empty metadata column.
+                        cells = list(reversed(cells))
+                        extra = "---" if set(cells) == {"---"} else "Notes" if cells[-1] in {"Resource", "Skill", "Server", "Document"} else ""
+                        changed.append("| " + " | ".join((*cells, extra)) + " |")
+                    else:
+                        changed.append(line)
+                path.write_text("\n".join(changed), encoding="utf-8")
+            self.assertEqual([], check_repository.tooling_governance_violations(root))
+            self.assertEqual([], check_repository.documentation_governance_violations(root))
+
+    def test_canonical_locations_table_is_not_a_responsibility_registry(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.create_valid_registry(root)
+            tooling = root / "TOOLING.md"
+            locations = "\n".join(
+                (
+                    "## Installation locations",
+                    "| Resource | User scope | Tsuyomi project scope | Rule |",
+                    "|---|---|---|---|",
+                    "| Session instructions | user instructions | project instructions | Durable project rules stay versioned |",
+                    "| Skills | user Skills | project Skills | One canonical directory |",
+                    "| MCP | user configuration | project configuration | Shared definitions stay with their owner |",
+                    "| Local continuity/evidence | none | ignored local evidence | Transient and non-authoritative |",
+                    "",
+                )
+            )
+            tooling.write_text(locations + tooling.read_text(encoding="utf-8"), encoding="utf-8")
+            self.assertEqual([], check_repository.tooling_governance_violations(root))
+
+    def test_partial_responsibility_table_still_requires_all_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.create_valid_registry(root)
+            tooling = root / "TOOLING.md"
+            partial = "\n| Resource | Owner |\n|---|---|\n| partial-capability | one owner |\n"
+            tooling.write_text(tooling.read_text(encoding="utf-8") + partial, encoding="utf-8")
+            violations = check_repository.tooling_governance_violations(root)
+            self.assertTrue(
+                any(
+                    "`partial-capability` native tool record is incomplete:" in item
+                    and "trigger" in item and "scope" in item and "completion" in item
+                    for item in violations
+                )
+            )
+
+    def test_missing_named_column_is_not_hidden_by_an_extra_column(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             self.create_valid_registry(root)
             tooling = root / "TOOLING.md"
             tooling.write_text(
-                tooling.read_text(encoding="utf-8").replace(
-                    "| `read` | owner | trigger | preconditions | method | output | exclude | fallback | health |",
-                    "| `read` | owner | | preconditions | method | output | exclude | fallback | health |",
-                ),
+                tooling.read_text(encoding="utf-8").replace("| Scope | Completion |", "| Notes | Completion |"),
                 encoding="utf-8",
             )
             violations = check_repository.tooling_governance_violations(root)
-            self.assertTrue(any("`read` native tool record is incomplete" in violation for violation in violations))
+            self.assertTrue(any("`read` native tool record is incomplete: scope" in item for item in violations))
+            documentation = root / "DOCUMENTATION.md"
+            documentation.write_text(
+                documentation.read_text(encoding="utf-8").replace("| Completion / stop |", "| Notes |"),
+                encoding="utf-8",
+            )
+            violations = check_repository.documentation_governance_violations(root)
+            self.assertTrue(any("TOOLING.md missing responsibility fields: completion / stop" in item for item in violations))
+
+    def test_project_skill_requires_a_record_not_a_prose_mention(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.create_valid_registry(root)
+            tooling = root / "TOOLING.md"
+            tooling.write_text(
+                tooling.read_text(encoding="utf-8").replace(self.resource_row("example", "Project: `.agents/skills/example`"), ".agents/skills/example"),
+                encoding="utf-8",
+            )
+            violations = check_repository.tooling_governance_violations(root)
+            self.assertTrue(any("example/SKILL.md: project Skill is not registered" in item for item in violations))
+
+    def test_new_project_skill_is_discovered_without_a_parallel_inventory(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            example = self.create_valid_registry(root)
+            new_skill = root / ".agents/skills/new-skill/SKILL.md"
+            new_skill.parent.mkdir(parents=True)
+            new_skill.write_text(example.read_text(encoding="utf-8").replace("name: example", "name: new-skill"), encoding="utf-8")
+            violations = check_repository.tooling_governance_violations(root)
+            self.assertTrue(any("new-skill/SKILL.md: project Skill is not registered" in item for item in violations))
+            tooling = root / "TOOLING.md"
+            row = self.resource_row("new-skill", "Project: `.agents/skills/new-skill`")
+            tooling.write_text(
+                tooling.read_text(encoding="utf-8").replace(self.resource_row("example", "Project: `.agents/skills/example`"), row + "\n" + self.resource_row("example", "Project: `.agents/skills/example`")),
+                encoding="utf-8",
+            )
+            self.assertEqual([], check_repository.tooling_governance_violations(root))
+
+    def test_project_skill_owner_cannot_drift_from_its_canonical_path(self) -> None:
+        for replacement in ("`.agents/skills/missing`", "`~/.agents/skills/example`", "unowned"):
+            with self.subTest(owner=replacement):
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    self.create_valid_registry(root)
+                    tooling = root / "TOOLING.md"
+                    tooling.write_text(
+                        tooling.read_text(encoding="utf-8").replace("`.agents/skills/example`", replacement),
+                        encoding="utf-8",
+                    )
+                    violations = check_repository.tooling_governance_violations(root)
+                    self.assertTrue(any("canonical owner" in item or "stale or mismatched project Skill owner" in item for item in violations))
 
     def test_skill_name_must_match_directory(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -288,6 +417,22 @@ class ToolingGovernanceTest(unittest.TestCase):
             skill.write_text(skill.read_text(encoding="utf-8") + "runtime-mode\n", encoding="utf-8")
             violations = check_repository.tooling_governance_violations(root)
             self.assertTrue(any("copies dynamic policy value" in violation for violation in violations))
+
+    def test_governed_documents_cannot_copy_policy_owner_values(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.create_valid_registry(root)
+            (root / "WORKSPACE.md").write_text("RUNTIME_STAGE\n", encoding="utf-8")
+            violations = check_repository.tooling_governance_violations(root)
+            self.assertTrue(any("WORKSPACE.md: copies dynamic policy value" in item for item in violations))
+
+    def test_skill_cannot_copy_dynamic_policy_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            skill = self.create_valid_registry(root)
+            skill.write_text(skill.read_text(encoding="utf-8") + "activeNodeCount\n", encoding="utf-8")
+            violations = check_repository.tooling_governance_violations(root)
+            self.assertTrue(any("copies dynamic policy field activeNodeCount" in item for item in violations))
 
     def test_obsolete_skill_path_is_rejected_in_governed_docs(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -307,19 +452,19 @@ class ToolingGovernanceTest(unittest.TestCase):
             self.assertEqual([], check_repository.documentation_governance_violations(root))
 
     def test_document_requires_all_responsibility_fields(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            self.create_valid_registry(root)
-            registry = root / "DOCUMENTATION.md"
-            registry.write_text(
-                registry.read_text(encoding="utf-8").replace(
-                    "| `TOOLING.md` | purpose | trigger | method | scope | complete | active |",
-                    "| `TOOLING.md` | purpose | trigger | method | scope | | active |",
-                ),
-                encoding="utf-8",
-            )
-            violations = check_repository.documentation_governance_violations(root)
-            self.assertTrue(any("TOOLING.md must define all seven responsibility fields" in violation for violation in violations))
+        fields = ("role / purpose", "trigger", "method", "scope / exclusions", "completion / stop", "lifecycle")
+        row = "| `TOOLING.md` | purpose | trigger | method | scope | complete | active |"
+        for index, field in enumerate(fields, 1):
+            with self.subTest(field=field):
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    self.create_valid_registry(root)
+                    registry = root / "DOCUMENTATION.md"
+                    cells = row.split("|")
+                    cells[index + 1] = " "
+                    registry.write_text(registry.read_text(encoding="utf-8").replace(row, "|".join(cells)), encoding="utf-8")
+                    violations = check_repository.documentation_governance_violations(root)
+                    self.assertTrue(any(f"TOOLING.md missing responsibility fields: {field}" in item for item in violations))
 
     def test_unregistered_document_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

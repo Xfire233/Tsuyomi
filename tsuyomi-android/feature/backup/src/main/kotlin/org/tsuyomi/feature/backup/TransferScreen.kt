@@ -241,7 +241,7 @@ private fun StandardTransferContent(
                     HorizontalDivider()
                     Text(stringResource(R.string.transfer_warning_title, value.warningCodes.size))
                     val visible = if (expandedWarnings) value.warningCodes else value.warningCodes.take(TransferReviewPreviewLimit)
-                    visible.forEach { Text("• $it") }
+                    visible.forEach { Text("• ${warningLabel(it)}") }
                     if (value.warningCodes.size > TransferReviewPreviewLimit) {
                         TransferExpansionRow(
                             expanded = expandedWarnings,
@@ -289,11 +289,19 @@ private fun StandardTransferContent(
             is TransferUiState.Failure -> {
                 Text(stringResource(R.string.transfer_failure_title))
                 Text(state.safeMessage)
+                if (state.kind == TransferFailureKind.IMPORT_READ) {
+                    TsuyomiButton(
+                        text = stringResource(R.string.transfer_choose_another_file_action),
+                        onClick = onChooseImport,
+                        modifier = Modifier.fillMaxWidth(),
+                        style = TsuyomiButtonStyle.PRIMARY,
+                    )
+                }
                 TsuyomiButton(
                     text = stringResource(R.string.transfer_done_action),
                     onClick = onDismissResult,
                     modifier = Modifier.fillMaxWidth(),
-                    style = TsuyomiButtonStyle.PRIMARY,
+                    style = if (state.kind == TransferFailureKind.IMPORT_READ) TsuyomiButtonStyle.SECONDARY else TsuyomiButtonStyle.PRIMARY,
                 )
             }
             is TransferUiState.RecoveryFailure -> {
@@ -405,7 +413,7 @@ private fun transferPagerItems(
                 appendTransferParagraph(items, "review:warnings-title", stringResource(R.string.transfer_warning_title, value.warningCodes.size), contentWidth, style, color)
                 items += TransferPagerItem("review:warnings") {
                     TsuyomiMeasuredPager(itemCount = value.warningCodes.size, itemKey = { "warning:$it:${value.warningCodes[it]}" }, fillViewport = false,
-                        itemContent = { index -> TsuyomiMeasuredTextPager("• ${value.warningCodes[index]}", fillViewport = false, alwaysShowPageControls = false) })
+                        itemContent = { index -> TsuyomiMeasuredTextPager("• ${warningLabel(value.warningCodes[index])}", fillViewport = false, alwaysShowPageControls = false) })
                 }
             }
             appendTransferParagraph(items, "review:sensitive-notice", stringResource(R.string.transfer_sensitive_notice), contentWidth, style, color)
@@ -462,12 +470,22 @@ private fun transferPagerItems(
         is TransferUiState.Failure -> {
             appendTransferParagraph(items, "failure:title", stringResource(R.string.transfer_failure_title), contentWidth, style, color)
             appendTransferParagraph(items, "failure:message", state.safeMessage, contentWidth, style, color)
+            if (state.kind == TransferFailureKind.IMPORT_READ) {
+                items += TransferPagerItem("failure:choose-import") {
+                    TsuyomiButton(
+                        text = stringResource(R.string.transfer_choose_another_file_action),
+                        onClick = onChooseImport,
+                        modifier = Modifier.fillMaxWidth(),
+                        style = TsuyomiButtonStyle.PRIMARY,
+                    )
+                }
+            }
             items += TransferPagerItem("failure:dismiss") {
                 TsuyomiButton(
                     text = stringResource(R.string.transfer_done_action),
                     onClick = onDismissResult,
                     modifier = Modifier.fillMaxWidth(),
-                    style = TsuyomiButtonStyle.PRIMARY,
+                    style = if (state.kind == TransferFailureKind.IMPORT_READ) TsuyomiButtonStyle.SECONDARY else TsuyomiButtonStyle.PRIMARY,
                 )
             }
         }
@@ -536,7 +554,7 @@ private fun transferPageStateKey(state: TransferUiState): String = when (state) 
     is TransferUiState.Review -> "transfer:review"
     is TransferUiState.Completed -> "transfer:completed"
     TransferUiState.Exported -> "transfer:exported"
-    is TransferUiState.Failure -> "transfer:failure"
+    is TransferUiState.Failure -> "transfer:failure:${state.kind}"
     is TransferUiState.RecoveryFailure -> "transfer:recovery-failure"
     is TransferUiState.Working -> "transfer:working"
     is TransferUiState.Recovery -> "transfer:recovery"
@@ -560,13 +578,15 @@ data class TransferCompletion(
     val originalConflicts: Int = 0,
 )
 
+enum class TransferFailureKind { IMPORT_READ, IMPORT_APPLY, EXPORT }
+
 sealed interface TransferUiState {
     data object Idle : TransferUiState
     data class Working(val message: String) : TransferUiState
     data class Review(val value: TransferReview) : TransferUiState
     data class Completed(val value: TransferCompletion) : TransferUiState
     data object Exported : TransferUiState
-    data class Failure(val safeMessage: String) : TransferUiState
+    data class Failure(val safeMessage: String, val kind: TransferFailureKind) : TransferUiState
     data class RecoveryFailure(
         val safeMessage: String,
         val canAbort: Boolean,
@@ -591,6 +611,28 @@ private fun conflictLabel(label: String): String {
             else -> R.string.transfer_conflict_unknown
         },
     )
+    val detail = parts.drop(1).joinToString(" · ")
+    return if (detail.isEmpty()) message else "$message（$detail）"
+}
+
+@Composable
+private fun warningLabel(label: String): String {
+    val parts = label.split(" · ")
+    val resId = when (parts.firstOrNull()) {
+        "invalid-book-record" -> R.string.transfer_warning_invalid_book
+        "duplicate-book-identity" -> R.string.transfer_warning_duplicate_book
+        "invalid-manual-shelf" -> R.string.transfer_warning_invalid_shelf
+        "dangling-shelf-parent" -> R.string.transfer_warning_dangling_parent
+        "invalid-tag-list" -> R.string.transfer_warning_invalid_tag
+        "invalid-book-uri" -> R.string.transfer_warning_invalid_uri
+        "secret-omitted", "credential-omitted" -> R.string.transfer_warning_secret_omitted
+        "invalid-reading-progress", "unmatched-reading-progress" -> R.string.transfer_warning_invalid_progress
+        "invalid-reader-preference", "unsupported-reader-preference" -> R.string.transfer_warning_invalid_preference
+        "disabled-smart-collection-draft", "invalid-smart-collection" -> R.string.transfer_warning_disabled_draft
+        "invalid-subscription" -> R.string.transfer_warning_invalid_subscription
+        else -> null
+    } ?: return label
+    val message = stringResource(resId)
     val detail = parts.drop(1).joinToString(" · ")
     return if (detail.isEmpty()) message else "$message（$detail）"
 }

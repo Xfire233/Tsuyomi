@@ -11,6 +11,7 @@ import org.tsuyomi.core.database.room.BrowsingHistoryEntity
 import org.tsuyomi.core.database.room.CollectionEntity
 import org.tsuyomi.core.database.room.ImportSessionEntity
 import org.tsuyomi.core.database.room.ImportWarningEntity
+import org.tsuyomi.core.database.room.ImportIsolationEntity
 import org.tsuyomi.core.database.room.ManualCollectionMembershipEntity
 import org.tsuyomi.core.database.room.SearchHistoryEntity
 import org.tsuyomi.core.database.room.SmartRuleEntity
@@ -26,6 +27,7 @@ import org.tsuyomi.shared.backup.TransferShelf
 import org.tsuyomi.shared.backup.TransferSnapshot
 import org.tsuyomi.shared.backup.TransferLocalPublicationMetadata
 import org.tsuyomi.shared.locator.DocumentIdentity
+import org.tsuyomi.shared.locator.bookmarkPositionKey
 import org.tsuyomi.shared.locator.ReaderLocator
 import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.librarydomain.CollectionKind
@@ -55,6 +57,8 @@ data class ImportSession(
     val preferencePatchJson: String,
     val summaryJson: String?,
 )
+
+class ImportReviewChanged(val reviewedPlan: ImportPlan) : IllegalStateException("Import conflicts changed before confirmation")
 
 class RoomTransferRepository(private val database: TsuyomiDatabase) {
     private val dao = database.libraryDao()
@@ -138,8 +142,14 @@ class RoomTransferRepository(private val database: TsuyomiDatabase) {
         normalizedPlanPath: String,
         preferencePatchJson: String,
         startedAt: Instant,
+        reviewBasePlan: ImportPlan? = null,
     ) = database.withTransaction {
         check(dao.pendingImportSession() == null) { "Another import session is active" }
+        if (reviewBasePlan != null) {
+            val current = withDatabaseConflicts(reviewBasePlan)
+            if (current != plan) throw ImportReviewChanged(current)
+        }
+        installImportIsolationTriggers(database.openHelper.writableDatabase)
         dao.insertImportSession(
             ImportSessionEntity(
                 id = sessionId,
@@ -150,13 +160,35 @@ class RoomTransferRepository(private val database: TsuyomiDatabase) {
                 sourceCreatedAtEpochSecond = plan.sourceCreatedAt.epochSecond,
                 startedAtEpochSecond = startedAt.epochSecond,
                 completedAtEpochSecond = null,
-                preferencePatchJson = preferencePatchJson,
+                preferencePatchJson = org.json.JSONObject(preferencePatchJson).put("isolationVersion", 1).toString(),
                 summaryJson = null,
             ),
         )
         dao.insertImportWarnings(plan.warnings.map {
             ImportWarningEntity(sessionId, it.ordinal, it.safeCode, it.safeRecordRef, it.fieldName, it.severity.name)
         })
+        dao.insertImportIsolation(importIsolationRows(sessionId, plan))
+    }
+
+    /** Restores pre-isolation journals after validating their private normalized plan. */
+    suspend fun restoreIsolation(session: ImportSession, plan: ImportPlan) = database.withTransaction {
+        val current = dao.importSession(session.id) ?: return@withTransaction
+        require(current.planDigest == session.planDigest)
+        if (current.status == ImportSessionStatus.PREPARED.name) {
+            installImportIsolationTriggers(database.openHelper.writableDatabase)
+            dao.insertImportIsolation(importIsolationRows(session.id, plan))
+        }
+    }
+
+    suspend fun recordRestoredOriginals(sessionId: String, digest: String, patch: String) {
+        check(dao.updatePreparedImportPatch(sessionId, digest, patch) == 1)
+    }
+
+    suspend fun isBookIsolated(identity: BookIdentity): Boolean = database.withTransaction {
+        database.openHelper.writableDatabase.query(
+            "SELECT 1 FROM import_isolation i JOIN import_sessions s ON s.id=i.session_id WHERE s.status='PREPARED' AND i.kind='book' AND i.key_one=? LIMIT 1",
+            arrayOf(identity.storageKey),
+        ).use { it.moveToFirst() }
     }
 
     suspend fun applyRoomPlan(
@@ -172,6 +204,9 @@ class RoomTransferRepository(private val database: TsuyomiDatabase) {
         require(restoredPublications.all { restored -> plan.books.any { it.identity == restored } }) {
             "Restored original is not part of the reviewed transfer"
         }
+        // Removing only this session's rows authorizes this transaction. A rollback restores the
+        // rows, and no external writer can observe the release before ROOM_APPLIED commits.
+        dao.releaseImportIsolation(sessionId)
 
         val shelves = parentFirst(plan.shelves)
         shelves.forEach { shelf ->
@@ -333,7 +368,6 @@ class RoomTransferRepository(private val database: TsuyomiDatabase) {
                 BrowsingHistoryEntity(it.identity.sourceId, it.identity.remoteBookId, it.lastViewedAt.epochSecond, it.lastViewedAt.nano),
             )
         }
-        dao.disableAllAddWriteback()
         check(
             dao.transitionImportSession(
                 sessionId,
@@ -359,8 +393,8 @@ class RoomTransferRepository(private val database: TsuyomiDatabase) {
             summary.toSafeJson(),
         ) == 1
 
-    suspend fun abort(sessionId: String, digest: String, cleanupPending: Boolean): Boolean =
-        dao.transitionImportSession(
+    suspend fun abort(sessionId: String, digest: String, cleanupPending: Boolean): Boolean = database.withTransaction {
+        val changed = dao.transitionImportSession(
             sessionId,
             digest,
             ImportSessionStatus.PREPARED.name,
@@ -368,6 +402,9 @@ class RoomTransferRepository(private val database: TsuyomiDatabase) {
             null,
             null,
         ) == 1
+        if (changed) dao.releaseImportIsolation(sessionId)
+        changed
+    }
 
     suspend fun markAbortCleanupComplete(sessionId: String, digest: String): Boolean =
         dao.transitionImportSession(sessionId, digest, ImportSessionStatus.ABORTED_CLEANUP_PENDING.name, ImportSessionStatus.ABORTED.name, null, null) == 1
@@ -398,6 +435,7 @@ class RoomTransferRepository(private val database: TsuyomiDatabase) {
                     authors = domain.authors,
                     canonicalUrl = domain.canonicalUrl,
                     coverUrl = domain.coverUrl,
+                    coverPurpose = domain.coverPurpose,
                     status = domain.status ?: "unknown",
                     remoteTags = domain.remoteTags,
                     localTags = dao.localTagsByIdentityKey(identity.storageKey).mapTo(sortedSetOf()) { it.displayTag },
@@ -452,6 +490,7 @@ private fun TransferBook.metadataDiffersFrom(existing: LibraryBook): Boolean =
         authors != existing.authors ||
         canonicalUrl != existing.canonicalUrl ||
         coverUrl != existing.coverUrl ||
+        coverPurpose != existing.coverPurpose ||
         (status != "unknown" && status != existing.status) ||
         remoteTags != existing.remoteTags ||
         localPublication?.let { imported ->
@@ -480,6 +519,7 @@ private fun TransferBook.toLibraryBook(fallbackAddedAt: Instant) = LibraryBook(
     metadataUpdatedAt = updatedAt,
     authors = authors,
     coverUrl = coverUrl,
+    coverPurpose = coverPurpose,
     canonicalUrl = canonicalUrl,
     status = status,
     remoteTags = remoteTags,
@@ -536,3 +576,59 @@ private fun ImportSessionEntity.toDomain() = ImportSession(
 
 private fun ImportSummary.toSafeJson(): String =
     "{\"sessionId\":\"${sessionId.replace("\\", "\\\\").replace("\"", "\\\"")}\",\"kind\":\"${kind.name}\",\"importedBooks\":$importedBooks,\"importedShelves\":$importedShelves,\"warningCount\":$warningCount,\"completedAt\":\"$completedAt\"}"
+
+internal fun importIsolationRows(sessionId: String, plan: ImportPlan): List<ImportIsolationEntity> = buildList {
+    // These are the objects and relationships applyRoomPlan can actually mutate, not all Library
+    // objects or a whole source. Existing collections are retained but must not disappear while
+    // they are the target of a pending imported relationship.
+    plan.books.forEach { book ->
+        val key = book.identity.storageKey
+        add(ImportIsolationEntity(sessionId, "book", key))
+        add(ImportIsolationEntity(sessionId, "entry", key))
+        add(ImportIsolationEntity(sessionId, "tags", key))
+        if (book.progress != null) add(ImportIsolationEntity(sessionId, "progress", key))
+        book.completedChapterIds.forEach { add(ImportIsolationEntity(sessionId, "completed", key, it)) }
+        book.bookmarks.forEach { add(ImportIsolationEntity(sessionId, "bookmark", key, it.bookmarkPositionKey())) }
+        if (book.localPin) book.shelfIds.forEach { add(ImportIsolationEntity(sessionId, "membership", key, it)) }
+    }
+    val collections = plan.shelves.flatMap { listOfNotNull(it.id, it.parentId) } +
+        plan.smartCollections.map { it.collectionId } + plan.subscriptionDrafts.map { it.collectionId } +
+        plan.books.flatMap { it.shelfIds }
+    collections.distinct().forEach { add(ImportIsolationEntity(sessionId, "collection", it)) }
+    plan.searchHistory.forEach {
+        val query = it.query.trim().replace(Regex("\\s+"), " ").lowercase(Locale.ROOT)
+        if (query.isNotEmpty()) add(ImportIsolationEntity(sessionId, "search", it.sourceId, query))
+    }
+    plan.browsingHistory.forEach { add(ImportIsolationEntity(sessionId, "browsing", it.identity.sourceId, it.identity.remoteBookId)) }
+}.distinct()
+
+/** SQLite enforces the same pending scope for repositories, direct DAOs and background writers. */
+internal fun installImportIsolationTriggers(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+    val tables = linkedMapOf(
+        "books" to ("book" to listOf("identity_key")),
+        "library_entries" to ("entry" to listOf("identity_key")),
+        "local_book_tags" to ("tags" to listOf("identity_key")),
+        "reading_progress" to ("progress" to listOf("identity_key")),
+        "completed_chapters" to ("completed" to listOf("identity_key", "chapter_id")),
+        "reader_bookmarks" to ("bookmark" to listOf("identity_key", "bookmark_position_key")),
+        "manual_collection_memberships" to ("membership" to listOf("identity_key", "collection_id")),
+        "collections" to ("collection" to listOf("collection_id")),
+        "smart_rules" to ("collection" to listOf("collection_id")),
+        "subscription_drafts" to ("collection" to listOf("collection_id")),
+        "search_history" to ("search" to listOf("source_id", "normalized_query")),
+        "browsing_history" to ("browsing" to listOf("source_id", "remote_book_id")),
+    )
+    tables.forEach { (table, scope) ->
+        val (kind, columns) = scope
+        for (operation in listOf("INSERT", "UPDATE", "DELETE")) {
+            val versions = when (operation) { "INSERT" -> listOf("NEW"); "DELETE" -> listOf("OLD"); else -> listOf("OLD", "NEW") }
+            val affected = versions.joinToString(" OR ") { row ->
+                val second = columns.getOrNull(1)?.let { " AND i.key_two=$row.$it" }.orEmpty()
+                "EXISTS(SELECT 1 FROM import_isolation i JOIN import_sessions s ON s.id=i.session_id " +
+                    "WHERE s.status='PREPARED' AND i.kind='$kind' AND i.key_one=$row.${columns[0]}$second)"
+            }
+            db.execSQL("CREATE TRIGGER IF NOT EXISTS transfer_isolate_${table}_${operation.lowercase(Locale.ROOT)} " +
+                "BEFORE $operation ON $table WHEN $affected BEGIN SELECT RAISE(ABORT,'pending-import-object'); END")
+        }
+    }
+}

@@ -8,10 +8,16 @@ import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.Text
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
@@ -24,6 +30,7 @@ import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.FontScale
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -33,6 +40,9 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.dp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -43,9 +53,11 @@ import org.tsuyomi.core.display.DisplayEnvironmentProvider
 import org.tsuyomi.core.display.DisplayProfile
 import org.tsuyomi.core.display.MotionPolicy
 import org.tsuyomi.core.media.api.CoverUiState
+import org.tsuyomi.core.media.api.FallbackSpec
 import org.tsuyomi.core.preferences.DisplayPreference
 import org.tsuyomi.core.preferences.DisplayPreferences
 import org.tsuyomi.core.ui.theme.TsuyomiTheme
+import org.tsuyomi.core.ui.theme.TsuyomiEInkPalette
 import org.tsuyomi.core.ui.theme.TsuyomiSpacing
 import org.tsuyomi.shared.model.CoverCardPresentation
 
@@ -371,6 +383,187 @@ class TsuyomiCoverGridCardTest {
             assertEquals("Red input must be rendered without chroma", pixel.red, pixel.green, 0.01f)
             assertEquals("Red input must be rendered without chroma", pixel.green, pixel.blue, 0.01f)
         }
+    }
+
+    @Test
+    fun editorialFallbackHelpersSplitBracketsPickAnchorGlyphAndSelectDeterministicSwatch() {
+        val multi = splitCoverTitleBrackets("  [本篇完結]【授权翻译】[v2][extra] 「星之声」 ")
+        assertEquals("[本篇完結]【授权翻译】[v2]", multi.prefix)
+        assertEquals("[extra] 「星之声」", multi.core)
+
+        val pureBrackets = splitCoverTitleBrackets("[OnlyTag]")
+        assertNull(pureBrackets.prefix)
+        assertEquals("[OnlyTag]", pureBrackets.core)
+
+        val innerQuotes = splitCoverTitleBrackets("《葬送的芙莉莲》")
+        assertNull(innerQuotes.prefix)
+        assertEquals("《葬送的芙莉莲》", innerQuotes.core)
+
+        assertEquals("R", coverAnchorGlyph("【授权翻译】...rain story"))
+        assertEquals("星", coverAnchorGlyph("[完结]「星之声」"))
+        assertEquals("\uD840\uDC00", coverAnchorGlyph("  \uD840\uDC00汉"))
+        assertEquals("\uD83D\uDE80", coverAnchorGlyph("  \uD83D\uDE80!!!"))
+        assertEquals("R", coverAnchorGlyph("  \uD83D\uDE80Rocket"))
+        assertEquals("本", coverAnchorGlyph("   "))
+
+        val spec = FallbackSpec("魔道具店", "esjzone")
+        val light = jacketSwatchFor(spec, eInk = false, dark = false)
+        val lightAgain = jacketSwatchFor(spec, eInk = false, dark = false)
+        val dark = jacketSwatchFor(spec, eInk = false, dark = true)
+        val eink = jacketSwatchFor(spec, eInk = true, dark = false)
+        assertEquals(light, lightAgain)
+        assertNotEquals(light, dark)
+        assertTrue(light.background.luminance() > dark.background.luminance())
+        assertEquals(TsuyomiEInkPalette.Paper, eink.background)
+        assertEquals(TsuyomiEInkPalette.Ink, eink.ink)
+    }
+
+    @Test
+    fun editorialFallbackCoverExposesMergedRawTitleWithoutDuplicateOverlayAndHonorsTopInset() {
+        val rawTitle = "[本篇完結] 魔道具店"
+        composeRule.setContent {
+            DisplayEnvironmentProvider(standardEnvironment) {
+                TsuyomiTheme(environment = standardEnvironment) {
+                    Row {
+                        Box(Modifier.width(120.dp).testTag("card-no-inset")) {
+                            TsuyomiCoverCardContent(
+                                title = rawTitle,
+                                supportingText = "未开始",
+                                showTitleOverlay = false,
+                                editorialTopOverlayInset = 0.dp,
+                                metadataModifier = Modifier.testTag("meta-no-inset"),
+                                cover = {
+                                    CoverImage(
+                                        state = CoverUiState.Absent(FallbackSpec(rawTitle, "esjzone")),
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                },
+                            )
+                        }
+                        Box(Modifier.width(120.dp).testTag("card-with-inset")) {
+                            TsuyomiCoverCardContent(
+                                title = rawTitle,
+                                supportingText = "未开始",
+                                showTitleOverlay = false,
+                                editorialTopOverlayInset = 36.dp,
+                                metadataModifier = Modifier.testTag("meta-with-inset"),
+                                cover = {
+                                    CoverImage(
+                                        state = CoverUiState.Absent(FallbackSpec(rawTitle, "esjzone")),
+                                        modifier = Modifier.fillMaxSize(),
+                                    )
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        // Confirm exactly two merged raw-title nodes exist (one per card; no duplicated bottom overlay).
+        val nodes = composeRule.onAllNodes(androidx.compose.ui.test.hasText(rawTitle), useUnmergedTree = true).fetchSemanticsNodes()
+        assertEquals(2, nodes.size)
+        val expectedDeltaPx = with(composeRule.density) { 36.dp.toPx() }
+        assertEquals(expectedDeltaPx, nodes[1].boundsInRoot.top - nodes[0].boundsInRoot.top, 2f)
+    }
+
+    @Test
+    fun standardLoadingCoverDelaysFallbackWhileEInkRendersImmediately() {
+        composeRule.mainClock.autoAdvance = false
+        val profile = mutableStateOf(DisplayProfile.STANDARD)
+        val title = mutableStateOf("冷盘延迟书名")
+        composeRule.setContent {
+            val env = if (profile.value == DisplayProfile.EINK) eInkEnvironment else standardEnvironment
+            DisplayEnvironmentProvider(env) {
+                TsuyomiTheme(environment = env) {
+                    Box(Modifier.width(120.dp)) {
+                        TsuyomiCoverCardContent(
+                            title = title.value,
+                            supportingText = "未开始",
+                            showTitleOverlay = false,
+                            cover = {
+                                CoverImage(
+                                    state = CoverUiState.Loading(FallbackSpec(title.value, "esjzone")),
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            },
+                        )
+                    }
+                }
+            }
+        }
+        composeRule.mainClock.advanceTimeByFrame()
+        composeRule.onNodeWithText("冷盘延迟书名", useUnmergedTree = true).assertDoesNotExist()
+        composeRule.mainClock.advanceTimeBy(120L)
+        composeRule.onNodeWithText("冷盘延迟书名", useUnmergedTree = true).assertIsDisplayed()
+
+        profile.value = DisplayProfile.EINK
+        title.value = "电子墨水即时书名"
+        composeRule.mainClock.advanceTimeByFrame()
+        composeRule.onNodeWithText("电子墨水即时书名", useUnmergedTree = true).assertIsDisplayed()
+    }
+
+    @Test
+    fun eInkFallbackCoverImageUsesZeroCornerRadius() {
+        composeRule.setContent {
+            DisplayEnvironmentProvider(eInkEnvironment) {
+                TsuyomiTheme(environment = eInkEnvironment) {
+                    Box(Modifier.size(64.dp).background(Color.Red).testTag("eink-square-fallback")) {
+                        CoverImage(
+                            state = CoverUiState.Fallback(FallbackSpec("方角测试", null)),
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+                }
+            }
+        }
+        val pixels = composeRule.onNodeWithTag("eink-square-fallback").captureToImage().toPixelMap()
+        assertFalse("E-Ink cover corner must not expose rounded clip background", pixels[0, 0] == Color.Red)
+        assertEquals(TsuyomiEInkPalette.Ink, pixels[0, 0])
+    }
+
+    @Test
+    fun fallbackCoverImagesSupportParentIntrinsicMeasurements() {
+        composeRule.setContent {
+            DisplayEnvironmentProvider(standardEnvironment) {
+                TsuyomiTheme {
+                    androidx.compose.foundation.layout.Column {
+                        ListItem(
+                            headlineContent = { Text("列表无图条目") },
+                            leadingContent = {
+                                CoverImage(
+                                    state = CoverUiState.Absent(FallbackSpec("列表无图条目", null)),
+                                    modifier = Modifier
+                                        .height(112.dp)
+                                        .aspectRatio(5f / 7f)
+                                        .testTag("compact-list-fallback"),
+                                )
+                            },
+                        )
+                        Row(Modifier.width(IntrinsicSize.Min)) {
+                            CompositionLocalProvider(
+                                LocalEditorialCoverSlot provides EditorialCoverSlot(
+                                    title = "内禀宽度文库本",
+                                    supportingText = null,
+                                    metadataModifier = Modifier,
+                                ),
+                            ) {
+                                CoverImage(
+                                    state = CoverUiState.Absent(FallbackSpec("内禀宽度文库本", null)),
+                                    modifier = Modifier
+                                        .height(112.dp)
+                                        .aspectRatio(5f / 7f)
+                                        .testTag("editorial-intrinsic-fallback"),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        val compactBounds = composeRule.onNodeWithTag("compact-list-fallback", useUnmergedTree = true).getUnclippedBoundsInRoot()
+        assertTrue(compactBounds.right - compactBounds.left >= 78.dp)
+        assertTrue(compactBounds.bottom - compactBounds.top >= 110.dp)
+        composeRule.onNodeWithTag("editorial-intrinsic-fallback", useUnmergedTree = true).assertExists()
     }
 
     private companion object {

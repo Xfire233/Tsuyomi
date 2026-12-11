@@ -17,6 +17,14 @@ import java.net.ProtocolException
 import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.URI
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.ProxySelector
+import java.net.Socket
+import java.net.SocketAddress
 import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
@@ -24,6 +32,7 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.time.Duration
+import java.nio.channels.SocketChannel
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -33,6 +42,16 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.time.Instant
 import java.util.Base64
 import java.util.UUID
+import java.util.Locale
+import java.util.concurrent.CopyOnWriteArrayList
+import javax.net.ssl.HandshakeCompletedListener
+import javax.net.ssl.HttpsURLConnection
+import javax.net.ssl.SNIHostName
+import javax.net.ssl.SSLParameters
+import javax.net.ssl.SSLPeerUnverifiedException
+import javax.net.ssl.SSLSession
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -42,6 +61,7 @@ import org.bouncycastle.crypto.params.Ed25519PublicKeyParameters
 import org.bouncycastle.crypto.signers.Ed25519Signer
 import org.erdtman.jcs.JsonCanonicalizer
 import org.tsuyomi.shared.sourcecontract.SourceId
+import org.tsuyomi.core.network.PublicInternetAddressPolicy
 
 /** Explicit trust anchor for a repository. No default production root exists. */
 data class RepositoryRoot(
@@ -80,7 +100,10 @@ data class RepositoryHostApi(
 data class RepositoryLegacyMigration(
     val fromPublisherFingerprint: String,
     val fromPackageSha256: String,
-)
+) {
+    fun matchesActive(active: VerifiedHxpPackage): Boolean =
+        fromPublisherFingerprint == active.publisherFingerprint && fromPackageSha256 == active.packageSha256
+}
 
 /** Immutable metadata for one root-authorized downloadable HXP package. */
 data class RepositoryPackage(
@@ -152,11 +175,27 @@ interface RepositoryFetcher {
 }
 
 /** HTTPS-only, cookie-free repository transport with validated redirects and finite timeouts. */
-class HttpsRepositoryFetcher(
+class HttpsRepositoryFetcher internal constructor(
     private val connectTimeoutMs: Int = DEFAULT_CONNECT_TIMEOUT_MS,
     private val readTimeoutMs: Int = DEFAULT_READ_TIMEOUT_MS,
     private val totalTimeoutMs: Int = DEFAULT_TOTAL_TIMEOUT_MS,
+    private val enforcePublicAddresses: Boolean,
+    private val resolveAddresses: (String) -> List<InetAddress> = { InetAddress.getAllByName(it).toList() },
+    private val proxySelector: () -> ProxySelector? = ProxySelector::getDefault,
 ) : RepositoryFetcher {
+    constructor(
+        connectTimeoutMs: Int = DEFAULT_CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = DEFAULT_READ_TIMEOUT_MS,
+        totalTimeoutMs: Int = DEFAULT_TOTAL_TIMEOUT_MS,
+    ) : this(
+        connectTimeoutMs = connectTimeoutMs,
+        readTimeoutMs = readTimeoutMs,
+        totalTimeoutMs = totalTimeoutMs,
+        enforcePublicAddresses = true,
+        resolveAddresses = { InetAddress.getAllByName(it).toList() },
+        proxySelector = ProxySelector::getDefault,
+    )
+
     init {
         require(connectTimeoutMs in 1_000..60_000) { "Invalid repository connect timeout" }
         require(readTimeoutMs in 1_000..120_000) { "Invalid repository read timeout" }
@@ -194,8 +233,7 @@ class HttpsRepositoryFetcher(
         var current = initialUrl
         repeat(MAX_REDIRECTS + 1) { redirectCount ->
             val connection = try {
-                (URL(current).openConnection() as? HttpURLConnection)
-                    ?: throw RepositoryFetchException(RepositoryFetchError.NETWORK)
+                openPinnedConnection(current, isRedirect = redirectCount > 0, deadlineNanos = deadlineNanos)
             } catch (error: RepositoryFetchException) {
                 throw error
             } catch (error: IOException) {
@@ -255,6 +293,57 @@ class HttpsRepositoryFetcher(
             }
         }
         throw RepositoryFetchException(RepositoryFetchError.REDIRECT_LIMIT)
+    }
+
+    private fun openPinnedConnection(
+        urlString: String,
+        isRedirect: Boolean,
+        deadlineNanos: Long,
+    ): HttpURLConnection {
+        remainingDeadlineNanos(deadlineNanos)
+        val uri = URI(urlString)
+        fun rejectDisallowed(cause: Throwable? = null): Nothing = throw RepositoryFetchException(
+            if (isRedirect) RepositoryFetchError.INVALID_REDIRECT else RepositoryFetchError.NETWORK,
+            cause ?: IllegalArgumentException("Repository host address is disallowed"),
+        )
+
+        val host = uri.host?.removeSurrounding("[", "]")?.takeIf { it.isNotBlank() && '%' !in it }?.lowercase(Locale.ROOT)
+            ?: rejectDisallowed()
+        val port = if (uri.port == -1) HTTPS_PORT else uri.port
+        if (port !in 1..65_535) rejectDisallowed()
+        val literal = isStrictIpv4(host) || ':' in host && isStrictIpv6Literal(host)
+        if (':' in host && !literal || !literal && host.all { it in '0'..'9' || it == '.' }) {
+            rejectDisallowed()
+        }
+        if (enforcePublicAddresses && literal && !PublicInternetAddressPolicy.isPublicGlobalUnicast(InetAddress.getByName(host))) {
+            rejectDisallowed()
+        }
+        val selectedProxy = if (enforcePublicAddresses) {
+            proxySelector()?.select(uri)?.firstOrNull() ?: Proxy.NO_PROXY
+        } else {
+            Proxy.NO_PROXY
+        }
+        if (enforcePublicAddresses && selectedProxy.type() == Proxy.Type.DIRECT) {
+            val answers = try {
+                resolveAddresses(host)
+            } catch (error: Throwable) {
+                throw RepositoryFetchException(RepositoryFetchError.NETWORK, error)
+            }
+            val pinnedAddress = admitDirectAddresses(host, literal, answers) ?: rejectDisallowed()
+            val timeoutMs = minOf(connectTimeoutMs, remainingTimeoutMs(deadlineNanos))
+            val connection = (URL(urlString).openConnection(Proxy.NO_PROXY) as? HttpsURLConnection)
+                ?: throw RepositoryFetchException(RepositoryFetchError.NETWORK)
+            connection.sslSocketFactory = PinningSSLSocketFactory(
+                delegate = connection.sslSocketFactory,
+                host = host,
+                pinnedAddress = pinnedAddress,
+                defaultPort = port,
+                connectTimeoutMs = timeoutMs,
+            )
+            return connection
+        }
+        return (URL(urlString).openConnection(selectedProxy) as? HttpsURLConnection)
+            ?: throw RepositoryFetchException(RepositoryFetchError.NETWORK)
     }
 
     private fun readBounded(
@@ -341,7 +430,7 @@ class HttpsRepositoryFetcher(
             ?: throw RepositoryFetchException(RepositoryFetchError.TIMEOUT)
     }
 
-    private companion object {
+    internal companion object {
         const val DEFAULT_CONNECT_TIMEOUT_MS = 15_000
         const val DEFAULT_READ_TIMEOUT_MS = 20_000
         const val DEFAULT_TOTAL_TIMEOUT_MS = 30_000
@@ -349,6 +438,284 @@ class HttpsRepositoryFetcher(
         const val MAX_RETRYABLE_CAUSE_DEPTH = 8
         val DEADLINE_EXECUTOR = Executors.newSingleThreadScheduledExecutor { runnable ->
             Thread(runnable, "TsuyomiRepositoryDeadline").apply { isDaemon = true }
+        }
+        const val HTTPS_PORT = 443
+
+        internal fun admitDirectAddresses(host: String, literal: Boolean, answers: List<InetAddress>): InetAddress? {
+            if (answers.isEmpty()) return null
+            var synthetic = false
+            for (address in answers) {
+                if (PublicInternetAddressPolicy.isPublicGlobalUnicast(address)) continue
+                if (!isSyntheticDnsAddress(address) || !synthetic && !isSyntheticDnsHostname(host, literal)) {
+                    return null
+                }
+                synthetic = true
+            }
+            return InetAddress.getByAddress(answers.first().address)
+        }
+
+        private fun isSyntheticDnsAddress(address: InetAddress): Boolean = address is Inet4Address &&
+            address.address[0] == 198.toByte() && (address.address[1].toInt() and 0xfe) == 18
+
+        private fun isSyntheticDnsHostname(host: String, literal: Boolean): Boolean = !literal && !host.endsWith('.') &&
+            runCatching { SNIHostName(host).asciiName == host }.getOrDefault(false)
+
+        private fun isStrictIpv4(host: String): Boolean = host.split('.').let { parts ->
+            parts.size == 4 && parts.all { part ->
+                part.isNotEmpty() && (part == "0" || !part.startsWith('0')) &&
+                    part.all { it in '0'..'9' } && part.toIntOrNull()?.let { it in 0..255 } == true
+            }
+        }
+
+        private fun isStrictIpv6Literal(host: String): Boolean = host.contains(':') &&
+            host.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' || it == ':' || it == '.' } &&
+            runCatching { InetAddress.getByName(host) is Inet6Address }.getOrDefault(false)
+    }
+
+    private class PinningSSLSocketFactory(
+        private val delegate: SSLSocketFactory,
+        private val host: String,
+        private val pinnedAddress: InetAddress,
+        private val defaultPort: Int,
+        private val connectTimeoutMs: Int,
+    ) : SSLSocketFactory() {
+        override fun getDefaultCipherSuites(): Array<String> = delegate.defaultCipherSuites
+        override fun getSupportedCipherSuites(): Array<String> = delegate.supportedCipherSuites
+
+        override fun createSocket(): Socket = PinnedLazySSLSocket(delegate, host, pinnedAddress, defaultPort, connectTimeoutMs)
+
+        override fun createSocket(s: Socket?, host: String?, port: Int, autoClose: Boolean): Socket {
+            val raw = requireNotNull(s) { "Socket must not be null" }
+            if (raw.inetAddress != pinnedAddress) {
+                if (autoClose) runCatching { raw.close() }
+                throw SSLPeerUnverifiedException("Connected repository address mismatch")
+            }
+            return delegate.createSocket(raw, this.host, port, autoClose)
+        }
+
+        override fun createSocket(host: String?, port: Int): Socket = connectPinnedSocket(port)
+
+        override fun createSocket(host: String?, port: Int, localHost: InetAddress?, localPort: Int): Socket =
+            connectPinnedSocket(port, localHost, localPort)
+
+        override fun createSocket(host: InetAddress?, port: Int): Socket = connectPinnedSocket(port)
+
+        override fun createSocket(address: InetAddress?, port: Int, localAddress: InetAddress?, localPort: Int): Socket =
+            connectPinnedSocket(port, localAddress, localPort)
+
+        private fun connectPinnedSocket(
+            port: Int,
+            localAddress: InetAddress? = null,
+            localPort: Int = 0,
+        ): Socket {
+            val targetPort = if (port in 1..65_535) port else defaultPort
+            val raw = Socket()
+            try {
+                if (localAddress != null) raw.bind(InetSocketAddress(localAddress, localPort))
+                raw.connect(InetSocketAddress(pinnedAddress, targetPort), connectTimeoutMs)
+                return delegate.createSocket(raw, host, targetPort, true)
+            } catch (error: Throwable) {
+                runCatching { raw.close() }
+                throw error
+            }
+        }
+    }
+
+    private class PinnedLazySSLSocket(
+        private val delegate: SSLSocketFactory,
+        private val host: String,
+        private val pinnedAddress: InetAddress,
+        private val defaultPort: Int,
+        private val connectTimeoutMs: Int,
+    ) : SSLSocket() {
+        private val lock = Any()
+        private val rawSocket = Socket()
+        @Volatile
+        private var connected: SSLSocket? = null
+        private var closed = false
+        private var useClientMode: Boolean? = null
+        private var needClientAuth: Boolean? = null
+        private var wantClientAuth: Boolean? = null
+        private var enableSessionCreation: Boolean? = null
+        private var enabledCipherSuites: Array<String>? = null
+        private var enabledProtocols: Array<String>? = null
+        private var customSslParameters: SSLParameters? = null
+        private val handshakeListeners = CopyOnWriteArrayList<HandshakeCompletedListener>()
+        private var template: SSLSocket? = null
+
+        private val activeOrRaw: Socket
+            get() = connected ?: rawSocket
+
+        private fun templateOrConnected(): SSLSocket = connected ?: synchronized(lock) {
+            if (closed) throw SocketException("Socket is closed")
+            connected ?: (template ?: (delegate.createSocket() as SSLSocket).also { template = it })
+        }
+
+        override fun connect(endpoint: SocketAddress?) = connect(endpoint, 0)
+
+        override fun connect(endpoint: SocketAddress?, timeout: Int) {
+            val targetPort = (endpoint as? InetSocketAddress)?.port?.takeIf { it in 1..65_535 } ?: defaultPort
+            val effectiveTimeout = if (timeout > 0) timeout else connectTimeoutMs
+            synchronized(lock) {
+                check(connected == null) { "Socket is already connected" }
+                if (closed) throw SocketException("Socket is closed")
+            }
+            rawSocket.connect(InetSocketAddress(pinnedAddress, targetPort), effectiveTimeout)
+            val ssl = try {
+                delegate.createSocket(rawSocket, host, targetPort, true) as SSLSocket
+            } catch (error: Throwable) {
+                runCatching { rawSocket.close() }
+                throw error
+            }
+            val staleTemplate: SSLSocket?
+            synchronized(lock) {
+                if (closed) {
+                    runCatching { ssl.close() }
+                    throw SocketException("Socket is closed")
+                }
+                useClientMode?.let { ssl.useClientMode = it }
+                needClientAuth?.let { ssl.needClientAuth = it }
+                wantClientAuth?.let { ssl.wantClientAuth = it }
+                enableSessionCreation?.let { ssl.enableSessionCreation = it }
+                enabledCipherSuites?.let { ssl.enabledCipherSuites = it }
+                enabledProtocols?.let { ssl.enabledProtocols = it }
+                customSslParameters?.let { ssl.sslParameters = it }
+                handshakeListeners.forEach { ssl.addHandshakeCompletedListener(it) }
+                connected = ssl
+                staleTemplate = template
+                template = null
+            }
+            runCatching { staleTemplate?.close() }
+        }
+
+        override fun bind(bindpoint: SocketAddress?) = activeOrRaw.bind(bindpoint)
+        override fun getInetAddress(): InetAddress? = activeOrRaw.inetAddress
+        override fun getLocalAddress(): InetAddress = activeOrRaw.localAddress
+        override fun getPort(): Int = activeOrRaw.port
+        override fun getLocalPort(): Int = activeOrRaw.localPort
+        override fun getRemoteSocketAddress(): SocketAddress? = activeOrRaw.remoteSocketAddress
+        override fun getLocalSocketAddress(): SocketAddress? = activeOrRaw.localSocketAddress
+        override fun getChannel(): SocketChannel? = activeOrRaw.channel
+        override fun getInputStream(): java.io.InputStream = activeOrRaw.getInputStream()
+        override fun getOutputStream(): java.io.OutputStream = activeOrRaw.getOutputStream()
+        override fun setTcpNoDelay(on: Boolean) { activeOrRaw.tcpNoDelay = on }
+        override fun getTcpNoDelay(): Boolean = activeOrRaw.tcpNoDelay
+        override fun setSoLinger(on: Boolean, linger: Int) = activeOrRaw.setSoLinger(on, linger)
+        override fun getSoLinger(): Int = activeOrRaw.soLinger
+        override fun sendUrgentData(data: Int) = activeOrRaw.sendUrgentData(data)
+        override fun setOOBInline(on: Boolean) { activeOrRaw.oobInline = on }
+        override fun getOOBInline(): Boolean = activeOrRaw.oobInline
+        override fun setSoTimeout(timeout: Int) { activeOrRaw.soTimeout = timeout }
+        override fun getSoTimeout(): Int = activeOrRaw.soTimeout
+        override fun setSendBufferSize(size: Int) { activeOrRaw.sendBufferSize = size }
+        override fun getSendBufferSize(): Int = activeOrRaw.sendBufferSize
+        override fun setReceiveBufferSize(size: Int) { activeOrRaw.receiveBufferSize = size }
+        override fun getReceiveBufferSize(): Int = activeOrRaw.receiveBufferSize
+        override fun setKeepAlive(on: Boolean) { activeOrRaw.keepAlive = on }
+        override fun getKeepAlive(): Boolean = activeOrRaw.keepAlive
+        override fun setTrafficClass(tc: Int) { activeOrRaw.trafficClass = tc }
+        override fun getTrafficClass(): Int = activeOrRaw.trafficClass
+        override fun setReuseAddress(on: Boolean) { activeOrRaw.reuseAddress = on }
+        override fun getReuseAddress(): Boolean = activeOrRaw.reuseAddress
+        override fun shutdownInput() = activeOrRaw.shutdownInput()
+        override fun shutdownOutput() = activeOrRaw.shutdownOutput()
+        override fun isConnected(): Boolean = activeOrRaw.isConnected
+        override fun isBound(): Boolean = activeOrRaw.isBound
+        override fun isClosed(): Boolean = activeOrRaw.isClosed
+        override fun isInputShutdown(): Boolean = activeOrRaw.isInputShutdown
+        override fun isOutputShutdown(): Boolean = activeOrRaw.isOutputShutdown
+        override fun setPerformancePreferences(connectionTime: Int, latency: Int, bandwidth: Int) =
+            activeOrRaw.setPerformancePreferences(connectionTime, latency, bandwidth)
+
+        override fun close() {
+            val toClose: Socket
+            val staleTemplate: SSLSocket?
+            synchronized(lock) {
+                closed = true
+                toClose = connected ?: rawSocket
+                staleTemplate = template
+                template = null
+            }
+            try {
+                toClose.close()
+            } finally {
+                runCatching { staleTemplate?.close() }
+            }
+        }
+
+        override fun getSupportedCipherSuites(): Array<String> = connected?.supportedCipherSuites ?: delegate.supportedCipherSuites
+        override fun getEnabledCipherSuites(): Array<String> = connected?.enabledCipherSuites ?: enabledCipherSuites ?: delegate.defaultCipherSuites
+        override fun setEnabledCipherSuites(suites: Array<String>?) {
+            val copy = suites?.copyOf()
+            synchronized(lock) {
+                enabledCipherSuites = copy
+                connected?.enabledCipherSuites = copy
+            }
+        }
+        override fun getSupportedProtocols(): Array<String> = templateOrConnected().supportedProtocols
+        override fun getEnabledProtocols(): Array<String> = connected?.enabledProtocols ?: enabledProtocols ?: templateOrConnected().enabledProtocols
+        override fun setEnabledProtocols(protocols: Array<String>?) {
+            val copy = protocols?.copyOf()
+            synchronized(lock) {
+                enabledProtocols = copy
+                connected?.enabledProtocols = copy
+            }
+        }
+        override fun getSession(): SSLSession = templateOrConnected().session
+        override fun getHandshakeSession(): SSLSession? = connected?.handshakeSession
+        override fun addHandshakeCompletedListener(listener: HandshakeCompletedListener?) {
+            if (listener == null) return
+            synchronized(lock) {
+                handshakeListeners.add(listener)
+                connected?.addHandshakeCompletedListener(listener)
+            }
+        }
+        override fun removeHandshakeCompletedListener(listener: HandshakeCompletedListener?) {
+            if (listener == null) return
+            synchronized(lock) {
+                handshakeListeners.remove(listener)
+                connected?.removeHandshakeCompletedListener(listener)
+            }
+        }
+        override fun startHandshake() {
+            val ssl = connected ?: throw SocketException("Socket is not connected")
+            ssl.startHandshake()
+        }
+        override fun setUseClientMode(mode: Boolean) {
+            synchronized(lock) {
+                useClientMode = mode
+                connected?.useClientMode = mode
+            }
+        }
+        override fun getUseClientMode(): Boolean = connected?.useClientMode ?: useClientMode ?: templateOrConnected().useClientMode
+        override fun setNeedClientAuth(need: Boolean) {
+            synchronized(lock) {
+                needClientAuth = need
+                connected?.needClientAuth = need
+            }
+        }
+        override fun getNeedClientAuth(): Boolean = connected?.needClientAuth ?: needClientAuth ?: templateOrConnected().needClientAuth
+        override fun setWantClientAuth(want: Boolean) {
+            synchronized(lock) {
+                wantClientAuth = want
+                connected?.wantClientAuth = want
+            }
+        }
+        override fun getWantClientAuth(): Boolean = connected?.wantClientAuth ?: wantClientAuth ?: templateOrConnected().wantClientAuth
+        override fun setEnableSessionCreation(flag: Boolean) {
+            synchronized(lock) {
+                enableSessionCreation = flag
+                connected?.enableSessionCreation = flag
+            }
+        }
+        override fun getEnableSessionCreation(): Boolean =
+            connected?.enableSessionCreation ?: enableSessionCreation ?: templateOrConnected().enableSessionCreation
+        override fun getSSLParameters(): SSLParameters = connected?.sslParameters ?: customSslParameters ?: templateOrConnected().sslParameters
+        override fun setSSLParameters(params: SSLParameters?) {
+            synchronized(lock) {
+                customSslParameters = params
+                connected?.sslParameters = params
+            }
         }
     }
 }
@@ -1206,8 +1573,10 @@ internal fun requireHttpsRepositoryUrl(value: String): URI {
         throw IllegalArgumentException("Repository URL is invalid", error)
     }
     require(value.length in 12..4_096 && uri.scheme.equals("https", ignoreCase = true)) { "Repository URL must use HTTPS" }
-    require(uri.isAbsolute && !uri.host.isNullOrBlank() && uri.userInfo == null && uri.rawFragment == null) { "Repository URL is invalid" }
-    require(uri.port in -1..65_535) { "Repository URL is invalid" }
+    require(uri.isAbsolute && !uri.isOpaque && !uri.host.isNullOrBlank() && uri.userInfo == null && uri.rawUserInfo == null && uri.rawFragment == null) {
+        "Repository URL is invalid"
+    }
+    require(uri.port == -1 || uri.port in 1..65_535) { "Repository URL is invalid" }
     return uri
 }
 
@@ -1232,7 +1601,7 @@ private fun readBoundedFile(file: File, maximumBytes: Int): ByteArray = FileInpu
 
 
 /** Strict JSON preflight: Kotlin serialization otherwise accepts a duplicate object's last value. */
-private class StrictJson(private val text: String) {
+internal class StrictJson(private val text: String, private val maxDepth: Int = MAX_JSON_NESTING) {
     private var index = 0
     private var nesting = 0
 
@@ -1258,7 +1627,7 @@ private class StrictJson(private val text: String) {
     }
 
     private fun nested(parse: () -> Unit) {
-        if (++nesting > MAX_JSON_NESTING) malformed()
+        if (++nesting > maxDepth) malformed()
         try {
             parse()
         } finally {
@@ -1391,7 +1760,7 @@ private class StrictJson(private val text: String) {
     private fun malformed(): Nothing = throw IllegalArgumentException("Malformed JSON")
 
     companion object {
-        fun validate(text: String) = StrictJson(text).validate()
+        fun validate(text: String, maxDepth: Int = MAX_JSON_NESTING) = StrictJson(text, maxDepth).validate()
     }
 }
 

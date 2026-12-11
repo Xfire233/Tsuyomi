@@ -7,17 +7,25 @@ package org.tsuyomi.android
 import android.content.Context
 import org.tsuyomi.core.network.DirectActionTokenRegistry
 import org.tsuyomi.core.network.HostNetworkGateway
-import org.tsuyomi.core.network.UrlConnectionHostHttpTransport
+import org.tsuyomi.core.network.OkHttpHostHttpTransport
 import org.tsuyomi.core.webview.CapturedVerifiedPage
 import org.tsuyomi.core.webview.VerifiedBrowserGetTransport
 import org.tsuyomi.source.extensionmanager.VerifiedHxpPackage
 
 internal object Phase2SourceGateway {
+    @Suppress("UNUSED_PARAMETER")
+    fun nativeTransport(context: Context, packageInfo: VerifiedHxpPackage) = OkHttpHostHttpTransport()
+
     fun create(
         context: Context,
         packageInfo: VerifiedHxpPackage,
         directActionTokens: DirectActionTokenRegistry,
-    ): HostNetworkGateway = createSession(context, packageInfo, directActionTokens).first
+    ): HostNetworkGateway = SourceGatewayFactory.create(
+        context = context,
+        packageInfo = packageInfo,
+        transport = nativeTransport(context, packageInfo),
+        directActionTokens = directActionTokens,
+    )
 
     fun createSession(
         context: Context,
@@ -29,12 +37,14 @@ internal object Phase2SourceGateway {
         return SourceGatewayFactory.createSessionGateways(
             context = context,
             packageInfo = packageInfo,
-            nativeTransport = UrlConnectionHostHttpTransport(),
-            verifiedGetTransport = VerifiedBrowserGetTransport(
+            nativeTransport = nativeTransport(context, packageInfo),
+            verifiedGetTransport = if (origins.isNotEmpty()) VerifiedBrowserGetTransport(
                 context = context,
                 sourceId = packageInfo.manifest.sourceId.value,
                 allowedOrigins = origins,
-            ),
+                idleBrowser = (context.applicationContext as TsuyomiApplication).verifiedBrowserIdleSlot,
+                onChallengeDetected = { SourceGatewayFactory.revokeExplicitForegroundVerification(context, packageInfo) },
+            ) else null,
             directActionTokens = directActionTokens,
         )
     }

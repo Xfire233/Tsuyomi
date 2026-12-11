@@ -8,8 +8,9 @@ package org.tsuyomi.android
 import android.net.Uri
 import androidx.compose.ui.test.ComposeTimeoutException
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
-import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.isDisplayed
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -21,6 +22,7 @@ import androidx.compose.ui.test.printToString
 import androidx.room.withTransaction
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import java.io.File
 import java.time.Instant
@@ -44,6 +46,7 @@ import org.tsuyomi.core.preferences.DisplayPreference
 import org.tsuyomi.core.preferences.DisplayPreferences
 import org.tsuyomi.core.preferences.LibraryPresentationPreferences
 import org.tsuyomi.feature.browse.BrowseUiState
+import org.tsuyomi.feature.library.libraryMirrorRootId
 import org.tsuyomi.shared.backup.PortableReaderPreferences
 import org.tsuyomi.shared.librarydomain.UpdateSessionStates
 import org.tsuyomi.shared.librarydomain.UpdateSnapshot
@@ -80,6 +83,7 @@ class LibraryUpdatesProductionJourneyInstrumentedTest {
     private var originalSourceAvailability: SourceAvailability? = null
     private lateinit var originalDisplayPreferences: DisplayPreferences
     private var mirrorBindingExisted = false
+    private lateinit var fixtureMirrorOwner: String
     private lateinit var fixtureArchive: File
     private var fixtureSetupStarted = false
 
@@ -92,16 +96,14 @@ class LibraryUpdatesProductionJourneyInstrumentedTest {
         preexistingSessionIds = updateSessionIds()
         originalSourceAvailability = application.libraryRepository.sourceAvailability(SOURCE_ID)
         sourceWasExcluded = sourceIsExcluded()
-        mirrorBindingExisted = application.libraryRepository.remoteMirrorBindings()
-            .any { it.sourceId == SOURCE_ID }
         fixtureSetupStarted = true
         application.libraryPreferencesRepository.updateShowUpdatesOnly(false)
         deleteFixtureUpdateRows()
         if (sourceWasExcluded) deleteSourceExclusion()
         deleteFixtureReaderState()
-        application.libraryRepository.removeRemoteMirrorBook(identity)
         application.libraryRepository.removeFromLibrary(identity)
         installSignedFixture()
+        application.libraryRepository.removeRemoteMirrorBook(identity, fixtureMirrorOwner)
         fixtureBook = LibraryBook(
             identity = identity,
             title = "雾港纪事",
@@ -136,13 +138,13 @@ class LibraryUpdatesProductionJourneyInstrumentedTest {
         // Opt-in only: retain this signed-fixture run for host-side Android CLI visual inspection.
         if (InstrumentationRegistry.getArguments().getString("keep_p4c_review_state") == "true") return@runBlocking
         Phase2SourceGateway.resetOperationCounts()
-        application.libraryRepository.removeRemoteMirrorBook(identity)
+        if (::fixtureMirrorOwner.isInitialized) application.libraryRepository.removeRemoteMirrorBook(identity, fixtureMirrorOwner)
         application.libraryRepository.removeFromLibrary(identity)
         deleteFixtureReaderState()
         deleteFixtureUpdateRows()
         deleteSessionsCreatedByThisJourney()
         if (sourceWasExcluded) restoreSourceExclusion()
-        if (!mirrorBindingExisted) deleteFixtureMirrorBinding()
+        if (!mirrorBindingExisted && ::fixtureMirrorOwner.isInitialized) deleteMirrorBinding(SOURCE_ID, fixtureMirrorOwner)
         if (::originalLibraryPreferences.isInitialized) {
             application.libraryPreferencesRepository.updateRootNodes(originalLibraryPreferences.rootNodes)
             application.libraryPreferencesRepository.updateShowUpdatesOnly(originalLibraryPreferences.showUpdatesOnly)
@@ -165,20 +167,25 @@ class LibraryUpdatesProductionJourneyInstrumentedTest {
         composeRule.onNodeWithTag("library-update-filter").assertIsDisplayed()
 
         Phase2SourceGateway.useShortUpdateBaselineDirectory()
-        composeRule.onNodeWithContentDescription("刷新").performClick()
-        val baseline = awaitTerminalSession(preexistingSessionIds)
+        val baseline = refreshAndAwaitTerminalSession("baseline")
+        assertEquals(UpdateSessionStates.COMPLETED, baseline.session?.state)
+        assertTrue(baseline.session?.unavailableMirrorReasons.orEmpty().isEmpty())
         assertTrue(baseline.updates.none { it.identity == identity })
-        assertEquals("UNCHANGED", baseline.sessionItems.single { it.identity == identity }.state)
+        val baselineItem = baseline.sessionItems.single { it.identity == identity }
+        assertEquals("UNCHANGED", baselineItem.state)
+        assertTrue(!baselineItem.anchor.isNullOrBlank())
         assertEquals(0, Phase2SourceGateway.websiteMutationCount())
 
         Phase2SourceGateway.useAppendedUpdateDirectory()
-        composeRule.onNodeWithContentDescription("刷新").performClick()
-        val appended = awaitTerminalSession(preexistingSessionIds + requireNotNull(baseline.session).id)
+        val appended = refreshAndAwaitTerminalSession("appended directory")
+        assertEquals(UpdateSessionStates.COMPLETED, appended.session?.state)
+        assertEquals("UPDATED", appended.sessionItems.single { it.identity == identity }.state)
         val update = appended.updates.single { it.identity == identity }
         assertEquals(listOf("10002", "10003"), update.newChapterIds)
         assertEquals(0, Phase2SourceGateway.websiteMutationCount())
         waitForTag(updateRowTag)
         composeRule.onNodeWithTag("library-update-filter").performClick()
+        waitForText("有更新")
         composeRule.onNodeWithText("有更新").performClick()
         waitForTag("library-filter-summary-edit")
         composeRule.onNodeWithTag("library-filter-summary-edit").performClick()
@@ -193,20 +200,18 @@ class LibraryUpdatesProductionJourneyInstrumentedTest {
         waitForText(ignoreLabel)
         composeRule.onNodeWithText(ignoreLabel).performClick()
         waitUntil { currentUpdate() == null }
+        waitForText("撤销")
         composeRule.onNodeWithText("撤销").performClick()
         waitUntil { currentUpdate() != null }
         waitForTag(updateRowTag)
         runBlocking {
-            application.libraryRepository.ensureRemoteMirrorBinding(SOURCE_ID, "文库8")
-            application.libraryRepository.upsertRemoteMirrorBook(fixtureBook, targetId = null)
+            application.libraryRepository.upsertRemoteMirrorBook(fixtureBook, targetId = null, durableOwner = fixtureMirrorOwner)
             application.libraryRepository.removeFromLibrary(identity)
         }
         composeRule.activityRule.scenario.recreate()
-        waitUntil {
-            composeRule.onAllNodesWithContentDescription("Wenku8", substring = true)
-                .fetchSemanticsNodes().isNotEmpty()
-        }
-        composeRule.onNodeWithContentDescription("Wenku8", substring = true).performClick()
+        val mirrorRoot = composeRule.onNodeWithTag("library-root-node-${libraryMirrorRootId(SOURCE_ID)}")
+        waitUntil { mirrorRoot.isDisplayed() }
+        mirrorRoot.assertIsDisplayed().performClick()
         waitForTag(updateRowTag)
 
         composeRule.onNodeWithTag(updateRowTag).performClick()
@@ -230,20 +235,25 @@ class LibraryUpdatesProductionJourneyInstrumentedTest {
             runBlocking { application.libraryRepository.completedChapterIds(identity) } == setOf("10002", "10003") &&
                 currentUpdate() == null
         }
+        assertEquals(0, Phase2SourceGateway.liveTransportRequestCount())
         assertEquals(0, Phase2SourceGateway.websiteMutationCount())
         composeRule.activityRule.scenario.recreate()
         waitUntil { currentUpdate() == null }
         if (InstrumentationRegistry.getArguments().getString("keep_p4c_review_state") == "true") {
+            composeRule.onNodeWithContentDescription("返回").performClick()
+            waitForTag("library-update-filter")
             prepareVisualReviewState()
         }
     }
 
     private fun completeChapter(chapterId: String) {
         runBlocking {
+            val authority = requireNotNull(application.updateReadAuthority(identity.sourceId))
             application.libraryRepository.markChapterCompleted(identity, chapterId)
             application.updateCoordinator.reconcileCompleted(
                 identity,
-                application.libraryRepository.completedChapterIds(identity),
+                setOf(chapterId),
+                authority,
             )
         }
     }
@@ -255,38 +265,41 @@ class LibraryUpdatesProductionJourneyInstrumentedTest {
             deleteSessionsCreatedByThisJourney()
         }
         Phase2SourceGateway.useShortUpdateBaselineDirectory()
-        val baselinePreviousIds = runBlocking { updateSessionIds() }
-        composeRule.onNodeWithContentDescription("刷新").performClick()
-        assertEquals(UpdateSessionStates.COMPLETED, awaitTerminalSession(baselinePreviousIds).session?.state)
+        assertEquals(UpdateSessionStates.COMPLETED, refreshAndAwaitTerminalSession("visual baseline").session?.state)
 
         Phase2SourceGateway.useAppendedUpdateDirectory()
-        val appendPreviousIds = runBlocking { updateSessionIds() }
-        composeRule.onNodeWithContentDescription("刷新").performClick()
-        assertEquals(UpdateSessionStates.COMPLETED, awaitTerminalSession(appendPreviousIds).session?.state)
+        assertEquals(UpdateSessionStates.COMPLETED, refreshAndAwaitTerminalSession("visual append").session?.state)
         waitForTag(updateRowTag)
         composeRule.onNodeWithText("+2").assertExists()
+        assertEquals(0, Phase2SourceGateway.liveTransportRequestCount())
         assertEquals(0, Phase2SourceGateway.websiteMutationCount())
     }
 
-    private fun awaitTerminalSession(previousIds: Set<String>): UpdateSnapshot {
+    private fun refreshAndAwaitTerminalSession(step: String): UpdateSnapshot {
+        val workManager = WorkManager.getInstance(application)
+        fun manualWork() = workManager.getWorkInfosForUniqueWork(WorkManagerUpdateScheduler.ManualWorkName).get()
+        val previousWorkIds = manualWork().mapTo(mutableSetOf()) { it.id }
+        val previousSessionIds = updateSessionIds()
+        composeRule.onNodeWithContentDescription("刷新").assertIsEnabled().performClick()
+
+        var newWorkState: WorkInfo.State? = null
         var terminal: UpdateSnapshot? = null
-        composeRule.waitUntil(timeoutMillis = SESSION_TIMEOUT_MILLIS) {
-            val snapshot = runBlocking { application.updateCoordinator.snapshots.first() }
-            val session = snapshot.session
-            if (session != null && session.id !in previousIds && session.state in TERMINAL_SESSION_STATES) {
-                val work = WorkManager.getInstance(application)
-                    .getWorkInfosForUniqueWork(WorkManagerUpdateScheduler.ManualWorkName).get()
-                // A terminal business snapshot can precede WorkManager completion. Until then,
-                // KEEP legitimately coalesces the next refresh instead of starting our next fixture.
-                if (work.any { !it.state.isFinished }) {
-                    false
-                } else {
-                    terminal = snapshot
-                    true
+        try {
+            composeRule.waitUntil(timeoutMillis = SESSION_TIMEOUT_MILLIS) {
+                val work = manualWork().singleOrNull { it.id !in previousWorkIds } ?: return@waitUntil false
+                newWorkState = work.state
+                if (!work.state.isFinished) return@waitUntil false
+                assertEquals("$step: manual refresh worker", WorkInfo.State.SUCCEEDED, work.state)
+                val snapshot = runBlocking { application.updateCoordinator.snapshots.first() }
+                val session = snapshot.session
+                check(session != null && session.id !in previousSessionIds && session.state in TERMINAL_SESSION_STATES) {
+                    "$step: worker finished without a new terminal session (state=${session?.state})"
                 }
-            } else {
-                false
+                terminal = snapshot
+                true
             }
+        } catch (failure: ComposeTimeoutException) {
+            throw AssertionError("$step: no completed manual refresh work (new work state=$newWorkState)", failure)
         }
         return requireNotNull(terminal)
     }
@@ -356,6 +369,8 @@ class LibraryUpdatesProductionJourneyInstrumentedTest {
             requireNotNull(controller.activePackage)
         }
         check(packageInfo.packageSha256 == FIXTURE_SHA256) { "Unexpected signed fixture digest" }
+        fixtureMirrorOwner = SourceGatewayFactory.durableOwner(application, packageInfo)
+        mirrorBindingExisted = application.libraryRepository.remoteMirrorSnapshot(SOURCE_ID, fixtureMirrorOwner) != null
         val availability = application.libraryRepository.sourceAvailability(SOURCE_ID)
         application.libraryRepository.setSourceAvailability(
             sourceId = SOURCE_ID,
@@ -363,6 +378,7 @@ class LibraryUpdatesProductionJourneyInstrumentedTest {
             available = true,
             generation = (availability?.generation ?: 0L) + 1L,
         )
+        application.libraryRepository.ensureRemoteMirrorBinding(SOURCE_ID, packageInfo.manifest.displayName, fixtureMirrorOwner)
     }
 
     private suspend fun deleteFixtureUpdateRows() {
@@ -459,11 +475,12 @@ class LibraryUpdatesProductionJourneyInstrumentedTest {
     }
 
 
-    private suspend fun deleteFixtureMirrorBinding() {
-        application.databaseForTesting.withTransaction {
-            application.databaseForTesting.openHelper.writableDatabase.execSQL("DELETE FROM remote_mirror_bindings WHERE source_id = ?", arrayOf(SOURCE_ID))
-        }
+    private suspend fun deleteMirrorBinding(sourceId: String, owner: String) = application.databaseForTesting.withTransaction {
+        application.databaseForTesting.openHelper.writableDatabase.execSQL(
+            "DELETE FROM remote_mirror_bindings WHERE source_id = ? AND durable_owner = ?", arrayOf(sourceId, owner),
+        )
     }
+
 
 
     private companion object {

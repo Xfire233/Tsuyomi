@@ -17,6 +17,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
@@ -37,6 +38,7 @@ fun HostMediaImage(
     altText: String?,
     onRetry: () -> Unit,
     modifier: Modifier = Modifier,
+    imageModifier: Modifier = Modifier,
 ) {
     val eInk = LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK
     val bitmap = when (state) {
@@ -52,9 +54,9 @@ fun HostMediaImage(
     ) {
         when {
             bitmap != null -> Image(
-                bitmap = bitmap.asImageBitmap(),
+                bitmap = remember(bitmap) { bitmap.asImageBitmap() },
                 contentDescription = altText,
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier.fillMaxSize().then(imageModifier),
                 contentScale = ContentScale.Fit,
                 colorFilter = if (eInk) EInkGrayscaleColorFilter else null,
             )

@@ -368,7 +368,7 @@ internal fun LibraryDragDestinationRail(
     modifier: Modifier = Modifier,
 ) {
     val sourceId = (coordinator.activeBookIds.singleOrNull() as? org.tsuyomi.shared.model.BookIdentity.Remote)?.sourceId
-    val eligibleMirrors = mirrors.filter { it.targetId == null && sourceId != null && it.sourceId == sourceId && !it.frozen }
+    val eligibleMirrors = mirrors.filter { it.targetId == null && sourceId != null && it.sourceId == sourceId && !it.frozen && it.dropUnavailableReason == null }
     Surface(
         modifier = modifier.fillMaxWidth().libraryShelfDropTarget(coordinator, allowsBookRoot = false)
             .testTag("library-drag-destination-rail"),
@@ -472,8 +472,12 @@ private fun LibraryRootItem.nodeModel(): RootNodeModel? = when (this) {
     )
     is LibraryRootItem.Mirror -> RootNodeModel(
         title = mirror.label,
-        supporting = if (mirror.frozen) "网站收藏 · 来源不可用" else "网站收藏 · ${mirror.count} 本",
-        icon = TsuyomiIcons.Mirror,
+        supporting = when {
+            mirror.frozen -> "网站收藏 · 来源不可用"
+            mirror.count == null -> "网站收藏 · 状态未确认"
+            else -> "网站收藏 · ${mirror.count} 本"
+        },
+        icon = mirror.icon ?: TsuyomiIcons.Mirror,
         mirror = true,
     )
     is LibraryRootItem.Book -> null

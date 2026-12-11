@@ -9,11 +9,16 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -25,6 +30,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.launch
@@ -32,6 +38,7 @@ import org.tsuyomi.core.display.DisplayProfile
 import org.tsuyomi.core.display.LocalDisplayEnvironment
 import org.tsuyomi.core.media.api.CoverUiState
 import org.tsuyomi.core.ui.components.StateView
+import org.tsuyomi.core.ui.components.InfoBanner
 import org.tsuyomi.core.ui.components.TsuyomiSnackbarHost
 import org.tsuyomi.core.ui.components.TsuyomiSnackbarResult
 import org.tsuyomi.core.ui.components.TsuyomiStateKind
@@ -40,7 +47,9 @@ import org.tsuyomi.core.ui.components.TsuyomiTextTabRow
 import org.tsuyomi.core.ui.components.TsuyomiTextTabPagerDefaults
 import org.tsuyomi.core.ui.components.rememberTsuyomiSnackbarState
 import org.tsuyomi.core.ui.theme.instantMotion
+import org.tsuyomi.core.ui.theme.TsuyomiSpacing
 import org.tsuyomi.core.ui.theme.rememberSystemReducedMotion
+import org.tsuyomi.shared.librarydomain.CollectionKind
 import org.tsuyomi.shared.librarydomain.LibraryCollection
 import org.tsuyomi.shared.librarydomain.LibraryEntry
 import org.tsuyomi.shared.model.BookIdentity
@@ -69,6 +78,8 @@ internal fun LibraryPresentation(
     onLongPressCollection: (String) -> Unit,
     onToggleCollectionSelection: (String) -> Unit,
     onDropBooks: (LibraryDragPayload, LibraryDropDestination) -> Unit,
+    onDropRejected: ((String) -> Unit)?,
+    onDismissRefreshFailure: ((String) -> Unit)?,
     onIgnoreUpdate: suspend (org.tsuyomi.shared.librarydomain.UnresolvedUpdate) -> org.tsuyomi.shared.librarydomain.UpdateUndo?,
     onUndoUpdate: suspend (org.tsuyomi.shared.librarydomain.UpdateUndo) -> Unit,
     onViewportChanged: (LibraryViewport) -> Unit,
@@ -76,6 +87,7 @@ internal fun LibraryPresentation(
     reorderEnabled: Boolean,
     modifier: Modifier = Modifier,
     currentCollectionId: String? = null,
+    onDisplayedTabSourceChanged: (State<SystemLibraryFilter>?) -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
     val einkPageStateHolder = rememberSaveableStateHolder()
@@ -93,36 +105,40 @@ internal fun LibraryPresentation(
     }
     if (!showNavigationNodes) {
         val dragCoordinator = remember { LibraryDragCoordinator() }
-        Box(modifier.fillMaxSize()) {
-            einkPageStateHolder.SaveableStateProvider(
-                "library-child:${currentCollectionId ?: state.filter.name}:${state.updateFilter}:${state.sortMode}:${state.sortDescending}:${state.layout}:${if (eink) "EINK" else "STANDARD"}",
-            ) {
-            LibraryPrimaryTabPage(
-                state = state,
-                collections = collections,
-                currentCollectionId = currentCollectionId,
-                isEink = eink,
-                onImportLocalBooks = onImportLocalBooks,
-                active = true,
-                dragCoordinator = dragCoordinator,
-                onOpenCollection = onOpenCollection,
-                onOpenBook = onOpenBook,
-                onOpenMirror = onOpenMirror,
-                onRetry = onRetry,
-                coverState = coverState,
-                onCoverVisibility = onCoverVisibility,
-                onLongPressBook = onLongPressBook,
-                onToggleBookSelection = onToggleBookSelection,
-                onLongPressCollection = onLongPressCollection,
-                onToggleCollectionSelection = onToggleCollectionSelection,
-                onDropBooks = onDropBooks,
-                onIgnoreUpdate = ignoreUpdate,
-                onViewportChanged = onViewportChanged,
-                onViewportSettled = onViewportSettled,
-                reorderEnabled = reorderEnabled,
-            )
+        Column(modifier.fillMaxSize()) {
+            LibraryRefreshFailure(state.refreshFailure, onDismissRefreshFailure)
+            Box(Modifier.weight(1f)) {
+                einkPageStateHolder.SaveableStateProvider(
+                    "library-child:${currentCollectionId ?: state.filter.name}:${state.updateFilter}:${state.sortMode}:${state.sortDescending}:${state.layout}:${if (eink) "EINK" else "STANDARD"}",
+                ) {
+                    LibraryPrimaryTabPage(
+                        state = state,
+                        collections = collections,
+                        currentCollectionId = currentCollectionId,
+                        isEink = eink,
+                        onImportLocalBooks = onImportLocalBooks,
+                        active = true,
+                        dragCoordinator = dragCoordinator,
+                        onOpenCollection = onOpenCollection,
+                        onOpenBook = onOpenBook,
+                        onOpenMirror = onOpenMirror,
+                        onRetry = onRetry,
+                        coverState = coverState,
+                        onCoverVisibility = onCoverVisibility,
+                        onLongPressBook = onLongPressBook,
+                        onToggleBookSelection = onToggleBookSelection,
+                        onLongPressCollection = onLongPressCollection,
+                        onToggleCollectionSelection = onToggleCollectionSelection,
+                        onDropBooks = onDropBooks,
+                        onDropRejected = onDropRejected,
+                        onIgnoreUpdate = ignoreUpdate,
+                        onViewportChanged = onViewportChanged,
+                        onViewportSettled = onViewportSettled,
+                        reorderEnabled = reorderEnabled,
+                    )
+                }
+                TsuyomiSnackbarHost(snackbarHostState, modifier = Modifier.align(Alignment.BottomCenter))
             }
-            TsuyomiSnackbarHost(snackbarHostState, modifier = Modifier.align(Alignment.BottomCenter))
         }
         return
     }
@@ -138,9 +154,39 @@ internal fun LibraryPresentation(
     val activeDragCoordinator = pageDragCoordinators.getValue(selectedTab)
     val instantMotion = LocalDisplayEnvironment.current.instantMotion || rememberSystemReducedMotion()
     var tabTransitionJob by remember { mutableStateOf<Job?>(null) }
+    var tabSelectionJob by remember { mutableStateOf<Job?>(null) }
+    var pendingTabTarget by remember { mutableStateOf<SystemLibraryFilter?>(null) }
+    var pendingTabTransitionId by remember { mutableIntStateOf(0) }
+    var pendingTabMotion by remember { mutableStateOf(instantMotion) }
     val currentOnSelectTab by rememberUpdatedState(onSelectTab)
     val currentSelectedTab by rememberUpdatedState(selectedTab)
     val currentDragActive by rememberUpdatedState(activeDragCoordinator.activePayload != null)
+    val displayedTabState = remember(pagerState, eink) {
+        derivedStateOf {
+            if (eink) currentSelectedTab
+            else pendingTabTarget ?: libraryPrimaryTabAt(pagerState.currentPage) ?: currentSelectedTab
+        }
+    }
+    val displayedTab by displayedTabState
+    val currentOnDisplayedTabSourceChanged by rememberUpdatedState(onDisplayedTabSourceChanged)
+    DisposableEffect(displayedTabState) {
+        currentOnDisplayedTabSourceChanged(displayedTabState)
+        onDispose { currentOnDisplayedTabSourceChanged(null) }
+    }
+    suspend fun runTabScroll(target: Int, transitionId: Int) {
+        try {
+            org.tsuyomi.core.ui.components.TsuyomiTextTabPagerDefaults.animateScrollToTab(pagerState, target, instantMotion)
+        } catch (e: CancellationException) {
+            if (pendingTabTransitionId == transitionId) {
+                tabSelectionJob?.cancel()
+            }
+            throw e
+        } finally {
+            if (pendingTabTransitionId == transitionId) {
+                pendingTabTarget = null
+            }
+        }
+    }
     val structuralCollections = collections.filter { it.parentCollectionId == null }
     val rootMirrors = state.mirrorShortcuts.filter { it.targetId == null }
     val showDestinationRail = !eink && showNavigationNodes && state.isRootProjection &&
@@ -153,11 +199,25 @@ internal fun LibraryPresentation(
             .forEach(LibraryDragCoordinator::cancel)
     }
     LaunchedEffect(selectedTab, instantMotion, eink) {
-        if (!eink) {
-            val target = libraryPrimaryPageFor(selectedTab)
-            if (pagerState.settledPage != target) {
-                if (instantMotion) pagerState.scrollToPage(target) else pagerState.animateScrollToPage(target)
-            }
+        if (eink) {
+            tabTransitionJob?.cancel()
+            pendingTabTarget = null
+            return@LaunchedEffect
+        }
+        if (pendingTabTarget == selectedTab &&
+            pendingTabMotion == instantMotion &&
+            tabTransitionJob?.isActive == true
+        ) {
+            return@LaunchedEffect
+        }
+        val target = libraryPrimaryPageFor(selectedTab)
+        if (pagerState.settledPage != target || pagerState.isScrollInProgress || pendingTabTarget != null) {
+            val transitionId = ++pendingTabTransitionId
+            pendingTabTarget = selectedTab
+            pendingTabMotion = instantMotion
+            tabSelectionJob?.cancel()
+            tabTransitionJob?.cancel()
+            tabTransitionJob = scope.launch { runTabScroll(target, transitionId) }
         }
     }
     LaunchedEffect(pagerState, eink) {
@@ -165,15 +225,18 @@ internal fun LibraryPresentation(
         // Nested pre-fling can briefly report idle before the page is aligned.
         snapshotFlow {
             pagerState.settledPage.takeIf {
-                !pagerState.isScrollInProgress && pagerState.currentPageOffsetFraction == 0f
-            }
+                !pagerState.isScrollInProgress &&
+                    pagerState.currentPageOffsetFraction == 0f &&
+                    pendingTabTarget == null
+            }?.let { page -> page to currentSelectedTab }
         }
-            .filterNotNull()
             .distinctUntilChanged()
-            .collect { page ->
+            .filterNotNull()
+            .collect { (page, selected) ->
                 val tab = libraryPrimaryTabAt(page) ?: return@collect
-                if (!currentDragActive && tab != currentSelectedTab) {
-                    currentOnSelectTab(tab)
+                if (!currentDragActive && tab != selected) {
+                    tabSelectionJob?.cancel()
+                    tabSelectionJob = scope.launch { currentOnSelectTab(tab) }
                 }
             }
     }
@@ -193,29 +256,38 @@ internal fun LibraryPresentation(
                             },
                         )
                     },
-                    selectedKey = if (eink) selectedTab.name
-                    else libraryPrimaryTabAt(pagerState.currentPage)?.name ?: selectedTab.name,
+                    selectedKey = displayedTab.name,
                     onSelect = { key ->
                         val target = primaryTabs.indexOfFirst { it.name == key }
                         if (target >= 0 && !currentDragActive) {
                             val targetTab = primaryTabs[target]
                             if (eink) {
                                 if (targetTab != selectedTab) {
-                                    tabTransitionJob?.cancel()
-                                    tabTransitionJob = scope.launch { currentOnSelectTab(targetTab) }
+                                    tabSelectionJob?.cancel()
+                                    tabSelectionJob = scope.launch { currentOnSelectTab(targetTab) }
                                 }
-                            } else if (target != pagerState.settledPage || pagerState.isScrollInProgress) {
+                            } else if (target != pagerState.settledPage ||
+                                pagerState.isScrollInProgress ||
+                                targetTab != currentSelectedTab
+                            ) {
+                                val transitionId = ++pendingTabTransitionId
+                                pendingTabTarget = targetTab
+                                pendingTabMotion = instantMotion
+                                tabSelectionJob?.cancel()
+                                if (targetTab != currentSelectedTab) {
+                                    tabSelectionJob = scope.launch { currentOnSelectTab(targetTab) }
+                                }
                                 tabTransitionJob?.cancel()
-                                tabTransitionJob = scope.launch {
-                                    if (instantMotion) pagerState.scrollToPage(target)
-                                    else pagerState.animateScrollToPage(target)
-                                }
+                                tabTransitionJob = scope.launch { runTabScroll(target, transitionId) }
                             }
                         }
                     },
                     modifier = Modifier.testTag("library-primary-tabs"),
+                    pagerState = if (eink) null else pagerState,
+                    lockedTargetIndex = pendingTabTarget?.let { primaryTabs.indexOf(it).takeIf { i -> i >= 0 } },
                 )
             }
+            LibraryRefreshFailure(state.refreshFailure, onDismissRefreshFailure)
             if (showNavigationNodes && state.isRootProjection && state.updateFilter == LibraryUpdateFilter.UPDATES_ONLY) {
                 LibraryFilterSummary(
                     count = state.projectedEntries().size,
@@ -268,6 +340,7 @@ internal fun LibraryPresentation(
                         onLongPressCollection = onLongPressCollection,
                         onToggleCollectionSelection = onToggleCollectionSelection,
                         onDropBooks = onDropBooks,
+                        onDropRejected = onDropRejected,
                         onIgnoreUpdate = ignoreUpdate,
                         onViewportChanged = onViewportChanged,
                         onViewportSettled = onViewportSettled,
@@ -298,6 +371,7 @@ internal fun LibraryPresentation(
                         onLongPressCollection = onLongPressCollection,
                         onToggleCollectionSelection = onToggleCollectionSelection,
                         onDropBooks = onDropBooks,
+                        onDropRejected = onDropRejected,
                         onIgnoreUpdate = ignoreUpdate,
                         onViewportChanged = onViewportChanged,
                         onViewportSettled = onViewportSettled,
@@ -323,6 +397,17 @@ internal fun LibraryPresentation(
 }
 
 @Composable
+private fun LibraryRefreshFailure(message: String?, onDismiss: ((String) -> Unit)?) {
+    if (message == null) return
+    InfoBanner(
+        title = message,
+        dismissLabel = if (onDismiss != null) stringResource(R.string.updates_dismiss) else null,
+        onDismiss = if (onDismiss != null) ({ onDismiss(message) }) else null,
+        modifier = Modifier.padding(horizontal = TsuyomiSpacing.Md, vertical = TsuyomiSpacing.Xs),
+    )
+}
+
+@Composable
 private fun LibraryPrimaryTabPage(
     state: LibraryUiState,
     collections: List<LibraryCollection>,
@@ -342,6 +427,7 @@ private fun LibraryPrimaryTabPage(
     onLongPressCollection: (String) -> Unit,
     onToggleCollectionSelection: (String) -> Unit,
     onDropBooks: (LibraryDragPayload, LibraryDropDestination) -> Unit,
+    onDropRejected: ((String) -> Unit)?,
     onIgnoreUpdate: (org.tsuyomi.shared.librarydomain.UnresolvedUpdate) -> Unit,
     onViewportChanged: (LibraryViewport) -> Unit,
     onViewportSettled: suspend (Int, Int) -> Unit,
@@ -349,6 +435,7 @@ private fun LibraryPrimaryTabPage(
 ) {
     dragCoordinator.onLongPress = onLongPressBook
     dragCoordinator.onDrop = onDropBooks
+    dragCoordinator.onDropRejected = onDropRejected
     val filtered = state.projectedEntries()
     val structuralCollections = collections.filter { it.parentCollectionId == null }
     val rootItems = if (state.isRootProjection) {
@@ -401,28 +488,32 @@ private fun LibraryPrimaryTabPage(
                 empty = {
                     val showImport = state.isRootProjection && state.filter == SystemLibraryFilter.ALL &&
                         state.updateFilter == LibraryUpdateFilter.ALL && onImportLocalBooks != null
+                    val collection = collections.firstOrNull { it.collectionId == currentCollectionId }
                     StateView(
                         kind = TsuyomiStateKind.EMPTY,
                         title = when {
                             state.isRootProjection && state.updateFilter == LibraryUpdateFilter.UPDATES_ONLY -> "没有待处理更新"
+                            currentCollectionId != null -> "收藏夹为空"
                             state.filter == SystemLibraryFilter.CONTINUE -> "没有继续阅读的书籍"
                             state.filter == SystemLibraryFilter.READ_LATER -> "稍后再读为空"
                             else -> "书架为空"
                         },
                         message = when {
                             state.isRootProjection && state.updateFilter == LibraryUpdateFilter.UPDATES_ONLY -> "检查发现的新章节会显示在这里。"
+                            currentCollectionId != null && collection?.kind == CollectionKind.SMART -> "符合规则的书籍会自动显示在这里，可在菜单中编辑规则。"
+                            currentCollectionId != null -> "在书籍详情的收藏菜单中加入此收藏夹，或从书架拖入书籍。"
                             state.filter == SystemLibraryFilter.CONTINUE -> "开始阅读后，未完成的书籍会显示在这里。"
                             state.filter == SystemLibraryFilter.READ_LATER -> "在书籍详情中加入稍后再读。"
                             else -> "从浏览或搜索中加入书籍。"
                         },
                         actionLabel = when {
                             showImport -> stringResource(R.string.library_action_import_local_books)
-                            !state.isRootProjection -> "刷新"
+                            !state.isRootProjection && currentCollectionId == null -> "刷新"
                             else -> null
                         },
                         onAction = when {
                             showImport -> onImportLocalBooks
-                            !state.isRootProjection -> onRetry
+                            !state.isRootProjection && currentCollectionId == null -> onRetry
                             else -> null
                         },
                     )
@@ -431,12 +522,31 @@ private fun LibraryPrimaryTabPage(
             )
         }
         if (active && !isEink) {
+            val currentCollection = currentCollectionId?.let { id -> collections.firstOrNull { it.collectionId == id } }
+            val draggedBooks = (dragCoordinator.activePayload as? LibraryDragPayload.Books)?.identities.orEmpty()
+            val hasApplicableLocalRemoval = when {
+                currentCollection?.kind == CollectionKind.MANUAL -> draggedBooks.isNotEmpty()
+                state.filter == SystemLibraryFilter.READ_LATER -> draggedBooks.isNotEmpty() && draggedBooks.all { id ->
+                    state.entries.firstOrNull { it.book.identity == id }?.readLater == true
+                }
+                else -> draggedBooks.isNotEmpty() && draggedBooks.all { id ->
+                    state.entries.firstOrNull { it.book.identity == id }?.localMembership == true
+                }
+            }
+            val (removeIdleLabel, removeActiveLabel) = when {
+                currentCollection?.kind == CollectionKind.MANUAL -> "拖到这里移出收藏夹" to "松开以移出收藏夹"
+                state.filter == SystemLibraryFilter.READ_LATER -> "拖到这里移出稍后再读" to "松开以移出稍后再读"
+                else -> "拖到这里移出书架" to "松开以移出书架"
+            }
             LibraryDragVisualOverlay(
                 coordinator = dragCoordinator,
                 entries = state.entries,
                 layout = state.layout,
                 coverState = coverState,
                 modifier = Modifier.fillMaxSize(),
+                showRemoveTarget = hasApplicableLocalRemoval,
+                removeIdleLabel = removeIdleLabel,
+                removeActiveLabel = removeActiveLabel,
             )
         }
     }

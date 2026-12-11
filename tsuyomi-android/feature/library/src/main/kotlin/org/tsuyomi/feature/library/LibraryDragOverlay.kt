@@ -39,6 +39,7 @@ import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
 import org.tsuyomi.core.media.api.CoverUiState
 import org.tsuyomi.core.ui.components.CoverImage
+import org.tsuyomi.core.ui.components.hasRenderableArtwork
 import org.tsuyomi.core.ui.components.TsuyomiCoverCardContent
 import org.tsuyomi.core.ui.components.TsuyomiVisibility
 import org.tsuyomi.core.ui.components.coverCardHeight
@@ -54,6 +55,8 @@ internal fun LibraryDragVisualOverlay(
     coverState: @Composable (LibraryEntry) -> CoverUiState,
     modifier: Modifier = Modifier,
     showRemoveTarget: Boolean = true,
+    removeIdleLabel: String = "拖到这里移出书架",
+    removeActiveLabel: String = "松开以移出书架",
 ) {
     val payload = coordinator.activePayload
     TsuyomiVisibility(
@@ -108,7 +111,7 @@ internal fun LibraryDragVisualOverlay(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Icon(TsuyomiIcons.Delete, contentDescription = null)
-                            Text(if (coordinator.isOverDelete) "松开以移出书架" else "拖到这里移出书架")
+                            Text(if (coordinator.isOverDelete) removeActiveLabel else removeIdleLabel)
                         }
                     }
                 }
@@ -153,10 +156,13 @@ internal fun LibraryBookDragPreview(
             tonalElevation = 8.dp,
             shadowElevation = 10.dp,
         ) {
+            val leadCover = coverState(lead)
             TsuyomiCoverCardContent(
                 title = lead.book.title,
                 supportingText = dragPreviewStatus(lead),
-                cover = { CoverImage(coverState(lead), modifier = Modifier.fillMaxSize()) },
+                cover = { CoverImage(leadCover, modifier = Modifier.fillMaxSize()) },
+                showTitleOverlay = leadCover.hasRenderableArtwork,
+                editorialTopOverlayInset = if (entries.size > 1 && !leadCover.hasRenderableArtwork) 28.dp else 0.dp,
                 artworkOverlay = {
                     DragBatchBadge(entries.size, Modifier.align(Alignment.TopEnd).padding(6.dp))
                 },

@@ -5,11 +5,40 @@
 package org.tsuyomi.feature.search
 
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.State
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.input.InputModeManager
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.SemanticsNodeInteraction
+import androidx.compose.ui.test.performImeAction
+import androidx.compose.ui.test.performTextInputSelection
+import androidx.compose.ui.text.TextRange
+import org.tsuyomi.shared.sourcecontract.SourceAuthorReference
+import org.tsuyomi.shared.sourcecontract.SourceSearchDescriptor
+import org.tsuyomi.shared.sourcecontract.SourceSearchFilter
+import org.tsuyomi.shared.sourcecontract.SourceSearchFilterOption
+import org.tsuyomi.shared.sourcecontract.SourceSearchFilterScope
+import org.tsuyomi.shared.sourcecontract.SourceSearchKind
 import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.click
+import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.assertIsNotDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.isDisplayed
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.DeviceConfigurationOverride
@@ -26,10 +55,14 @@ import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performScrollToKey
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
@@ -66,6 +99,7 @@ class SearchScreenInstrumentedTest {
             coverUrl = null,
             canonicalUrl = "https://example.test/book",
         )
+        val sourceName = "示例来源"
         var selected: BookIdentity? = null
         val environment = DisplayEnvironment(
             preferences = DisplayPreferences(displayPreference = DisplayPreference.STANDARD),
@@ -84,15 +118,11 @@ class SearchScreenInstrumentedTest {
                     DisplayEnvironmentProvider(environment) {
                         TsuyomiTheme(environment) {
                             SearchScreen(
-                                query = "book",
-                                state = SearchResultState.Results(listOf(book)),
-                                layout = SearchLayout.LIST,
-                                onQueryChange = {},
-                                onSearch = {},
-                                onSelectBook = { selected = it.identity },
-                                onRetry = {},
-                                onUseOfflineCache = {},
-                                onOpenVerification = {},
+                                state = SearchUiState(
+                                    draft = SearchDraft(query = "book"), items = listOf(book), phase = SearchPhase.COMPLETE,
+                                    sources = listOf(SearchSourceOption(book.identity.sourceId, sourceName)),
+                                ),
+                                onAction = { if (it is SearchAction.OpenBook) selected = it.book.identity },
                             )
                         }
                     }
@@ -102,21 +132,23 @@ class SearchScreenInstrumentedTest {
         fun assertTextBounds() {
             val cover = composeRule.onNodeWithTag("search-list-cover-source.test:long-title", useUnmergedTree = true)
                 .fetchSemanticsNode().boundsInRoot
-            val title = composeRule.onNodeWithText(book.title, useUnmergedTree = true)
-            val layout = mutableListOf<TextLayoutResult>()
-            title.performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layout) }
-            assertTrue(layout.single().lineCount <= 2)
-            val titleBounds = title.fetchSemanticsNode().boundsInRoot
-            val sourceBounds = composeRule.onNodeWithText("source.test", substring = true, useUnmergedTree = true)
-                .fetchSemanticsNode().boundsInRoot
-            assertTrue("Title crosses cover top: $titleBounds versus $cover", titleBounds.top >= cover.top - 1f)
-            assertTrue("Source crosses cover bottom: $sourceBounds versus $cover", sourceBounds.bottom <= cover.bottom + 1f)
+            for ((label, maxLines) in listOf(book.title to 2, requireNotNull(book.author) to 1, sourceName to 1)) {
+                val text = composeRule.onNodeWithText(label, useUnmergedTree = true).assertIsDisplayed()
+                val layouts = mutableListOf<TextLayoutResult>()
+                text.performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+                val layout = layouts.single()
+                assertTrue("$label exceeded its line budget", layout.lineCount in 1..maxLines)
+                assertTrue("$label was vertically clipped", layout.getLineBottom(layout.lineCount - 1) <= layout.size.height + 1f)
+                val bounds = text.fetchSemanticsNode().boundsInRoot
+                assertTrue("$label crosses cover top: $bounds versus $cover", bounds.top >= cover.top - 1f)
+                assertTrue("$label crosses cover bottom: $bounds versus $cover", bounds.bottom <= cover.bottom + 1f)
+            }
             assertEquals(5f / 7f, cover.width / cover.height, 0.01f)
         }
         assertTextBounds()
         composeRule.runOnIdle { fontScale.value = 1f }
         assertTextBounds()
-        composeRule.onNodeWithText(book.title).performClick()
+        composeRule.onNodeWithText(book.title).performTouchInput { click() }
         composeRule.runOnIdle { assertEquals(book.identity, selected) }
     }
 
@@ -146,15 +178,8 @@ class SearchScreenInstrumentedTest {
                 CoverCardPresentationProvider(presentation.value) {
                     TsuyomiTheme(environment) {
                         SearchScreen(
-                            query = "grid",
-                            state = SearchResultState.Results(listOf(book)),
-                            layout = SearchLayout.GRID,
-                            onQueryChange = {},
-                            onSearch = {},
-                            onSelectBook = {},
-                            onRetry = {},
-                            onUseOfflineCache = {},
-                            onOpenVerification = {},
+                            state = SearchUiState(draft = SearchDraft(query = "grid"), items = listOf(book), phase = SearchPhase.COMPLETE, layout = SearchLayout.GRID),
+                            onAction = {},
                         )
                     }
                 }
@@ -189,15 +214,8 @@ class SearchScreenInstrumentedTest {
             DisplayEnvironmentProvider(environment) {
                 TsuyomiTheme(environment) {
                     SearchScreen(
-                        query = "进行中的搜索",
-                        state = SearchResultState.Loading,
-                        layout = SearchLayout.LIST,
-                        onQueryChange = {},
-                        onSearch = {},
-                        onSelectBook = {},
-                        onRetry = {},
-                        onUseOfflineCache = {},
-                        onOpenVerification = {},
+                        state = SearchUiState(draft = SearchDraft(query = "进行中的搜索"), phase = SearchPhase.WORKING),
+                        onAction = {},
                     )
                 }
             }
@@ -242,15 +260,8 @@ class SearchScreenInstrumentedTest {
             DisplayEnvironmentProvider(environment) {
                 TsuyomiTheme(environment) {
                     SearchScreen(
-                        query = "books",
-                        state = SearchResultState.Results(books),
-                        layout = SearchLayout.LIST,
-                        onQueryChange = {},
-                        onSearch = {},
-                        onSelectBook = { selected = it.identity },
-                        onRetry = {},
-                        onUseOfflineCache = {},
-                        onOpenVerification = {},
+                        state = SearchUiState(draft = SearchDraft(query = "books"), items = books, phase = SearchPhase.COMPLETE),
+                        onAction = { if (it is SearchAction.OpenBook) selected = it.book.identity },
                     )
                 }
             }
@@ -271,7 +282,7 @@ class SearchScreenInstrumentedTest {
                     .fetchSemanticsNode().boundsInRoot
                 val cover = composeRule.onNodeWithTag("search-list-cover-source.test:book-$index", useUnmergedTree = true)
                     .assertIsDisplayed().fetchSemanticsNode().boundsInRoot
-                composeRule.onNodeWithText("作者：Author $index", useUnmergedTree = true).assertIsDisplayed()
+                composeRule.onNodeWithText("Author $index", useUnmergedTree = true).assertIsDisplayed()
                 assertTrue(bounds.left >= viewport.left - 1f)
                 assertTrue(bounds.right <= viewport.right + 1f)
                 assertTrue(bounds.top >= cover.top - 1f)
@@ -337,7 +348,7 @@ class SearchScreenInstrumentedTest {
                 canonicalUrl = "https://example.test/paged-$index",
             )
         }
-        val resultState = SearchResultState.Results(books)
+        val resultState = SearchUiState(items = books, phase = SearchPhase.COMPLETE)
         val query = mutableStateOf("submitted query")
         val einkEnvironment = DisplayEnvironment(
             preferences = DisplayPreferences(displayPreference = DisplayPreference.EINK),
@@ -364,15 +375,8 @@ class SearchScreenInstrumentedTest {
                 DisplayEnvironmentProvider(display) {
                     TsuyomiTheme(display) {
                         SearchScreen(
-                            query = query.value,
-                            state = resultState,
-                            layout = SearchLayout.LIST,
-                            onQueryChange = { query.value = it },
-                            onSearch = {},
-                            onSelectBook = {},
-                            onRetry = {},
-                            onUseOfflineCache = {},
-                            onOpenVerification = {},
+                            state = resultState.copy(draft = SearchDraft(query = query.value)),
+                            onAction = { if (it is SearchAction.EditQuery) query.value = it.value },
                         )
                     }
                 }
@@ -438,15 +442,8 @@ class SearchScreenInstrumentedTest {
                     DisplayEnvironmentProvider(environment) {
                         TsuyomiTheme(environment) {
                             SearchScreen(
-                                query = "adaptive",
-                                state = SearchResultState.Results(books),
-                                layout = SearchLayout.GRID,
-                                onQueryChange = {},
-                                onSearch = {},
-                                onSelectBook = { selected = it.identity },
-                                onRetry = {},
-                                onUseOfflineCache = {},
-                                onOpenVerification = {},
+                                state = SearchUiState(draft = SearchDraft(query = "adaptive"), items = books, phase = SearchPhase.COMPLETE, layout = SearchLayout.GRID),
+                                onAction = { if (it is SearchAction.OpenBook) selected = it.book.identity },
                             )
                         }
                     }
@@ -553,10 +550,8 @@ class SearchScreenInstrumentedTest {
                 DisplayEnvironmentProvider(environment) {
                     TsuyomiTheme(environment) {
                         SearchScreen(
-                            query = "submitted query", state = SearchResultState.Results(books), layout = layout.value,
-                            onQueryChange = {}, onSearch = { searchRequests++ }, onSelectBook = {},
-                            onRetry = { searchRequests++ }, onUseOfflineCache = { searchRequests++ },
-                            onOpenVerification = {},
+                            state = SearchUiState(draft = SearchDraft(query = "submitted query"), items = books, phase = SearchPhase.COMPLETE, layout = layout.value),
+                            onAction = { if (it == SearchAction.Submit || it is SearchAction.Retry) searchRequests++ },
                             onCoverVisibility = { book, visible ->
                                 val id = book.identity.remoteBookId
                                 if (visible) {
@@ -613,4 +608,584 @@ class SearchScreenInstrumentedTest {
         }
     }
 
+    @Test
+    fun draftEditsPreserveLoadedContentAndTrailingAndImeUseOneSink() {
+        val actions = mutableListOf<SearchAction>()
+        val book = aggregateBook()
+        val ui = mutableStateOf(SearchUiState(draft = SearchDraft(query = "applied"), items = listOf(book),
+            phase = SearchPhase.WORKING, submitEnabled = false))
+        renderAggregate(ui) { action ->
+            actions += action
+            if (action is SearchAction.EditQuery) ui.value = ui.value.copy(
+                draft = ui.value.draft.copy(query = action.value), draftChanged = true, submitEnabled = true)
+            if (action == SearchAction.Submit) ui.value = ui.value.copy(submitEnabled = false)
+        }
+        composeRule.onNodeWithTag("search-query").performTextReplacement("changed draft")
+        composeRule.onNodeWithText(book.title).performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("search-query").performImeAction()
+        composeRule.onNodeWithContentDescription("提交搜索").assertIsNotEnabled()
+        composeRule.runOnIdle {
+            assertEquals(listOf(SearchAction.EditQuery("changed draft"), SearchAction.Submit), actions)
+            ui.value = ui.value.copy(submitEnabled = true)
+        }
+        composeRule.onNodeWithContentDescription("提交搜索").performClick()
+        composeRule.runOnIdle { assertEquals(2, actions.count { it == SearchAction.Submit }) }
+    }
+
+    @Test
+    fun historyRestoresTheWholeDraftWithoutSubmittingAndDeletesLocally() {
+        val draft = SearchDraft(query = "named query", kind = SourceSearchKind.AUTHOR,
+            selectedSourceIds = setOf("source.test"), commonFilters = mapOf("period" to "week"),
+            sourceFilters = mapOf("source.test" to mapOf("sort" to "date")),
+            authorReference = SourceAuthorReference("source.test", "42", "作者"))
+        val entry = SearchHistoryEntry("history-1", "已保存作者查询", draft)
+        val actions = mutableListOf<SearchAction>()
+        val ui = mutableStateOf(SearchUiState(history = listOf(entry)))
+        renderAggregate(ui) { action ->
+            actions += action
+            when (action) {
+                is SearchAction.RestoreHistory -> ui.value = ui.value.copy(draft = entry.draft)
+                is SearchAction.DeleteHistory, SearchAction.ClearHistory -> ui.value = ui.value.copy(history = emptyList())
+                else -> Unit
+            }
+        }
+        composeRule.onNodeWithText("搜索历史").performClick()
+        composeRule.onNode(hasText(entry.label) and hasAnyAncestor(hasTestTag("search-sheet-scroll"))).performClick()
+        composeRule.onNodeWithTag("search-query").assert(SemanticsMatcher.expectValue(SemanticsProperties.EditableText, androidx.compose.ui.text.AnnotatedString(draft.query)))
+        composeRule.runOnIdle { assertEquals(draft, ui.value.draft); assertEquals(listOf(SearchAction.RestoreHistory(entry.id)), actions) }
+        composeRule.onNodeWithText("搜索历史").performClick()
+        composeRule.onNode(androidx.compose.ui.test.hasContentDescription("删除历史：${entry.label}") and
+            hasAnyAncestor(hasTestTag("search-sheet-scroll"))).performClick()
+        composeRule.onNodeWithText("暂无搜索历史").assertIsDisplayed()
+        composeRule.onNodeWithText("清空搜索历史").assertDoesNotExist()
+        composeRule.runOnIdle { assertEquals(SearchAction.DeleteHistory(entry.id), actions.last()) }
+    }
+
+    @Test
+    fun localPersistenceFeedbackDoesNotOfferWebsiteRetryOrHideHistory() {
+        val book = aggregateBook()
+        val history = SearchHistoryEntry("retained", "保留的查询", SearchDraft(query = "retained"))
+        val ui = mutableStateOf(SearchUiState(items = listOf(book), phase = SearchPhase.COMPLETE,
+            statusMessage = "聚合状态", history = listOf(history), historyIssue = SearchHistoryIssue.DELETE,
+            statuses = listOf(SearchSourceStatus(book.identity.sourceId, "可用来源", itemCount = 1,
+                message = "已完成", cacheSaveFailed = true))))
+        val actions = mutableListOf<SearchAction>()
+        renderAggregate(ui) { actions += it }
+        composeRule.onNodeWithText("聚合状态").performClick()
+        composeRule.onNodeWithText("未能保存最新离线结果；已加载结果仍可查看。").assertIsDisplayed()
+        composeRule.onNodeWithText("重试此来源").assertDoesNotExist()
+        composeRule.onNodeWithText("完成").performClick()
+        composeRule.onNodeWithText(book.title).performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("search-results-scroll").performScrollToNode(hasText("搜索历史"))
+        composeRule.onNodeWithText("搜索历史").performClick()
+        composeRule.onNodeWithText("未能删除这条搜索历史。").assertIsDisplayed()
+        composeRule.onNodeWithText(history.label).assertIsDisplayed()
+        composeRule.runOnIdle { assertTrue(actions.isEmpty()) }
+    }
+
+    @Test
+    fun standardSearchRestoresTheExactBookAfterAnEmptyThenShorterProjection() {
+        val restoration = StateRestorationTester(composeRule)
+        val books = List(30) { index ->
+            val sample = aggregateBook()
+            sample.copy(identity = BookIdentity.Remote("source.test", "book-$index"), title = "Book $index")
+        }
+        val full = SearchUiState(resultSetId = "invocation", items = books, phase = SearchPhase.COMPLETE)
+        val delivered = mutableStateOf<SearchUiState?>(null)
+        var mount = full
+        val environment = aggregateEnvironment()
+        restoration.setContent {
+            val initial = remember { mount }
+            DisplayEnvironmentProvider(environment) {
+                TsuyomiTheme(environment) { SearchScreen(delivered.value ?: initial, onAction = {}) }
+            }
+        }
+        val anchor = books[16]
+        composeRule.onNodeWithTag("search-results-scroll").performScrollToKey(bookKey(anchor))
+        composeRule.onNodeWithText(anchor.title).assertIsDisplayed()
+        composeRule.runOnIdle { mount = SearchUiState(resultSetId = full.resultSetId) }
+        restoration.emulateSavedInstanceStateRestore()
+        composeRule.onNodeWithText(anchor.title).assertDoesNotExist()
+        composeRule.runOnIdle { delivered.value = full.copy(items = books.drop(10), phase = SearchPhase.EXPIRED) }
+        composeRule.onNodeWithText(anchor.title).assertIsDisplayed()
+        composeRule.runOnIdle { delivered.value = full.copy(resultSetId = "different invocation") }
+        composeRule.onNodeWithText(anchor.title).assertIsNotDisplayed()
+    }
+
+    @Test
+    fun unavailableSelectedSourcesExposeTheirReasonAndDoNotToggle() {
+        val sources = listOf(
+            SearchSourceOption("source.test", "可用来源", aggregateDescriptor()),
+            SearchSourceOption("source.old", "旧扩展", unavailableReason = "请升级以支持聚合搜索"),
+        )
+        val actions = mutableListOf<SearchAction>()
+        val ui = mutableStateOf(SearchUiState(draft = SearchDraft(selectedSourceIds = setOf("source.test", "source.old")), sources = sources))
+        val environment = aggregateEnvironment()
+        lateinit var inputModeManager: InputModeManager
+        composeRule.setContent {
+            DisplayEnvironmentProvider(environment) {
+                TsuyomiTheme(environment) {
+                    inputModeManager = LocalInputModeManager.current
+                    SearchScreen(ui.value, { actions += it })
+                }
+            }
+        }
+        composeRule.onNodeWithText("来源（2）").performClick()
+        composeRule.onNodeWithText("旧扩展\n请升级以支持聚合搜索").assertIsOn().assertIsNotEnabled()
+        composeRule.onNodeWithText("可用来源").performClick()
+        composeRule.runOnIdle { assertEquals(listOf(SearchAction.ToggleSource("source.test")), actions) }
+        // Dismiss by keyboard so Material trigger focus can be restored outside touch mode.
+        composeRule.runOnIdle { assertTrue(inputModeManager.requestInputMode(InputMode.Keyboard)) }
+        composeRule.onNodeWithText("完成")
+            .performSemanticsAction(SemanticsActions.RequestFocus) { it() }
+            .assertIsFocused()
+            .performKeyInput { pressKey(Key.Enter) }
+        composeRule.onNodeWithText("来源（2）").assertIsFocused()
+        composeRule.runOnIdle { assertEquals(listOf(SearchAction.ToggleSource("source.test")), actions) }
+    }
+
+    @Test
+    fun savedInvalidOptionsRemainVisibleAndHaveExplicitCorrectionActions() {
+        val filter = SourceSearchFilter("sort", "排序条件", SourceSearchFilterScope.SOURCE,
+            listOf(SourceSearchFilterOption("date", "完整发布时间选项")), "date")
+        val ui = mutableStateOf(SearchUiState(draft = SearchDraft(query = "query", selectedSourceIds = setOf("source.test"),
+            sourceFilters = mapOf("source.test" to mapOf("sort" to "removed", "old" to "saved"))),
+            sources = listOf(SearchSourceOption("source.test", "测试来源", aggregateDescriptor(listOf(filter))))))
+        val actions = mutableListOf<SearchAction>()
+        renderAggregate(ui) { actions += it }
+        composeRule.onNodeWithText("条件").performClick()
+        composeRule.onNodeWithTag("search-sheet-scroll").performScrollToNode(hasText("测试来源"))
+        composeRule.onNodeWithText("测试来源").performClick()
+        composeRule.onNodeWithTag("search-sheet-scroll").performScrollToNode(hasText("排序条件：removed 已不可用，请重新选择。"))
+        composeRule.onNodeWithText("排序条件：removed 已不可用，请重新选择。").assertIsDisplayed()
+        composeRule.onNodeWithText("完整发布时间选项").performClick()
+        composeRule.onNodeWithTag("search-sheet-scroll").performScrollToNode(hasText("清除此条件：old"))
+        composeRule.onNodeWithText("清除此条件：old").performClick()
+        composeRule.runOnIdle { assertEquals(listOf(SearchAction.SetSourceFilter("source.test", "sort", "date"),
+            SearchAction.RemoveSourceFilter("source.test", "old")), actions) }
+    }
+
+    @Test
+    fun authorBindingAndDirectScopeErrorsPreserveResultsAndRequireExplicitModes() {
+        val author = SourceAuthorReference("source.test", "42", "作者")
+        val ui = mutableStateOf(SearchUiState(draft = SearchDraft(query = "edited author", kind = SourceSearchKind.AUTHOR,
+            authorReference = author, authorBindingInvalid = true), items = listOf(aggregateBook()),
+            sources = listOf(SearchSourceOption("source.test", "测试来源", aggregateDescriptor())),
+            phase = SearchPhase.COMPLETE, submitDisabledReason = SearchSubmitReason.INVALID_AUTHOR_BINDING))
+        val actions = mutableListOf<SearchAction>()
+        renderAggregate(ui) { actions += it }
+        composeRule.onNodeWithContentDescription("提交搜索").assertIsNotEnabled()
+        composeRule.onNodeWithText("条件").performClick()
+        composeRule.onNodeWithTag("search-sheet-scroll").performScrollToNode(hasText("按作者名搜索"))
+        composeRule.onNodeWithText("按作者名搜索").performClick()
+        composeRule.runOnIdle { assertEquals(listOf(SearchAction.AuthorNameMode), actions) }
+        composeRule.onNodeWithText("完成").performClick()
+        composeRule.runOnIdle { ui.value = ui.value.copy(draft = SearchDraft(query = "123", kind = SourceSearchKind.BOOK_ID),
+            submitDisabledReason = SearchSubmitReason.SINGLE_SOURCE_REQUIRED) }
+        composeRule.onNodeWithText("请选择一个来源以查找编号或链接").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("提交搜索").assertIsNotEnabled()
+        composeRule.onNodeWithText(aggregateBook().title).performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun partialFailuresExposeOnlyBoundTargetedRecoveryAndKeepAdmittedBooks() {
+        val actions = mutableListOf<SearchAction>()
+        val ui = mutableStateOf(SearchUiState(items = listOf(aggregateBook()), phase = SearchPhase.PARTIAL,
+            statusMessage = "聚合状态", statuses = listOf(
+                SearchSourceStatus("successful", "成功来源", itemCount = 1),
+                SearchSourceStatus("failed", "受限来源", message = "来源限制请求，请稍后明确重试", retryAvailable = true,
+                    offlineAvailable = true, failureReason = "来源限制请求，请稍后明确重试"),
+                SearchSourceStatus("verify", "验证来源", message = "需要验证", verificationAvailable = true, failureReason = "需要验证"),
+            )))
+        renderAggregate(ui) { actions += it }
+        val hint = hasText("受限来源", substring = true) and SemanticsMatcher.keyIsDefined(SemanticsProperties.Error)
+        composeRule.onNode(hint).performScrollTo().assertIsDisplayed()
+            .assert(hasText(ui.value.statuses[1].failureReason!!, substring = true))
+            .assert(hasText("验证来源", substring = true))
+            .assert(hasText(ui.value.statuses[2].failureReason!!, substring = true))
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite))
+        composeRule.onAllNodes(hint).assertCountEquals(1)
+        composeRule.onNodeWithTag("search-sheet-scroll").assertDoesNotExist()
+        composeRule.runOnIdle { assertTrue("Feedback must not retry or block successful content", actions.isEmpty()) }
+        composeRule.onNodeWithText(aggregateBook().title).performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("聚合状态").performScrollTo().performClick()
+        composeRule.onNodeWithTag("search-sheet-scroll").performScrollToNode(hasText("重试此来源"))
+        composeRule.onNodeWithText("重试此来源").performClick()
+        composeRule.onNodeWithText("使用对应离线结果").performClick()
+        composeRule.onNodeWithTag("search-sheet-scroll").performScrollToNode(hasText("手动登录或验证"))
+        composeRule.onNodeWithText("手动登录或验证").performClick()
+        composeRule.runOnIdle { assertEquals(listOf(SearchAction.Retry("failed"), SearchAction.UseOffline("failed"), SearchAction.Verify("verify")), actions) }
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun inlineVerificationTargetsNamedChildrenWithoutRetryingOrSubmittingTheDraft() {
+        val actions = mutableListOf<SearchAction>()
+        val sibling = aggregateBook()
+        val first = SearchSourceStatus("first", "第一来源", message = "需要登录验证", retryAvailable = true,
+            verificationAvailable = true, failureReason = "需要登录验证")
+        val second = SearchSourceStatus("second", "第二来源", message = "需要验证", verificationAvailable = true,
+            failureReason = "需要验证")
+        val limited = SearchSourceStatus("limited", "受限来源", message = "稍后重试", retryAvailable = true,
+            failureReason = "稍后重试")
+        val ui = mutableStateOf(SearchUiState(draft = SearchDraft(query = "applied"), items = listOf(sibling),
+            phase = SearchPhase.PARTIAL, statuses = listOf(first, second, limited)))
+        val environment = aggregateEnvironment()
+        composeRule.setContent {
+            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(320.dp, 640.dp))) {
+                DeviceConfigurationOverride(DeviceConfigurationOverride.FontScale(2f)) {
+                    DisplayEnvironmentProvider(environment) {
+                        TsuyomiTheme(environment) {
+                            SearchScreen(ui.value, { action ->
+                                actions += action
+                                if (action is SearchAction.EditQuery) ui.value = ui.value.copy(
+                                    draft = ui.value.draft.copy(query = action.value), draftChanged = true)
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        fun scrollToContent(text: String): SemanticsNodeInteraction {
+            // Lazy precomposition can expose an unplaced child's semantics; scroll the list owner.
+            composeRule.onNodeWithTag("search-results-scroll").performScrollToNode(hasText(text))
+            return composeRule.onNodeWithText(text)
+        }
+        fun openPage(source: String) = androidx.test.platform.app.InstrumentationRegistry.getInstrumentation()
+            .targetContext.getString(R.string.search_verify_source_action, source)
+        scrollToContent("重试第一来源").assertIsDisplayed().assertIsEnabled()
+        scrollToContent(openPage("第一来源")).assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+        scrollToContent(openPage("第二来源")).assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+        scrollToContent("重试受限来源").assertIsDisplayed()
+        composeRule.onNodeWithText(openPage("受限来源")).assertDoesNotExist()
+        composeRule.onNodeWithTag("search-sheet-scroll").assertDoesNotExist()
+        composeRule.runOnIdle { assertTrue(actions.isEmpty()) }
+        composeRule.onNodeWithTag("search-query").performTextReplacement("unsubmitted draft")
+        scrollToContent(openPage("第一来源")).performClick()
+        composeRule.runOnIdle {
+            assertEquals(listOf(SearchAction.EditQuery("unsubmitted draft"), SearchAction.Verify("first")), actions)
+            ui.value = ui.value.copy(statuses = listOf(first.copy(actionPending = true), second, limited))
+        }
+        scrollToContent(openPage("第一来源")).assertIsDisplayed().assertIsNotEnabled().performClick()
+        scrollToContent("重试第一来源").assertIsNotEnabled().performClick()
+        scrollToContent(openPage("第二来源")).assertIsDisplayed().performClick()
+        composeRule.runOnIdle {
+            assertEquals(listOf(SearchAction.EditQuery("unsubmitted draft"), SearchAction.Verify("first"), SearchAction.Verify("second")), actions)
+            ui.value = ui.value.copy(statuses = listOf(
+                first.copy(verificationAvailable = false), second.copy(verificationAvailable = false, retryAvailable = true), limited))
+        }
+        scrollToContent("重试第一来源").assertIsDisplayed()
+        composeRule.onNodeWithText(openPage("第一来源")).assertDoesNotExist()
+        scrollToContent("重试第二来源").assertIsDisplayed()
+        composeRule.onNodeWithText(openPage("第二来源")).assertDoesNotExist()
+        scrollToContent(sibling.title).assertIsDisplayed()
+        composeRule.runOnIdle {
+            assertEquals(listOf(sibling), ui.value.items)
+            assertEquals(listOf(SearchAction.EditQuery("unsubmitted draft"), SearchAction.Verify("first"), SearchAction.Verify("second")), actions)
+        }
+    }
+
+    @Test
+    fun loginReturnOffersIndividuallyNamedRetryWithoutSubmittingTheEditedDraft() {
+        val actions = mutableListOf<SearchAction>()
+        val sibling = aggregateBook()
+        val first = SearchSourceStatus("first", "第一来源", message = "登录已返回，请重试此来源", retryAvailable = true)
+        val second = SearchSourceStatus("second", "第二来源", message = "登录已返回，请重试此来源", retryAvailable = true)
+        val ui = mutableStateOf(SearchUiState(
+            draft = SearchDraft(query = "applied"),
+            items = listOf(sibling),
+            phase = SearchPhase.PARTIAL,
+            statuses = listOf(first, second),
+        ))
+        renderAggregate(ui) { action ->
+            actions += action
+            if (action is SearchAction.EditQuery) ui.value = ui.value.copy(
+                draft = ui.value.draft.copy(query = action.value), draftChanged = true)
+        }
+        composeRule.onNodeWithText("重试第一来源").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("重试第二来源").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("search-sheet-scroll").assertDoesNotExist()
+        composeRule.runOnIdle { assertTrue(actions.isEmpty()) }
+        composeRule.onNodeWithTag("search-query").performTextReplacement("unsubmitted draft")
+        composeRule.onNodeWithText("重试第一来源").performScrollTo().performClick()
+        composeRule.runOnIdle {
+            assertEquals(listOf(SearchAction.EditQuery("unsubmitted draft"), SearchAction.Retry("first")), actions)
+            assertEquals(listOf(sibling), ui.value.items)
+            ui.value = ui.value.copy(statuses = listOf(first.copy(retryAvailable = false, actionPending = true), second))
+        }
+        composeRule.onNodeWithText("重试第一来源").assertDoesNotExist()
+        composeRule.onNodeWithText("重试第二来源").performScrollTo().performClick()
+        composeRule.runOnIdle { assertEquals(SearchAction.Retry("second"), actions.last()) }
+        for (phase in listOf(SearchPhase.EXPIRED, SearchPhase.CAPPED, SearchPhase.CANCELLED)) {
+            composeRule.runOnIdle {
+                ui.value = ui.value.copy(phase = phase, statuses = listOf(
+                    first.copy(retryAvailable = false), second.copy(retryAvailable = false)))
+            }
+            composeRule.onNodeWithText("重试第一来源").assertDoesNotExist()
+            composeRule.onNodeWithText("重试第二来源").assertDoesNotExist()
+        }
+        composeRule.onNodeWithText(sibling.title).performScrollTo().assertIsDisplayed()
+        composeRule.runOnIdle {
+            assertEquals(listOf(SearchAction.EditQuery("unsubmitted draft"), SearchAction.Retry("first"), SearchAction.Retry("second")), actions)
+        }
+    }
+
+    @Test
+    fun sourceFailureHintDisappearsOnRecoveryAndQueryReplacementWithoutMaskingEmptyResults() {
+        val actions = mutableListOf<SearchAction>()
+        val failure = SearchSourceStatus("limited", "受限来源", message = "来源限制请求，请稍后明确重试",
+            retryAvailable = true, failureReason = "来源限制请求，请稍后明确重试")
+        val ui = mutableStateOf(SearchUiState(items = listOf(aggregateBook()), phase = SearchPhase.PARTIAL,
+            statuses = listOf(failure)))
+        renderAggregate(ui) { actions += it }
+        val hint = hasText(failure.name, substring = true) and SemanticsMatcher.keyIsDefined(SemanticsProperties.Error)
+        composeRule.onNode(hint).performScrollTo().assertIsDisplayed()
+        composeRule.runOnIdle {
+            ui.value = ui.value.copy(phase = SearchPhase.COMPLETE, statuses = listOf(failure.copy(message = "已完成", failureReason = null)))
+        }
+        composeRule.onNode(hint).assertDoesNotExist()
+        composeRule.onNodeWithText(aggregateBook().title).performScrollTo().assertIsDisplayed()
+        composeRule.runOnIdle { ui.value = ui.value.copy(items = emptyList(), phase = SearchPhase.FAILED, statuses = listOf(failure)) }
+        composeRule.onNode(hint).performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("没有匹配结果", substring = true).assertDoesNotExist()
+        composeRule.runOnIdle {
+            ui.value = ui.value.copy(draft = SearchDraft(query = "replacement"), phase = SearchPhase.WORKING, statuses = emptyList())
+        }
+        composeRule.onNode(hint).assertDoesNotExist()
+        composeRule.runOnIdle { ui.value = ui.value.copy(phase = SearchPhase.EMPTY) }
+        composeRule.onNodeWithText("没有匹配结果", substring = true).performScrollTo().assertIsDisplayed()
+        composeRule.onNode(hint).assertDoesNotExist()
+        composeRule.runOnIdle { assertTrue("Displaying transitions must never submit or retry", actions.isEmpty()) }
+    }
+
+    @Test
+    fun pageCancellationRetainsContentAndExpiredResultsOfferResearchNotLoadMore() {
+        val actions = mutableListOf<SearchAction>()
+        val ui = mutableStateOf(SearchUiState(items = listOf(aggregateBook()), phase = SearchPhase.WORKING,
+            canLoadMore = true, loadingMore = true))
+        renderAggregate(ui) { actions += it }
+        composeRule.onNodeWithText("加载更多").performScrollTo().assertIsNotEnabled()
+        composeRule.onNodeWithText("取消搜索").performScrollTo().performClick()
+        composeRule.runOnIdle { ui.value = ui.value.copy(phase = SearchPhase.EXPIRED, loadingMore = false, canLoadMore = false, canResearch = true) }
+        composeRule.onNodeWithText("加载更多").assertDoesNotExist()
+        composeRule.onNodeWithText(aggregateBook().title).performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("重新搜索").performScrollTo().performClick()
+        composeRule.runOnIdle { assertEquals(listOf(SearchAction.Cancel, SearchAction.Research), actions) }
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun compactDoubleFontFormAndWrappedOptionsRemainReachableWithoutSubmitting() {
+        val actions = mutableListOf<SearchAction>()
+        val longLabel = "完整选项名称：按发布时间由新到旧，不得省略决定性的条件文字"
+        val filter = SourceSearchFilter("sort", "排序", SourceSearchFilterScope.SOURCE,
+            listOf(SourceSearchFilterOption("date", longLabel)), "date")
+        val ui = SearchUiState(draft = SearchDraft(query = "query"),
+            sources = listOf(SearchSourceOption("source.test", "测试来源", aggregateDescriptor(listOf(filter)))))
+        val environment = aggregateEnvironment()
+        composeRule.setContent {
+            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(320.dp, 320.dp))) {
+                DeviceConfigurationOverride(DeviceConfigurationOverride.FontScale(2f)) {
+                    DisplayEnvironmentProvider(environment) {
+                        TsuyomiTheme(environment) { SearchScreen(ui, { actions += it }) }
+                    }
+                }
+            }
+        }
+        composeRule.onNodeWithText("条件").performScrollTo().performClick()
+        composeRule.onNodeWithTag("search-sheet-scroll").performScrollToNode(hasText("测试来源"))
+        composeRule.onNodeWithText("测试来源").performClick()
+        composeRule.onNodeWithTag("search-sheet-scroll").performScrollToNode(hasText(longLabel))
+        composeRule.onNodeWithText(longLabel).assertIsSelected()
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.RadioButton)).performClick()
+        composeRule.runOnIdle { assertEquals(listOf(SearchAction.SetSourceFilter("source.test", "sort", "date")), actions) }
+    }
+
+    private fun renderAggregate(ui: State<SearchUiState>, onAction: (SearchAction) -> Unit) {
+        val environment = aggregateEnvironment()
+        composeRule.setContent {
+            DisplayEnvironmentProvider(environment) {
+                TsuyomiTheme(environment) { SearchScreen(ui.value, onAction) }
+            }
+        }
+    }
+
+    private fun aggregateEnvironment() = DisplayEnvironment(
+        preferences = DisplayPreferences(displayPreference = DisplayPreference.STANDARD),
+        effectiveProfile = DisplayProfile.STANDARD, decisionReason = DisplayDecisionReason.MANUAL_STANDARD,
+        detectedDeviceLabel = null, dynamicColorEligible = false, dynamicColorEffective = false,
+        effectiveDarkTheme = false, motionPolicy = MotionPolicy.STANDARD, redrawEpoch = 0L,
+    )
+
+    private fun aggregateDescriptor(filters: List<SourceSearchFilter> = emptyList()) = SourceSearchDescriptor(
+        sourceId = "source.test", queryKinds = listOf(SourceSearchKind.KEYWORD, SourceSearchKind.AUTHOR),
+        filters = filters, authorRequiresId = false, directoryAvailable = true,
+    )
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun einkConditionsUseOnlyMeasuredOverflowAndNeverRunSourcePaging() {
+        val actions = mutableListOf<SearchAction>()
+        val labels = List(6) { "完整排序选项 $it：保留所有决定性文字并提供可达的键盘选择" }
+        val filter = SourceSearchFilter("sort", "排序", SourceSearchFilterScope.SOURCE,
+            labels.mapIndexed { index, label -> SourceSearchFilterOption("option$index", label) }, "option0")
+        val ui = SearchUiState(draft = SearchDraft(query = "query"),
+            sources = listOf(SearchSourceOption("source.test", "测试来源", aggregateDescriptor(listOf(filter)))))
+        val environment = aggregateEnvironment().copy(
+            preferences = DisplayPreferences(displayPreference = DisplayPreference.EINK), effectiveProfile = DisplayProfile.EINK,
+            decisionReason = DisplayDecisionReason.MANUAL_EINK, motionPolicy = MotionPolicy.INSTANT)
+        composeRule.setContent {
+            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(320.dp, 480.dp))) {
+                DeviceConfigurationOverride(DeviceConfigurationOverride.FontScale(2f)) {
+                    DisplayEnvironmentProvider(environment) {
+                        TsuyomiTheme(environment) { SearchScreen(ui, { actions += it }) }
+                    }
+                }
+            }
+        }
+        composeRule.onNodeWithText("条件").performClick()
+        val sheetAncestor = hasAnyAncestor(hasTestTag("search-sheet-pager"))
+        fun next() = composeRule.onNode(hasText("下一页") and sheetAncestor)
+        var steps = 0
+        while (!composeRule.onNodeWithText("测试来源").isDisplayed()) {
+            next().performClick()
+            assertTrue("Conditions section must be reachable", ++steps < 20)
+        }
+        composeRule.onNodeWithText("测试来源").performClick()
+        val seen = mutableSetOf<String>()
+        while (true) {
+            val visible = mutableSetOf<String>()
+            val viewport = composeRule.onNodeWithTag("search-sheet-pager").fetchSemanticsNode().boundsInRoot
+            labels.forEach { label ->
+                val option = composeRule.onNodeWithContentDescription(label)
+                if (option.isDisplayed()) {
+                    val bounds = option.fetchSemanticsNode().boundsInRoot
+                    assertTrue("The complete option must fit the sheet viewport: $label; $bounds versus $viewport",
+                        bounds.left >= viewport.left - 1f && bounds.right <= viewport.right + 1f &&
+                            bounds.top >= viewport.top - 1f && bounds.bottom <= viewport.bottom + 1f)
+                    visible += label
+                }
+            }
+            seen += visible
+            val nextControls = composeRule.onAllNodes(hasText("下一页") and sheetAncestor).fetchSemanticsNodes()
+            if (nextControls.isEmpty()) {
+                assertEquals("Without paging, every option must fit on the current sheet", labels.toSet(), visible)
+                composeRule.onAllNodes(hasText("上一页") and sheetAncestor).assertCountEquals(0)
+                break
+            }
+            next().assertIsDisplayed()
+            if (next().fetchSemanticsNode().config.contains(SemanticsProperties.Disabled)) break
+            next().performClick()
+            assertTrue("Options must reach a finite endpoint", ++steps < 40)
+        }
+        composeRule.onAllNodes(hasScrollToNodeAction()).assertCountEquals(0)
+        assertEquals(labels.toSet(), seen)
+        composeRule.runOnIdle { assertTrue("Viewport paging must not fetch or submit", actions.isEmpty()) }
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun queryKeepsFocusAndSelectionWhenTheUsefulViewportCollapses() {
+        val height = mutableStateOf(900.dp)
+        val actions = mutableListOf<SearchAction>()
+        val ui = SearchUiState(draft = SearchDraft(query = "draft"))
+        val standardEnvironment = aggregateEnvironment()
+        val environment = mutableStateOf(standardEnvironment)
+        composeRule.setContent {
+            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(360.dp, height.value))) {
+                DisplayEnvironmentProvider(environment.value) {
+                    TsuyomiTheme(environment.value) { SearchScreen(ui, { actions += it }) }
+                }
+            }
+        }
+        composeRule.onNodeWithTag("search-query").performSemanticsAction(SemanticsActions.RequestFocus) { it() }
+        composeRule.onNodeWithTag("search-query").performTextInputSelection(TextRange(2))
+        fun assertInlineQueryKeepsFocusAndDraft(viewportTag: String) {
+            composeRule.onNodeWithTag("search-query").assertIsFocused().assertIsDisplayed()
+                .assert(hasAnyAncestor(hasTestTag(viewportTag)))
+                .assert(SemanticsMatcher.expectValue(SemanticsProperties.TextSelectionRange, TextRange(2)))
+                .assert(SemanticsMatcher("Editable query text remains unchanged") { node ->
+                    node.config[SemanticsProperties.EditableText].text == "draft"
+                })
+            composeRule.runOnIdle { assertTrue("Selection, relocation and profile changes must not edit or execute the query", actions.isEmpty()) }
+        }
+        composeRule.runOnIdle { height.value = 180.dp }
+        assertInlineQueryKeepsFocusAndDraft("search-results-scroll")
+        composeRule.runOnIdle {
+            environment.value = standardEnvironment.copy(
+                preferences = DisplayPreferences(displayPreference = DisplayPreference.EINK), effectiveProfile = DisplayProfile.EINK,
+                decisionReason = DisplayDecisionReason.MANUAL_EINK, motionPolicy = MotionPolicy.INSTANT)
+        }
+        assertInlineQueryKeepsFocusAndDraft("search-eink-results-viewport")
+        composeRule.runOnIdle { environment.value = standardEnvironment }
+        assertInlineQueryKeepsFocusAndDraft("search-results-scroll")
+        composeRule.runOnIdle { assertTrue("Selection and relocation are not query edits", actions.isEmpty()); height.value = 900.dp }
+        composeRule.onNodeWithTag("search-query").assertIsFocused()
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.TextSelectionRange, TextRange(2)))
+    }
+
+    @Test
+    fun profileChangeRetiresDisclosureFocusWithoutChangingTheDraftOrRunningSearch() {
+        val environment = mutableStateOf(aggregateEnvironment())
+        val draft = SearchDraft(query = "draft", selectedSourceIds = setOf("source.test"), sourceFilters = mapOf("source.test" to mapOf("sort" to "saved")))
+        val ui = SearchUiState(draft = draft, sources = listOf(SearchSourceOption("source.test", "测试来源", aggregateDescriptor())))
+        val actions = mutableListOf<SearchAction>()
+        lateinit var inputModeManager: InputModeManager
+        composeRule.setContent {
+            DisplayEnvironmentProvider(environment.value) {
+                TsuyomiTheme(environment.value) {
+                    inputModeManager = LocalInputModeManager.current
+                    SearchScreen(ui, { actions += it })
+                }
+            }
+        }
+        // Material buttons accept keyboard focus in non-touch mode; open without a touch click.
+        composeRule.runOnIdle { assertTrue(inputModeManager.requestInputMode(InputMode.Keyboard)) }
+        composeRule.onNodeWithText("来源（1）")
+            .performSemanticsAction(SemanticsActions.RequestFocus) { it() }
+            .assertIsFocused()
+            .performKeyInput { pressKey(Key.Enter) }
+        composeRule.onNodeWithText("完成").assertIsFocused()
+        composeRule.runOnIdle {
+            environment.value = environment.value.copy(preferences = DisplayPreferences(displayPreference = DisplayPreference.EINK),
+                effectiveProfile = DisplayProfile.EINK, decisionReason = DisplayDecisionReason.MANUAL_EINK, motionPolicy = MotionPolicy.INSTANT)
+        }
+        composeRule.onNodeWithText("完成").assertDoesNotExist()
+        composeRule.onNodeWithText("来源（1）").assertIsFocused()
+        composeRule.runOnIdle { assertEquals(draft, ui.draft); assertTrue(actions.isEmpty()) }
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun compactEinkGridMovesQueryIntoMeasuredViewportWithoutLosingSelection() {
+        val height = mutableStateOf(320.dp)
+        val actions = mutableListOf<SearchAction>()
+        val ui = SearchUiState(draft = SearchDraft(query = "draft"), items = listOf(aggregateBook()),
+            phase = SearchPhase.COMPLETE, layout = SearchLayout.GRID)
+        val environment = aggregateEnvironment().copy(
+            preferences = DisplayPreferences(displayPreference = DisplayPreference.EINK), effectiveProfile = DisplayProfile.EINK,
+            decisionReason = DisplayDecisionReason.MANUAL_EINK, motionPolicy = MotionPolicy.INSTANT)
+        composeRule.setContent {
+            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(320.dp, height.value))) {
+                DeviceConfigurationOverride(DeviceConfigurationOverride.FontScale(2f)) {
+                    DisplayEnvironmentProvider(environment) {
+                        TsuyomiTheme(environment) { SearchScreen(ui, { actions += it }) }
+                    }
+                }
+            }
+        }
+        val query = composeRule.onNodeWithTag("search-query")
+        query.assertIsDisplayed().performSemanticsAction(SemanticsActions.RequestFocus) { it() }
+        query.performTextInputSelection(TextRange(2))
+        val viewport = composeRule.onNodeWithTag("search-eink-results-viewport").fetchSemanticsNode().boundsInRoot
+        val bounds = query.fetchSemanticsNode().boundsInRoot
+        assertTrue("The query belongs to the measured viewport when chrome leaves no useful grid row",
+            bounds.left >= viewport.left && bounds.right <= viewport.right && bounds.top >= viewport.top && bounds.bottom <= viewport.bottom)
+        composeRule.runOnIdle { height.value = 640.dp }
+        query.assertIsFocused().assert(SemanticsMatcher.expectValue(SemanticsProperties.TextSelectionRange, TextRange(2)))
+        composeRule.runOnIdle { assertTrue("Relocation must not edit or execute the query", actions.isEmpty()) }
+    }
+
+    private fun aggregateBook() = SourceBookSummary(BookIdentity.Remote("source.test", "aggregate"),
+        "已加载作品", "作者", null, "https://example.test/book/aggregate")
 }

@@ -110,6 +110,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="high is required for local runs; ci is restricted to GitHub Actions",
     )
     parser.add_argument(
+        "--linux-ci",
+        action="store_true",
+        help="use the Linux CI Gradle flags with the planner-selected device lane",
+    )
+    parser.add_argument(
         "--test-class",
         help="focused diagnostic instrumentation class, optionally with #method",
     )
@@ -136,6 +141,10 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         parser.error("--mode low is not available locally; choose explicit --mode high for local work")
     if args.mode == "ci" and os.environ.get("GITHUB_ACTIONS") != "true":
         parser.error("--mode ci is reserved for GitHub Actions (GITHUB_ACTIONS=true)")
+    if args.linux_ci and (
+        not sys.platform.startswith("linux") or args.build or args.prepare_only or args.task or args.test_class
+    ):
+        parser.error("--linux-ci requires Linux and the planner-selected device lane without diagnostic overrides")
     if args.test_class and not TEST_CLASS_PATTERN.fullmatch(args.test_class):
         parser.error("--test-class must be a Java/Kotlin qualified class, optionally followed by #method")
     for task in args.task:
@@ -815,6 +824,16 @@ def require_renderer(tools: SdkTools, profile: Profile, env: dict[str, str], log
         )
 
 
+def require_kvm(tools: SdkTools, env: dict[str, str], log: Path) -> None:
+    if not os.access("/dev/kvm", os.R_OK | os.W_OK):
+        raise RunnerError("Linux API 29 instrumentation requires read/write access to /dev/kvm.")
+    result = capture_command(
+        [str(tools.emulator), "-accel-check"], log=log, cwd=None, env=env, timeout=30,
+    )
+    if result.returncode != 0:
+        raise RunnerError(f"Emulator KVM acceleration is unavailable; see {log}")
+
+
 def start_emulator(
     tools: SdkTools,
     profile: Profile,
@@ -842,6 +861,8 @@ def start_emulator(
         "-dpi-device",
         str(profile.density),
     ]
+    if sys.platform.startswith("linux"):
+        command.extend(("-accel", "on"))
     append_log(log, f"$ {display_command(command)}")
     try:
         with log.open("a", encoding="utf-8", newline="") as handle:
@@ -1216,6 +1237,48 @@ def configure_emulator(
         )
         if result.returncode != 0:
             raise RunnerError(f"Could not configure owned emulator setting {namespace}/{key}; see {log}")
+    # Restarting zygote leaves prior netIds in netd; when both cellular (100) and Wi-Fi (101)
+    # collide with EEXIST, ConnectivityService stays at "Active default network: none" until
+    # Wi-Fi reconnects on the next netId.
+    net_started = time.monotonic()
+    net_deadline = net_started + 30.0
+    wifi_cycled = False
+    last_default = "unknown"
+    while True:
+        conn = adb(tools, serial, ("shell", "dumpsys", "connectivity"), env=env, log=log)
+        if conn.returncode != 0:
+            raise RunnerError(f"Could not inspect owned emulator connectivity; see {log}")
+        match = re.search(r"Active default network:\s*(\S+)", conn.output)
+        last_default = match.group(1) if match else "missing"
+        if last_default.isdigit():
+            break
+        now = time.monotonic()
+        if now >= net_deadline:
+            raise RunnerError(
+                f"Owned emulator had no active default network after zygote restart (last={last_default!r}); see {log}"
+            )
+        if not wifi_cycled and now - net_started >= 6.0:
+            wifi_cycled = True
+            disable = adb(tools, serial, ("shell", "svc", "wifi", "disable"), env=env, log=log)
+            if disable.returncode != 0:
+                raise RunnerError(f"Could not disable owned emulator Wi-Fi; see {log}")
+            rules = adb(tools, serial, ("shell", "ip", "rule", "list"), env=env, log=log)
+            if rules.returncode != 0:
+                raise RunnerError(f"Could not inspect owned emulator ip rules; see {log}")
+            stale_ids = sorted({
+                int(mark, 16) & 0xFFFF
+                for mark in re.findall(r"\bfwmark\s+0x([0-9a-fA-F]+)/0x[0-9a-fA-F]*ffff\b", rules.output)
+                if int(mark, 16) & 0xFFFF >= 100
+            })
+            for net_id in stale_ids:
+                destroyed = adb(tools, serial, ("shell", "ndc", "network", "destroy", str(net_id)), env=env, log=log)
+                out = destroyed.output.strip()
+                if destroyed.returncode != 0 and "No such file or directory" not in out:
+                    raise RunnerError(f"Could not destroy orphaned netd network {net_id}: {out!r}; see {log}")
+            enable = adb(tools, serial, ("shell", "svc", "wifi", "enable"), env=env, log=log)
+            if enable.returncode != 0:
+                raise RunnerError(f"Could not enable owned emulator Wi-Fi; see {log}")
+        time.sleep(1.0)
 
 
 def device_evidence(
@@ -1423,6 +1486,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     profile_path = SCRIPT_DIR / "android_api29_profile.json"
     run_id = f"tsuyomi-ci-{datetime.now(UTC):%Y%m%dT%H%M%SZ}-{secrets.token_hex(4)}"
     run_directory = android_root / "build" / "api29-ci" / run_id
+    gradle_mode = "ci" if args.linux_ci else args.mode
     run_directory.mkdir(parents=True, exist_ok=True)
     run_started = time.monotonic()
 
@@ -1445,6 +1509,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "repo_root": str(repo_root),
         "android_root": str(android_root),
         "mode": args.mode,
+        "gradle_mode": gradle_mode,
         "scope": scope,
         "full_gate": full_preflight,
         "invocation": {
@@ -1532,9 +1597,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         version_env = clean_gradle_environment(sdk)
         evidence["versions"] = version_evidence(tools, version_env, versions_log)
         write_evidence(evidence_path, evidence)
+        if sys.platform.startswith("linux") and (selected_tasks or args.prepare_only):
+            require_kvm(tools, version_env, emulator_log)
 
         if not args.prepare_only and precompile_tasks:
-            command = build_command(android_root, args.mode, precompile_tasks)
+            command = build_command(android_root, gradle_mode, precompile_tasks)
             evidence.setdefault("commands", []).append({"phase": "precompile", "command": list(command)})
             write_evidence(evidence_path, evidence)
             phase_started = time.monotonic()
@@ -1602,7 +1669,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         evidence["timings_seconds"]["emulator_prepare"] = round(time.monotonic() - phase_started, 3)
 
         if not args.prepare_only:
-            command = instrumentation_command(android_root, selected_tasks, args.test_class, args.mode)
+            command = instrumentation_command(android_root, selected_tasks, args.test_class, gradle_mode)
             evidence.setdefault("commands", []).append({"phase": "instrumentation", "command": list(command)})
             write_evidence(evidence_path, evidence)
             phase_started = time.monotonic()

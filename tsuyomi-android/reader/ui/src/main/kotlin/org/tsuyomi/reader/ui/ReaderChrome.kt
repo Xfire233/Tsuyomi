@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
@@ -94,6 +95,7 @@ import kotlin.math.roundToInt
 import kotlinx.coroutines.launch
 import org.tsuyomi.core.ui.components.TsuyomiTopBar
 import org.tsuyomi.core.ui.components.TsuyomiTopBarAction
+import org.tsuyomi.core.ui.components.TsuyomiOverflowAction
 import org.tsuyomi.core.ui.components.TsuyomiButton
 import org.tsuyomi.core.ui.components.TsuyomiButtonStyle
 import org.tsuyomi.core.ui.components.TsuyomiModalSheet
@@ -110,11 +112,15 @@ import org.tsuyomi.core.display.displayGrayscaleLayer
 import org.tsuyomi.core.ui.components.TsuyomiMeasuredPager
 import org.tsuyomi.core.ui.components.TsuyomiMeasuredPagerState
 import org.tsuyomi.core.ui.components.rememberTsuyomiMeasuredPagerState
+import org.tsuyomi.core.ui.theme.accentRowHighlight
+import org.tsuyomi.core.ui.theme.onAccentRowHighlight
+import org.tsuyomi.core.ui.theme.activeAccent
 import org.tsuyomi.core.ui.theme.TsuyomiSpacing
 import org.tsuyomi.shared.locator.ReaderLocator
 import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.locator.bookmarkPositionKey
 import org.tsuyomi.shared.sourcecontract.ReaderNavigationTarget
+import org.tsuyomi.shared.sourcecontract.ReaderNavigationCountUnit
 
 @Composable
 internal fun ReaderTopChrome(
@@ -123,16 +129,21 @@ internal fun ReaderTopChrome(
     onUp: () -> Unit,
     onToggleBookmark: () -> Unit,
     onOpenSearch: () -> Unit,
+    onRefresh: (() -> Unit)? = null,
 ) {
     TsuyomiTopBar(
         modifier = Modifier.testTag("reader-top-chrome"),
         title = chapterTitle,
         onNavigateUp = onUp,
+        overflow = if (onRefresh != null) listOf(TsuyomiOverflowAction(
+            label = stringResource(R.string.reader_refresh_chapter), onClick = onRefresh, testTag = "reader-refresh-action",
+        )) else emptyList(),
         actions = listOf(
             TsuyomiTopBarAction(
                 icon = if (bookmarked) TsuyomiIcons.Bookmark else TsuyomiIcons.BookmarkOutline,
                 label = stringResource(if (bookmarked) R.string.reader_remove_bookmark else R.string.reader_add_bookmark),
                 onClick = onToggleBookmark,
+                selected = bookmarked,
             ),
             TsuyomiTopBarAction(
                 icon = TsuyomiIcons.Search,
@@ -151,17 +162,26 @@ internal fun ReaderReadingInfoBar(
     continuous: Boolean,
     visible: Boolean,
     modifier: Modifier = Modifier,
+    chapterContentComplete: Boolean = true,
+    contentPositionLabel: String? = null,
 ) {
     if (!visible) return
     val displayPosition = if (progress == position.progress) position else {
         ReaderPosition.fromProgress(progress, position.pageCount, position.pageStep)
+    }
+    val positionLabel = when {
+        !chapterContentComplete -> contentPositionLabel ?: boundedReaderPositionLabel(displayPosition, continuous)
+        continuous -> stringResource(R.string.reader_chapter_percent, progress)
+        else -> stringResource(R.string.reader_page_progress, displayPosition.page, displayPosition.pageCount, progress)
     }
     Surface(
         modifier = modifier
             .fillMaxWidth()
             .testTag("reader-reading-info")
             .semantics(mergeDescendants = true) {
-                stateDescription = if (continuous) {
+                stateDescription = if (!chapterContentComplete) {
+                    positionLabel
+                } else if (continuous) {
                     "本章进度 $progress%"
                 } else {
                     "本章进度 $progress%，第 ${displayPosition.page} / ${displayPosition.pageCount} 页"
@@ -184,27 +204,35 @@ internal fun ReaderReadingInfoBar(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    if (continuous) {
-                        stringResource(R.string.reader_chapter_percent, progress)
-                    } else {
-                        stringResource(
-                            R.string.reader_page_progress,
-                            displayPosition.page,
-                            displayPosition.pageCount,
-                            progress,
-                        )
-                    },
+                    positionLabel,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.End,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            LinearProgressIndicator(
-                progress = { progress.coerceIn(0, 100) / 100f },
-                modifier = Modifier.fillMaxWidth().height(3.dp),
-            )
+            if (chapterContentComplete) {
+                LinearProgressIndicator(
+                    progress = { progress.coerceIn(0, 100) / 100f },
+                    modifier = Modifier.fillMaxWidth().height(2.5.dp),
+                    color = MaterialTheme.colorScheme.activeAccent,
+                    trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                    drawStopIndicator = {},
+                    gapSize = 0.dp,
+                )
+            } else {
+                Spacer(Modifier.fillMaxWidth().height(3.dp))
+            }
         }
     }
 }
+
+@Composable
+private fun boundedReaderPositionLabel(position: ReaderPosition, continuous: Boolean): String =
+    if (continuous) stringResource(R.string.reader_bounded_content, position.page)
+    else stringResource(R.string.reader_bounded_page, position.page)
 
 @Composable
 internal fun ReaderBottomChrome(
@@ -228,6 +256,10 @@ internal fun ReaderBottomChrome(
     modifier: Modifier = Modifier,
     onSeekCancel: () -> Unit = {},
     singlePosition: Boolean = !continuousSeek && position.selectablePageCount <= 1,
+    canPreviousChapter: Boolean = (chapterIndex > 0),
+    canNextChapter: Boolean = (chapterIndex >= 0 && chapterIndex < chapterCount - 1),
+    chapterContentComplete: Boolean = true,
+    contentPositionLabel: String? = null,
 ) {
     val compactHeightPx = with(LocalDensity.current) { 600.dp.roundToPx() }
     val compact = LocalWindowInfo.current.containerSize.height < compactHeightPx
@@ -237,15 +269,22 @@ internal fun ReaderBottomChrome(
         continuousSeek -> ReaderPosition.fromProgress(preview, position.pageCount, position.pageStep)
         else -> ReaderPosition.fromSeekProgress(preview, position.pageCount, position.pageStep)
     }
+    val boundedPositionLabel = if (!chapterContentComplete) contentPositionLabel ?: boundedReaderPositionLabel(previewPosition, continuousSeek) else ""
+    val seekConfirmationLabel = if (chapterContentComplete) "确认本章定位" else stringResource(R.string.reader_confirm_bounded_seek)
     val selectableStops = position.selectablePageCount
     val sliderSteps = if (continuousSeek) 0 else (selectableStops - 2).coerceAtLeast(0)
     var interactionProgress by remember { mutableIntStateOf(preview) }
     LaunchedEffect(preview) { interactionProgress = preview }
     Surface(
         modifier = modifier.fillMaxWidth(),
-        color = MaterialTheme.colorScheme.surface,
-        tonalElevation = 3.dp,
+        color = if (eInk) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.surfaceContainer,
+        tonalElevation = 0.dp,
     ) {
+        Column(Modifier.fillMaxWidth()) {
+            HorizontalDivider(
+                thickness = if (eInk) 1.dp else 0.5.dp,
+                color = if (eInk) MaterialTheme.colorScheme.outline else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+            )
         Column(
             Modifier
                 .fillMaxWidth()
@@ -271,7 +310,8 @@ internal fun ReaderBottomChrome(
                         enabled = canPreviousPage,
                     )
                     Text(
-                        stringResource(R.string.reader_page_progress, previewPosition.page, position.pageCount, previewPosition.progress),
+                        if (chapterContentComplete) stringResource(R.string.reader_page_progress, previewPosition.page, position.pageCount, previewPosition.progress)
+                        else boundedPositionLabel,
                         modifier = Modifier.weight(1.2f).testTag("reader-page-progress"),
                         style = MaterialTheme.typography.labelSmall,
                         textAlign = TextAlign.Center,
@@ -285,7 +325,13 @@ internal fun ReaderBottomChrome(
                     )
                 }
             } else {
-                if (!continuousSeek) {
+                if (!chapterContentComplete) {
+                    Text(
+                        boundedPositionLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (seekPreview == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.activeAccent,
+                    )
+                } else if (!continuousSeek) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             stringResource(R.string.reader_chapter_percent, preview),
@@ -300,7 +346,7 @@ internal fun ReaderBottomChrome(
                                 previewPosition.pageCount,
                             ),
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (seekPreview == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary,
+                            color = if (seekPreview == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.activeAccent,
                         )
                     }
                 } else {
@@ -312,31 +358,26 @@ internal fun ReaderBottomChrome(
                 }
             }
             if (singlePosition) {
+                val positionLabel = if (chapterContentComplete) stringResource(R.string.reader_page_count, position.page, position.pageCount)
+                    else boundedReaderPositionLabel(position, continuousSeek)
                 Text(
-                    stringResource(R.string.reader_page_count, position.page, position.pageCount),
+                    positionLabel,
                     modifier = Modifier.fillMaxWidth().testTag("reader-chapter-position").semantics {
-                        stateDescription = "本章第 ${position.page} 页，共 ${position.pageCount} 页"
+                        stateDescription = if (chapterContentComplete) "本章第 ${position.page} 页，共 ${position.pageCount} 页" else positionLabel
                     },
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,
                 )
             } else {
-                Box(Modifier.fillMaxWidth()) {
-                    if (continuousSeek) {
-                        Row(
-                            Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 2.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            repeat(5) { index ->
-                                Box(
-                                    Modifier
-                                        .size(if (index == 0 || index == 4) 5.dp else 3.dp)
-                                        .background(MaterialTheme.colorScheme.outline, CircleShape),
-                                )
-                            }
-                        }
+                val dragLabel = if (seekPreview != null) {
+                    when {
+                        !chapterContentComplete -> boundedPositionLabel
+                        continuousSeek -> "$preview%"
+                        else -> "${previewPosition.page}/${previewPosition.pageCount} · $preview%"
                     }
+                } else null
+                Box(Modifier.fillMaxWidth()) {
                     TsuyomiSlider(
                         value = if (eInk) ((previewPosition.page - 1) / position.pageStep).toFloat() else preview.toFloat(),
                         onValueChange = { value ->
@@ -348,13 +389,17 @@ internal fun ReaderBottomChrome(
                             interactionProgress = target
                             onSeekPreview(target)
                         },
-                        label = stringResource(R.string.reader_chapter_percent, if (eInk) previewPosition.progress else preview),
+                        label = if (chapterContentComplete) stringResource(R.string.reader_chapter_percent, if (eInk) previewPosition.progress else preview)
+                            else boundedPositionLabel,
                         onValueChangeFinished = { onSeekCommit(interactionProgress) },
                         onValueChangeCancelled = onSeekCancel,
                         valueRange = if (eInk) 0f..(selectableStops - 1).toFloat() else 0f..100f,
                         steps = sliderSteps,
                         enabled = true,
-                        valueDescription = if (continuousSeek) {
+                        dragBubbleLabel = dragLabel,
+                        valueDescription = if (!chapterContentComplete) {
+                            boundedPositionLabel
+                        } else if (continuousSeek) {
                             "本章目标 $preview%"
                         } else {
                             "本章目标第 ${previewPosition.page} 页，共 ${previewPosition.pageCount} 页"
@@ -364,7 +409,7 @@ internal fun ReaderBottomChrome(
                             .testTag("reader-chapter-progress-slider")
                             .semantics {
                                 customActions = listOf(
-                                    CustomAccessibilityAction("确认本章定位") {
+                                    CustomAccessibilityAction(seekConfirmationLabel) {
                                         onSeekCommit(interactionProgress)
                                         true
                                     },
@@ -379,7 +424,7 @@ internal fun ReaderBottomChrome(
                     icon = TsuyomiIcons.Previous,
                     label = stringResource(R.string.reader_previous_chapter),
                     compact = compact,
-                    enabled = chapterIndex > 0,
+                    enabled = canPreviousChapter,
                     eInk = eInk,
                     onClick = onPreviousChapter,
                     modifier = actionModifier,
@@ -404,7 +449,7 @@ internal fun ReaderBottomChrome(
                     icon = TsuyomiIcons.Next,
                     label = stringResource(R.string.reader_next_chapter),
                     compact = compact,
-                    enabled = chapterIndex >= 0 && chapterIndex < chapterCount - 1,
+                    enabled = canNextChapter,
                     eInk = eInk,
                     onClick = onNextChapter,
                     modifier = actionModifier,
@@ -423,6 +468,7 @@ internal fun ReaderBottomChrome(
                     chapterActions(Modifier.weight(1f))
                 }
             }
+        }
         }
     }
 }
@@ -461,10 +507,12 @@ private fun ReaderBottomAction(
                 stateDescription = availabilityDescription
             }
             .testTag("reader-bottom-action-$label"),
+        verticalArrangement = Arrangement.Center,
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Icon(icon, contentDescription = null, modifier = Modifier.size(if (compact) 20.dp else 24.dp))
-        if (!compact) Text(label, style = MaterialTheme.typography.labelSmall)
+        val contentTint = MaterialTheme.colorScheme.onSurface.copy(alpha = if (enabled) 1f else 0.38f)
+        Icon(icon, contentDescription = null, modifier = Modifier.size(if (compact) 20.dp else 24.dp), tint = contentTint)
+        if (!compact) Text(label, style = MaterialTheme.typography.labelSmall, color = contentTint)
     }
 }
 
@@ -573,6 +621,8 @@ internal fun ReaderAuxiliarySheet(
     onSelectBookmark: (ReaderLocator) -> Unit,
     onRemoveBookmark: (ReaderLocator) -> Unit,
     currentFragment: String? = null,
+    navigationCountUnit: ReaderNavigationCountUnit = ReaderNavigationCountUnit.CHAPTER,
+    directoryControls: (@Composable () -> Unit)? = null,
 ) {
     val currentTargetKey = readerNavigationKey(currentContentId, currentFragment)
     if (LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK) {
@@ -585,6 +635,7 @@ internal fun ReaderAuxiliarySheet(
             onSelectContent = onSelectContent,
             onSelectBookmark = onSelectBookmark,
             onRemoveBookmark = onRemoveBookmark,
+            directoryControls = directoryControls,
         )
         return
     }
@@ -613,13 +664,18 @@ internal fun ReaderAuxiliarySheet(
             selectedKey = state.selectedTab.name,
             onSelect = { state.select(ReaderAuxiliaryTab.valueOf(it)) },
         )
+        if (state.selectedTab == ReaderAuxiliaryTab.CONTENTS) directoryControls?.invoke()
         if (state.selectedTab == ReaderAuxiliaryTab.CONTENTS && !controller.isExpanded) {
             Row(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = TsuyomiSpacing.Md),
                 horizontalArrangement = Arrangement.End,
             ) {
                 TsuyomiButton(
-                    text = stringResource(R.string.reader_expand_full_contents, navigationTargets.size),
+                    text = stringResource(when (navigationCountUnit) {
+                        ReaderNavigationCountUnit.CHAPTER -> R.string.reader_expand_full_contents
+                        ReaderNavigationCountUnit.PAGE -> R.string.reader_expand_full_pages
+                        ReaderNavigationCountUnit.ENTRY -> R.string.reader_expand_full_entries
+                    }, navigationTargets.size),
                     onClick = { scope.launch { controller.expand() } },
                     style = TsuyomiButtonStyle.TEXT,
                     modifier = Modifier.testTag("reader-expand-full-contents"),
@@ -729,6 +785,7 @@ private fun ReaderEInkAuxiliaryDialog(
     onSelectContent: (ReaderNavigationTarget) -> Unit,
     onSelectBookmark: (ReaderLocator) -> Unit,
     onRemoveBookmark: (ReaderLocator) -> Unit,
+    directoryControls: (@Composable () -> Unit)?,
 ) {
     val focusManager = LocalFocusManager.current
     LaunchedEffect(state.selectedTab) {
@@ -773,6 +830,7 @@ private fun ReaderEInkAuxiliaryDialog(
                         },
                     )
                     Column(Modifier.weight(1f).fillMaxHeight().testTag("reader-eink-auxiliary-content")) {
+                        if (state.selectedTab == ReaderAuxiliaryTab.CONTENTS) directoryControls?.invoke()
                         when (state.selectedTab) {
                             ReaderAuxiliaryTab.CONTENTS -> ReaderEInkDirectoryPager(
                                 navigationTargets = navigationTargets,
@@ -1118,7 +1176,7 @@ private fun ColumnScope.ReaderEInkSearchPane(
         fun searchAction() {
             TsuyomiButton(
                 text = actionLabel,
-                onClick = ::submitSearch,
+                onClick = { submitSearch() },
                 style = TsuyomiButtonStyle.PRIMARY,
                 modifier = Modifier.testTag("reader-eink-search-submit"),
             )
@@ -1326,30 +1384,52 @@ private fun ColumnScope.ReaderContentList(
                             overflow = TextOverflow.Ellipsis,
                         )
                         HorizontalDivider(
-                            thickness = 2.dp,
-                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.55f),
+                            thickness = 1.dp,
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f),
                         )
                     }
                 }
             } else {
                 val current = target.navigationKey == currentTargetKey
-                Row(
+                val eInk = LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK
+                val rowBg = when {
+                    !current -> androidx.compose.ui.graphics.Color.Transparent
+                    eInk -> MaterialTheme.colorScheme.surfaceVariant
+                    else -> MaterialTheme.colorScheme.accentRowHighlight
+                }
+                Box(
                     Modifier
                         .fillMaxWidth()
+                        .background(rowBg)
                         .heightIn(min = 48.dp)
                         .clickable(role = Role.Button) { onSelectContent(target) }
                         .semantics {
                             selected = current
                             stateDescription = if (current) "当前章节" else "可打开章节"
                         }
-                        .padding(horizontal = TsuyomiSpacing.Md, vertical = TsuyomiSpacing.Xs)
                         .testTag("reader-chapter-row-${target.navigationTag}"),
-                    verticalAlignment = Alignment.CenterVertically,
+                    contentAlignment = Alignment.CenterStart,
                 ) {
+                    if (current && !eInk) {
+                        Box(
+                            Modifier
+                                .padding(start = 6.dp)
+                                .size(width = 3.dp, height = 20.dp)
+                                .background(
+                                    MaterialTheme.colorScheme.activeAccent,
+                                    androidx.compose.foundation.shape.RoundedCornerShape(99.dp),
+                                ),
+                        )
+                    }
                     Text(
                         target.title,
-                        style = if (current) MaterialTheme.typography.titleMedium else MaterialTheme.typography.bodyLarge,
-                        color = if (current) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.padding(horizontal = TsuyomiSpacing.Md, vertical = TsuyomiSpacing.Xs),
+                        style = if (current) MaterialTheme.typography.titleMedium.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.Bold) else MaterialTheme.typography.bodyLarge,
+                        color = when {
+                            !current -> MaterialTheme.colorScheme.onSurface
+                            eInk -> MaterialTheme.colorScheme.primary
+                            else -> MaterialTheme.colorScheme.onAccentRowHighlight
+                        },
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )

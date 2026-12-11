@@ -567,10 +567,8 @@ class MobiPublicationParser(
                 if (plan.anchors[fragment] == null) fail(PublicationFailureCode.MISSING_ANCHOR,
                     "A MOBI table-of-contents fragment has no exact authored anchor.")
             }
-            return PublicationTocEntry(
+            return entry.copy(
                 title = collapse(entry.title),
-                contentId = entry.contentId,
-                fragment = entry.fragment,
                 children = entry.children.map(::copyAndValidate),
             )
         }

@@ -16,6 +16,7 @@ import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.util.Base64
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
 import org.tsuyomi.shared.backup.PortableReaderPreferences
@@ -54,7 +55,8 @@ class PortableReaderPreferencesRepository(private val dataStore: DataStore<Prefe
             )
         }
 
-    val lastAppliedImportDigest: Flow<String?> = data.map { it[LAST_APPLIED_IMPORT_DIGEST] }
+    val lastAppliedImport: Flow<String?> = data.map { it[LAST_APPLIED_IMPORT] }
+    suspend fun legacyImportOutcomeUnknown(): Boolean = dataStore.data.first()[IMPORT_LEGACY_UNKNOWN] == true
 
     fun requestedFlow(identity: BookIdentity, globalDefault: PortableReaderPreferences): Flow<RequestedReaderFlow> =
         data.map { values ->
@@ -72,6 +74,7 @@ class PortableReaderPreferencesRepository(private val dataStore: DataStore<Prefe
     suspend fun setFlowOverride(identity: BookIdentity, requested: String?) {
         requested?.let { require(isRequestedFlow(it)) { "Invalid reader flow override" } }
         dataStore.edit { values ->
+            val before = captureImportGuard(values)
             val retained = values[FLOW_OVERRIDES]
                 .orEmpty()
                 .filterNot { encoded -> decodeFlowOverride(encoded)?.first == identity }
@@ -81,24 +84,84 @@ class PortableReaderPreferencesRepository(private val dataStore: DataStore<Prefe
                 values[FLOW] = it
             }
             if (retained.isEmpty()) values.remove(FLOW_OVERRIDES) else values[FLOW_OVERRIDES] = retained
+            requireImportAllowsChanges(before, values)
         }
     }
 
     suspend fun update(preferences: PortableReaderPreferences) {
-        dataStore.edit { values -> applyReader(values, preferences, clearColorOverrides = true) }
+        dataStore.edit { values ->
+            val before = captureImportGuard(values)
+            applyReader(values, preferences, clearColorOverrides = true)
+            requireImportAllowsChanges(before, values)
+        }
+    }
+
+    suspend fun beginImport(
+        sessionId: String,
+        digest: String,
+        preferences: PortableReaderPreferences?,
+        forceManualEInk: Boolean,
+        recovering: Boolean = false,
+    ) {
+        dataStore.edit { values ->
+            val token = importToken(sessionId, digest)
+            if (values[LAST_APPLIED_IMPORT] == token) return@edit
+            check(values[IMPORT_OWNER] == null || values[IMPORT_OWNER] == token) { "Another preference import is active" }
+            val patch = androidx.datastore.preferences.core.mutablePreferencesOf()
+            preferences?.let { applyReader(patch, it, clearColorOverrides = false) }
+            if (forceManualEInk) patch[DISPLAY_PREFERENCE] = "EINK"
+            // A legacy digest cannot prove this session committed. Preserve journal and values.
+            values[IMPORT_LEGACY_UNKNOWN] = patch.asMap().isNotEmpty() && recovering &&
+                values[LAST_APPLIED_IMPORT_DIGEST] == digest && values[LAST_APPLIED_IMPORT] == null
+            values[IMPORT_OWNER] = token
+            values[IMPORT_KEYS] = patch.asMap().keys.mapTo(linkedSetOf()) { it.name }
+        }
+    }
+
+    suspend fun abandonImport(sessionId: String, digest: String) {
+        dataStore.edit { values ->
+            if (values[IMPORT_OWNER] == importToken(sessionId, digest)) {
+                values.remove(IMPORT_OWNER)
+                values.remove(IMPORT_KEYS)
+                values.remove(IMPORT_LEGACY_UNKNOWN)
+            }
+        }
+    }
+
+    /** Clears a reservation left before Room PREPARED was published, never a committed receipt. */
+    suspend fun releaseOrphanedImport(activeSessionId: String?, digest: String?) {
+        dataStore.edit { values ->
+            val active = activeSessionId?.let { importToken(it, checkNotNull(digest)) }
+            if (values[IMPORT_OWNER] != active) {
+                values.remove(IMPORT_OWNER)
+                values.remove(IMPORT_KEYS)
+                values.remove(IMPORT_LEGACY_UNKNOWN)
+            }
+        }
     }
 
     suspend fun applyImport(
         preferences: PortableReaderPreferences?,
         forceManualEInk: Boolean,
+        sessionId: String,
         digest: String,
     ) {
         dataStore.edit { values ->
+            val token = importToken(sessionId, digest)
+            if (values[LAST_APPLIED_IMPORT] == token) return@edit
+            check(values[IMPORT_OWNER] == null || values[IMPORT_OWNER] == token) { "Another preference import is active" }
+            check(values[IMPORT_LEGACY_UNKNOWN] != true) { "Legacy preference import outcome is unknown" }
             preferences?.let { applyReader(values, it, clearColorOverrides = false) }
             if (forceManualEInk) values[DISPLAY_PREFERENCE] = "EINK"
-            values[LAST_APPLIED_IMPORT_DIGEST] = digest
+            values[LAST_APPLIED_IMPORT] = token
+            values.remove(LAST_APPLIED_IMPORT_DIGEST)
+            values.remove(IMPORT_OWNER)
+            values.remove(IMPORT_KEYS)
+            values.remove(IMPORT_LEGACY_UNKNOWN)
         }
     }
+
+    private fun importToken(sessionId: String, digest: String): String = "$sessionId\u0000$digest"
 
     private fun applyReader(
         values: androidx.datastore.preferences.core.MutablePreferences,
@@ -162,7 +225,10 @@ class PortableReaderPreferencesRepository(private val dataStore: DataStore<Prefe
         val FLOW_OVERRIDES = stringSetPreferencesKey("reader_flow_overrides_v1")
         val DISPLAY_PREFERENCE = stringPreferencesKey("display_preference")
         val LAST_APPLIED_IMPORT_DIGEST = stringPreferencesKey("last_applied_import_digest")
-        val THEMES = setOf("paper", "warmGray", "nightInk", "black", "inkGreen")
+        val LAST_APPLIED_IMPORT = stringPreferencesKey("last_applied_import_session_digest")
+        val IMPORT_OWNER = stringPreferencesKey("pending_import_session_digest")
+        val IMPORT_LEGACY_UNKNOWN = booleanPreferencesKey("pending_import_legacy_outcome_unknown")
+        val THEMES = setOf("paper", "sepia", "warmGray", "inkGreen", "mistBlue", "blushPaper", "warmNight", "midnightBlue", "nightInk", "black", "custom")
         val FONT_FAMILIES = setOf("system", "sans", "serif", "monospace")
         val TEXT_ALIGNMENTS = setOf("start", "justify", "center", "end")
         val FONT_WEIGHTS = setOf(400, 500)
@@ -196,4 +262,21 @@ class PortableReaderPreferencesRepository(private val dataStore: DataStore<Prefe
             book to value.substring(separator + 1)
         }.getOrNull()
     }
+}
+
+class ImportPreferenceIsolationException : IllegalStateException("Settings are being restored by a pending import")
+
+private val IMPORT_KEYS = stringSetPreferencesKey("pending_import_preference_keys")
+
+internal fun captureImportGuard(values: androidx.datastore.preferences.core.MutablePreferences): Preferences? =
+    if (values[IMPORT_KEYS].isNullOrEmpty()) null else values.toPreferences()
+
+/** Called inside the same DataStore transaction as an ordinary settings mutation. */
+internal fun requireImportAllowsChanges(before: Preferences?, after: Preferences) {
+    if (before == null) return
+    val protected = before[IMPORT_KEYS].orEmpty()
+    if (protected.isEmpty()) return
+    val old = before.asMap().mapKeys { it.key.name }
+    val updated = after.asMap().mapKeys { it.key.name }
+    if (protected.any { old[it] != updated[it] }) throw ImportPreferenceIsolationException()
 }

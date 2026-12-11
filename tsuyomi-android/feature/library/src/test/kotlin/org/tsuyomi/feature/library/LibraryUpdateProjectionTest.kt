@@ -109,6 +109,21 @@ class LibraryUpdateProjectionTest {
         assertEquals(R.string.updates_reason_source_unavailable, updateReasonLabelRes("source-extension-cancelled"))
     }
 
+    @Test
+    fun nativeUpdateFailuresKeepStableActionableReportLabels() {
+        for (reason in listOf("source-access-denied", "source-execution-not-approved", "source-maintenance",
+            "source-server-unavailable", "source-rate-limited", "source-lease-unavailable")) {
+            assertEquals(R.string.updates_reason_source_unavailable, updateReasonLabelRes(reason))
+        }
+        for (reason in listOf("source-login-required", "source-session-expired", "source-verification-required")) {
+            assertEquals(R.string.updates_reason_verification, updateReasonLabelRes(reason))
+        }
+        for (reason in listOf("source-unsupported", "source-upgrade-required")) {
+            assertEquals(R.string.updates_reason_unsupported, updateReasonLabelRes(reason))
+        }
+        assertEquals(R.string.updates_reason_source_changed, updateReasonLabelRes("stale-source-lease"))
+    }
+
     private fun entry(
         id: String,
         title: String = id,

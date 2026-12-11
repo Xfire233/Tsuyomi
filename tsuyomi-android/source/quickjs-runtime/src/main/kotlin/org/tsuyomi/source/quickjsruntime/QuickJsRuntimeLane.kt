@@ -5,13 +5,15 @@
 package org.tsuyomi.source.quickjsruntime
 
 import java.io.Closeable
-import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
-import java.util.concurrent.RejectedExecutionException
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.Future
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellableContinuation
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 
 const val QUICKJS_NG_VERSION = "0.16.1"
 
@@ -32,6 +34,7 @@ enum class QuickJsRuntimeError {
     CANCELLED,
     JS_EXCEPTION,
     MISSING_FUNCTION,
+    INVALID_FUNCTION_DECLARATION,
     INVALID_ARGUMENTS,
     NON_JSON_RESULT,
     CLOSED,
@@ -41,6 +44,9 @@ class QuickJsRuntimeException(
     val error: QuickJsRuntimeError,
     cause: Throwable? = null,
 ) : Exception(error.name, cause)
+
+/** The host byte cap, distinct from JNI rejecting invalid argument JSON or arity. */
+class QuickJsArgumentLimitException internal constructor() : IllegalArgumentException("Arguments exceed host limit")
 
 class QuickJsNativeException(message: String) : RuntimeException(message)
 
@@ -53,21 +59,18 @@ class QuickJsRuntimeLane(
     label: String,
     private val limits: QuickJsRuntimeLimits,
 ) : Closeable {
-    private val closed = AtomicBoolean(false)
     private val lifecycleLock = Any()
-    private val executorThread = AtomicReference<Thread?>(null)
+    @Volatile private var closed = false
+    private val retirement = CompletableDeferred<Unit>()
     private val executor = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "tsuyomi-quickjs-$label").apply {
-            executorThread.compareAndSet(null, this)
-            isDaemon = true
-        }
+        Thread(runnable, "tsuyomi-quickjs-$label").apply { isDaemon = true }
     }
-    @Volatile
-    private var nativeHandle: Long = createInitialHandle()
+    // Only the lane creates/destroys handles; publication and cancellation share lifecycleLock.
+    private var nativeHandle = 0L
     private var verifiedModule: VerifiedModule? = null
-    private var resetRequired = false
     private val nextOperationArmedObserver = AtomicReference<(() -> Unit)?>(null)
     private val nextSubmissionCheckedObserver = AtomicReference<(() -> Unit)?>(null)
+    private val nextHandleCreatedObserver = AtomicReference<(() -> Unit)?>(null)
 
     internal fun onNextOperationArmedForTest(observer: () -> Unit) {
         check(nextOperationArmedObserver.compareAndSet(null, observer)) { "An operation observer is already registered" }
@@ -77,108 +80,84 @@ class QuickJsRuntimeLane(
         check(nextSubmissionCheckedObserver.compareAndSet(null, observer)) { "A submission observer is already registered" }
     }
 
+    internal fun onNextHandleCreatedForTest(observer: () -> Unit) {
+        check(nextHandleCreatedObserver.compareAndSet(null, observer)) { "A handle observer is already registered" }
+    }
+
     suspend fun evaluateModule(source: ByteArray, filename: String) {
         require(source.isNotEmpty() && source.size <= 8 * 1024 * 1024) { "Invalid module source" }
         require(filename.matches(Regex("^[A-Za-z0-9._/-]+\\.mjs$"))) { "Invalid module filename" }
         val module = VerifiedModule(source.copyOf(), filename.encodeToByteArray())
-        submit { handle ->
+        submit(onSuccess = { verifiedModule = module }) { handle ->
             QuickJsNative.evaluateModule(
                 handle,
                 module.source,
                 module.filename,
             )
-            verifiedModule = module
         }
     }
 
-    suspend fun callJson(functionName: String, argumentsJson: String): String {
+    suspend fun callJson(functionName: String, argumentsJson: String, requireOwnFunction: Boolean = false): String = withContext(Dispatchers.Default) {
         require(functionName.matches(Regex("^[A-Za-z_$][A-Za-z0-9_$]{0,127}$"))) { "Invalid function name" }
-        require(argumentsJson.encodeToByteArray().size <= 8 * 1024 * 1024) { "Arguments exceed host limit" }
+        val encodedArguments = argumentsJson.encodeToByteArray()
+        if (encodedArguments.size > 8 * 1024 * 1024) throw QuickJsArgumentLimitException()
+        val encodedFunction = functionName.encodeToByteArray()
         val output = submit { handle ->
-            QuickJsNative.callJson(
-                handle,
-                functionName.encodeToByteArray(),
-                argumentsJson.encodeToByteArray(),
-            )
+            QuickJsNative.callJson(handle, encodedFunction, encodedArguments, requireOwnFunction)
         }
-        return output.decodeToString(throwOnInvalidSequence = true)
+        output.decodeToString(throwOnInvalidSequence = true)
     }
 
-    private suspend fun <T> submit(operation: (Long) -> T): T = suspendCancellableCoroutine { continuation ->
-        if (closed.get()) {
-            resumeClosed(continuation)
-            return@suspendCancellableCoroutine
-        }
-        nextSubmissionCheckedObserver.getAndSet(null)?.invoke()
-        val cancellationTarget = OperationCancellationTarget()
-        val future = synchronized(lifecycleLock) {
-            if (closed.get()) {
-                null
-            } else {
-                try {
-                    executor.submit {
-                        if (!continuation.isActive) return@submit
-                        if (closed.get()) {
-                            resumeClosed(continuation)
-                            return@submit
-                        }
+    /** Inspect own data-property functions without executing extension functions/accessors. */
+    suspend fun requireFunctions(names: Set<String>) {
+        // The complete authenticated SourcePolicyV1 union contains 23 distinct exports; keep JNI in sync.
+        require(names.size in 1..23 && names.all { it.matches(Regex("^[A-Za-z_$][A-Za-z0-9_$]{0,127}$")) })
+        submit { handle -> QuickJsNative.requireFunctions(handle, names.toTypedArray()) }
+    }
+
+    private suspend fun <T> submit(onSuccess: () -> Unit = {}, operation: (Long) -> T): T =
+        suspendCancellableCoroutine { continuation ->
+            if (closed) {
+                resumeClosed(continuation)
+                return@suspendCancellableCoroutine
+            }
+            val cancellation = OperationCancellationTarget()
+            continuation.invokeOnCancellation { cancellation.cancel() }
+            nextSubmissionCheckedObserver.getAndSet(null)?.invoke()
+            val submitted = synchronized(lifecycleLock) {
+                if (closed) false else if (!continuation.isActive) true else {
+                    cancellation.future = executor.submit task@ {
+                        if (!continuation.isActive) return@task
                         try {
-                            resetIfRequired()
-                            if (!continuation.isActive) return@submit
-                            val operationHandle = synchronized(lifecycleLock) {
-                                if (closed.get()) {
-                                    0L
-                                } else {
-                                    val handle = nativeHandle
-                                    if (handle == 0L) {
-                                        0L
-                                    } else {
-                                        QuickJsNative.prepareOperation(handle, limits.maxExecutionWallTimeMs)
-                                        cancellationTarget.activate(handle)
-                                        handle
-                                    }
-                                }
+                            val handle = getOrRebuildHandle(cancellation)
+                            prepareOperation(cancellation, handle)
+                            val result = operation(handle)
+                            synchronized(lifecycleLock) {
+                                cancellation.finish()
+                                onSuccess()
                             }
-                            if (operationHandle == 0L) {
-                                resumeClosed(continuation)
-                                return@submit
+                            continuation.resumeWith(Result.success(result))
+                        } catch (failure: Throwable) {
+                            val interrupted = synchronized(lifecycleLock) {
+                                val interrupted = cancellation.isInterrupted()
+                                cancellation.activeHandle = 0L
+                                interrupted
                             }
-                            nextOperationArmedObserver.getAndSet(null)?.invoke()
-                            if (!continuation.isActive) return@submit
-                            if (closed.get()) {
-                                resumeClosed(continuation)
-                                return@submit
+                            val mapped = when {
+                                interrupted -> QuickJsRuntimeException(QuickJsRuntimeError.CANCELLED, failure)
+                                failure is QuickJsNativeException -> mapNative(failure)
+                                else -> failure
                             }
-                            val result = try {
-                                operation(operationHandle)
-                            } finally {
-                                cancellationTarget.deactivate()
-                            }
-                            if (continuation.isActive) continuation.resumeWith(Result.success(result))
-                        } catch (error: QuickJsNativeException) {
-                            val mapped = mapNative(error)
-                            if (invalidatesContext(mapped.error)) discardContext()
+                            if (mapped is QuickJsRuntimeException && invalidatesContext(mapped.error) &&
+                                (mapped.error != QuickJsRuntimeError.CANCELLED || interrupted)) discardContext()
                             if (continuation.isActive) continuation.resumeWith(Result.failure(mapped))
-                        } catch (error: Throwable) {
-                            if (continuation.isActive) continuation.resumeWith(Result.failure(error))
-                        } finally {
-                            cancellationTarget.deactivate()
                         }
                     }
-                } catch (_: RejectedExecutionException) {
-                    null
+                    true
                 }
             }
+            if (!submitted) resumeClosed(continuation)
         }
-        if (future == null) {
-            resumeClosed(continuation)
-            return@suspendCancellableCoroutine
-        }
-        continuation.invokeOnCancellation {
-            cancellationTarget.cancel()
-            future.cancel(false)
-        }
-    }
 
     private fun <T> resumeClosed(continuation: CancellableContinuation<T>) {
         if (continuation.isActive) {
@@ -186,90 +165,100 @@ class QuickJsRuntimeLane(
         }
     }
 
-    private fun resetIfRequired() {
-        if (!resetRequired) return
-        val previousHandle = nativeHandle
-        nativeHandle = 0
-        if (previousHandle != 0L) QuickJsNative.close(previousHandle)
-        if (closed.get()) throw QuickJsRuntimeException(QuickJsRuntimeError.CLOSED)
-        val replacementHandle = QuickJsNative.create(limits.maxMemoryBytes)
-        nativeHandle = replacementHandle
+    private fun getOrRebuildHandle(cancellation: OperationCancellationTarget): Long {
+        synchronized(lifecycleLock) {
+            cancellation.checkBeforePrepare()
+            if (nativeHandle != 0L) return nativeHandle
+        }
+        val replacement = try {
+            QuickJsNative.create(limits.maxMemoryBytes)
+        } catch (error: LinkageError) {
+            throw QuickJsRuntimeException(QuickJsRuntimeError.NATIVE_UNAVAILABLE, error)
+        }
         try {
-            verifiedModule?.let { module ->
-                QuickJsNative.prepareOperation(replacementHandle, limits.maxExecutionWallTimeMs)
-                QuickJsNative.evaluateModule(
-                    replacementHandle,
-                    module.source,
-                    module.filename,
-                )
+            nextHandleCreatedObserver.getAndSet(null)?.invoke()
+            synchronized(lifecycleLock) {
+                cancellation.checkBeforePrepare()
+                nativeHandle = replacement
             }
-            resetRequired = false
+            verifiedModule?.let { module ->
+                prepareOperation(cancellation, replacement)
+                QuickJsNative.evaluateModule(replacement, module.source, module.filename)
+            }
+            return replacement
         } catch (error: Throwable) {
-            nativeHandle = 0
-            QuickJsNative.close(replacementHandle)
+            synchronized(lifecycleLock) {
+                cancellation.activeHandle = 0L
+                nativeHandle = 0L
+            }
+            QuickJsNative.close(replacement)
             throw error
         }
     }
 
-    private fun discardContext() {
-        resetRequired = true
-        val previousHandle = nativeHandle
-        nativeHandle = 0
-        if (previousHandle != 0L) QuickJsNative.close(previousHandle)
+    private fun prepareOperation(cancellation: OperationCancellationTarget, handle: Long) {
+        synchronized(lifecycleLock) {
+            cancellation.checkBeforePrepare()
+            // JNI resets its flag here. A concurrent cancellation either prevents this reset
+            // or signals the armed handle after it, including on the rebuild-to-call handoff.
+            QuickJsNative.prepareOperation(handle, limits.maxExecutionWallTimeMs)
+            cancellation.activeHandle = handle
+        }
+        nextOperationArmedObserver.getAndSet(null)?.invoke()
     }
 
+    private fun discardContext() {
+        val handle = synchronized(lifecycleLock) { nativeHandle.also { nativeHandle = 0L } }
+        if (handle != 0L) QuickJsNative.close(handle)
+    }
+
+    /** Retire immediately; native destruction is queued behind the interrupted operation. */
     override fun close() {
-        val closeFuture = synchronized(lifecycleLock) {
-            if (!closed.compareAndSet(false, true)) return
-            val activeHandle = nativeHandle
-            if (activeHandle != 0L) QuickJsNative.cancel(activeHandle)
-            executor.submit {
-                val handle = nativeHandle
-                nativeHandle = 0
-                if (handle != 0L) QuickJsNative.close(handle)
+        synchronized(lifecycleLock) {
+            if (closed) return
+            closed = true
+            if (nativeHandle != 0L) QuickJsNative.cancel(nativeHandle)
+            executor.execute {
+                try {
+                    discardContext()
+                    verifiedModule = null
+                    retirement.complete(Unit)
+                } catch (failure: Throwable) {
+                    retirement.completeExceptionally(failure)
+                }
             }
-        }
-        try {
-            if (Thread.currentThread() !== executorThread.get()) closeFuture.get()
-        } finally {
             executor.shutdown()
         }
     }
 
-    private fun createInitialHandle(): Long = try {
-        executor.submit<Long> { QuickJsNative.create(limits.maxMemoryBytes) }.get()
-    } catch (error: ExecutionException) {
-        executor.shutdownNow()
-        val cause = error.cause
-        if (cause is QuickJsNativeException) throw mapNative(cause)
-        throw QuickJsRuntimeException(QuickJsRuntimeError.NATIVE_UNAVAILABLE, cause)
-    } catch (error: InterruptedException) {
-        Thread.currentThread().interrupt()
-        executor.shutdownNow()
-        throw QuickJsRuntimeException(QuickJsRuntimeError.NATIVE_UNAVAILABLE, error)
+    /** Retire and wait for native destruction, including during coroutine cleanup. */
+    suspend fun closeAndAwait() {
+        close()
+        withContext(NonCancellable) { retirement.await() }
     }
 
-    private class OperationCancellationTarget {
-        private val lock = Any()
-        private var activeHandle = 0L
+    // All fields and operations below are protected by lifecycleLock.
+    private inner class OperationCancellationTarget {
+        var activeHandle = 0L
+        var future: Future<*>? = null
+        private var cancelled = false
 
-        fun activate(handle: Long) {
-            check(handle != 0L) { "Cannot execute with a closed QuickJS runtime" }
-            synchronized(lock) {
-                activeHandle = handle
-            }
+        fun isInterrupted(): Boolean = activeHandle != 0L && (cancelled || closed)
+
+        fun checkBeforePrepare() {
+            if (cancelled || (closed && activeHandle != 0L)) throw QuickJsRuntimeException(QuickJsRuntimeError.CANCELLED)
+            if (closed) throw QuickJsRuntimeException(QuickJsRuntimeError.CLOSED)
         }
 
-        fun deactivate() {
-            synchronized(lock) {
-                activeHandle = 0L
-            }
+        fun finish() {
+            checkBeforePrepare()
+            activeHandle = 0L
         }
 
-        fun cancel() {
-            synchronized(lock) {
-                if (activeHandle != 0L) QuickJsNative.cancel(activeHandle)
-            }
+        fun cancel() = synchronized(lifecycleLock) {
+            cancelled = true
+            if (activeHandle != 0L) QuickJsNative.cancel(activeHandle)
+            future?.cancel(false)
         }
     }
 
@@ -281,6 +270,7 @@ class QuickJsRuntimeLane(
     private companion object {
         fun invalidatesContext(error: QuickJsRuntimeError): Boolean = when (error) {
             QuickJsRuntimeError.MISSING_FUNCTION,
+            QuickJsRuntimeError.INVALID_FUNCTION_DECLARATION,
             QuickJsRuntimeError.INVALID_ARGUMENTS,
             QuickJsRuntimeError.NON_JSON_RESULT,
             QuickJsRuntimeError.CLOSED -> false
@@ -308,10 +298,12 @@ private object QuickJsNative {
         source: ByteArray,
         filename: ByteArray,
     )
+    external fun requireFunctions(nativeHandle: Long, names: Array<String>)
     external fun callJson(
         nativeHandle: Long,
         functionName: ByteArray,
         argumentsJson: ByteArray,
+        requireOwnFunction: Boolean,
     ): ByteArray
     external fun cancel(nativeHandle: Long)
     external fun close(nativeHandle: Long)

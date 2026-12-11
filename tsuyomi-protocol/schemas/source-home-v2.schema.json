@@ -1,0 +1,301 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tsuyomi.org/schemas/source-home-v2.schema.json",
+  "title": "Tsuyomi source Home v2",
+  "description": "Closed Host API 1.4 contract; semantic admission in docs/source-projections-v1.md and docs/source-policy-v1.md.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/request"
+    },
+    {
+      "$ref": "#/$defs/page"
+    },
+    {
+      "$ref": "#/$defs/failure"
+    }
+  ],
+  "$defs": {
+    "request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "sourceId",
+        "requestId",
+        "selectedFilters",
+        "cursor"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 2
+        },
+        "sourceId": {
+          "$ref": "https://tsuyomi.org/schemas/source-common-v1.schema.json#/$defs/sourceId"
+        },
+        "requestId": {
+          "$ref": "https://tsuyomi.org/schemas/source-common-v1.schema.json#/$defs/requestId"
+        },
+        "selectedFilters": {
+          "$ref": "https://tsuyomi.org/schemas/source-common-v1.schema.json#/$defs/selection"
+        },
+        "cursor": {
+          "$ref": "https://tsuyomi.org/schemas/source-common-v1.schema.json#/$defs/cursor"
+        }
+      }
+    },
+    "filter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "label",
+        "options",
+        "defaultValue"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9._-]{1,64}$"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "options": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 128,
+          "items": {
+            "$ref": "https://tsuyomi.org/schemas/source-search-v1.schema.json#/$defs/option"
+          }
+        },
+        "resetFilters": {
+          "type": "array",
+          "maxItems": 15,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[A-Za-z0-9._-]{1,64}$"
+          }
+        },
+        "defaultValue": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9._-]{1,64}$"
+        }
+      }
+    },
+    "item": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "summary",
+        "thread"
+      ],
+      "properties": {
+        "summary": {
+          "$ref": "https://tsuyomi.org/schemas/source-search-v2.schema.json#/$defs/summary"
+        },
+        "thread": {
+          "anyOf": [
+            {
+              "$ref": "https://tsuyomi.org/schemas/source-common-v1.schema.json#/$defs/threadMetadata"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "page": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "sourceId",
+        "requestId",
+        "title",
+        "filters",
+        "selectedFilters",
+        "sections",
+        "features",
+        "tagReferences",
+        "nextCursor",
+        "complete"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 2
+        },
+        "sourceId": {
+          "$ref": "https://tsuyomi.org/schemas/source-common-v1.schema.json#/$defs/sourceId"
+        },
+        "requestId": {
+          "$ref": "https://tsuyomi.org/schemas/source-common-v1.schema.json#/$defs/requestId"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "filters": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 16,
+          "items": {
+            "$ref": "#/$defs/filter"
+          }
+        },
+        "selectedFilters": {
+          "$ref": "https://tsuyomi.org/schemas/source-common-v1.schema.json#/$defs/selection"
+        },
+        "sections": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 16,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "title",
+              "items"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "pattern": "^[A-Za-z0-9._-]{1,64}$"
+              },
+              "title": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "items": {
+                "type": "array",
+                "minItems": 0,
+                "maxItems": 100,
+                "items": {
+                  "$ref": "#/$defs/item"
+                }
+              }
+            }
+          }
+        },
+        "features": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 4,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "title",
+              "selectedFilters"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "pattern": "^[A-Za-z0-9._-]{1,64}$"
+              },
+              "title": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "selectedFilters": {
+                "$ref": "https://tsuyomi.org/schemas/source-common-v1.schema.json#/$defs/selection"
+              }
+            }
+          }
+        },
+        "tagReferences": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 128,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "name"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "pattern": "^[A-Za-z0-9._-]{1,64}$"
+              },
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              }
+            }
+          }
+        },
+        "nextCursor": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "complete": {
+          "type": "boolean"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "complete": {
+                "const": true
+              }
+            },
+            "required": [
+              "complete"
+            ]
+          },
+          "then": {
+            "properties": {
+              "nextCursor": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "nextCursor": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1024
+              }
+            }
+          }
+        }
+      ]
+    },
+    "failure": {
+      "$ref": "https://tsuyomi.org/schemas/source-common-v1.schema.json#/$defs/failure"
+    }
+  }
+}

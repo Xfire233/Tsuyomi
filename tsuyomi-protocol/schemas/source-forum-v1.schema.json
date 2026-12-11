@@ -1,0 +1,562 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tsuyomi.org/schemas/source-forum-v1.schema.json",
+  "title": "Tsuyomi forum physical-page source envelope v1",
+  "description": "Closed Host API 1.4 contract; semantic admission in docs/source-projections-v1.md and docs/source-policy-v1.md.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/boundaryRequest"
+    },
+    {
+      "$ref": "#/$defs/ownerEvidence"
+    },
+    {
+      "$ref": "#/$defs/request"
+    },
+    {
+      "$ref": "#/$defs/page"
+    },
+    {
+      "$ref": "#/$defs/postResolution"
+    },
+    {
+      "$ref": "#/$defs/failure"
+    }
+  ],
+  "$defs": {
+    "boundaryRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "sourceId",
+        "requestId",
+        "remoteBookId",
+        "threadId",
+        "ownerId",
+        "ownerPage"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "sourceId": {
+          "$ref": "https://tsuyomi.org/schemas/source-common-v1.schema.json#/$defs/sourceId"
+        },
+        "requestId": {
+          "$ref": "https://tsuyomi.org/schemas/source-common-v1.schema.json#/$defs/requestId"
+        },
+        "remoteBookId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "threadId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "ownerPage": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000000
+        }
+      }
+    },
+    "ownerEvidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "sourceId",
+        "requestId",
+        "remoteBookId",
+        "threadId",
+        "ownerId",
+        "ownerPage",
+        "ownerPages",
+        "lastPid",
+        "kind"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "sourceId": {
+          "$ref": "https://tsuyomi.org/schemas/source-common-v1.schema.json#/$defs/sourceId"
+        },
+        "requestId": {
+          "$ref": "https://tsuyomi.org/schemas/source-common-v1.schema.json#/$defs/requestId"
+        },
+        "remoteBookId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "threadId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "ownerPage": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000000
+        },
+        "ownerPages": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000000000
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "lastPid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "kind": {
+          "enum": [
+            "lastOwner",
+            "explicitEnd"
+          ]
+        }
+      }
+    },
+    "request": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "sourceId",
+        "requestId",
+        "remoteBookId",
+        "threadId",
+        "target",
+        "resolvedPhysicalPage"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "sourceId": {
+          "$ref": "https://tsuyomi.org/schemas/source-common-v1.schema.json#/$defs/sourceId"
+        },
+        "requestId": {
+          "$ref": "https://tsuyomi.org/schemas/source-common-v1.schema.json#/$defs/requestId"
+        },
+        "remoteBookId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "threadId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "target": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "page"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "physicalPage"
+                },
+                "page": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 1000000000
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "kind",
+                "pid"
+              ],
+              "properties": {
+                "kind": {
+                  "const": "post"
+                },
+                "pid": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 1024
+                }
+              }
+            }
+          ]
+        },
+        "resolvedPhysicalPage": {
+          "description": "Host-only staged binding: null for physical targets and unresolved post targets; a post target may carry a page only after admitting its exact postResolution.",
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000000000
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "target": {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "const": "physicalPage"
+                  }
+                },
+                "required": [
+                  "kind"
+                ]
+              }
+            },
+            "required": [
+              "target"
+            ]
+          },
+          "then": {
+            "properties": {
+              "resolvedPhysicalPage": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "postResolution": {
+      "description": "Resolution parser success only, not physical content or navigation. Requires recognized exact same-thread/PID/page evidence under the captured unresolved-post request.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "sourceId",
+        "requestId",
+        "threadId",
+        "pid",
+        "physicalPage"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "sourceId": {
+          "$ref": "https://tsuyomi.org/schemas/source-common-v1.schema.json#/$defs/sourceId"
+        },
+        "requestId": {
+          "$ref": "https://tsuyomi.org/schemas/source-common-v1.schema.json#/$defs/requestId"
+        },
+        "threadId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "pid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "physicalPage": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000000
+        }
+      }
+    },
+    "page": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schemaVersion",
+        "sourceId",
+        "requestId",
+        "remoteBookId",
+        "threadId",
+        "physicalPage",
+        "ownerId",
+        "pageComplete",
+        "nextPhysicalPage",
+        "threadEnd",
+        "document",
+        "navigation",
+        "postPresentation",
+        "candidates",
+        "candidatesComplete",
+        "coverEvidence"
+      ],
+      "properties": {
+        "schemaVersion": {
+          "const": 1
+        },
+        "sourceId": {
+          "$ref": "https://tsuyomi.org/schemas/source-common-v1.schema.json#/$defs/sourceId"
+        },
+        "requestId": {
+          "$ref": "https://tsuyomi.org/schemas/source-common-v1.schema.json#/$defs/requestId"
+        },
+        "remoteBookId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "threadId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "physicalPage": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000000
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "pageComplete": {
+          "type": "boolean"
+        },
+        "nextPhysicalPage": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1000000000
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "threadEnd": {
+          "type": "boolean"
+        },
+        "document": {
+          "$ref": "https://protocol.tsuyomi.dev/schema/reader-document-v2.schema.json"
+        },
+        "navigation": {
+          "allOf": [
+            {
+              "$ref": "https://protocol.tsuyomi.dev/schema/forum-navigation-v1.schema.json"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "ownerCatalogue": false
+              }
+            }
+          ]
+        },
+        "postPresentation": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 2000,
+          "items": {
+            "$ref": "#/$defs/postPresentation"
+          }
+        },
+        "candidates": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 256,
+          "items": {
+            "$ref": "#/$defs/candidate"
+          }
+        },
+        "candidatesComplete": {
+          "type": "boolean"
+        },
+        "coverEvidence": {
+          "$ref": "#/$defs/coverEvidence"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "threadEnd": {
+                "const": true
+              }
+            },
+            "required": [
+              "threadEnd"
+            ]
+          },
+          "then": {
+            "properties": {
+              "pageComplete": {
+                "const": true
+              },
+              "nextPhysicalPage": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "candidate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "entryId",
+        "label",
+        "startPid",
+        "provenancePostId",
+        "displayOrder"
+      ],
+      "properties": {
+        "entryId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "startPid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "provenancePostId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "displayOrder": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000000
+        }
+      }
+    },
+    "coverEvidence": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "state",
+            "resource",
+            "postId"
+          ],
+          "properties": {
+            "state": {
+              "const": "present"
+            },
+            "postId": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024
+            },
+            "resource": {
+              "$ref": "https://tsuyomi.org/schemas/source-search-v2.schema.json#/$defs/media"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "state"
+          ],
+          "properties": {
+            "state": {
+              "const": "absent"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "state"
+          ],
+          "properties": {
+            "state": {
+              "const": "unresolved"
+            }
+          }
+        }
+      ]
+    },
+    "postPresentation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "postId",
+        "avatar",
+        "signature"
+      ],
+      "properties": {
+        "postId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "signature": {
+          "anyOf": [
+            {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 96,
+              "items": {
+                "$ref": "https://protocol.tsuyomi.dev/schema/reader-document-v2.schema.json#/$defs/bodyBlock"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "avatar": {
+          "anyOf": [
+            {
+              "$ref": "https://tsuyomi.org/schemas/source-search-v2.schema.json#/$defs/media"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "failure": {
+      "$ref": "https://tsuyomi.org/schemas/source-common-v1.schema.json#/$defs/failure"
+    }
+  }
+}

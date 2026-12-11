@@ -24,6 +24,12 @@ import org.tsuyomi.core.display.DisplayProfile
 import org.tsuyomi.core.display.LocalDisplayEnvironment
 import org.tsuyomi.core.ui.theme.TsuyomiEInkPalette
 import org.tsuyomi.core.ui.theme.tsuyomiFocusRing
+import androidx.compose.foundation.layout.size
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MenuDefaults
+import androidx.compose.ui.graphics.vector.ImageVector
+import org.tsuyomi.core.ui.icons.TsuyomiIcons
+import org.tsuyomi.core.ui.theme.activeAccent
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -40,6 +46,7 @@ fun TsuyomiMenuItem(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     selected: Boolean = false,
+    leadingIcon: ImageVector? = null,
 ) {
     if (LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK) {
         val interactionSource = remember { MutableInteractionSource() }
@@ -75,6 +82,8 @@ fun TsuyomiMenuItem(
         }
         return
     }
+    val scheme = MaterialTheme.colorScheme
+    val activeColor = scheme.activeAccent
     DropdownMenuItem(
         text = {
             Text(
@@ -84,6 +93,29 @@ fun TsuyomiMenuItem(
                 overflow = TextOverflow.Ellipsis,
             )
         },
+        leadingIcon = leadingIcon?.let { icon ->
+            {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        },
+        trailingIcon = if (selected) {
+            {
+                Icon(
+                    imageVector = TsuyomiIcons.Selected,
+                    contentDescription = null,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        } else null,
+        colors = MenuDefaults.itemColors(
+            textColor = if (selected) activeColor else scheme.onSurface,
+            leadingIconColor = if (selected) activeColor else scheme.onSurfaceVariant,
+            trailingIconColor = activeColor,
+        ),
         onClick = onClick,
         modifier = modifier.semantics { this.selected = selected },
         enabled = enabled,

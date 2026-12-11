@@ -8,8 +8,13 @@ import androidx.activity.compose.BackHandler
 import org.tsuyomi.core.display.displayGrayscaleLayer
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -23,6 +28,9 @@ import androidx.compose.ui.window.DialogProperties
 import org.tsuyomi.core.display.DisplayProfile
 import org.tsuyomi.core.display.LocalDisplayEnvironment
 import org.tsuyomi.core.ui.components.TsuyomiTopBar
+import org.tsuyomi.core.ui.components.SegmentedSelector
+import org.tsuyomi.core.ui.components.TsuyomiSegment
+import org.tsuyomi.core.ui.theme.activeAccent
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.ui.unit.Dp
@@ -50,6 +58,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.input.TextFieldValue
@@ -66,6 +75,14 @@ import androidx.compose.ui.unit.dp
 import java.util.Locale
 import kotlinx.coroutines.launch
 import org.tsuyomi.core.ui.theme.TsuyomiSpacing
+import org.tsuyomi.core.ui.icons.TsuyomiIcons
+import org.tsuyomi.core.ui.components.DEFAULT_CUSTOM_READER_BG_HEX
+import org.tsuyomi.core.ui.components.DEFAULT_CUSTOM_READER_FG_HEX
+import org.tsuyomi.core.ui.components.READER_BG_SWATCH_PRESETS
+import org.tsuyomi.core.ui.components.READER_FG_SWATCH_PRESETS
+import org.tsuyomi.core.ui.components.TsuyomiColorSwatchRow
+import org.tsuyomi.core.ui.components.TsuyomiReaderThemeTile
+import org.tsuyomi.core.ui.components.parseReaderHexColor
 import org.tsuyomi.core.ui.components.TsuyomiActionChip
 import org.tsuyomi.core.ui.components.TsuyomiButton
 import org.tsuyomi.core.ui.components.TsuyomiButtonStyle
@@ -223,7 +240,7 @@ internal fun ReaderSettingsSheet(
     }
 
     TsuyomiModalSheet(
-        onDismissRequest = ::dismissSheet,
+        onDismissRequest = { dismissSheet() },
         controller = controller,
         modifier = Modifier.testTag("reader-settings-sheet"),
     ) {
@@ -235,7 +252,7 @@ internal fun ReaderSettingsSheet(
             onAction = onAction,
             onFollowGlobalFlow = onFollowGlobalFlow,
             expanded = controller.targetExpanded,
-            onOpenExpanded = ::showExpandedSettings,
+            onOpenExpanded = { showExpandedSettings() },
             selectedProject = selectedProject.value,
             onSelectProject = { selectedProject.value = it },
             pagerStates = pagerStates,
@@ -364,7 +381,7 @@ private fun ReaderSettingsContent(
                             onAction = onAction,
                             modifier = Modifier.fillMaxWidth(),
                         )
-                        ReaderTypographyDetails(state, onAction, pagerStates.foregroundDraft, pagerStates.backgroundDraft)
+                        ReaderTypographyDetails(state, onAction)
                     }
                 }
                 TsuyomiVisibility(
@@ -380,14 +397,31 @@ private fun ReaderSettingsContent(
                             modifier = Modifier.fillMaxWidth(),
                         )
                         ReaderQuickActions(state, dualPageEligible, onAction)
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                            TsuyomiButton(
-                                text = stringResource(R.string.reader_all_settings),
-                                onClick = onOpenExpanded,
-                                style = TsuyomiButtonStyle.TEXT,
+                        HorizontalDivider(
+                            thickness = 0.5.dp,
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f),
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 40.dp)
+                                .clickable(role = Role.Button, onClick = onOpenExpanded)
+                                .testTag("reader-open-all-settings"),
+                            horizontalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterHorizontally),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = stringResource(R.string.reader_expand_all_settings),
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            androidx.compose.material3.Icon(
+                                imageVector = TsuyomiIcons.Next,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
-                        Spacer(Modifier.height(TsuyomiSpacing.Lg))
                     }
                 }
                 TsuyomiVisibility(
@@ -402,6 +436,8 @@ private fun ReaderSettingsContent(
                             hasFlowOverride = hasFlowOverride,
                             onAction = onAction,
                             onFollowGlobalFlow = onFollowGlobalFlow,
+                            foregroundDraft = pagerStates.foregroundDraft,
+                            backgroundDraft = pagerStates.backgroundDraft,
                         )
                         Spacer(Modifier.height(TsuyomiSpacing.Lg))
                     }
@@ -639,51 +675,84 @@ private fun ReaderQuickActions(
     dualPageEligible: Boolean,
     onAction: (ReaderSettingsAction) -> Unit,
 ) {
-    Column(verticalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Xs)) {
+    val flowOptions = remember(dualPageEligible, state.flow) {
+        buildList {
+            add(TsuyomiSegment(ReaderFlow.PAGED, ReaderFlow.PAGED.label))
+            add(TsuyomiSegment(ReaderFlow.SCROLL, ReaderFlow.SCROLL.label))
+            if (dualPageEligible || state.flow == ReaderFlow.DUAL) {
+                add(TsuyomiSegment(ReaderFlow.DUAL, ReaderFlow.DUAL.label))
+            }
+        }
+    }
+    Column(
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        SegmentedSelector(
+            options = flowOptions,
+            selected = state.flow,
+            onSelect = { flow -> onAction(ReaderSettingsAction.Flow(flow)) },
+            modifier = Modifier.testTag("reader-quick-flow"),
+        )
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Sm),
         ) {
-            TsuyomiToggleChip(
+            QuickTogglePill(
                 text = stringResource(R.string.reader_lock_portrait),
+                icon = TsuyomiIcons.Lock,
                 selected = state.lockPortrait,
-                stateDescription = if (state.lockPortrait) "已开启" else "已关闭",
                 onClick = { onAction(ReaderSettingsAction.LockPortrait(!state.lockPortrait)) },
                 modifier = Modifier.weight(1f).testTag("reader-quick-lock-portrait"),
             )
-            TsuyomiToggleChip(
+            QuickTogglePill(
                 text = stringResource(R.string.reader_reading_info),
+                icon = TsuyomiIcons.ReadingInfo,
                 selected = state.progressVisible,
-                stateDescription = if (state.progressVisible) "已开启" else "已关闭",
                 onClick = { onAction(ReaderSettingsAction.ProgressVisible(!state.progressVisible)) },
                 modifier = Modifier.weight(1f).testTag("reader-quick-reading-info"),
             )
-        }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Sm),
-        ) {
-            TsuyomiToggleChip(
+            QuickTogglePill(
                 text = stringResource(R.string.reader_immersive),
+                icon = TsuyomiIcons.Fullscreen,
                 selected = state.immersive,
-                stateDescription = if (state.immersive) "已开启" else "已关闭",
                 onClick = { onAction(ReaderSettingsAction.Immersive(!state.immersive)) },
                 modifier = Modifier.weight(1f).testTag("reader-quick-immersive"),
-            )
-            TsuyomiActionChip(
-                text = state.flow.label,
-                stateDescription = "阅读方向，当前${state.flow.label}",
-                onClick = { onAction(ReaderSettingsAction.Flow(nextQuickFlow(state.flow, dualPageEligible))) },
-                modifier = Modifier.weight(1f).testTag("reader-quick-flow"),
             )
         }
     }
 }
 
-private fun nextQuickFlow(current: ReaderFlow, dualPageEligible: Boolean): ReaderFlow = when (current) {
-    ReaderFlow.PAGED -> ReaderFlow.SCROLL
-    ReaderFlow.SCROLL -> if (dualPageEligible) ReaderFlow.DUAL else ReaderFlow.PAGED
-    ReaderFlow.DUAL -> ReaderFlow.PAGED
+@Composable
+private fun QuickTogglePill(
+    text: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    TsuyomiToggleChip(
+        text = text,
+        selected = selected,
+        stateDescription = if (selected) "已开启" else "已关闭",
+        onClick = onClick,
+        compact = true,
+        fillWidth = true,
+        modifier = modifier,
+        labelContent = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                androidx.compose.material3.Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp),
+                )
+                Text(text = text, style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
+            }
+        },
+    )
 }
 
 @Composable
@@ -693,13 +762,53 @@ private fun ReaderFullSettings(
     hasFlowOverride: Boolean,
     onAction: (ReaderSettingsAction) -> Unit,
     onFollowGlobalFlow: () -> Unit,
+    foregroundDraft: MutableState<TextFieldValue>,
+    backgroundDraft: MutableState<TextFieldValue>,
 ) {
     Column(
         modifier = Modifier.testTag("reader-full-settings-groups"),
         verticalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Lg),
     ) {
         ReaderSettingsSection(stringResource(R.string.reader_page_group)) {
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Sm)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(stringResource(R.string.reader_flow_label), style = MaterialTheme.typography.labelLarge)
+                if (hasFlowOverride) {
+                    Row(
+                        modifier = Modifier
+                            .clickable(
+                                role = Role.Button,
+                                onClickLabel = stringResource(R.string.reader_follow_global_default),
+                                onClick = onFollowGlobalFlow,
+                            )
+                            .padding(vertical = 4.dp)
+                            .testTag("reader-follow-global-default"),
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        androidx.compose.material3.Icon(
+                            imageVector = TsuyomiIcons.Refresh,
+                            contentDescription = null,
+                            modifier = Modifier.size(14.dp),
+                            tint = MaterialTheme.colorScheme.activeAccent,
+                        )
+                        Text(
+                            text = stringResource(R.string.reader_reset_global_flow),
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                fontWeight = androidx.compose.ui.text.font.FontWeight.Medium,
+                            ),
+                            color = MaterialTheme.colorScheme.activeAccent,
+                        )
+                    }
+                }
+            }
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Sm),
+                verticalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Sm),
+            ) {
                 ReaderFlow.entries.forEach { flow ->
                     TsuyomiToggleChip(
                         text = flow.label,
@@ -716,23 +825,70 @@ private fun ReaderFullSettings(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            if (hasFlowOverride) {
-                TsuyomiButton(
-                    text = stringResource(R.string.reader_follow_global_default),
-                    onClick = onFollowGlobalFlow,
-                    style = TsuyomiButtonStyle.TEXT,
-                )
-            }
             Text(stringResource(R.string.reader_theme_label), style = MaterialTheme.typography.labelLarge)
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Sm)) {
+            val eInk = LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Sm),
+            ) {
                 ReaderTheme.entries.forEach { theme ->
-                    TsuyomiToggleChip(
-                        text = stringResource(theme.labelResource()),
-                        selected = state.theme == theme,
-                        stateDescription = if (state.theme == theme) "已选择" else "未选择",
-                        onClick = { onAction(ReaderSettingsAction.Theme(theme)) },
-                    )
+                    val label = stringResource(theme.labelResource())
+                    val isSelected = state.theme == theme
+                    if (eInk) {
+                        TsuyomiToggleChip(
+                            text = label,
+                            selected = isSelected,
+                            stateDescription = if (isSelected) "已选择" else "未选择",
+                            onClick = { onAction(ReaderSettingsAction.Theme(theme)) },
+                        )
+                    } else {
+                        val palette = theme.palette()
+                        val tileBg = if (theme == ReaderTheme.CUSTOM) {
+                            parseReaderHexColor(state.backgroundColor) ?: Color(palette.background)
+                        } else Color(palette.background)
+                        val tileFg = if (theme == ReaderTheme.CUSTOM) {
+                            parseReaderHexColor(state.foregroundColor) ?: Color(palette.foreground)
+                        } else Color(palette.foreground)
+                        TsuyomiReaderThemeTile(
+                            label = label,
+                            background = tileBg,
+                            foreground = tileFg,
+                            selected = isSelected,
+                            onClick = {
+                                if (theme == ReaderTheme.CUSTOM) {
+                                    if (state.backgroundColor == null) {
+                                        backgroundDraft.value = TextFieldValue(DEFAULT_CUSTOM_READER_BG_HEX)
+                                        onAction(ReaderSettingsAction.BackgroundColor(DEFAULT_CUSTOM_READER_BG_HEX))
+                                    }
+                                    if (state.foregroundColor == null) {
+                                        foregroundDraft.value = TextFieldValue(DEFAULT_CUSTOM_READER_FG_HEX)
+                                        onAction(ReaderSettingsAction.ForegroundColor(DEFAULT_CUSTOM_READER_FG_HEX))
+                                    }
+                                }
+                                onAction(ReaderSettingsAction.Theme(theme))
+                            },
+                            modifier = Modifier.testTag("reader-theme-tile-${theme.name.lowercase(Locale.ROOT)}"),
+                        )
+                    }
                 }
+            }
+            if (!eInk && state.theme == ReaderTheme.CUSTOM) {
+                ReaderCustomThemeEditor(
+                    backgroundHex = state.backgroundColor ?: DEFAULT_CUSTOM_READER_BG_HEX,
+                    foregroundHex = state.foregroundColor ?: DEFAULT_CUSTOM_READER_FG_HEX,
+                    backgroundDraft = backgroundDraft,
+                    foregroundDraft = foregroundDraft,
+                    onBackgroundChanged = { hex ->
+                        backgroundDraft.value = TextFieldValue(hex)
+                        onAction(ReaderSettingsAction.BackgroundColor(hex))
+                    },
+                    onForegroundChanged = { hex ->
+                        foregroundDraft.value = TextFieldValue(hex)
+                        onAction(ReaderSettingsAction.ForegroundColor(hex))
+                    },
+                    onBackgroundDraftAction = { onAction(ReaderSettingsAction.BackgroundColor(it)) },
+                    onForegroundDraftAction = { onAction(ReaderSettingsAction.ForegroundColor(it)) },
+                )
             }
         }
         ReaderSettingsSection(stringResource(R.string.reader_navigation_group)) {
@@ -771,12 +927,13 @@ private fun ReaderFullSettings(
 private fun ReaderTypographyDetails(
     state: ReaderSettingsUiState,
     onAction: (ReaderSettingsAction) -> Unit,
-    foregroundDraft: MutableState<TextFieldValue>,
-    backgroundDraft: MutableState<TextFieldValue>,
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Sm)) {
         Text(stringResource(R.string.reader_font_family), style = MaterialTheme.typography.labelLarge)
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Sm)) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Sm),
+            verticalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Sm),
+        ) {
             listOf(
                 "system" to R.string.reader_font_family_system,
                 "sans" to R.string.reader_font_family_sans,
@@ -830,7 +987,10 @@ private fun ReaderTypographyDetails(
             onValueChange = { onAction(ReaderSettingsAction.VerticalMargin(it)) },
         )
         Text(stringResource(R.string.reader_text_alignment), style = MaterialTheme.typography.labelLarge)
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Sm)) {
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Sm),
+            verticalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Sm),
+        ) {
             listOf(
                 "start" to R.string.reader_text_alignment_start,
                 "justify" to R.string.reader_text_alignment_justify,
@@ -845,18 +1005,6 @@ private fun ReaderTypographyDetails(
                 )
             }
         }
-        ReaderColorOverrideSetting(
-            label = stringResource(R.string.reader_foreground_color),
-            tag = "reader-foreground-color",
-            draftState = foregroundDraft,
-            onValueChanged = { onAction(ReaderSettingsAction.ForegroundColor(it)) },
-        )
-        ReaderColorOverrideSetting(
-            label = stringResource(R.string.reader_background_color),
-            tag = "reader-background-color",
-            draftState = backgroundDraft,
-            onValueChanged = { onAction(ReaderSettingsAction.BackgroundColor(it)) },
-        )
     }
 }
 
@@ -885,16 +1033,87 @@ private fun ReaderColorOverrideSetting(
     )
 }
 
+@Composable
+private fun ReaderCustomThemeEditor(
+    backgroundHex: String,
+    foregroundHex: String,
+    backgroundDraft: MutableState<TextFieldValue>,
+    foregroundDraft: MutableState<TextFieldValue>,
+    onBackgroundChanged: (String) -> Unit,
+    onForegroundChanged: (String) -> Unit,
+    onBackgroundDraftAction: (String?) -> Unit,
+    onForegroundDraftAction: (String?) -> Unit,
+) {
+    val customDefaults = ReaderTheme.CUSTOM.palette()
+    val previewBg = parseReaderHexColor(backgroundHex) ?: Color(customDefaults.background)
+    val previewFg = parseReaderHexColor(foregroundHex) ?: Color(customDefaults.foreground)
+    Surface(
+        modifier = Modifier.fillMaxWidth().padding(top = TsuyomiSpacing.Xs).testTag("reader-custom-theme-editor"),
+        shape = androidx.compose.foundation.shape.RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        border = androidx.compose.foundation.BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Sm),
+        ) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = androidx.compose.foundation.shape.RoundedCornerShape(8.dp),
+                color = previewBg,
+                border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            ) {
+                Text(
+                    text = stringResource(R.string.reader_custom_preview_sample),
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = previewFg,
+                )
+            }
+            TsuyomiColorSwatchRow(
+                label = stringResource(R.string.reader_background_color),
+                selectedHex = backgroundHex,
+                presets = READER_BG_SWATCH_PRESETS,
+                onSelect = onBackgroundChanged,
+            )
+            ReaderColorOverrideSetting(
+                label = stringResource(R.string.reader_background_color),
+                tag = "reader-background-color",
+                draftState = backgroundDraft,
+                onValueChanged = onBackgroundDraftAction,
+            )
+            TsuyomiColorSwatchRow(
+                label = stringResource(R.string.reader_foreground_color),
+                selectedHex = foregroundHex,
+                presets = READER_FG_SWATCH_PRESETS,
+                onSelect = onForegroundChanged,
+            )
+            ReaderColorOverrideSetting(
+                label = stringResource(R.string.reader_foreground_color),
+                tag = "reader-foreground-color",
+                draftState = foregroundDraft,
+                onValueChanged = onForegroundDraftAction,
+            )
+        }
+    }
+}
+
+
 private fun ReaderTheme.labelResource(): Int = when (this) {
     ReaderTheme.PAPER -> R.string.reader_theme_paper
+    ReaderTheme.SEPIA -> R.string.reader_theme_sepia
     ReaderTheme.WARM_GRAY -> R.string.reader_theme_warm_gray
+    ReaderTheme.INK_GREEN -> R.string.reader_theme_ink_green
+    ReaderTheme.MIST_BLUE -> R.string.reader_theme_mist_blue
+    ReaderTheme.BLUSH_PAPER -> R.string.reader_theme_blush_paper
+    ReaderTheme.WARM_NIGHT -> R.string.reader_theme_warm_night
+    ReaderTheme.MIDNIGHT_BLUE -> R.string.reader_theme_midnight_blue
     ReaderTheme.NIGHT_INK -> R.string.reader_theme_night_ink
     ReaderTheme.BLACK -> R.string.reader_theme_black
-    ReaderTheme.INK_GREEN -> R.string.reader_theme_ink_green
+    ReaderTheme.CUSTOM -> R.string.reader_theme_custom
 }
 
 private val HEX_COLOR = Regex("^#[0-9A-F]{6}$")
-
 
 @Composable
 private fun ReaderSettingsSection(title: String, content: @Composable () -> Unit) {
@@ -966,6 +1185,8 @@ private fun ReaderSwitchSetting(
     title: String,
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+    subtitle: String? = null,
     eInk: Boolean = false,
     eInkTag: String? = null,
 ) {
@@ -985,7 +1206,7 @@ private fun ReaderSwitchSetting(
         return
     }
     Surface(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .toggleable(
                 value = checked,
@@ -999,7 +1220,16 @@ private fun ReaderSwitchSetting(
             modifier = Modifier.fillMaxWidth().padding(vertical = TsuyomiSpacing.Xs),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(title, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+            Column(Modifier.weight(1f).padding(end = TsuyomiSpacing.Sm)) {
+                Text(title, style = MaterialTheme.typography.bodyLarge)
+                if (subtitle != null) {
+                    Text(
+                        text = subtitle,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
             TsuyomiSwitchVisual(checked = checked, enabled = true)
         }
     }

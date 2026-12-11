@@ -10,6 +10,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.referentialEqualityPolicy
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -20,7 +21,11 @@ import androidx.navigation.NavBackStackEntry
 import java.time.Instant
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -28,12 +33,17 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
-import org.tsuyomi.reader.engine.ReaderDocumentCache
+import kotlinx.coroutines.Dispatchers
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
 import org.tsuyomi.core.media.api.CoverRepository
 import org.tsuyomi.core.media.api.CoverRequest
+import org.tsuyomi.core.media.api.CoverFailureReason
 import org.tsuyomi.core.media.api.CoverUiState
 import org.tsuyomi.core.media.api.MediaKind
 import org.tsuyomi.core.media.api.FallbackSpec
+import org.tsuyomi.core.media.api.OfflineMediaReadbacks
+import org.tsuyomi.core.network.withBackgroundSourceRequests
 import org.tsuyomi.feature.book.DetailLocalState
 import org.tsuyomi.feature.book.DetailMutationOperation
 import org.tsuyomi.feature.book.DetailMutationPhase
@@ -43,9 +53,6 @@ import org.tsuyomi.feature.book.DetailCacheState
 import org.tsuyomi.feature.book.DetailChapterCachePhase
 import kotlinx.coroutines.flow.StateFlow
 import org.tsuyomi.feature.book.SourceBookState
-import org.tsuyomi.feature.search.SearchResultState
-import org.tsuyomi.feature.search.SearchLayout
-import org.tsuyomi.feature.library.JitWritebackPrompt
 import org.tsuyomi.feature.library.remoteLibrarySelectionId
 import org.tsuyomi.shared.locator.DocumentIdentity
 import org.tsuyomi.shared.locator.LocatorPrecision
@@ -60,127 +67,20 @@ import org.tsuyomi.shared.sourcecontract.targetForAnchor
 import org.tsuyomi.shared.sourcecontract.RemoteTarget
 import org.tsuyomi.source.extensionmanager.RemoteOperation
 import org.tsuyomi.shared.sourcecontract.ReaderDocument
+import org.tsuyomi.feature.reader.precomputeReaderLayoutItems
 import org.tsuyomi.shared.sourcecontract.ReaderBlock
 import org.tsuyomi.shared.sourcecontract.SourceBookDetail
 import org.tsuyomi.shared.sourcecontract.SourceBookSummary
 import org.tsuyomi.shared.sourcecontract.SourceChapter
 import org.tsuyomi.shared.sourcecontract.SourceDirectory
+import org.tsuyomi.shared.sourcecontract.SourceDirectoryUnit
 import org.tsuyomi.shared.sourcecontract.SourceException
 import org.tsuyomi.shared.sourcecontract.SourceDiagnostic
 import org.tsuyomi.shared.sourcecontract.SourceErrorCode
 import org.tsuyomi.source.extensionmanager.VerifiedHxpPackage
+import org.tsuyomi.core.network.SourceReadTrace
+import org.tsuyomi.source.extensionmanager.withSourceNativeReadOperation
 
-/**
- * The source session is activity-retained runtime state. Detail and Reader screen state belongs to
- * their route entry; typed route operations prevent one route from acquiring another route's
- * mutable presentation state.
- */
-@Stable
-internal class SourceSearchRouteOwner(
-    private val flow: SourceFlowController,
-    private val savedState: SavedStateHandle,
-    initialState: SearchResultState = SearchResultState.Idle,
-) {
-    var query by mutableStateOf(savedState[QueryKey] ?: "")
-        private set
-    var authorSearch by mutableStateOf(savedState[AuthorSearchKey] ?: false)
-        private set
-    var state: SearchResultState by mutableStateOf(initialState)
-        private set
-    private var requestGeneration = 0L
-    private var activeSubmission: SearchSubmission? = null
-    val layout: StateFlow<SearchLayout> = savedState.getStateFlow(LayoutKey, SearchLayout.LIST)
-
-    fun updateQuery(value: String) {
-        query = value.take(MaxQueryLength)
-        authorSearch = false
-        savedState[QueryKey] = query
-        savedState[AuthorSearchKey] = false
-        flow.updateQuery(query)
-    }
-
-    fun cycleLayout() {
-        savedState[LayoutKey] = layout.value.next()
-    }
-
-    suspend fun restore(packageInfo: VerifiedHxpPackage) {
-        flow.restoreFor(SourceRestorationTarget.SEARCH, packageInfo)
-        flow.restoreSearch(query, authorSearch)
-    }
-
-    suspend fun submit(offlineOnly: Boolean = false) {
-        if (query.isBlank()) return
-        val submission = SearchSubmission(query, authorSearch, offlineOnly)
-        if (activeSubmission == submission) return
-        activeSubmission = submission
-        val submittedQuery = submission.query
-        val submittedAuthorSearch = submission.authorSearch
-        val generation = ++requestGeneration
-        state = SearchResultState.Loading
-        try {
-            if (submittedAuthorSearch) {
-                flow.authorSearch(submittedQuery, offlineOnly)
-            } else {
-                flow.updateQuery(submittedQuery)
-                flow.search(offlineOnly)
-            }
-            if (generation == requestGeneration) {
-                state = if (query == submittedQuery && authorSearch == submittedAuthorSearch) {
-                    flow.searchState
-                } else {
-                    SearchResultState.Idle
-                }
-            }
-        } catch (cancelled: CancellationException) {
-            if (generation == requestGeneration) {
-                state = SearchResultState.Failure(
-                    SourceErrorCode.EXTENSION_CANCELLED,
-                    SourceDiagnostic("search-cancelled", "search", "source-session-interrupted"),
-                )
-            }
-            throw cancelled
-        } finally {
-            if (activeSubmission == submission) activeSubmission = null
-        }
-    }
-
-    suspend fun submitAuthor(author: String) {
-        query = author
-        authorSearch = true
-        savedState[QueryKey] = query
-        savedState[AuthorSearchKey] = true
-        submit()
-    }
-
-    private data class SearchSubmission(
-        val query: String,
-        val authorSearch: Boolean,
-        val offlineOnly: Boolean,
-    )
-
-    fun acceptVerifiedPageResult() {
-        state = flow.searchState
-    }
-    fun acceptCredentialsReopened() {
-        val failure = state as? SearchResultState.Failure ?: return
-        if (failure.code == SourceErrorCode.SESSION_REQUIRED ||
-            failure.code == SourceErrorCode.VERIFICATION_REQUIRED
-        ) {
-            state = SearchResultState.Idle
-        }
-    }
-
-    suspend fun select(book: SourceBookSummary) {
-        flow.prepareBook(book)
-    }
-
-    companion object {
-        private const val QueryKey = "source.search.query"
-        private const val AuthorSearchKey = "source.search.author"
-        private const val MaxQueryLength = 100
-        internal const val LayoutKey = "source.search.layout"
-    }
-}
 
 @Stable
 internal class SourceDetailRouteOwner(
@@ -192,14 +92,94 @@ internal class SourceDetailRouteOwner(
         private set
     var directoryState: SourceBookState<SourceDirectory> by mutableStateOf(flow.directoryState)
         private set
-    var mutation: DetailMutationStatus? by mutableStateOf(null)
+    var directoryRefreshFailure: SourceBookState.Failure? by mutableStateOf(null)
+        private set
+    private var lastEntryLoadToken: Any? = null
+    var detailReadVerification: org.tsuyomi.source.extensionmanager.SourceReadVerification? by mutableStateOf(null); private set
+    var directoryReadVerification: org.tsuyomi.source.extensionmanager.SourceReadVerification? by mutableStateOf(null); private set
+    private var readRecoveryCurrent: (() -> Boolean)? = null
+    private class FavoriteReadRecovery(
+        val identity: org.tsuyomi.shared.model.BookIdentity.Remote,
+        val packageInfo: VerifiedHxpPackage,
+        val ownerId: String,
+        val current: () -> Boolean,
+    ) {
+        var inFlight by mutableStateOf(true)
+    }
+    private var favoriteReadRecovery by mutableStateOf<FavoriteReadRecovery?>(null)
+
+    fun favoriteReadRecoveryMatches(packageInfo: VerifiedHxpPackage?, ownerId: String): Boolean {
+        val recovery = favoriteReadRecovery ?: return false
+        if (packageInfo == null) return false
+        return !disposed && admittedDetail?.summary?.identity == recovery.identity && selectedBook?.identity == recovery.identity &&
+            recovery.ownerId == ownerId && packageInfo.manifest.sourceId == recovery.packageInfo.manifest.sourceId &&
+            packageInfo.packageSha256 == recovery.packageInfo.packageSha256 &&
+            packageInfo.effectiveGrantFingerprint == recovery.packageInfo.effectiveGrantFingerprint
+    }
+
+    fun favoriteReadRecoveryIsCurrent(packageInfo: VerifiedHxpPackage?, ownerId: String, nativeHandoff: Boolean): Boolean =
+        favoriteReadRecoveryMatches(packageInfo, ownerId) && (nativeHandoff || favoriteReadRecovery?.current?.invoke() == true &&
+            (favoriteReadRecovery?.inFlight == true || flow.modern.readVerification("favorites", ownerId) != null))
+
+    fun clearFavoriteReadRecovery() {
+        favoriteReadRecovery = null
+        savedState.remove<Boolean>(DetailFavoriteReadPendingKey)
+    }
+    fun clearReadVerification() { detailReadVerification = null; directoryReadVerification = null; readRecoveryCurrent = null }
+    private fun clearSurfaceReadVerification(detail: Boolean) {
+        if (detail) detailReadVerification = null else directoryReadVerification = null
+        if (detailReadVerification == null && directoryReadVerification == null) readRecoveryCurrent = null
+    }
+    fun revalidateReadVerification() {
+        if ((detailReadVerification != null || directoryReadVerification != null) && readRecoveryCurrent?.invoke() != true)
+            clearReadVerification()
+    }
+    private fun retainReadVerification(error: SourceException, detail: Boolean) {
+        val capability = error.nativeReadVerification()
+        if (capability != null) readRecoveryCurrent = flow.operationPackage?.let(flow::controlledBrowserOwner)
+        if (detail) detailReadVerification = capability else directoryReadVerification = capability
+    }
+    fun requireExplicitRead() {
+        val failure = SourceBookState.Failure(SourceErrorCode.EXTENSION_CANCELLED,
+            SourceDiagnostic("native-read-return", "source-native-read", "cancelled"))
+        if (state == SourceBookState.Loading) state = failure
+        if (directoryState == SourceBookState.Loading) directoryState = failure
+    }
+    // The status instance is also the invocation token; equal WORKING values must stay distinct.
+    private var mutationStatus by mutableStateOf<DetailMutationStatus?>(null, referentialEqualityPolicy())
+    private var mutationOwner: (() -> Boolean)? by mutableStateOf(null)
+    private var disposed = false
+    var mutation: DetailMutationStatus?
+        get() = mutationStatus?.takeIf { mutationOwner?.invoke() != false }
+        private set(value) {
+            mutationOwner = null
+            mutationStatus = value
+        }
+    var tagSearchAvailable by mutableStateOf(false)
         private set
     val unreadOnly: StateFlow<Boolean> = savedState.getStateFlow(UnreadOnlyKey, false)
+    fun sourceUnavailable() {
+        requestGeneration++
+        clearFavoriteReadRecovery()
+        clearReadVerification()
+        directoryRefreshFailure = null
+        val failure = SourceBookState.Failure(SourceErrorCode.EXTENSION_RUNTIME_FAILURE,
+            SourceDiagnostic("detail-source-unavailable", "detail-restore", "requested-source-unavailable"))
+        state = failure
+        directoryState = failure
+        tagSearchAvailable = false
+    }
     val descending: StateFlow<Boolean> = savedState.getStateFlow(DescendingKey, false)
     val tagEditorOpen: StateFlow<Boolean> = savedState.getStateFlow(TagEditorOpenKey, false)
     val tagDraft: StateFlow<String> = savedState.getStateFlow(TagDraftKey, "")
     private var requestGeneration = 0L
+    private var directoryRequestGeneration = 0L
+    private var requestOwner: (() -> Boolean)? = flow.operationPackage?.let(flow::controlledBrowserOwner)
+    internal val hasCurrentSession: Boolean get() = requestOwner?.invoke() != false
+    private var requestPackageRevision: String? = flow.operationPackage?.packageSha256
     private var loadMutation: DetailLoadMutationToken? = null
+    private var fullLoad: DetailLoad? = null
+    private var pendingDirectoryRead: DirectoryRead? = null
 
     var cacheState: DetailCacheState by mutableStateOf(DetailCacheState())
         private set
@@ -214,6 +194,8 @@ internal class SourceDetailRouteOwner(
     private val admittedDetail: SourceBookDetail?
         get() = (state as? SourceBookState.Content)?.value
             ?.takeIf { it.summary.identity == selectedBook?.identity }
+    fun favoritePresence(packageInfo: VerifiedHxpPackage, identity: BookIdentity.Remote): Boolean? =
+        if (!disposed && selectedBook?.identity == identity) flow.modern.favoritePresence(packageInfo, identity) else null
     val localState: DetailLocalState
         get() {
             val entry = flow.remoteLibrary.selectedLibraryEntry
@@ -229,8 +211,12 @@ internal class SourceDetailRouteOwner(
                 completedChapterIds = flow.completedChapterIds,
                 reconciliationOperation = flow.remoteLibrary.selectedBookReconciliationOperation,
                 reconciliation = flow.remoteLibrary.selectedBookReconciliation?.name,
-                remoteRemoveEnabled = flow.remoteLibrary.selectedBookRemoveWritesRemote,
+                remoteRemoveEnabled = flow.operationPackage?.let { packageInfo ->
+                    if (packageInfo.sourcePolicy != null) flow.modern.favoriteWriteUnavailableReason(packageInfo, false) == null
+                    else flow.remoteLibrary.selectedBookRemoveWritesRemote
+                } == true,
                 remoteMoveEnabled = flow.remoteLibrary.selectedBookMoveWritesRemote,
+                reconciliationReadOnly = flow.remoteLibrary.selectedBookReconciliationReadOnly || flow.operationPackage?.sourcePolicy != null,
             )
         }
 
@@ -241,11 +227,71 @@ internal class SourceDetailRouteOwner(
     fun toggleOrder() {
         savedState[DescendingKey] = !descending.value
     }
+    /** One freshness attempt per mounted Detail entry; recomposition and recovery do not loop it. */
+    suspend fun loadOnEntry(packageInfo: VerifiedHxpPackage, entryToken: Any, offlineOnly: Boolean = false, favoriteOpen: Boolean = false) {
+        val packageChanged = !offlineOnly && requestPackageRevision != packageInfo.packageSha256
+        if (lastEntryLoadToken === entryToken && requestOwner?.invoke() == true && !packageChanged) return
+        lastEntryLoadToken = entryToken
+        if (requestOwner?.invoke() == false || packageChanged) {
+            state = SourceBookState.Loading
+            directoryState = SourceBookState.Loading
+            directoryRefreshFailure = null
+        }
+        if (favoriteOpen && !offlineOnly) {
+            // The mirror prepared the exact admitted book before navigation; do not recapture a session here.
+            invalidateCacheIfBookChanged()
+            loadAll(offlineOnly)
+            return
+        }
+        val loadedDetail = (state as? SourceBookState.Content)?.value
+        val loadedIdentity = loadedDetail?.summary?.identity
+        val needsLoad = packageChanged || loadedIdentity != null && loadedIdentity != selectedBook?.identity ||
+            state !is SourceBookState.Content && state !is SourceBookState.Failure
+        if (needsLoad) {
+            flow.restoreFor(SourceRestorationTarget.DETAIL, packageInfo, routeSelection = null)
+            invalidateCacheIfBookChanged()
+            loadAll(offlineOnly)
+        } else {
+            val book = selectedBook
+            val loadedDirectory = (directoryState as? SourceBookState.Content)?.takeIf { it.value.bookIdentity == book?.identity }
+            val online = flow.isDeviceOnline()
+            val effectiveOffline = offlineOnly || !online
+            val requiresVerification = book != null && flow.requiresOwnerVerification(book.identity.sourceId)
+            val now = flow.clockEpochMillis()
+            val detailDecision = if (book == null || loadedDetail == null) FreshnessDecision.OFFLINE_USE_CACHE else evaluateFreshness(
+                fetchedAtEpochMillis = flow.detailFetchedAtEpochMillis,
+                nowEpochMillis = now,
+                thresholdMillis = DETAIL_FRESHNESS_MILLIS,
+                isOnline = !effectiveOffline,
+                manualRefresh = false,
+                requiresVerificationOrUid = requiresVerification,
+            )
+            val directoryDecision = if (book == null) FreshnessDecision.OFFLINE_USE_CACHE else evaluateFreshness(
+                fetchedAtEpochMillis = flow.directoryFetchedAtEpochMillis.takeIf { loadedDirectory != null },
+                nowEpochMillis = now,
+                thresholdMillis = DETAIL_FRESHNESS_MILLIS,
+                isOnline = !effectiveOffline,
+                manualRefresh = false,
+                requiresVerificationOrUid = requiresVerification,
+            )
+            if (loadedDetail != null && detailDecision == FreshnessDecision.STALE_FETCH) {
+                loadAll(offlineOnly)
+            } else if ((loadedDirectory != null && directoryDecision == FreshnessDecision.STALE_FETCH) || needsDirectoryLoad()) {
+                loadDirectory(offlineOnly)
+            }
+        }
+    }
+
+    private fun publishDirectoryResult(result: SourceBookState<SourceDirectory>, previous: SourceBookState.Content<SourceDirectory>?) {
+        directoryRefreshFailure = (result as? SourceBookState.Failure)?.takeIf { previous != null }
+        directoryState = if (result is SourceBookState.Failure && previous != null) previous else result
+    }
+
     suspend fun restore(
         packageInfo: VerifiedHxpPackage,
         target: SourceRestorationTarget = SourceRestorationTarget.DETAIL,
     ) {
-        flow.restoreFor(target, packageInfo)
+        flow.restoreFor(target, packageInfo, routeSelection = null)
         invalidateCacheIfBookChanged()
         loadAll()
     }
@@ -254,25 +300,161 @@ internal class SourceDetailRouteOwner(
     suspend fun loadAll(
         offlineOnly: Boolean = false,
         operation: DetailMutationOperation? = null,
+        refreshMetadata: Boolean = operation == DetailMutationOperation.REFRESH_DETAIL,
+        retryCovers: Boolean = false,
     ) {
+        val running = currentFullLoad()
+        if (running != null && running.offlineOnly == offlineOnly && (
+                (running.operation == operation && running.refreshMetadata == refreshMetadata) ||
+                    (operation == DetailMutationOperation.REFRESH_DETAIL && running.fetchingDetail && running.fetchingDirectory)
+                )
+        ) {
+            if (operation == DetailMutationOperation.REFRESH_DETAIL) {
+                if (retryCovers) flow.retryFailedVisibleCovers()
+                if (running.mutationToken == null && (mutation?.phase != DetailMutationPhase.WORKING || loadMutation != null)) {
+                    selectedBook?.let { book ->
+                        val promoted = DetailLoadMutationToken(running.generation, book.identity, operation)
+                        running.mutationToken = promoted
+                        loadMutation = promoted
+                        mutation = DetailMutationStatus(operation, DetailMutationPhase.WORKING)
+                    }
+                }
+            }
+            return
+        }
+        val token = DetailLoad(flow.selectionGeneration, requireNotNull(currentCoroutineContext()[Job]),
+            offlineOnly, operation, refreshMetadata)
+        fullLoad = token
+        try {
+            withSourceNativeReadOperation {
+                SourceReadTrace.operation(SourceReadTrace.Operation.DETAIL) {
+                    coroutineScope { loadAllBody(offlineOnly, operation, refreshMetadata, retryCovers, this, token) }
+                }
+            }
+        } finally {
+            if (fullLoad === token) fullLoad = null
+        }
+    }
+
+    private fun currentFullLoad(): DetailLoad? = fullLoad?.takeIf {
+        it.selection == flow.selectionGeneration && it.job.isActive && requestOwner?.invoke() != false
+    }
+
+    private suspend fun loadAllBody(offlineOnly: Boolean, operation: DetailMutationOperation?, refreshMetadata: Boolean,
+        retryCovers: Boolean, readScope: CoroutineScope, loadToken: DetailLoad) {
         val book = selectedBook ?: return
         if (operation != null && mutation?.phase == DetailMutationPhase.WORKING && loadMutation == null) return
-        val previousDetail = state as? SourceBookState.Content
-        val previousDirectory = directoryState as? SourceBookState.Content
-        val libraryBookBefore = flow.remoteLibrary.selectedLibraryEntry?.book
+        if (retryCovers) flow.retryFailedVisibleCovers()
         val generation = ++requestGeneration
-        retireLoadMutation()
-        val token = operation?.let { DetailLoadMutationToken(generation, book.identity, it) }
-        if (token != null) {
-            loadMutation = token
-            mutation = DetailMutationStatus(token.operation, DetailMutationPhase.WORKING)
+        loadToken.generation = generation
+        if (requestOwner?.invoke() == false) {
+            state = SourceBookState.Loading
+            directoryState = SourceBookState.Loading
         }
-        if (previousDetail == null) state = SourceBookState.Loading
-        if (previousDirectory == null) directoryState = SourceBookState.Loading
+        requestOwner = flow.operationPackage?.let(flow::controlledBrowserOwner)
+        requestPackageRevision = flow.operationPackage?.packageSha256
+        val online = flow.isDeviceOnline()
+        val effectiveOffline = offlineOnly || !online
+        val directoryRead = startDirectoryRead(generation, book, requestOwner)
+        val initialToken = operation?.let { DetailLoadMutationToken(generation, book.identity, it) }
+        if (loadToken.mutationToken == null && initialToken != null) {
+            loadToken.mutationToken = initialToken
+        }
+        var directoryRequest: Deferred<SourceBookState<SourceDirectory>>? = null
         try {
-            val requestedDetail = flow.requestDetail(book, offlineOnly)
+            flow.prepareDetail(book.identity, offlineOnly = effectiveOffline)
+            if (!isCurrent(generation, book)) return
+            state = (flow.detailState as? SourceBookState.Content)?.takeIf { it.value.summary.identity == book.identity }
+                ?: admittedDetail?.let { SourceBookState.Content(it) } ?: SourceBookState.Loading
+            val previousDetail = (state as? SourceBookState.Content)?.takeIf { it.value.summary.identity == book.identity }
+            val libraryBookBefore = flow.remoteLibrary.selectedLibraryEntry?.book
+            savedState.remove<String>(NativeReadSessionOnlyKey)
+            clearSurfaceReadVerification(detail = true)
+            val previousDirectory = if (directoryRead.isCurrent()) {
+                clearSurfaceReadVerification(detail = false)
+                directoryRefreshFailure = null
+                val cachedDirectory = (flow.directoryState as? SourceBookState.Content)?.takeIf { it.value.bookIdentity == book.identity }
+                    ?: (directoryState as? SourceBookState.Content)?.takeIf { it.value.bookIdentity == book.identity }
+                directoryState = cachedDirectory ?: SourceBookState.Loading
+                cachedDirectory
+            } else null
+            val now = flow.clockEpochMillis()
+            val requiresVerification = flow.requiresOwnerVerification(book.identity.sourceId)
+            val detailDecision = evaluateFreshness(
+                fetchedAtEpochMillis = flow.detailFetchedAtEpochMillis.takeIf { previousDetail != null },
+                nowEpochMillis = now,
+                thresholdMillis = DETAIL_FRESHNESS_MILLIS,
+                isOnline = !effectiveOffline,
+                manualRefresh = refreshMetadata,
+                requiresVerificationOrUid = requiresVerification,
+            )
+            val directoryDecision = evaluateFreshness(
+                fetchedAtEpochMillis = flow.directoryFetchedAtEpochMillis.takeIf { previousDirectory != null },
+                nowEpochMillis = now,
+                thresholdMillis = DETAIL_FRESHNESS_MILLIS,
+                isOnline = !effectiveOffline,
+                manualRefresh = refreshMetadata,
+                requiresVerificationOrUid = requiresVerification,
+            )
+            val needDetailFetch = previousDetail == null || detailDecision == FreshnessDecision.STALE_FETCH
+            val needDirectoryFetch = previousDirectory == null || directoryDecision == FreshnessDecision.STALE_FETCH
+            if (needDetailFetch) loadToken.fetchingDetail = true
+            if (needDirectoryFetch) loadToken.fetchingDirectory = true
+            val activeToken = loadToken.mutationToken
+            retireLoadMutation()
+            if (activeToken != null) {
+                loadMutation = activeToken
+                mutation = DetailMutationStatus(activeToken.operation, DetailMutationPhase.WORKING)
+            }
+            suspend fun requestDirectorySurface(): SourceBookState<SourceDirectory> {
+                try {
+                    val result = flow.requestDirectory(book, effectiveOffline, current = directoryRead::isCurrent) { error ->
+                        if (directoryRead.isCurrent()) retainReadVerification(error, detail = false)
+                    }
+                    if (directoryRead.isCurrent()) publishDirectoryResult(result, previousDirectory)
+                    return result
+                } finally {
+                    // Directory can finish while metadata is still loading. Release only this read's reservation.
+                    finishDirectoryRead(directoryRead)
+                }
+            }
+            if (!online && !offlineOnly && (operation == DetailMutationOperation.REFRESH_DETAIL || refreshMetadata) && previousDetail != null) {
+                val offlineFailure = SourceBookState.Failure(
+                    SourceErrorCode.NETWORK_OFFLINE,
+                    SourceDiagnostic("offline-detail", "detail-refresh", "network-offline"),
+                )
+                state = previousDetail
+                val directoryAvailable = admittedDetail?.directoryAvailable ?: previousDetail.value.directoryAvailable
+                if (!directoryAvailable) {
+                    if (directoryRead.isCurrent()) directoryState = SourceBookState.Loading
+                } else if (previousDirectory == null && directoryRead.isCurrent()) {
+                    requestDirectorySurface()
+                }
+                if (libraryBookBefore != flow.remoteLibrary.selectedLibraryEntry?.book) onLibraryChanged()
+                loadToken.mutationToken?.let { completeLoadMutation(it, refreshStatus(it, offlineFailure)) }
+                return
+            }
+            val descriptor = try { if (effectiveOffline) null else flow.searchDescriptor() }
+                catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: SourceException) { null }
+            if (!isCurrent(generation, book)) return
+            tagSearchAvailable = descriptor?.queryKinds?.contains(org.tsuyomi.shared.sourcecontract.SourceSearchKind.TAG) == true
+            if (!effectiveOffline && descriptor?.directoryAvailable == true &&
+                needDirectoryFetch && needDetailFetch &&
+                flow.independentDetailDirectoryRequests(book)) {
+                if (directoryRead.isCurrent()) directoryRequest = readScope.async { requestDirectorySurface() }
+            }
+            val requestedDetail = if (previousDetail != null && detailDecision != FreshnessDecision.STALE_FETCH) previousDetail
+            else flow.requestDetail(
+                book,
+                effectiveOffline,
+                refreshMetadata = refreshMetadata || previousDetail != null,
+                current = { isCurrent(generation, book) },
+            ) { error ->
+                if (isCurrent(generation, book)) retainReadVerification(error, detail = true)
+            }
             if (!isCurrent(generation, book)) {
-                abandonLoadMutation(token)
+                abandonLoadMutation(loadToken.mutationToken)
                 return
             }
             val nextDetail = if (requestedDetail is SourceBookState.Failure && previousDetail != null) {
@@ -281,46 +463,74 @@ internal class SourceDetailRouteOwner(
                 requestedDetail
             }
             state = nextDetail
-            val requestedDirectory = flow.requestDirectory(book, offlineOnly)
-            if (!isCurrent(generation, book)) {
-                abandonLoadMutation(token)
+            // Finish the pause before recovery navigation can cancel a later suspended read.
+            if (nextDetail is SourceBookState.Failure && detailReadVerification != null && readRecoveryCurrent?.invoke() == true) {
+                loadToken.mutationToken?.let { completeLoadMutation(it, DetailMutationStatus(it.operation, DetailMutationPhase.ERROR, "source-read-failed")) }
                 return
             }
-            val nextDirectory = if (requestedDirectory is SourceBookState.Failure && previousDirectory != null) {
+            val directoryAvailable = descriptor?.directoryAvailable ?: (nextDetail as? SourceBookState.Content)?.value?.directoryAvailable ?: true
+            if (!directoryAvailable) {
+                if (directoryRead.isCurrent()) directoryState = SourceBookState.Loading
+                if (libraryBookBefore != flow.remoteLibrary.selectedLibraryEntry?.book) onLibraryChanged()
+                loadToken.mutationToken?.let { completeLoadMutation(it, refreshStatus(it, requestedDetail as? SourceBookState.Failure)) }
+                return
+            }
+            if (!directoryRead.isCurrent()) {
+                abandonLoadMutation(loadToken.mutationToken)
+                if (libraryBookBefore != flow.remoteLibrary.selectedLibraryEntry?.book) onLibraryChanged()
+                return
+            }
+            val requestedDirectory = if (previousDirectory != null && directoryDecision != FreshnessDecision.STALE_FETCH) {
+                finishDirectoryRead(directoryRead)
                 previousDirectory
             } else {
-                requestedDirectory
+                directoryRequest?.await() ?: requestDirectorySurface()
             }
-            directoryState = nextDirectory
+            if (!directoryRead.isCurrent()) {
+                abandonLoadMutation(loadToken.mutationToken)
+                return
+            }
             if (libraryBookBefore != flow.remoteLibrary.selectedLibraryEntry?.book) onLibraryChanged()
-            token?.let { currentToken ->
-                completeLoadMutation(
-                    currentToken,
-                    if (requestedDetail is SourceBookState.Failure || requestedDirectory is SourceBookState.Failure) {
-                        DetailMutationStatus(currentToken.operation, DetailMutationPhase.ERROR, "source-read-failed")
-                    } else {
-                        DetailMutationStatus(currentToken.operation, DetailMutationPhase.SUCCESS)
-                    },
-                )
-            }
+            loadToken.mutationToken?.let { completeLoadMutation(it,
+                refreshStatus(it, requestedDetail as? SourceBookState.Failure ?: requestedDirectory as? SourceBookState.Failure)) }
         } catch (cancelled: CancellationException) {
-            abandonLoadMutation(token)
+            abandonLoadMutation(loadToken.mutationToken)
+            if (isCurrent(generation, book)) {
+                clearSurfaceReadVerification(detail = true)
+                if (directoryRead.isCurrent()) clearSurfaceReadVerification(detail = false)
+            }
             throw cancelled
         } catch (error: Throwable) {
-            token?.let {
+            loadToken.mutationToken?.let {
                 completeLoadMutation(it, DetailMutationStatus(it.operation, DetailMutationPhase.ERROR, "source-read-failed"))
             }
             throw error
+        } finally {
+            directoryRequest?.cancel()
+            finishDirectoryRead(directoryRead)
         }
     }
-    suspend fun acceptVerifiedDetailResult() {
-        state = flow.detailState
-        if (state is SourceBookState.Content && flow.remoteLibrary.selectedLibraryEntry != null) {
-            onLibraryChanged()
-        }
+    suspend fun acceptVerifiedDetailResult(packageInfo: VerifiedHxpPackage, entryToken: Any) {
+        val book = selectedBook ?: return
+        val verified = (flow.detailState as? SourceBookState.Content)
+            ?.takeIf { it.value.summary.identity == book.identity } ?: return
+        val current = flow.controlledBrowserOwner(packageInfo)
+        if (disposed || !current()) return
+        val generation = ++requestGeneration
+        val selection = flow.selectionGeneration
+        fun stillCurrent() = flow.selectionGeneration == selection && isCurrent(generation, book)
+        requestOwner = current
+        requestPackageRevision = packageInfo.packageSha256
+        state = verified
+        if (flow.remoteLibrary.selectedLibraryEntry != null) onLibraryChanged()
+        if (!stillCurrent()) return
+        loadDirectory()
+        // Consuming this result already did the mounted entry's directory freshness work.
+        if (stillCurrent()) lastEntryLoadToken = entryToken
     }
 
     fun needsDirectoryLoad(): Boolean {
+        if (admittedDetail?.directoryAvailable == false) return false
         val identity = selectedBook?.identity ?: return false
         return when (val current = directoryState) {
             SourceBookState.Loading -> true
@@ -329,12 +539,52 @@ internal class SourceDetailRouteOwner(
         }
     }
 
-    suspend fun loadDirectory(offlineOnly: Boolean = false) {
+    suspend fun loadDirectory(offlineOnly: Boolean = false, manualRefresh: Boolean = false) {
+        if (admittedDetail?.directoryAvailable == false) return
         val book = selectedBook ?: return
-        val generation = ++requestGeneration
-        directoryState = SourceBookState.Loading
-        val requestedDirectory = flow.requestDirectory(book, offlineOnly)
-        if (isCurrent(generation, book)) directoryState = requestedDirectory
+        if (pendingDirectoryRead?.isPending() == true) return
+        val online = flow.isDeviceOnline()
+        val effectiveOffline = offlineOnly || !online
+        val directoryRead = startDirectoryRead(requestGeneration, book, flow.operationPackage?.let(flow::controlledBrowserOwner))
+        savedState.remove<String>(NativeReadSessionOnlyKey)
+        clearSurfaceReadVerification(detail = false)
+        directoryRefreshFailure = null
+        try {
+            val previous = (directoryState as? SourceBookState.Content)?.takeIf { it.value.bookIdentity == book.identity }
+            if (!online && !offlineOnly && manualRefresh && previous != null) {
+                if (directoryRead.isCurrent()) {
+                    directoryState = previous
+                    directoryRefreshFailure = SourceBookState.Failure(
+                        SourceErrorCode.NETWORK_OFFLINE,
+                        SourceDiagnostic("directory-refresh", "directory", "offline"),
+                    )
+                }
+                return
+            }
+            val descriptor = try { if (effectiveOffline) null else flow.searchDescriptor() }
+                catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: SourceException) { null }
+            if (!directoryRead.isCurrent()) return
+            if (!(descriptor?.directoryAvailable ?: admittedDetail?.directoryAvailable ?: true)) return
+            val decision = evaluateFreshness(
+                fetchedAtEpochMillis = flow.directoryFetchedAtEpochMillis.takeIf { previous != null },
+                nowEpochMillis = flow.clockEpochMillis(),
+                thresholdMillis = DETAIL_FRESHNESS_MILLIS,
+                isOnline = !effectiveOffline,
+                manualRefresh = manualRefresh,
+                requiresVerificationOrUid = flow.requiresOwnerVerification(book.identity.sourceId),
+            )
+            if (previous != null && decision != FreshnessDecision.STALE_FETCH) {
+                return
+            }
+            if (previous == null) directoryState = SourceBookState.Loading
+            val requestedDirectory = flow.requestDirectory(book, effectiveOffline, current = directoryRead::isCurrent) { error ->
+                if (directoryRead.isCurrent()) retainReadVerification(error, detail = false)
+            }
+            if (directoryRead.isCurrent()) publishDirectoryResult(requestedDirectory, previous)
+        } finally {
+            finishDirectoryRead(directoryRead)
+        }
     }
     suspend fun resumeDirectoryIfNeeded(): Boolean {
         if (!needsDirectoryLoad()) return false
@@ -342,15 +592,10 @@ internal class SourceDetailRouteOwner(
         return true
     }
 
-    suspend fun resumeDirectoryAfterVerifiedDetail() {
-        val book = selectedBook ?: return
-        val generation = ++requestGeneration
-        val requestedDirectory = flow.requestDirectory(book)
-        if (isCurrent(generation, book)) directoryState = requestedDirectory
-    }
-
     fun acceptVerifiedDirectoryResult() {
+        directoryRequestGeneration++
         val candidate = flow.directoryState
+        directoryRefreshFailure = null
         directoryState = when (candidate) {
             is SourceBookState.Content -> if (candidate.value.bookIdentity == selectedBook?.identity) {
                 candidate
@@ -370,7 +615,7 @@ internal class SourceDetailRouteOwner(
                 check(flow.removeSelectedBook()) { "Book is not in library" }
             }
             Command.CACHE_DETAIL -> enterCacheSelection()
-            Command.REFRESH_DETAIL -> loadAll(operation = DetailMutationOperation.REFRESH_DETAIL)
+            Command.REFRESH_DETAIL -> loadAll(operation = DetailMutationOperation.REFRESH_DETAIL, retryCovers = true)
         }
     }
 
@@ -410,8 +655,40 @@ internal class SourceDetailRouteOwner(
 
     suspend fun selectChapter(chapter: SourceChapter) = flow.prepareChapter(chapter)
 
-    suspend fun removeSelectedBookFromWebsite() = mutateRemote(DetailMutationOperation.REMOVE_FROM_REMOTE) {
-        flow.removeSelectedBookFromWebsite()
+    suspend fun addBookToWebsite(
+        book: SourceBookSummary,
+        directUserLease: org.tsuyomi.source.extensionmanager.SourceFavoriteWriteLease,
+        pinLocalBook: Boolean = false,
+    ) {
+        if (selectedBook?.identity != book.identity) return
+        val selection = flow.favoriteSelectionOwner(book)
+        mutateRemote(DetailMutationOperation.ADD_TO_REMOTE, directUserLease.nativeCookieCustody) {
+            flow.modern.setFavorite(book, true, directUserLease, pinLocalBook = pinLocalBook) { !disposed && selection() }
+        }
+    }
+
+    fun favoriteActionUnavailable(book: SourceBookSummary, present: Boolean, safeCode: String) {
+        if (mutation?.phase == DetailMutationPhase.WORKING) return
+        val packageInfo = flow.operationPackage ?: return
+        val sourceOwner = flow.controlledBrowserOwner(packageInfo)
+        val authority = flow.modern.authorityGeneration
+        val current = { !disposed && selectedBook?.identity == book.identity && sourceOwner() &&
+            (packageInfo.sourcePolicy == null || flow.modern.authorityGeneration == authority) }
+        if (!current()) return
+        mutation = DetailMutationStatus(
+            if (present) DetailMutationOperation.ADD_TO_REMOTE else DetailMutationOperation.REMOVE_FROM_REMOTE,
+            DetailMutationPhase.ERROR, safeCode,
+        )
+        mutationOwner = current
+    }
+
+    suspend fun removeSelectedBookFromWebsite(directUserLease: org.tsuyomi.source.extensionmanager.SourceFavoriteWriteLease? = null) {
+        val book = selectedBook ?: return
+        val selection = flow.favoriteSelectionOwner(book)
+        mutateRemote(DetailMutationOperation.REMOVE_FROM_REMOTE, directUserLease?.nativeCookieCustody) {
+            if (directUserLease != null) flow.modern.setFavorite(book, false, directUserLease) { !disposed && selection() }
+            else flow.removeBookFromWebsite(book, displayOwner = { !disposed && selection() })
+        }
     }
 
     suspend fun moveSelectedBookOnWebsite(targetId: String, targetName: String) =
@@ -419,27 +696,100 @@ internal class SourceDetailRouteOwner(
             flow.moveSelectedBookOnWebsite(targetId, targetName)
         }
 
-    suspend fun retryRemoteReconciliation() = mutateRemote(DetailMutationOperation.RECONCILE_RETRY) {
-        flow.retryRemoteMutation()
+    suspend fun retryRemoteReconciliation(options: org.tsuyomi.shared.librarydomain.SourceRemotePolicy?) = mutateRemote(DetailMutationOperation.RECONCILE_RETRY) {
+        flow.retryRemoteMutation(options = options)
     }
-    suspend fun resyncRemoteLibrary(packageInfo: VerifiedHxpPackage): Boolean {
+    suspend fun resyncRemoteLibrary(packageInfo: VerifiedHxpPackage, options: org.tsuyomi.shared.librarydomain.SourceRemotePolicy?): Boolean {
         val book = selectedBook ?: return false
         if (book.identity.sourceId != packageInfo.manifest.sourceId.value) return false
-        val result = flow.refreshRemoteLibrarySnapshot(packageInfo)
-        if (result !is RemoteLibrarySnapshotRefreshResult.Success) return false
-        flow.remoteLibrary.refreshSelection(book)
-        onLibraryChanged()
-        return true
+        if (packageInfo.sourcePolicy != null) {
+            val result = flow.modern.reconcileFavorite(book, options ?: return false)
+            if (!flow.modern.canPublishFavoriteResult(book.identity)) return false
+            flow.remoteLibrary.refreshSelection(book)
+            if (flow.modern.canNotifyLocalPublication(book.identity.sourceId)) onLibraryChanged()
+            return result == RemoteMutationUiResult.CurrentStateObserved || result == RemoteMutationUiResult.Confirmed
+        }
+        return refreshLegacyFavorites(packageInfo) is RemoteLibrarySnapshotRefreshResult.Success
     }
+
+    suspend fun refreshLegacyFavorites(packageInfo: VerifiedHxpPackage): RemoteLibrarySnapshotRefreshResult {
+        val book = selectedBook?.takeIf { it.identity.sourceId == packageInfo.manifest.sourceId.value }
+            ?: return RemoteLibrarySnapshotRefreshResult.Failure("source-changed")
+        val current = flow.controlledBrowserOwner(packageInfo)
+        if (disposed || !current()) return RemoteLibrarySnapshotRefreshResult.Cancelled
+        fun ownsDetail() = !disposed && current() && selectedBook?.identity == book.identity
+        return flow.refreshRemoteLibrarySnapshot(packageInfo, ::ownsDetail).also { result ->
+            if (result is RemoteLibrarySnapshotRefreshResult.Success && ownsDetail()) {
+                flow.remoteLibrary.refreshSelection(book)
+                if (ownsDetail()) onLibraryChanged()
+            }
+        }
+    }
+    /** Explicit read recovery; a renewed read keeps its admitted traversal/budget inside fresh Detail ownership. */
+    suspend fun refreshFavoriteMembership(
+        packageInfo: VerifiedHxpPackage,
+        recoveryOwnerId: String,
+        renewedRead: (suspend () -> Unit)? = null,
+        renewedEntryToken: Any? = null,
+    ) {
+        val book = selectedBook ?: return
+        if (disposed || packageInfo.sourcePolicy?.favorites == null || book.identity.sourceId != packageInfo.manifest.sourceId.value) return
+        val current = flow.controlledBrowserOwner(packageInfo)
+        if (!current()) return
+        val recovery = FavoriteReadRecovery(book.identity, packageInfo, recoveryOwnerId, current)
+        favoriteReadRecovery = recovery
+        savedState[DetailFavoriteReadPendingKey] = true
+        try {
+            if (renewedRead == null) flow.modern.pullFavorites(recoveryOwnerId) {
+                favoriteReadRecovery === recovery && !disposed && selectedBook?.identity == book.identity && current()
+            } else renewedRead()
+            if (favoriteReadRecovery !== recovery || disposed || selectedBook?.identity != book.identity || !current() || flow.modern.failure != null ||
+                !flow.modern.canPublishFavoriteResult(book.identity)) return
+            if (renewedRead != null) {
+                val generation = ++requestGeneration
+                directoryRequestGeneration++
+                // Re-admit durable content, never transfer the retired session's live ownership.
+                flow.prepareDetail(book.identity)
+                if (favoriteReadRecovery !== recovery || disposed || generation != requestGeneration ||
+                    selectedBook?.identity != book.identity || !current() || !flow.modern.canPublishFavoriteResult(book.identity)) return
+                val restoredDetail = (flow.detailState as? SourceBookState.Content)?.takeIf { it.value.summary.identity == book.identity }
+                val restoredDirectory = (flow.directoryState as? SourceBookState.Content)?.takeIf { it.value.bookIdentity == book.identity }
+                requestOwner = current
+                requestPackageRevision = packageInfo.packageSha256
+                state = restoredDetail ?: SourceBookState.Loading
+                directoryState = restoredDirectory ?: SourceBookState.Loading
+                directoryRefreshFailure = null
+                lastEntryLoadToken = if (restoredDetail != null && (!restoredDetail.value.directoryAvailable || restoredDirectory != null))
+                    renewedEntryToken else null
+            }
+            flow.remoteLibrary.refreshSelection(book)
+            if (favoriteReadRecovery === recovery && !disposed && selectedBook?.identity == book.identity && current() && flow.modern.canNotifyLocalPublication(book.identity.sourceId))
+                onLibraryChanged()
+        } catch (cancelled: CancellationException) {
+            if (favoriteReadRecovery === recovery) clearFavoriteReadRecovery()
+            throw cancelled
+        } finally {
+            recovery.inFlight = false
+            if (favoriteReadRecovery === recovery && (!current() || flow.modern.readVerification("favorites", recoveryOwnerId) == null))
+                clearFavoriteReadRecovery()
+        }
+    }
+
 
 
     fun dispose() {
         requestGeneration++
+        disposed = true
+        flow.modern.clearRetiredFavoriteTarget()
+        clearFavoriteReadRecovery()
+        mutation = null
+        clearReadVerification()
         retireLoadMutation()
         clearCacheState()
     }
 
     suspend fun handleCacheAction(action: DetailCacheAction) {
+        if (admittedDetail?.directoryAvailable == false) return
         when (action) {
             is DetailCacheAction.Toggle -> toggleCacheChapter(action.chapterId)
             is DetailCacheAction.ToggleAll -> toggleAllCacheChapters(action.chapterIds)
@@ -452,12 +802,14 @@ internal class SourceDetailRouteOwner(
             }
         }
     }
-    suspend fun refreshCachedChapterStatuses() {
+    suspend fun refreshCachedChapterStatuses() = refreshCachedChapterStatuses(readbacks = null)
+
+    private suspend fun refreshCachedChapterStatuses(readbacks: OfflineMediaReadbacks?) {
         if (cacheState.working) return
         val context = cacheContext() ?: return
         val generation = ++cacheGeneration
         val validChapterIds = context.directory.chapters.mapTo(linkedSetOf()) { it.chapterId }
-        val cachedChapterIds = flow.cachedChapterIds(context.book.identity, validChapterIds)
+        val cachedChapterIds = flow.cachedChapterIds(context.book.identity, validChapterIds, readbacks)
         if (!cacheRunCurrent(generation, context.book)) return
         val retained = cacheState.chapters.filterKeys(validChapterIds::contains)
             .filterValues { it != DetailChapterCachePhase.CACHED }
@@ -541,6 +893,7 @@ internal class SourceDetailRouteOwner(
 
         val generation = ++cacheGeneration
         val job = currentCoroutineContext()[Job]
+        val readbacks = OfflineMediaReadbacks()
         cacheJob = job
         cacheState = cacheState.copy(
             chapters = cacheState.chapters + queuedChapters.associate { chapter ->
@@ -556,7 +909,8 @@ internal class SourceDetailRouteOwner(
                 cacheState = cacheState.copy(
                     chapters = cacheState.chapters + (chapter.chapterId to DetailChapterCachePhase.CACHING),
                 )
-                val phase = when (flow.cacheChapter(context.book, chapter)) {
+                val result = withBackgroundSourceRequests { flow.cacheChapter(context.book, chapter, readbacks) }
+                val phase = when (result) {
                     ChapterCacheResult.CACHED -> DetailChapterCachePhase.CACHED
                     ChapterCacheResult.FAILED -> DetailChapterCachePhase.FAILED
                     ChapterCacheResult.CANCELLED -> DetailChapterCachePhase.CANCELLED
@@ -579,6 +933,11 @@ internal class SourceDetailRouteOwner(
             throw cancelled
         } finally {
             if (cacheJob === job) cacheJob = null
+            // Cancellation or a failed later batch can also evict previously completed records.
+            // Read-only reconciliation stays bounded to this still-owned Detail; it never fetches.
+            if (cacheJob == null && cacheIdentity == context.book.identity && selectedBook?.identity == context.book.identity) {
+                withContext(NonCancellable) { refreshCachedChapterStatuses(readbacks) }
+            }
         }
     }
 
@@ -638,49 +997,116 @@ internal class SourceDetailRouteOwner(
 
     private suspend fun mutateRemote(
         operation: DetailMutationOperation,
+        custody: org.tsuyomi.core.network.ProtectedSourceCookieCustody? = null,
         block: suspend () -> RemoteMutationUiResult,
     ) {
         if (mutation?.phase == DetailMutationPhase.WORKING) return
+        val book = selectedBook ?: return
+        val packageInfo = flow.operationPackage ?: return
+        val sourceOwner = flow.controlledBrowserOwner(packageInfo)
+        val authority = flow.modern.authorityGeneration
+        val selection = flow.favoriteSelectionOwner(book)
+        val current = {
+            try {
+                custody?.admit()
+                !disposed && selection() && sourceOwner() &&
+                    (packageInfo.sourcePolicy == null || flow.modern.authorityGeneration == authority)
+            } catch (_: CancellationException) { false }
+            catch (_: org.tsuyomi.source.extensionmanager.SourceProjectionException) { false }
+        }
+        if (!current()) return
+        val publicationBefore = flow.modern.localPublicationGeneration
         retireLoadMutation()
-        mutation = DetailMutationStatus(operation, DetailMutationPhase.WORKING)
-        val result = try {
-            block()
+        val working = DetailMutationStatus(operation, DetailMutationPhase.WORKING)
+        mutation = working
+        mutationOwner = current
+        var settled: RemoteMutationUiResult? = null
+        fun complete(result: RemoteMutationUiResult) {
+            if (mutationStatus !== working || mutationOwner !== current || !current()) return
+            if (result == RemoteMutationUiResult.Confirmed && packageInfo.sourcePolicy != null &&
+                flow.modern.confirmedFavoriteChanged(packageInfo, book.identity) == null) {
+                abandonMutation(working)
+                return
+            }
+            mutation = when (result) {
+                RemoteMutationUiResult.Confirmed -> DetailMutationStatus(operation, DetailMutationPhase.SUCCESS,
+                    reason = if (packageInfo.sourcePolicy != null && flow.modern.confirmedFavoriteChanged(packageInfo, book.identity) == false) {
+                        if (operation == DetailMutationOperation.ADD_TO_REMOTE) org.tsuyomi.feature.book.DetailMutationReason.ALREADY_PRESENT
+                        else org.tsuyomi.feature.book.DetailMutationReason.ALREADY_ABSENT
+                    } else null)
+                RemoteMutationUiResult.CurrentStateObserved -> DetailMutationStatus(operation, DetailMutationPhase.SUCCESS, "current-state-observed-prior-outcome-unknown")
+                RemoteMutationUiResult.Unresolved ->
+                    DetailMutationStatus(operation, DetailMutationPhase.ERROR, "remote-result-unresolved")
+                RemoteMutationUiResult.Cancelled ->
+                    DetailMutationStatus(operation, DetailMutationPhase.ERROR, "remote-operation-cancelled")
+                is RemoteMutationUiResult.Failure ->
+                    DetailMutationStatus(operation, DetailMutationPhase.ERROR, result.safeCode)
+            }
+            mutationOwner = if (result == RemoteMutationUiResult.Confirmed && packageInfo.sourcePolicy != null) {
+                { current() && flow.modern.confirmedFavoriteChanged(packageInfo, book.identity) != null }
+            } else current
+        }
+        try {
+            val result = block()
+            settled = result
+            if (mutationStatus !== working || !current() ||
+                (packageInfo.sourcePolicy != null && !flow.modern.canPublishFavoriteResult(book.identity))) return
+            complete(result)
+            val completed = mutationStatus
+            flow.remoteLibrary.refreshSelection(book)
+            if (mutationStatus !== completed || !current()) return
+            if (packageInfo.sourcePolicy == null ||
+                (flow.modern.localPublicationGeneration != publicationBefore && flow.modern.canNotifyLocalPublication(book.identity.sourceId))) onLibraryChanged()
         } catch (cancelled: CancellationException) {
-            abandonMutation(operation)
+            // A cancelled local refresh cannot undo a remote result already returned by the write.
+            settled?.let { complete(it) }
+            abandonMutation(working)
             throw cancelled
         } catch (_: Exception) {
-            RemoteMutationUiResult.Failure("remote-write-failed")
-        }
-        onLibraryChanged()
-        mutation = when (result) {
-            RemoteMutationUiResult.Confirmed -> DetailMutationStatus(operation, DetailMutationPhase.SUCCESS)
-            RemoteMutationUiResult.Unresolved ->
-                DetailMutationStatus(operation, DetailMutationPhase.ERROR, "remote-result-unresolved")
-            RemoteMutationUiResult.Cancelled ->
-                DetailMutationStatus(operation, DetailMutationPhase.ERROR, "remote-operation-cancelled")
-            is RemoteMutationUiResult.Failure ->
-                DetailMutationStatus(operation, DetailMutationPhase.ERROR, result.safeCode)
+            complete(settled ?: RemoteMutationUiResult.Failure("remote-write-failed"))
         }
     }
 
     private suspend fun mutate(operation: DetailMutationOperation, block: suspend () -> Unit) {
         if (mutation?.phase == DetailMutationPhase.WORKING) return
         retireLoadMutation()
-        mutation = DetailMutationStatus(operation, DetailMutationPhase.WORKING)
+        val working = DetailMutationStatus(operation, DetailMutationPhase.WORKING)
+        mutation = working
         try {
             block()
             onLibraryChanged()
-            mutation = DetailMutationStatus(operation, DetailMutationPhase.SUCCESS)
+            if (mutationStatus === working) mutation = DetailMutationStatus(operation, DetailMutationPhase.SUCCESS)
         } catch (cancelled: CancellationException) {
-            abandonMutation(operation)
+            abandonMutation(working)
             throw cancelled
         } catch (_: Exception) {
-            mutation = DetailMutationStatus(operation, DetailMutationPhase.ERROR, "local-write-failed")
+            if (mutationStatus === working) mutation = DetailMutationStatus(operation, DetailMutationPhase.ERROR, "local-write-failed")
         }
     }
 
     private fun isCurrent(generation: Long, book: SourceBookSummary): Boolean =
-        generation == requestGeneration && selectedBook?.identity == book.identity
+        !disposed && generation == requestGeneration && selectedBook?.identity == book.identity && requestOwner?.invoke() != false
+
+    private suspend fun startDirectoryRead(generation: Long, book: SourceBookSummary, owner: (() -> Boolean)?): DirectoryRead =
+        DirectoryRead(generation, book, owner, requireNotNull(currentCoroutineContext()[Job])).also { pendingDirectoryRead = it }
+
+    private fun finishDirectoryRead(read: DirectoryRead) {
+        if (pendingDirectoryRead === read) pendingDirectoryRead = null
+    }
+
+    private inner class DirectoryRead(
+        private val generation: Long,
+        private val book: SourceBookSummary,
+        private val owner: (() -> Boolean)?,
+        private val job: Job,
+    ) {
+        private val epoch = ++directoryRequestGeneration
+
+        fun isCurrent(): Boolean = !disposed && generation == requestGeneration && epoch == directoryRequestGeneration &&
+            selectedBook?.identity == book.identity && owner?.invoke() != false
+
+        fun isPending(): Boolean = job.isActive && isCurrent()
+    }
 
     private fun retireLoadMutation() {
         val token = loadMutation ?: return
@@ -698,6 +1124,10 @@ internal class SourceDetailRouteOwner(
         }
     }
 
+    private fun refreshStatus(token: DetailLoadMutationToken, failure: SourceBookState.Failure?): DetailMutationStatus =
+        if (failure == null) DetailMutationStatus(token.operation, DetailMutationPhase.SUCCESS)
+        else DetailMutationStatus(token.operation, DetailMutationPhase.ERROR, failure.diagnostic.safeCode)
+
     private fun completeLoadMutation(token: DetailLoadMutationToken?, status: DetailMutationStatus) {
         if (token == null || loadMutation != token) return
         loadMutation = null
@@ -706,11 +1136,21 @@ internal class SourceDetailRouteOwner(
         }
     }
 
-    private fun abandonMutation(operation: DetailMutationOperation) {
-        if (mutation?.operation == operation && mutation?.phase == DetailMutationPhase.WORKING) {
-            mutation = null
-        }
+    private fun abandonMutation(working: DetailMutationStatus) {
+        if (mutationStatus === working) mutation = null
     }
+
+    private class DetailLoad(
+        val selection: Long,
+        val job: Job,
+        val offlineOnly: Boolean,
+        val operation: DetailMutationOperation?,
+        val refreshMetadata: Boolean,
+        @Volatile var fetchingDetail: Boolean = refreshMetadata,
+        @Volatile var fetchingDirectory: Boolean = refreshMetadata,
+        @Volatile var generation: Long = 0L,
+        @Volatile var mutationToken: DetailLoadMutationToken? = null,
+    )
 
     private data class DetailLoadMutationToken(
         val generation: Long,
@@ -736,18 +1176,53 @@ internal class SourceDetailRouteOwner(
     }
 }
 
+internal fun sourceReaderImageRequest(
+    block: ReaderBlock.Image,
+    document: ReaderDocument,
+    chapter: SourceChapter,
+    packageRevision: String,
+    credentialRevision: String,
+    networkAdmission: (suspend () -> Unit)? = null,
+    admission: () -> Unit = {},
+): CoverRequest = CoverRequest(
+    sourceId = (document.identity.book as BookIdentity.Remote).sourceId,
+    packageRevision = packageRevision,
+    credentialRevision = credentialRevision,
+    transportUrl = (block.resource as ReaderResourceRef.RemoteHttps).url,
+    purpose = (block.resource as ReaderResourceRef.RemoteHttps).purpose,
+    referrerUrl = chapter.url,
+    targetWidthPx = 1080,
+    targetHeightPx = 2400,
+    fallback = FallbackSpec(block.altText ?: document.title, null),
+    mediaKind = MediaKind.READER_ILLUSTRATION,
+    sourceReference = org.tsuyomi.core.media.api.SourceMediaReference.Chapter(document, chapter,
+        networkAdmission = networkAdmission, admission = admission),
+)
+
 internal data class SourceReaderLoad(
+    val sourceOwner: () -> Boolean,
+    val imageOwner: (CoverRepository, String, String) -> Boolean,
     val document: ReaderDocument? = null,
     val restoredLocator: ReaderLocator? = null,
     val failure: SourceException? = null,
-)
+    val offlineOnly: Boolean = false,
+    /** Exact read authority; offline results retain credentials without requiring source enablement. */
+    val publication: (suspend (() -> Unit) -> Unit)? = null,
+) {
+    suspend fun publish(action: () -> Unit) {
+        val captured = publication
+        if (captured == null) action() else captured(action)
+    }
+}
 
 @Stable
 internal class SourceReaderRouteOwner(
     private val flow: SourceFlowController,
     private val savedState: SavedStateHandle,
 ) {
-    private val preparedResume = flow.consumePreparedResumeLoad()
+    private val preparedResume = flow.consumePreparedResumeLoad(savedState)?.takeIf { it.sourceOwner() }
+    private var mountedImageOwner = preparedResume?.imageOwner
+    private var mountedCompletionOwner = preparedResume?.sourceOwner
     var document: ReaderDocument? by mutableStateOf(preparedResume?.document)
         private set
     var loading: Boolean by mutableStateOf(false)
@@ -758,81 +1233,332 @@ internal class SourceReaderRouteOwner(
         private set
     var restorationGeneration: Long by mutableLongStateOf(0L)
         private set
-    var chapters: List<SourceChapter> by mutableStateOf(
-        (flow.directoryState as? SourceBookState.Content)?.value?.chapters.orEmpty(),
+    private var readerDirectory: SourceDirectory? by mutableStateOf(
+        flow.selectedBook?.identity?.let(flow::readerDirectory),
     )
-        private set
+    val chapters: List<SourceChapter> get() = readerDirectory?.chapters.orEmpty()
+    val directoryUnit: SourceDirectoryUnit get() = readerDirectory?.unit ?: SourceDirectoryUnit.CHAPTER
     var currentChapter: SourceChapter? by mutableStateOf(flow.selectedChapter)
         private set
     private var requestGeneration = 0L
+    private var directoryJob: Job? = null
     var documentGeneration: Long by mutableLongStateOf(0L)
         private set
     private var recordedMountedDocumentGeneration = -1L
-    private var imageContentGeneration = 0L
+    private var imageContentGeneration by mutableLongStateOf(0L)
     var imageStates: Map<String, CoverUiState> by mutableStateOf(emptyMap())
         private set
     private val imageJobs = mutableMapOf<String, Job>()
-    private var pendingLocator: ReaderLocator? = null
+    private val visibleImageIds = HashSet<String>()
+    val imageGeneration: Long get() = imageContentGeneration
+    private var pendingLocator: ReaderLocator? = preparedResume?.takeIf { it.document == null }?.restoredLocator
     private var pendingFragment: String? = null
-    private var requestedAdjacentChapter: SourceChapter? = null
+    var pendingChapter: SourceChapter? by mutableStateOf(null)
+        private set
+    var chapterSelectionGeneration: Long by mutableLongStateOf(0L)
+        private set
     private var pendingChapterEnd: Boolean? = null
     private var mountedBoundaryLocator: ReaderLocator? = null
-    private var prefetchedDocuments = ReaderDocumentCache(capacity = 3)
+    private val prefetchedResponses = ArrayDeque<Pair<SourceChapter, SourceReaderLoad>>(3)
+    private var prefetchedSourceOwner = preparedResume?.sourceOwner
     private var preloadJob: Job? = null
+    private var preloadingChapter: AdjacentChapterLoad? = null
+    private var handedOffChapter: AdjacentChapterLoad? = null
     private val preloadImageJobs = mutableMapOf<String, Job>()
     private var preloadContext: ReaderPreloadContext? = null
+    private var preloadTarget: SourceChapter? = null
+    private var preloadImagesStarted = false
     private var preloadGeneration = 0L
     private var activePackageRevision: String? = null
-    private var lastLoadOfflineOnly = false
+    private var routePackageOwner: (() -> Boolean)? = null
+    private var routeBookIdentity: BookIdentity.Remote? = null
+
+    private fun readerRouteCurrent(): Boolean? = routePackageOwner?.let {
+        it() && flow.selectedBook?.identity == routeBookIdentity
+    }
+    var sourceReady: Boolean by mutableStateOf(false)
+        private set
+    private var mountedDocumentOfflineOnly = preparedResume?.offlineOnly ?: savedState.get<Boolean>(ReaderOfflineKey) ?: false
+    fun requireExplicitRead() {
+        if (document == null && failure == null) failure = SourceException(SourceErrorCode.EXTENSION_CANCELLED,
+            SourceDiagnostic("native-read-return", "source-native-read", "cancelled"))
+    }
+
+    fun sourceUnavailable() {
+        beginRequest()
+        routePackageOwner = null
+        routeBookIdentity = null
+        sourceReady = false
+        activePackageRevision = null
+        cancelPreload()
+        replaceDocument(null)
+        prefetchedResponses.clear()
+        prefetchedSourceOwner = null
+        restoredLocator = null
+        readerDirectory = null
+        currentChapter = null
+        pendingChapter = null
+        pendingLocator = null
+        pendingFragment = null
+        pendingChapterEnd = null
+        loading = false
+        failure = SourceException(SourceErrorCode.EXTENSION_RUNTIME_FAILURE,
+            SourceDiagnostic("reader-source-unavailable", "reader-restore", "requested-source-unavailable"))
+    }
+
     suspend fun restore(packageInfo: VerifiedHxpPackage) {
-        val packageRevision = packageInfo.packageSha256
-        if (activePackageRevision != null && activePackageRevision != packageRevision) {
-            cancelPreload()
-            prefetchedDocuments = ReaderDocumentCache(capacity = 3)
+        val sourceId = savedState.get<String>(ReaderSourceIdKey)
+        val packageSha = savedState.get<String>(ReaderPackageShaKey)
+        val grant = savedState.get<String>(ReaderGrantKey)
+        val handover = savedState.get<String>(ReaderHandoverGenerationKey)
+        val summary = savedState.get<String>(ReaderSummaryKey)
+        val chapterBytes = savedState.get<ByteArray>(ReaderChapterKey)
+        if (sourceId != packageInfo.manifest.sourceId.value || packageSha != packageInfo.packageSha256 ||
+            grant != packageInfo.effectiveGrantFingerprint.orEmpty() || summary == null || chapterBytes == null ||
+            !SourceGatewayFactory.admitsSavedNavigation(flow.applicationContext, packageInfo, handover)) {
+            sourceUnavailable()
+            return
         }
-        activePackageRevision = packageRevision
-        flow.restoreFor(SourceRestorationTarget.READER, packageInfo)
-        currentChapter = flow.selectedChapter
+        val samePackage = activePackageRevision == packageSha
+        val previousRouteCurrent = readerRouteCurrent()
+        if (samePackage && previousRouteCurrent == true &&
+            (pendingChapter ?: currentChapter) == flow.selectedChapter) return
+        val previousPackageOwner = routePackageOwner
+        val previousDirectory = readerDirectory.takeIf { samePackage }
+        if (previousRouteCurrent == false || (activePackageRevision != null && !samePackage)) {
+            readerDirectory = null
+        }
+        val generation = beginRequest()
+        savedState.remove<String>(NativeReadSessionOnlyKey)
+        clearReadVerification()
+        sourceReady = false
+        loading = true
+        try {
+            val selection = withContext(Dispatchers.IO) {
+                val book = SourceValueCodec.decodeSummary(Json.parseToJsonElement(summary).jsonObject)
+                require(book.identity.sourceId == sourceId)
+                SourceFlowSnapshot(book, SourceValueCodec.decodeReaderChapter(chapterBytes, book.identity), handover)
+            }
+            currentCoroutineContext().ensureActive()
+            if (generation != requestGeneration) return
+            if (readerDirectory?.bookIdentity != selection.book.identity) readerDirectory = null
+            if (document?.identity?.let { it.book == selection.book.identity && it.contentId == selection.chapter?.chapterId } != true ||
+                prefetchedSourceOwner?.invoke() != true) {
+                cancelPreload()
+                replaceDocument(null)
+                prefetchedResponses.clear()
+                prefetchedSourceOwner = null
+                restoredLocator = null
+            }
+            flow.restoreFor(SourceRestorationTarget.READER, packageInfo, selection)
+            currentCoroutineContext().ensureActive()
+            if (generation != requestGeneration) return
+            val current = flow.controlledBrowserOwner(packageInfo)
+            if (!current() || flow.selectedBook?.identity != selection.book.identity || flow.selectedChapter != selection.chapter) {
+                sourceUnavailable()
+                return
+            }
+            val previousSessionCurrent = previousPackageOwner?.invoke()
+            if (previousSessionCurrent == false) readerDirectory = null
+            routePackageOwner = current
+            routeBookIdentity = selection.book.identity
+            activePackageRevision = packageSha
+            if (document == null) currentChapter = selection.chapter
+            selection.chapter?.let { chapter ->
+                // A retargeted selection retires the old rows, not the same book's admitted unit.
+                val retainedUnit = previousDirectory?.takeIf {
+                    it.bookIdentity == selection.book.identity && previousSessionCurrent == true
+                }?.unit
+                updateDirectory(selection.book, chapter, flow.readerDirectory(selection.book.identity), retainedUnit)
+            }
+            sourceReady = true
+            loading = false
+            failure = null
+        } catch (cancelled: CancellationException) {
+            if (generation == requestGeneration) loading = false
+            throw cancelled
+        } catch (error: SourceException) {
+            if (generation == requestGeneration) { sourceUnavailable(); failure = error }
+        } catch (_: IllegalArgumentException) {
+            if (generation == requestGeneration) sourceUnavailable()
+        } catch (_: IllegalStateException) {
+            if (generation == requestGeneration) sourceUnavailable()
+        }
+    }
+
+    private fun admitReaderRoute(): Boolean {
+        if (savedState.get<String>(ReaderSourceIdKey) != null && readerRouteCurrent() != true) {
+            sourceUnavailable()
+            return false
+        }
+        return true
+    }
+
+    private fun rememberChapter(chapter: SourceChapter) {
+        if (savedState.get<String>(ReaderSourceIdKey) == null) return
+        val book = flow.selectedBook ?: return
+        savedState[ReaderChapterKey] = SourceValueCodec.encodeDirectory(SourceDirectory(book.identity, listOf(chapter)))
     }
 
 
-    suspend fun load(offlineOnly: Boolean = false) {
-        val book = flow.selectedBook ?: return
-        val chapter = requestedAdjacentChapter ?: currentChapter ?: flow.selectedChapter ?: return
-        val generation = ++requestGeneration
-        lastLoadOfflineOnly = offlineOnly
+    suspend fun load(offlineOnly: Boolean = mountedDocumentOfflineOnly, refresh: Boolean = false): Unit = coroutineScope {
+        if (!admitReaderRoute()) return@coroutineScope
+        val book = flow.selectedBook ?: return@coroutineScope
+        val chapter = pendingChapter ?: currentChapter ?: flow.selectedChapter ?: return@coroutineScope
+        if (pendingChapterEnd == null && flow.selectedChapter != chapter) return@coroutineScope
+        val handoff = handedOffChapter?.takeIf {
+            !offlineOnly && !refresh && !it.awaited && it.book == book.identity && it.chapter == chapter &&
+                it.selection == flow.selectionGeneration
+        }
+        val generation = beginRequest(handoff)
+        handoff?.awaited = true
+        val selection = flow.selectionGeneration
+        fun current() = isCurrent(generation, book, chapter) && flow.selectionGeneration == selection
+        if (document?.identity?.book?.let { it != book.identity } == true) replaceDocument(null)
+        if (document == null) updateDirectory(book, chapter, flow.readerDirectory(book.identity))
+        savedState.remove<String>(NativeReadSessionOnlyKey)
         loading = true
         failure = null
+        if (offlineOnly || refresh) cancelPreload()
+        if (offlineOnly) {
+            imageContentGeneration++
+            imageJobs.values.forEach(Job::cancel)
+            imageJobs.clear()
+            visibleImageIds.clear()
+            imageStates = emptyMap()
+        }
+        // Capture completed reuse before foreground admission so a disabled attempt can evict it too.
+        var prefetched = if (handoff == null && !refresh && !offlineOnly) cachedResponse(book, chapter) else null
         try {
-            val directory = (flow.directoryState as? SourceBookState.Content)
-                ?.takeIf { it.value.bookIdentity == book.identity }
-                ?: flow.requestDirectory(book, offlineOnly)
-            if (!isCurrent(generation, book, chapter)) return
-            chapters = (directory as? SourceBookState.Content)?.value?.chapters.orEmpty()
-                .ifEmpty { listOf(chapter) }
-            val prefetched = prefetchedDocuments.get(DocumentIdentity(book.identity, chapter.chapterId))
-            val result = flow.requestChapter(
-                book = book,
-                chapter = chapter,
-                offlineOnly = offlineOnly,
-                prefetchedDocument = prefetched,
-            )
-            if (!isCurrent(generation, book, chapter)) return
-            applyLoadResult(result, book, chapter, generation)
+            val result = if (handoff == null) {
+                flow.requestChapter(book, chapter, offlineOnly, prefetched, refresh)
+            } else {
+                flow.requestChapter(book, chapter, offlineOnly, prefetchedLoad = null, refresh = refresh) {
+                    if (!current()) throw CancellationException("Reader request retired")
+                    val requireLease = requireNotNull(handoff.requireLease)
+                    requireLease()
+                    val outcome = handoff.task.await() ?: throw CancellationException("Reader prefetch retired")
+                    prefetched = outcome
+                    requireLease()
+                    if (!current()) throw CancellationException("Reader request retired")
+                    outcome
+                }
+            }
+
+            if (handoff != null && handedOffChapter === handoff) retireChapterHandoff()
+            if (result.failure != null) prefetchedResponses.removeAll { it.second === prefetched }
+            if (!current()) return@coroutineScope
+            applyLoadResult(result, book, chapter, ::current, layoutPrepared = result.document === prefetched?.document)
+            if (!isCurrent(generation, book, chapter) || failure != null || result.document == null ||
+                document !== result.document || flow.selectedChapter != chapter || !result.sourceOwner()) return@coroutineScope
+
+            hydrateDirectory(book, chapter, offlineOnly, generation, result.sourceOwner)
         } catch (cancelled: CancellationException) {
-            if (isCurrent(generation, book, chapter)) loading = false
+            // Reject this attempt without replay, but let a later explicit read acquire fresh authority.
+            prefetchedResponses.removeAll { it.second === prefetched }
+            if (handoff != null && current() && failure == null) {
+                currentCoroutineContext().ensureActive()
+                failure = retiredReaderPublication()
+            }
             throw cancelled
+        } finally {
+            if (handoff != null && handedOffChapter === handoff) retireChapterHandoff()
+            if (generation == requestGeneration) loading = false
         }
     }
+
+    suspend fun hydratePreparedDirectory(): Unit = coroutineScope {
+        val prepared = preparedResume ?: return@coroutineScope
+        if (!sourceReady || prepared.document == null || document !== prepared.document || loading || pendingChapter != null)
+            return@coroutineScope
+        val book = flow.selectedBook ?: return@coroutineScope
+        val chapter = currentChapter ?: return@coroutineScope
+        hydrateDirectory(book, chapter, prepared.offlineOnly, requestGeneration, prepared.sourceOwner)
+    }
+
+    private fun CoroutineScope.hydrateDirectory(
+        book: SourceBookSummary, chapter: SourceChapter, offlineOnly: Boolean, generation: Long, sourceOwner: () -> Boolean,
+    ) {
+        val mountedSelection = flow.selectionGeneration
+        fun current() = isCurrent(generation, book, chapter) &&
+            flow.selectionGeneration == mountedSelection && sourceOwner()
+        if (!current() || flow.selectedChapter != chapter || directoryJob?.isActive == true) return
+        val directory = compatibleDirectory(book, chapter, flow.readerDirectory(book.identity))
+        updateDirectory(book, chapter, directory)
+        if (directory != null || readerDirectory?.complete == true) return
+        // Do not let an auxiliary TOC contend with the target body or its native directory proof.
+        val hydration = launch(start = CoroutineStart.LAZY) {
+            try {
+                val hydrated = flow.requestReaderDirectory(book, chapter, offlineOnly, ::current)
+                currentCoroutineContext().ensureActive()
+                if (current()) compatibleDirectory(book, chapter, hydrated)?.let {
+                    val hadUrl = admittedChapter(chapter).url.isNotBlank()
+                    readerDirectory = it
+                    val resolved = admittedChapter(chapter)
+                    if (!hadUrl && resolved.url.isNotBlank()) {
+                        rememberChapter(resolved)
+                        if (!offlineOnly) {
+                            // Re-observe visible images once their exact source referrer is known.
+                            imageContentGeneration++
+                            imageJobs.values.forEach(Job::cancel)
+                            imageJobs.clear()
+                            visibleImageIds.clear()
+                            imageStates = emptyMap()
+                        }
+                    }
+                }
+            } finally {
+                if (directoryJob === coroutineContext[Job]) directoryJob = null
+            }
+        }
+        directoryJob = hydration
+        hydration.start()
+    }
+
+    private fun admittedChapter(chapter: SourceChapter, directory: SourceDirectory? = readerDirectory): SourceChapter =
+        if (chapter.url.isNotBlank()) chapter else directory?.chapters?.firstOrNull {
+            it.chapterId == chapter.chapterId && it.url.isNotBlank()
+        } ?: chapter
+
+    private fun compatibleDirectory(book: SourceBookSummary, chapter: SourceChapter, directory: SourceDirectory?) =
+        directory?.takeIf { it.bookIdentity == book.identity && it.chapters.any { row -> row.chapterId == chapter.chapterId } }
+
+    private fun updateDirectory(
+        book: SourceBookSummary,
+        chapter: SourceChapter,
+        directory: SourceDirectory?,
+        retainedUnit: SourceDirectoryUnit? = null,
+    ) {
+        val retained = readerDirectory?.takeIf { it.bookIdentity == book.identity }
+        readerDirectory = compatibleDirectory(book, chapter, directory) ?: compatibleDirectory(book, chapter, retained)
+            ?: SourceDirectory(book.identity, listOf(chapter), retained?.unit ?: retainedUnit ?: SourceDirectoryUnit.CHAPTER, complete = false)
+    }
+
     suspend fun acceptVerifiedChapterResult() {
-        val result = flow.consumeVerifiedChapterLoad() ?: return
-        val book = flow.selectedBook ?: return
-        val chapter = requestedAdjacentChapter ?: currentChapter ?: flow.selectedChapter ?: return
-        if (result.document?.let { it.identity.book != book.identity || it.identity.contentId != chapter.chapterId } == true) return
-        val generation = ++requestGeneration
-        chapters = (flow.directoryState as? SourceBookState.Content)?.value?.chapters.orEmpty()
-            .ifEmpty { listOf(chapter) }
-        applyLoadResult(result, book, chapter, generation)
+        val result = flow.consumeVerifiedChapterLoad()
+        fun reject() {
+            loading = false
+            failure = SourceException(SourceErrorCode.EXTENSION_CANCELLED,
+                SourceDiagnostic("verified-chapter-retired", "reader-publication", "read-authority-retired"))
+            savedState[NativeReadSessionOnlyKey] = savedState.get<String>(ReaderPackageShaKey)
+        }
+        val book = flow.selectedBook
+        val chapter = pendingChapter ?: currentChapter ?: flow.selectedChapter
+        if (result == null || book == null || chapter == null ||
+            result.document?.let { it.identity.book != book.identity || it.identity.contentId != chapter.chapterId } == true) {
+            reject()
+            return
+        }
+        val generation = beginRequest()
+        val selection = flow.selectionGeneration
+        fun current() = isCurrent(generation, book, chapter) && flow.selectionGeneration == selection
+        updateDirectory(book, chapter, flow.readerDirectory(book.identity))
+        try {
+            applyLoadResult(result, book, chapter, ::current)
+        } catch (cancelled: CancellationException) {
+            if (isCurrent(generation, book, chapter)) reject()
+            throw cancelled
+        }
     }
 
 
@@ -842,50 +1568,66 @@ internal class SourceReaderRouteOwner(
 
     suspend fun selectAdjacentChapter(chapter: SourceChapter, end: Boolean) {
         selectChapter(chapter, fragment = null, adjacentEnd = end)
-        if (requestedAdjacentChapter == chapter) load()
+        if (pendingChapter == chapter) load()
     }
     val verificationChapter: SourceChapter?
-        get() = requestedAdjacentChapter ?: currentChapter ?: flow.selectedChapter
+        get() = loadTargetChapter?.let { chapter ->
+            val directory = flow.selectedBook?.identity?.let(flow::readerDirectory)
+            admittedChapter(chapter, directory ?: readerDirectory).takeIf { it.url.isNotBlank() }
+        }
+    val loadTargetChapter: SourceChapter? get() = pendingChapter ?: currentChapter ?: flow.selectedChapter
 
 
     fun dismissFailure() { failure = null }
+    fun clearReadVerification() {
+        val current = failure ?: return
+        if (current.nativeReadVerification() != null) failure = SourceException(current.code, current.diagnostic)
+    }
+    fun revalidateReadVerification() {
+        if (failure?.nativeReadVerification() != null && readerRouteCurrent() != true) clearReadVerification()
+    }
 
     private suspend fun selectChapter(chapter: SourceChapter, fragment: String?, adjacentEnd: Boolean? = null) {
+        if (!admitReaderRoute()) return
         val book = flow.selectedBook ?: return
         currentCoroutineContext().ensureActive()
-        val generation = ++requestGeneration
+        val generation = beginRequest()
+        // Claim before preparing the target, which advances the flow's selection generation.
+        val handoff = claimChapterPreload(book, chapter)
+        savedState.remove<String>(NativeReadSessionOnlyKey)
+        clearReadVerification()
         savedState.remove<String>(PendingBookmarkKey)
         pendingLocator = null
         pendingFragment = null
-        requestedAdjacentChapter = null
+        pendingChapter = null
         pendingChapterEnd = adjacentEnd
         mountedBoundaryLocator = null
         if (adjacentEnd != null) {
             loading = true
             failure = null
-            cancelPreload()
         }
         try {
-            if (adjacentEnd == null) flow.prepareChapter(chapter)
+            if (adjacentEnd == null) prepareChapter(chapter, handoff)
             currentCoroutineContext().ensureActive()
         } catch (cancelled: CancellationException) {
-            if (generation == requestGeneration && adjacentEnd != null) loading = false
+            if (generation == requestGeneration) {
+                retireChapterHandoff()
+                loading = false
+            }
             throw cancelled
         }
         if (generation != requestGeneration || flow.selectedBook?.identity != book.identity ||
             (adjacentEnd == null && flow.selectedChapter != chapter)
-        ) return
-        if (adjacentEnd != null) {
-            requestedAdjacentChapter = chapter
-            loading = true
-        } else {
-            currentChapter = chapter
-            replaceDocument(null)
-            restoredLocator = null
-            loading = false
+        ) {
+            if (handedOffChapter === handoff) retireChapterHandoff()
+            return
         }
+        pendingChapter = chapter
+        if (adjacentEnd == null) rememberChapter(chapter)
+        loading = adjacentEnd != null
         failure = null
         pendingFragment = fragment
+        chapterSelectionGeneration++
     }
 
     suspend fun navigateLink(target: ReaderLinkTarget.Internal) {
@@ -903,17 +1645,23 @@ internal class SourceReaderRouteOwner(
     }
 
     private suspend fun selectLocator(locator: ReaderLocator, bookmarkKey: String?) {
+        if (!admitReaderRoute()) return
         val book = flow.selectedBook ?: return
         if (locator.document.book != book.identity) return
-        val generation = ++requestGeneration
+        val isMountedTarget = document?.identity == locator.document
+        val chapter = if (isMountedTarget) null else readerDirectory?.takeIf { it.bookIdentity == book.identity }
+            ?.chapters?.firstOrNull { it.chapterId == locator.document.contentId }
+        // A locator within the mounted chapter, or one not yet in the TOC, does not replace the read.
+        val generation = if (chapter != null || directoryJob?.isActive != true) beginRequest() else requestGeneration
         pendingFragment = null
-        requestedAdjacentChapter = null
+        pendingChapter = null
         pendingChapterEnd = null
         mountedBoundaryLocator = null
-        cancelPreload()
-        val loaded = document
-        if (loaded?.identity?.book == book.identity && loaded.identity.contentId == locator.document.contentId
-        ) {
+        val handoff = if (chapter == null) {
+            cancelPreload()
+            null
+        } else claimChapterPreload(book, chapter)
+        if (isMountedTarget) {
             restoredLocator = locator
             restorationGeneration++
             documentGeneration++
@@ -923,12 +1671,9 @@ internal class SourceReaderRouteOwner(
             loading = false
             return
         }
-        val chapter = chapters.firstOrNull { it.chapterId == locator.document.contentId }
         if (chapter == null) {
             savedState.remove<String>(PendingBookmarkKey)
             pendingLocator = null
-            replaceDocument(null)
-            restoredLocator = null
             loading = false
             failure = bookmarkUnavailable()
             return
@@ -940,21 +1685,59 @@ internal class SourceReaderRouteOwner(
             savedState[PendingBookmarkKey] = bookmarkKey
             pendingLocator = null
         }
-        flow.prepareChapter(chapter)
-        if (generation != requestGeneration || flow.selectedBook?.identity != book.identity) return
-        currentChapter = chapter
-        replaceDocument(null)
-        restoredLocator = null
+        try {
+            prepareChapter(chapter, handoff)
+            currentCoroutineContext().ensureActive()
+        } catch (cancelled: CancellationException) {
+            if (generation == requestGeneration) {
+                retireChapterHandoff()
+                loading = false
+            }
+            throw cancelled
+        }
+        if (generation != requestGeneration || flow.selectedBook?.identity != book.identity || flow.selectedChapter != chapter) {
+            if (handedOffChapter === handoff) retireChapterHandoff()
+            return
+        }
+        pendingChapter = chapter
+        rememberChapter(chapter)
         failure = null
         loading = true
         load()
     }
 
+    /** Ordinary and verified results share rejection recovery without replacing their read authority. */
     private suspend fun applyLoadResult(
         result: SourceReaderLoad,
         book: SourceBookSummary,
         chapter: SourceChapter,
-        generation: Long,
+        current: () -> Boolean,
+        layoutPrepared: Boolean = false,
+    ) {
+        try {
+            if (!layoutPrepared) result.document?.let { precomputeReaderLayoutItems(flow.applicationContext, it) }
+            if (!current()) return
+            publishLoadResult(result, book, chapter, current)
+        } catch (cancelled: CancellationException) {
+            if (current()) {
+                loading = false
+                currentCoroutineContext().ensureActive()
+                if (result.sourceOwner()) {
+                    failure = retiredReaderPublication()
+                }
+            }
+            throw cancelled
+        }
+    }
+
+    private fun retiredReaderPublication() = SourceException(SourceErrorCode.EXTENSION_CANCELLED,
+        SourceDiagnostic("reader-publication-retired", "reader-publication", "read-authority-retired"))
+
+    private suspend fun publishLoadResult(
+        result: SourceReaderLoad,
+        book: SourceBookSummary,
+        chapter: SourceChapter,
+        current: () -> Boolean,
     ) {
         val bookmarkKey = savedState.get<String>(PendingBookmarkKey)
         val bookmark = if (bookmarkKey != null && result.document != null) {
@@ -989,38 +1772,53 @@ internal class SourceReaderRouteOwner(
         }
         val pendingTarget = bookmarkKey != null || pendingLocator != null || fragment != null || pendingChapterEnd != null
         val targetLocator = boundaryLocator ?: bookmark ?: sessionLocator ?: linkLocator
-        if (!isCurrent(generation, book, chapter)) return
+        if (!current()) return
+        currentCoroutineContext().ensureActive()
+        if (result.document != null && !result.sourceOwner()) throw CancellationException("Reader document owner retired")
         if (pendingTarget && result.document != null && targetLocator == null) {
             failure = bookmarkUnavailable()
             loading = false
             return
         }
-        result.document?.let(prefetchedDocuments::put)
-        if (result.document == null && requestedAdjacentChapter != null) {
+        val commitAdjacentSelection = result.document != null && pendingChapterEnd != null
+        val context = currentCoroutineContext()
+        result.publish {
+            context.ensureActive()
+            if (!current()) throw CancellationException("Reader request retired")
+            if ((result.document != null || result.publication != null) && !result.sourceOwner())
+                throw CancellationException("Reader result owner retired")
+            if (result.document == null && document?.identity?.book == book.identity) {
+                failure = result.failure
+                loading = false
+                return@publish
+            }
+            if (result.document != null) {
+                if (prefetchedSourceOwner?.invoke() != true) prefetchedResponses.clear()
+                prefetchedSourceOwner = result.sourceOwner
+                cacheResponse(chapter, result)
+            }
+            replaceDocument(result.document, if (result.document != null) result.offlineOnly else mountedDocumentOfflineOnly)
+            restoredLocator = targetLocator ?: result.restoredLocator
+            if (result.document != null) {
+                mountedImageOwner = result.imageOwner
+                mountedCompletionOwner = result.sourceOwner
+                mountedBoundaryLocator = boundaryLocator
+                currentChapter = chapter
+                rememberChapter(chapter)
+                pendingChapter = null
+                pendingChapterEnd = null
+                restorationGeneration++
+                savedState.remove<String>(PendingBookmarkKey)
+                pendingLocator = null
+                pendingFragment = null
+            }
             failure = result.failure
             loading = false
-            return
         }
-        val admittedAdjacent = result.document != null && requestedAdjacentChapter != null
-        if (admittedAdjacent) currentCoroutineContext().ensureActive()
-        replaceDocument(result.document)
-        restoredLocator = targetLocator ?: result.restoredLocator
-        if (result.document != null) {
-            mountedBoundaryLocator = boundaryLocator
-            currentChapter = chapter
-            requestedAdjacentChapter = null
-            pendingChapterEnd = null
-            restorationGeneration++
-            savedState.remove<String>(PendingBookmarkKey)
-            pendingLocator = null
-            pendingFragment = null
-        }
-        failure = result.failure
-        loading = false
-        if (admittedAdjacent) {
+        if (commitAdjacentSelection) {
             // The mounted document and boundary have committed; cancellation must not split durable selection from them.
             withContext(NonCancellable) {
-                if (isCurrent(generation, book, chapter)) flow.prepareChapter(chapter)
+                if (current() && result.sourceOwner()) flow.prepareChapter(chapter)
             }
         }
     }
@@ -1040,7 +1838,12 @@ internal class SourceReaderRouteOwner(
         silentFailure: Boolean = false,
     ) {
         val currentDocument = document ?: return
+        if (loading) return
         if (currentDocument.blocks.none { block in it.nestedBlocks() }) return
+        if (!silentFailure) {
+            visibleImageIds += block.blockId
+            preloadImageJobs.remove(block.blockId)
+        }
         if (retry) {
             imageJobs.remove(block.blockId)?.cancel()
             imageStates = imageStates - block.blockId
@@ -1051,39 +1854,72 @@ internal class SourceReaderRouteOwner(
             return
         }
         if (repository == null || packageRevision.isNullOrBlank() || credentialRevision.isNullOrBlank()) return
-        val book = currentDocument.identity.book as? BookIdentity.Remote ?: return
-        val resource = block.resource as? ReaderResourceRef.RemoteHttps ?: return
+        if (block.resource !is ReaderResourceRef.RemoteHttps) return
         val expectedGeneration = imageContentGeneration
-        val chapter = currentChapter ?: return
-        val request = CoverRequest(
-            sourceId = book.sourceId,
-            packageRevision = packageRevision,
-            credentialRevision = credentialRevision,
-            transportUrl = resource.url,
-            referrerUrl = chapter.url,
-            targetWidthPx = 1080,
-            targetHeightPx = 2400,
-            fallback = FallbackSpec(block.altText ?: currentDocument.title, null),
-            mediaKind = MediaKind.READER_ILLUSTRATION,
-        )
-        imageJobs[block.blockId] = scope.launch {
-            try {
-                repository.observe(request).collect { state ->
-                    if (imageContentGeneration == expectedGeneration && document?.identity == currentDocument.identity) {
-                        imageStates = if (silentFailure && state is CoverUiState.Failed) {
-                            imageStates - block.blockId
-                        } else {
-                            imageStates + (block.blockId to state)
-                        }
-                    }
+        val chapter = currentChapter?.let { admittedChapter(it) } ?: return
+        val offlineOnly = mountedDocumentOfflineOnly || chapter.url.isBlank()
+        val owner = mountedImageOwner ?: return
+        fun current() = imageContentGeneration == expectedGeneration && document === currentDocument &&
+            owner(repository, packageRevision, credentialRevision)
+        val request = sourceReaderImageRequest(block, currentDocument, chapter, packageRevision, credentialRevision) {
+            if (!current()) throw CancellationException("Reader image owner retired")
+        }
+        val imageJob = scope.launch(start = CoroutineStart.LAZY) {
+            val context = currentCoroutineContext()
+            fun publish(state: CoverUiState) {
+                context.ensureActive()
+                if (!current()) throw CancellationException("Reader image owner retired")
+                imageStates = if (silentFailure && block.blockId !in visibleImageIds && state is CoverUiState.Failed) {
+                    imageStates - block.blockId
+                } else {
+                    imageStates + (block.blockId to state)
                 }
+            }
+            try {
+                currentCoroutineContext().ensureActive()
+                if (!current()) throw CancellationException("Reader image owner retired")
+                if (offlineOnly) {
+                    val image = repository.readOffline(request) {
+                        if (!current()) throw CancellationException("Reader offline image retired")
+                    }
+                    currentCoroutineContext().ensureActive()
+                    publish(image ?: CoverUiState.Failed(CoverFailureReason.NETWORK, request.fallback))
+                } else repository.observe(request).collect(::publish)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                if (!silentFailure) throw error
-                if (imageContentGeneration == expectedGeneration && document?.identity == currentDocument.identity) imageStates = imageStates - block.blockId
+                if (offlineOnly) publish(CoverUiState.Failed(CoverFailureReason.RESPONSE_REJECTED, request.fallback))
+                else {
+                    if (!silentFailure) throw error
+                    if (current()) {
+                        if (block.blockId in visibleImageIds) publish(CoverUiState.Failed(CoverFailureReason.RESPONSE_REJECTED, request.fallback))
+                        else imageStates = imageStates - block.blockId
+                    }
+                }
             }
         }
+        // Observation may re-enter visibility/navigation on Main.immediate; ownership must already exist.
+        imageJobs[block.blockId] = imageJob
+        if (silentFailure && block.blockId !in visibleImageIds) preloadImageJobs[block.blockId] = imageJob
+        imageJob.start()
+    }
+    fun hideImage(block: ReaderBlock.Image, expectedImageGeneration: Long) {
+        if (imageContentGeneration != expectedImageGeneration) return
+        visibleImageIds.remove(block.blockId)
+        preloadImageJobs.remove(block.blockId)
+        imageJobs.remove(block.blockId)?.cancel()
+        imageStates = imageStates - block.blockId
+    }
+
+
+    fun completionOwner(chapterId: String, expectedGeneration: Long): (() -> Boolean)? {
+        val mounted = mountedCompletionOwner ?: return null
+        val identity = document?.identity?.book ?: return null
+        if (documentGeneration != expectedGeneration || document?.identity?.contentId != chapterId || loading || !mounted()) {
+            return null
+        }
+        // Once completion is emitted for the settled chapter, starting the next chapter must not drop it.
+        return { mounted() && flow.selectedBook?.identity == identity }
     }
 
     suspend fun saveProgress(
@@ -1146,18 +1982,29 @@ internal class SourceReaderRouteOwner(
         }
     }
 
+    val adjacentPreloadChapter: SourceChapter?
+        get() {
+            val chapterId = currentChapter?.chapterId ?: return null
+            val rows = chapters
+            val index = rows.indexOfFirst { it.chapterId == chapterId }
+            return if (index >= 0) rows.getOrNull(index + 1) else null
+        }
+
     fun preloadAdjacent(
         scope: CoroutineScope,
         enabled: Boolean,
         repository: CoverRepository?,
         packageRevision: String?,
         credentialRevision: String?,
-        settleDelayMillis: Long = 600L,
+        settleDelayMillis: Long = 1_500L,
     ) {
         val activeDocument = document
         val book = flow.selectedBook
         val chapter = currentChapter
-        if (!enabled || lastLoadOfflineOnly || settleDelayMillis < 0L || activeDocument == null || book == null || chapter == null) {
+        val sourceOwner = prefetchedSourceOwner
+        if (!enabled || loading || pendingChapter != null || handedOffChapter != null || mountedDocumentOfflineOnly ||
+            settleDelayMillis < 0L || activeDocument == null || book == null || chapter == null ||
+            sourceOwner == null || !sourceOwner()) {
             cancelPreload()
             return
         }
@@ -1170,65 +2017,119 @@ internal class SourceReaderRouteOwner(
             packageRevision = packageRevision,
             credentialRevision = credentialRevision,
         )
-        if (preloadContext == context) return
-        cancelPreload()
-        preloadContext = context
-        val preloadToken = preloadGeneration
-        val chapterIndex = chapters.indexOfFirst { it.chapterId == chapter.chapterId }
-        val nextChapter = chapterIndex.takeIf { it >= 0 }?.let { chapters.getOrNull(it + 1) }
-        preloadJob = scope.launch {
-            if (settleDelayMillis > 0L) delay(settleDelayMillis)
-            if (!isPreloadCurrent(preloadToken, expectedDocumentGeneration, activeDocument, book, chapter)) return@launch
-
-            activeDocument.blocks.asSequence()
-                .flatMap { it.nestedBlocks().asSequence() }
-                .filterIsInstance<ReaderBlock.Image>()
-                .filter { image ->
-                    !imageStates.containsKey(image.blockId) && imageJobs[image.blockId]?.isActive != true
-                }
-                .take(MaxPrefetchedImages)
-                .forEach { image ->
-                    loadImage(
-                        block = image,
-                        repository = repository,
-                        packageRevision = packageRevision,
-                        credentialRevision = credentialRevision,
-                        scope = scope,
-                        silentFailure = true,
-                    )
-                    imageJobs[image.blockId]?.let { preloadImageJobs[image.blockId] = it }
-                }
-
-            val adjacent = nextChapter ?: return@launch
-            if (prefetchedDocuments.get(DocumentIdentity(book.identity, adjacent.chapterId)) != null) {
-                return@launch
-            }
-            val prefetched = flow.prefetchChapter(book, adjacent) ?: return@launch
-            if (isPreloadCurrent(preloadToken, expectedDocumentGeneration, activeDocument, book, chapter)) {
-                prefetchedDocuments.put(prefetched)
-            }
+        val adjacent = adjacentPreloadChapter
+        if (preloadContext != context) {
+            cancelPreload()
+            preloadContext = context
+        } else {
+            if (preloadTarget == adjacent) return
+            // Retarget the chapter work without renewing the current document's image budget.
+            preloadGeneration++
+            preloadJob?.cancel()
+            preloadingChapter = null
         }
+        preloadTarget = adjacent
+        if (adjacent == null && preloadImagesStarted) {
+            preloadJob = null
+            return
+        }
+        val preloadToken = preloadGeneration
+        fun current() = preloadToken == preloadGeneration &&
+            expectedDocumentGeneration == documentGeneration && document == activeDocument &&
+            flow.selectedBook?.identity == book.identity && currentChapter?.chapterId == chapter.chapterId && sourceOwner()
+        val candidate = adjacent?.let { AdjacentChapterLoad(book.identity, it, flow.selectionGeneration, sourceOwner) }
+        fun targetCurrent() = current() && adjacentPreloadChapter == adjacent &&
+            candidate?.selection == flow.selectionGeneration
+
+        val task = scope.async(start = CoroutineStart.LAZY) {
+            if (settleDelayMillis > 0L) delay(settleDelayMillis)
+            if (!current()) return@async null
+
+            if (!preloadImagesStarted) {
+                preloadImagesStarted = true
+                activeDocument.blocks.asSequence()
+                    .flatMap { it.nestedBlocks().asSequence() }
+                    .filterIsInstance<ReaderBlock.Image>()
+                    .filter { image ->
+                        !imageStates.containsKey(image.blockId) && imageJobs[image.blockId]?.isActive != true
+                    }
+                    .take(MaxPrefetchedImages)
+                    .forEach { image ->
+                        if (!current()) return@async null
+                        loadImage(
+                            block = image,
+                            repository = repository,
+                            packageRevision = packageRevision,
+                            credentialRevision = credentialRevision,
+                            scope = scope,
+                            silentFailure = true,
+                        )
+                    }
+            }
+
+            if (adjacent == null || candidate == null || !targetCurrent() || cachedResponse(book, adjacent) != null) return@async null
+            // Only a body already being prepared can be adopted; a queued settle delay never delays an explicit read.
+            val prefetched = flow.prefetchChapter(book, adjacent, selectionOwner = {
+                flow.selectedBook?.identity == candidate.book && candidate.selection == flow.selectionGeneration &&
+                    (handedOffChapter === candidate || targetCurrent())
+            }, onAdmitted = { candidate.requireLease = it }, sourceOwner = sourceOwner) ?: return@async null
+            prefetched.document?.let { precomputeReaderLayoutItems(flow.applicationContext, it) }
+            if (prefetched.document != null && targetCurrent()) prefetched.publish {
+                if (targetCurrent() && prefetched.sourceOwner()) {
+                    cacheResponse(adjacent, prefetched)
+                    candidate.cached = true
+                }
+            }
+            prefetched
+        }
+        candidate?.task = task
+        preloadingChapter = candidate
+        preloadJob = task
+        task.start()
+    }
+
+    private fun cachedResponse(book: SourceBookSummary, chapter: SourceChapter): SourceReaderLoad? {
+        val identity = DocumentIdentity(book.identity, chapter.chapterId)
+        val response = prefetchedResponses.lastOrNull { it.first == chapter && it.second.document?.identity == identity }
+            ?: return null
+        prefetchedResponses.remove(response)
+        if (response.second.offlineOnly || !response.second.sourceOwner()) return null
+        prefetchedResponses.addLast(response)
+        return response.second
+    }
+
+    private fun cacheResponse(chapter: SourceChapter, response: SourceReaderLoad) {
+        val identity = response.document?.identity ?: return
+        prefetchedResponses.removeAll { it.second.document?.identity == identity }
+        if (prefetchedResponses.size == 3) prefetchedResponses.removeFirst()
+        prefetchedResponses.addLast(chapter to response)
     }
 
     fun dispose() {
-        requestGeneration++
+        beginRequest()
         imageContentGeneration++
         cancelPreload()
         imageJobs.values.forEach(Job::cancel)
         imageJobs.clear()
+        visibleImageIds.clear()
         imageStates = emptyMap()
         loading = false
     }
 
-    private fun replaceDocument(next: ReaderDocument?) {
-        if (document !== next) {
+    private fun replaceDocument(next: ReaderDocument?, offlineOnly: Boolean = mountedDocumentOfflineOnly) {
+        if (document !== next || mountedDocumentOfflineOnly != offlineOnly) {
             imageContentGeneration++
             cancelPreload()
             imageJobs.values.forEach(Job::cancel)
             imageJobs.clear()
+            visibleImageIds.clear()
             imageStates = emptyMap()
         }
         document = next
+        if (next == null) mountedImageOwner = null
+        if (next == null) mountedCompletionOwner = null
+        mountedDocumentOfflineOnly = offlineOnly
+        if (savedState.get<String>(ReaderSourceIdKey) != null) savedState[ReaderOfflineKey] = offlineOnly
         documentGeneration++
     }
 
@@ -1236,6 +2137,7 @@ internal class SourceReaderRouteOwner(
         preloadGeneration++
         preloadJob?.cancel()
         preloadJob = null
+        preloadingChapter = null
         preloadImageJobs.forEach { (blockId, job) ->
             job.cancel()
             if (imageJobs[blockId] === job) imageJobs.remove(blockId)
@@ -1243,19 +2145,40 @@ internal class SourceReaderRouteOwner(
         }
         preloadImageJobs.clear()
         preloadContext = null
+        preloadTarget = null
+        preloadImagesStarted = false
     }
 
-    private fun isPreloadCurrent(
-        preloadToken: Long,
-        expectedDocumentGeneration: Long,
-        expectedDocument: ReaderDocument,
-        expectedBook: SourceBookSummary,
-        expectedChapter: SourceChapter,
-    ): Boolean = preloadToken == preloadGeneration &&
-        expectedDocumentGeneration == documentGeneration &&
-        document == expectedDocument &&
-        flow.selectedBook?.identity == expectedBook.identity &&
-        currentChapter?.chapterId == expectedChapter.chapterId
+    private fun claimChapterPreload(book: SourceBookSummary, chapter: SourceChapter): AdjacentChapterLoad? {
+        val candidate = preloadingChapter?.takeIf {
+            !mountedDocumentOfflineOnly && it.requireLease != null && !it.cached && it.task.isActive && it.book == book.identity &&
+                it.chapter == chapter && adjacentPreloadChapter == chapter &&
+                it.selection == flow.selectionGeneration && it.sourceOwner()
+        }
+        handedOffChapter = candidate
+        if (candidate != null) preloadJob = null
+        cancelPreload()
+        return candidate
+    }
+
+    private suspend fun prepareChapter(chapter: SourceChapter, handoff: AdjacentChapterLoad?) {
+        if (handoff == null) flow.prepareChapter(chapter)
+        else flow.prepareChapter(chapter) { handoff.selection = flow.selectionGeneration }
+    }
+
+    private fun retireChapterHandoff() {
+        val retired = handedOffChapter
+        handedOffChapter = null
+        retired?.task?.cancel()
+    }
+
+    private fun beginRequest(keepHandoff: AdjacentChapterLoad? = null): Long {
+        requestGeneration++
+        if (handedOffChapter !== keepHandoff) retireChapterHandoff()
+        directoryJob?.cancel()
+        directoryJob = null
+        return requestGeneration
+    }
 
     private fun isCurrent(
         generation: Long,
@@ -1263,7 +2186,19 @@ internal class SourceReaderRouteOwner(
         chapter: SourceChapter,
     ): Boolean = generation == requestGeneration &&
         flow.selectedBook?.identity == book.identity &&
-        (requestedAdjacentChapter ?: currentChapter)?.chapterId == chapter.chapterId
+        (pendingChapter ?: currentChapter ?: flow.selectedChapter) == chapter && readerRouteCurrent() != false
+
+    private class AdjacentChapterLoad(
+        val book: BookIdentity.Remote,
+        val chapter: SourceChapter,
+        var selection: Long,
+        val sourceOwner: () -> Boolean,
+    ) {
+        lateinit var task: Deferred<SourceReaderLoad?>
+        var requireLease: (suspend () -> Unit)? = null
+        var cached = false
+        var awaited = false
+    }
 
     private data class ReaderPreloadContext(
         val documentGeneration: Long,
@@ -1294,8 +2229,6 @@ internal class SourceRemoteLibraryRouteOwner(
         private set
     var selectedIds by mutableStateOf(savedState.get<List<String>>(SelectedIdsKey).orEmpty().toSet())
         private set
-    var copyConfirmationVisible by mutableStateOf(false)
-        private set
     var targets by mutableStateOf<List<RemoteTarget>>(emptyList())
         private set
     var selectedTargetId by mutableStateOf<String?>(null)
@@ -1306,25 +2239,84 @@ internal class SourceRemoteLibraryRouteOwner(
         private set
     var moveTargetSelectionBook by mutableStateOf<SourceBookSummary?>(null)
         private set
-    var jitPrompt by mutableStateOf<JitWritebackPrompt?>(null)
-        private set
-    private var pendingOperationBook: SourceBookSummary? = null
     private var requestGeneration = 0L
+    private var mountedMirrorOwner: (() -> Boolean)? = null
+    private var mountedCopyOwner: (() -> Boolean)? = null
+    internal fun hasCurrentMirror(): Boolean = mountedMirrorOwner?.invoke() == true
+    internal fun canCopyMirror(): Boolean = mountedCopyOwner?.invoke() == true
+    internal fun canMutateMirror(): Boolean = canCopyMirror()
+
+    private fun ownerGeneration(packageInfo: VerifiedHxpPackage): String? = try {
+        val context = flow.applicationContext
+        SourceGatewayFactory.ownerGeneration(context, packageInfo)?.let { generation ->
+            val owner = SourceGatewayFactory.durableOwner(context, packageInfo)
+            val alignment = SourceGatewayFactory.mirrorAlignment(context, packageInfo)
+            SourceSearchStore.digest("mirror-route-v1\u0000$generation\u0000$owner\u0000$alignment")
+        }
+    } catch (_: org.tsuyomi.core.security.CredentialStorageException) { null }
+
+    private fun hasOwner(packageInfo: VerifiedHxpPackage, generation: String): Boolean =
+        packageProvider() == packageInfo && ownerGeneration(packageInfo) == generation
+
+    private fun clearMirror() {
+        mountedMirrorOwner = null
+        mountedCopyOwner = null
+        books = emptyList()
+        targets = emptyList()
+        unresolvedBookOperations = emptyMap()
+        removeConfirmationBook = null
+        moveTargetSelectionBook = null
+        clearSelection()
+    }
+
+    private fun bindSelection(generation: String) {
+        val previous = savedState.get<String>(SelectionOwnerKey)
+        if (previous != generation) clearSelection()
+        savedState[SelectionOwnerKey] = generation
+    }
+
     val visibleBooks: List<SourceBookSummary>
         get() = selectedTargetId?.let { targetId -> books.filter { it.remoteTargetId == targetId } } ?: books
 
     suspend fun restore(sourceId: String) {
+        loading = false
         val request = ++requestGeneration
-        reloadUnresolved(sourceId)
+        val packageInfo = packageProvider()?.takeIf { it.manifest.sourceId.value == sourceId }
+        val generation = packageInfo?.let(::ownerGeneration)
+        if (packageInfo == null || generation == null) {
+            clearMirror()
+            status = RemoteLibraryRouteStatus.Failure("mirror-owner-unavailable")
+            return
+        }
+        val sourceOwner = flow.controlledBrowserOwner(packageInfo)
+        if (packageInfo.sourcePolicy != null && sourceOwner()) flow.modern.restoreFavorites()
+        val displayOwner = if (packageInfo.sourcePolicy != null) flow.modern.favoriteSnapshotOwner(displayOnly = true) else null
+        val copyOwner = if (displayOwner != null) flow.modern.favoriteSnapshotOwner() else null
+        val snapshot = flow.remoteMirrorSnapshot(packageInfo)
+        val operations = if (snapshot != null) unresolvedForOwner(packageInfo, generation) else emptyMap()
         if (request != requestGeneration) return
-        val snapshot = flow.remoteMirrorSnapshot(sourceId) ?: return
-        if (request != requestGeneration) return
+        if (!hasOwner(packageInfo, generation) ||
+            (packageInfo.sourcePolicy != null && (snapshot == null || !sourceOwner() || displayOwner?.invoke() != true))) {
+            clearMirror()
+            status = RemoteLibraryRouteStatus.Failure("mirror-owner-unavailable")
+            return
+        }
+        if (snapshot == null) {
+            clearMirror()
+            status = RemoteLibraryRouteStatus.Idle
+            return
+        }
+        mountedMirrorOwner = { hasOwner(packageInfo, generation) && displayOwner?.invoke() != false }
+        mountedCopyOwner = if (snapshot.membershipComplete) copyOwner ?: mountedMirrorOwner else null
+        bindSelection(generation)
+        unresolvedBookOperations = operations
         books = snapshot.books.map { item ->
             SourceBookSummary(
                 identity = item.book.identity as BookIdentity.Remote,
                 title = item.book.title,
                 author = item.book.author,
                 coverUrl = item.book.coverUrl,
+                coverPurpose = item.book.coverPurpose,
                 canonicalUrl = item.book.canonicalUrl.orEmpty(),
                 remoteTargetId = item.targetId,
             )
@@ -1332,44 +2324,77 @@ internal class SourceRemoteLibraryRouteOwner(
         targets = snapshot.targets.map {
             RemoteTarget(it.targetId, it.displayName, it.parentId, it.kind)
         }
-        status = if (books.isEmpty()) RemoteLibraryRouteStatus.Empty else RemoteLibraryRouteStatus.Content
+        status = when {
+            books.isNotEmpty() -> RemoteLibraryRouteStatus.Content
+            snapshot.membershipComplete -> RemoteLibraryRouteStatus.Empty
+            else -> RemoteLibraryRouteStatus.Failure("incomplete-page")
+        }
     }
 
-    suspend fun refresh() {
+    suspend fun refresh(
+        intent: SourceRequestIntent = SourceRequestIntent.FOLDER_PULL,
+        routeCurrent: () -> Boolean = { true },
+    ) {
         val request = ++requestGeneration
         val packageInfo = packageProvider() ?: run {
             loading = false
             status = RemoteLibraryRouteStatus.Failure("source-unavailable")
             return
         }
+        val generation = ownerGeneration(packageInfo) ?: run {
+            clearMirror()
+            loading = false
+            status = RemoteLibraryRouteStatus.Failure("mirror-owner-unavailable")
+            return
+        }
         loading = true
         status = RemoteLibraryRouteStatus.Loading
         try {
-            val result = flow.refreshRemoteLibrarySnapshot(packageInfo)
-            if (request != requestGeneration) return
-            if (packageProvider()?.packageSha256 != packageInfo.packageSha256) {
+            fun current() = request == requestGeneration && routeCurrent()
+            val result = flow.refreshRemoteLibrarySnapshot(packageInfo, ::current, intent = intent)
+            if (!current()) return
+            if (!hasCurrentMirror()) clearMirror()
+            if (!hasOwner(packageInfo, generation)) {
                 status = RemoteLibraryRouteStatus.Failure("source-changed")
                 return
             }
             status = when (result) {
                 is RemoteLibrarySnapshotRefreshResult.Success -> {
-                    books = result.books
-                    targets = result.targets
-                    selectedIds = selectedIds.intersect(books.mapTo(hashSetOf(), ::remoteLibrarySelectionId))
-                    persistSelection()
-                    reloadUnresolved(packageInfo.manifest.sourceId.value)
-                    if (books.isEmpty()) RemoteLibraryRouteStatus.Empty else RemoteLibraryRouteStatus.Content
+                    val displayOwner = if (packageInfo.sourcePolicy != null) flow.modern.favoriteSnapshotOwner(displayOnly = true) else null
+                    val copyOwner = if (displayOwner != null) flow.modern.favoriteSnapshotOwner() else null
+                    val operations = unresolvedForOwner(packageInfo, generation)
+                    if (!current()) return
+                    if (!hasOwner(packageInfo, generation) || displayOwner?.invoke() == false) {
+                        clearMirror()
+                        RemoteLibraryRouteStatus.Failure("mirror-owner-unavailable")
+                    } else {
+                        mountedMirrorOwner = { hasOwner(packageInfo, generation) && displayOwner?.invoke() != false }
+                        mountedCopyOwner = if (result.membershipComplete) copyOwner ?: mountedMirrorOwner else null
+                        bindSelection(generation)
+                        unresolvedBookOperations = operations
+                        books = result.books
+                        targets = result.targets
+                        removeConfirmationBook = null
+                        moveTargetSelectionBook = null
+                        selectedIds = selectedIds.intersect(books.mapTo(hashSetOf(), ::remoteLibrarySelectionId))
+                        persistSelection()
+                        if (books.isEmpty()) RemoteLibraryRouteStatus.Empty else RemoteLibraryRouteStatus.Content
+                    }
                 }
                 RemoteLibrarySnapshotRefreshResult.LoginRequired -> RemoteLibraryRouteStatus.LoginRequired
                 RemoteLibrarySnapshotRefreshResult.VerificationRequired -> RemoteLibraryRouteStatus.VerificationRequired
                 RemoteLibrarySnapshotRefreshResult.Cancelled -> RemoteLibraryRouteStatus.Cancelled
                 is RemoteLibrarySnapshotRefreshResult.Failure -> RemoteLibraryRouteStatus.Failure(result.safeCode)
             }
+        } catch (cancelled: CancellationException) {
+            if (request == requestGeneration) status = RemoteLibraryRouteStatus.Cancelled
+            throw cancelled
         } finally {
             if (request == requestGeneration) loading = false
         }
     }
     fun toggleSelection(book: SourceBookSummary) {
+        if (!hasCurrentMirror() || book !in books) return
         val selectionId = remoteLibrarySelectionId(book)
         selectedIds = if (selectionId in selectedIds) {
             selectedIds - selectionId
@@ -1385,6 +2410,7 @@ internal class SourceRemoteLibraryRouteOwner(
     }
 
     suspend fun requestCopy(): RemoteLibraryCopyResult? {
+        if (!hasCurrentMirror()) return null
         val selected = selectedBooksForCopy()
         if (selected.isEmpty()) return null
         val sourceId = selected.first().identity.sourceId
@@ -1392,34 +2418,22 @@ internal class SourceRemoteLibraryRouteOwner(
             status = RemoteLibraryRouteStatus.Failure("source-identity-mismatch")
             return null
         }
-        if (flow.localCopyConfirmationRequired(sourceId)) {
-            copyConfirmationVisible = true
-            return null
-        }
         return copySelectedBooks(selected)
     }
 
-    fun dismissCopy() {
-        copyConfirmationVisible = false
-    }
-
-    suspend fun confirmCopy(): RemoteLibraryCopyResult? {
-        val selected = selectedBooksForCopy()
-        if (selected.isEmpty()) return null
-        val sourceId = selected.first().identity.sourceId
-        if (!flow.acknowledgeLocalCopyConfirmation(sourceId)) {
-            copyConfirmationVisible = false
-            status = RemoteLibraryRouteStatus.Failure("copy-confirmation-receipt-failed")
-            return null
-        }
-        return copySelectedBooks(selected)
-    }
 
     private fun selectedBooksForCopy(): List<SourceBookSummary> =
         if (selectedIds.isEmpty()) visibleBooks else books.filter { remoteLibrarySelectionId(it) in selectedIds }
-    private suspend fun copySelectedBooks(selected: List<SourceBookSummary>): RemoteLibraryCopyResult {
-        val result = flow.copyRemoteLibraryToLocal(selected)
-        copyConfirmationVisible = false
+    private suspend fun copySelectedBooks(selected: List<SourceBookSummary>): RemoteLibraryCopyResult? {
+        val copyOwner = mountedCopyOwner ?: return null
+        val packageInfo = packageProvider()?.takeIf { info -> selected.all { it.identity.sourceId == info.manifest.sourceId.value } }
+        fun current() = mountedCopyOwner === copyOwner && copyOwner()
+        val result = packageInfo?.let { flow.copyRemoteLibraryToLocal(it, selected, ::current) } ?: run {
+            if (!hasCurrentMirror()) clearMirror()
+            status = RemoteLibraryRouteStatus.Failure("mirror-owner-unavailable")
+            return null
+        }
+        if (!current()) return null
         status = RemoteLibraryRouteStatus.Copied(result.total, result.added)
         clearSelection()
         return result
@@ -1430,18 +2444,10 @@ internal class SourceRemoteLibraryRouteOwner(
     }
 
     suspend fun requestRemove(book: SourceBookSummary) {
+        if (!canMutateMirror() || book !in books) return
         val packageInfo = packageProvider() ?: return
         val policy = packageInfo.manifest.capabilities.remoteLibrary.policies[RemoteOperation.REMOVE]
         if (policy == null) return
-        if (!flow.writebackAuthorized(book.identity.sourceId, "remove")) {
-            jitPrompt = JitWritebackPrompt(
-                operation = "remove",
-                sourceName = packageInfo.manifest.displayName,
-                bookTitle = book.title,
-            )
-            pendingOperationBook = book
-            return
-        }
         removeConfirmationBook = book
     }
 
@@ -1450,31 +2456,27 @@ internal class SourceRemoteLibraryRouteOwner(
     }
 
     suspend fun confirmRemove(book: SourceBookSummary): RemoteMutationUiResult {
+        if (!canMutateMirror() || removeConfirmationBook != book) return RemoteMutationUiResult.Failure("remove-confirmation-retired")
         removeConfirmationBook = null
+        val mounted = mountedMirrorOwner
         val result = flow.removeBookFromWebsite(book)
+        if (mounted?.invoke() != true || mountedMirrorOwner !== mounted) return result
         if (result is RemoteMutationUiResult.Confirmed) {
             books = books.filterNot { it.identity == book.identity }
             selectedIds = selectedIds - remoteLibrarySelectionId(book)
             persistSelection()
         }
-        reloadUnresolved(book.identity.sourceId)
+        reloadUnresolved()
+        if (mounted?.invoke() != true || mountedMirrorOwner !== mounted) return result
         status = RemoteLibraryRouteStatus.Mutation("remove", result)
         return result
     }
 
     suspend fun requestMove(book: SourceBookSummary) {
+        if (!canMutateMirror() || book !in books) return
         val packageInfo = packageProvider() ?: return
         val policy = packageInfo.manifest.capabilities.remoteLibrary.policies[RemoteOperation.MOVE]
         if (policy == null) return
-        if (!flow.writebackAuthorized(book.identity.sourceId, "move")) {
-            jitPrompt = JitWritebackPrompt(
-                operation = "move",
-                sourceName = packageInfo.manifest.displayName,
-                bookTitle = book.title,
-            )
-            pendingOperationBook = book
-            return
-        }
         moveTargetSelectionBook = book
     }
 
@@ -1483,42 +2485,39 @@ internal class SourceRemoteLibraryRouteOwner(
     }
 
     suspend fun confirmMove(book: SourceBookSummary, targetId: String, targetName: String): RemoteMutationUiResult {
+        if (!canMutateMirror() || moveTargetSelectionBook != book || targets.none { it.targetId == targetId }) {
+            return RemoteMutationUiResult.Failure("move-confirmation-retired")
+        }
         moveTargetSelectionBook = null
+        val mounted = mountedMirrorOwner
         val result = flow.moveBookOnWebsite(book, targetId, targetName)
+        if (mounted?.invoke() != true || mountedMirrorOwner !== mounted) return result
         if (result is RemoteMutationUiResult.Confirmed) {
             books = books.map { if (it.identity == book.identity) it.copy(remoteTargetId = targetId) else it }
         }
-        reloadUnresolved(book.identity.sourceId)
+        reloadUnresolved()
+        if (mounted?.invoke() != true || mountedMirrorOwner !== mounted) return result
         status = RemoteLibraryRouteStatus.Mutation("move", result, targetName)
         return result
     }
 
-    suspend fun confirmJitPrompt() {
-        val prompt = jitPrompt ?: return
+
+    private suspend fun reloadUnresolved() {
+        val mounted = mountedMirrorOwner ?: return
         val packageInfo = packageProvider() ?: return
+        val generation = ownerGeneration(packageInfo) ?: return
+        val unresolved = unresolvedForOwner(packageInfo, generation)
+        if (mounted() && mountedMirrorOwner === mounted) unresolvedBookOperations = unresolved
+    }
+
+    private suspend fun unresolvedForOwner(packageInfo: VerifiedHxpPackage, generation: String): Map<String, String> {
+        if (!hasOwner(packageInfo, generation)) return emptyMap()
         val sourceId = packageInfo.manifest.sourceId.value
-        flow.authorizeWriteback(sourceId, prompt.operation, true)
-        val book = pendingOperationBook
-        jitPrompt = null
-        pendingOperationBook = null
-        if (book != null) {
-            if (prompt.operation == "remove") {
-                removeConfirmationBook = book
-            } else if (prompt.operation == "move") {
-                moveTargetSelectionBook = book
-            }
-        }
-    }
-
-    fun dismissJitPrompt() {
-        jitPrompt = null
-        pendingOperationBook = null
-    }
-
-    private suspend fun reloadUnresolved(sourceId: String) {
-        unresolvedBookOperations = flow.unresolvedReconciliations()
-            .asSequence()
-            .filter { it.sourceId == sourceId }
+        val owner = try { SourceGatewayFactory.durableOwner(flow.applicationContext, packageInfo) }
+        catch (_: org.tsuyomi.core.security.CredentialStorageException) { return emptyMap() }
+        val records = flow.unresolvedReconciliations(sourceId, owner)
+        if (!hasOwner(packageInfo, generation)) return emptyMap()
+        return records
             .associate { it.remoteBookId to it.operation }
     }
 
@@ -1528,6 +2527,7 @@ internal class SourceRemoteLibraryRouteOwner(
 
     companion object {
         const val SelectedIdsKey = "source.remote-library.selected"
+        private const val SelectionOwnerKey = "source.remote-library.selection-owner"
     }
 }
 
@@ -1552,59 +2552,49 @@ internal sealed interface RemoteLibraryRouteStatus {
 internal fun rememberSourceRemoteLibraryRouteOwner(
     entry: NavBackStackEntry,
     flow: SourceFlowController,
+    source: VerifiedHxpPackage?,
+    credentialGeneration: Long,
+    handoverGeneration: String?,
     packageProvider: () -> VerifiedHxpPackage?,
-): SourceRemoteLibraryRouteOwner = remember(entry, flow) {
+): SourceRemoteLibraryRouteOwner = remember(entry, flow, source, credentialGeneration, handoverGeneration) {
     SourceRemoteLibraryRouteOwner(flow, packageProvider, entry.savedStateHandle)
 }
 
 private class SourceSearchRouteOwnerHolder(
-    flow: SourceFlowController,
-    private val savedState: SavedStateHandle,
+    provider: SourceSearchSessionProvider,
+    savedState: SavedStateHandle,
+    store: SourceSearchStore,
+    tagUsage: SourceHomeTagUsage,
 ) : ViewModel() {
-    private var boundFlow = flow
-    private var owner = SourceSearchRouteOwner(flow, savedState)
-
-    fun forFlow(flow: SourceFlowController): SourceSearchRouteOwner {
-        if (boundFlow !== flow) {
-            // A replaced backing runtime cannot retain an in-flight source operation.
-            val retainedState = if (owner.state == SearchResultState.Loading) {
-                SearchResultState.Failure(
-                    SourceErrorCode.EXTENSION_CANCELLED,
-                    SourceDiagnostic("search-restored", "search-restore", "source-session-interrupted"),
-                )
-            } else owner.state
-            owner = SourceSearchRouteOwner(flow, savedState, retainedState)
-            boundFlow = flow
-        }
-        return owner
-    }
+    val owner = SourceSearchRouteOwner(provider, savedState, store, tagUsage)
+    override fun onCleared() { owner.close() }
 }
 
 private class SourceSearchRouteOwnerHolderFactory(
-    private val flow: SourceFlowController,
+    private val owner: SourceRouteOwner,
     private val savedState: SavedStateHandle,
 ) : ViewModelProvider.Factory {
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
         require(modelClass == SourceSearchRouteOwnerHolder::class.java)
         @Suppress("UNCHECKED_CAST")
-        return SourceSearchRouteOwnerHolder(flow, savedState) as T
+        return SourceSearchRouteOwnerHolder(owner.searchProvider, savedState, owner.searchStore, owner.flow.modern.tagUsage) as T
     }
 }
 
 internal fun sourceSearchRouteOwner(
     entry: NavBackStackEntry,
-    flow: SourceFlowController,
+    owner: SourceRouteOwner,
 ): SourceSearchRouteOwner = ViewModelProvider(
     entry,
-    SourceSearchRouteOwnerHolderFactory(flow, entry.savedStateHandle),
-).get(SourceSearchRouteOwnerHolder::class.java).forFlow(flow)
+    SourceSearchRouteOwnerHolderFactory(owner, entry.savedStateHandle),
+).get(SourceSearchRouteOwnerHolder::class.java).owner
 
 @Composable
 internal fun rememberSourceSearchRouteOwner(
     entry: NavBackStackEntry,
-    flow: SourceFlowController,
-): SourceSearchRouteOwner = remember(entry, flow) {
-    sourceSearchRouteOwner(entry, flow)
+    owner: SourceRouteOwner,
+): SourceSearchRouteOwner = remember(entry, owner.searchProvider) {
+    sourceSearchRouteOwner(entry, owner)
 }
 
 private class SourceDetailRouteOwnerHolder(
@@ -1681,6 +2671,7 @@ private class SourceReaderRouteOwnerHolder(
     fun forFlow(flow: SourceFlowController): SourceReaderRouteOwner {
         if (boundFlow !== flow) {
             owner.dispose()
+            owner.clearReadVerification()
             owner = SourceReaderRouteOwner(flow, savedState)
             boundFlow = flow
         }
@@ -1689,6 +2680,7 @@ private class SourceReaderRouteOwnerHolder(
 
     override fun onCleared() {
         owner.dispose()
+        owner.clearReadVerification()
     }
 }
 

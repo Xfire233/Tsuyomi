@@ -317,6 +317,7 @@ abstract class VerifyTsuyomiArchitectureTask : DefaultTask() {
                 ":core:display",
                 ":core:preferences",
                 ":reader:ui",
+                ":reader:engine",
                 ":shared:library-domain",
                 ":shared:locator",
                 ":shared:source-contract",

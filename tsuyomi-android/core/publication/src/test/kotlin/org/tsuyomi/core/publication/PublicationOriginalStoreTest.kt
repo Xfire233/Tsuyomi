@@ -29,6 +29,39 @@ import org.tsuyomi.shared.sourcecontract.ReaderResourceRef
 
 class PublicationOriginalStoreTest {
     @Test
+    fun recovery_preserves_live_staging_but_reclaims_it_after_process_recreation() = runBlocking {
+        val root = temporaryRoot()
+        try {
+            val store = store(root)
+            val archive = store.createArchiveStagingDirectory(uuid())
+            val retained = File(archive, "archive.zip").apply { writeText("live inspection") }
+            val bytes = "live admission".toByteArray()
+            var checkedDuringCopy = false
+            val input = object : ByteArrayInputStream(bytes) {
+                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
+                    if (!checkedDuringCopy) {
+                        checkedDuringCopy = true
+                        assertTrue(store.recover(emptyMap()).isEmpty())
+                    }
+                    return super.read(buffer, offset, length)
+                }
+            }
+            store.stage(input).use { staged ->
+                assertTrue(checkedDuringCopy)
+                assertTrue(store.recover(emptyMap()).isEmpty())
+                assertArrayEquals(bytes, staged.openInputStream().use { it.readBytes() })
+                assertEquals("live inspection", retained.readText())
+                val restarted = PublicationOriginalStore(roots(root))
+                val reclaimed = restarted.recover(emptyMap())
+                assertEquals(2, reclaimed.size)
+                assertTrue(reclaimed.all { it.status == PublicationJobStatus.RECLAIMED })
+                assertFalse(retained.exists())
+            }
+            store.deleteArchiveStagingDirectory(archive)
+        } finally { root.deleteRecursively() }
+    }
+
+    @Test
     fun missing_original_deletion_invokes_catalog_once_and_preserves_occupied_slots() = runBlocking {
         val root = temporaryRoot()
         try {
@@ -193,7 +226,9 @@ class PublicationOriginalStoreTest {
             val record = nativeRecord(id, original)
             store.putAdmissionRecord(original, record)
             val file = File(roots(root).noBackupDirectory, "publication-originals/books/$id/admission.bin")
-            java.io.RandomAccessFile(file, "rw").use { it.seek(4); it.writeInt(2) }
+            assertTrue(store.admissionRecord(original) != null)
+            // A future unsupported codec remains distinct from released legacy records.
+            java.io.RandomAccessFile(file, "rw").use { it.seek(4); it.writeInt(Int.MAX_VALUE) }
             assertNull(store.admissionRecord(original))
             store.putAdmissionRecord(original, nativeRecord(id, original))
             val complete = file.readBytes()
@@ -311,7 +346,7 @@ class PublicationOriginalStoreTest {
     }
 
     @Test
-    fun recovery_preserves_catalog_claimed_pending_originals_and_unjournaled_jobs() = runBlocking {
+    fun recovery_finalizes_matching_pending_originals_and_preserves_conflicts_and_unjournaled_jobs() = runBlocking {
         val root = temporaryRoot()
         try {
             val roots = roots(root)
@@ -325,17 +360,35 @@ class PublicationOriginalStoreTest {
             val pendingDirectory = File(roots.noBackupDirectory, "publication-originals/books/.pending-${receipt.jobId}")
             assertTrue(committedDirectory.renameTo(pendingDirectory))
 
+            val conflictingId = uuid()
+            val conflictingStage = store.stage(ByteArrayInputStream(bytes))
+            val conflictingReceipt = store.commit(conflictingStage, conflictingId, LocalPublicationFormat.EPUB)
+            val conflictingDirectory = File(roots.noBackupDirectory, "publication-originals/books/$conflictingId")
+            val conflictingPending = File(roots.noBackupDirectory, "publication-originals/books/.pending-${conflictingReceipt.jobId}")
+            assertTrue(conflictingDirectory.renameTo(conflictingPending))
+            val changedBytes = bytes.copyOf().also { it[0] = (it[0].toInt() xor 1).toByte() }
+            val conflictingState = state.copy(sha256 = sha256(changedBytes))
+
             val orphanJobId = uuid()
             val orphanJob = File(roots.noBackupDirectory, "publication-originals/jobs/$orphanJobId")
             assertTrue(orphanJob.mkdirs())
             val orphanData = File(orphanJob, "user-owned.data")
             orphanData.writeText("preserve unjournaled data")
 
-            val results = PublicationOriginalStore(roots).recover(mapOf(publicationId to state))
-            assertEquals(PublicationJobStatus.CONFLICT, results.single { it.jobId == receipt.jobId }.status)
+            val restarted = PublicationOriginalStore(roots)
+            val results = restarted.recover(mapOf(publicationId to state, conflictingId to conflictingState))
+            assertEquals(PublicationJobStatus.COMMITTED, results.single { it.jobId == receipt.jobId }.status)
+            assertFalse(pendingDirectory.exists())
+            assertFalse(File(committedDirectory, "job.bin").exists())
+            assertArrayEquals(bytes, restarted.original(publicationId)!!.openInputStream().use { it.readBytes() })
+            assertTrue(receipt.confirmCatalogCommit())
+            assertEquals(PublicationJobStatus.CONFLICT, results.single { it.jobId == conflictingReceipt.jobId }.status)
+            assertArrayEquals(bytes, File(conflictingPending, "original.bin").readBytes())
+            assertTrue(File(conflictingPending, "job.bin").isFile)
+            assertFalse(conflictingDirectory.exists())
             assertEquals(PublicationJobStatus.CORRUPT, results.single { it.jobId == orphanJobId }.status)
-            assertTrue(File(pendingDirectory, "original.bin").isFile)
-            assertTrue(orphanData.isFile)
+            assertEquals("preserve unjournaled data", orphanData.readText())
+            conflictingStage.close()
             staged.close()
         } finally {
             root.deleteRecursively()
@@ -636,6 +689,83 @@ class PublicationOriginalStoreTest {
 }
 
 class PublicationOriginalArchiveTest {
+    @Test
+    fun archive_replay_recovers_each_pending_promotion_faultpoint_without_duplicate_payload() = runBlocking {
+        val root = temporaryRoot()
+        try {
+            val source = store(File(root, "source"))
+            val publicationId = uuid()
+            val original = "pending promotion original".toByteArray()
+            val descriptor = PublicationArchiveOriginal(publicationId, LocalPublicationFormat.EPUB, sha256(original), original.size.toLong())
+            val expected = OriginalCatalogState(descriptor.format, descriptor.sha256, descriptor.sizeBytes, false)
+            commit(source, publicationId, descriptor.format, original)
+            val archiveBytes = ByteArrayOutputStream().apply {
+                PublicationOriginalArchive(source).export("{\"version\":6}".toByteArray(), listOf(descriptor), this)
+            }.toByteArray()
+            for (faultpoint in listOf("pending-move", "original-renamed", "metadata-written")) {
+                val destinationRoot = File(root, faultpoint)
+                val destination = store(destinationRoot)
+                val books = File(roots(destinationRoot).noBackupDirectory, "publication-originals/books")
+                val staged = destination.stage(original.inputStream())
+                destination.commit(staged, publicationId, descriptor.format)
+                val pending = File(books, ".pending-${staged.jobId}")
+                // Rewind exactly to each crash boundary: pending move, payload rename, metadata sync.
+                assertTrue(File(books, publicationId).renameTo(pending))
+                if (faultpoint != "metadata-written") assertTrue(File(pending, "original.meta").delete())
+                if (faultpoint == "pending-move") assertTrue(File(pending, "original.bin").renameTo(File(pending, "original.part")))
+                staged.close()
+                assertTrue(File(pending, "job.bin").isFile)
+                val restarted = store(destinationRoot)
+                if (faultpoint == "metadata-written") {
+                    assertEquals(PublicationJobStatus.PRESERVED,
+                        restarted.recover(mapOf(publicationId to expected), setOf(publicationId)).single().status)
+                }
+                // Early crashes replay directly, without a preceding original-store sweep.
+                assertTrue(restarted.originalSlotOccupied(publicationId))
+                val archive = PublicationOriginalArchive(restarted)
+                val inspection = archive.inspect(archiveBytes.inputStream())
+                try {
+                    val result = archive.restore(inspection, mapOf(publicationId to expected)) { _, originals ->
+                        val expectedStatus = if (faultpoint == "metadata-written") PublicationArchiveOriginalStatus.ALREADY_PRESENT
+                            else PublicationArchiveOriginalStatus.RESTORED
+                        assertEquals(expectedStatus, originals.single().status)
+                        assertFalse(pending.exists())
+                        true
+                    }
+                    assertTrue(result.metadataApplied)
+                    assertFalse(result.finalizationPending)
+                } finally { inspection.close() }
+                assertArrayEquals(original, restarted.original(publicationId)!!.openInputStream().use { it.readBytes() })
+                assertEquals(listOf(publicationId), books.listFiles()!!.map { it.name })
+                assertFalse(File(books, "$publicationId/job.bin").exists())
+                assertEquals(original.size.toLong(), books.walkTopDown().filter { it.name == "original.bin" }.sumOf { it.length() })
+                assertTrue(restarted.recover(mapOf(publicationId to expected.copy(originalAvailable = true))).isEmpty())
+            }
+        } finally { root.deleteRecursively() }
+    }
+
+    @Test
+    fun catalog_commit_reclaims_only_matching_uncommitted_pending_duplicate() = runBlocking {
+        val root = temporaryRoot()
+        try {
+            val store = store(root)
+            val publicationId = uuid()
+            val bytes = "matching committed payload".toByteArray()
+            val staged = store.stage(bytes.inputStream())
+            val receipt = store.commit(staged, publicationId, LocalPublicationFormat.EPUB)
+            val books = File(roots(root).noBackupDirectory, "publication-originals/books")
+            val pending = File(books, ".pending-${staged.jobId}")
+            assertTrue(File(books, publicationId).copyRecursively(pending))
+            assertTrue(receipt.confirmCatalogCommit())
+            staged.close()
+            val expected = OriginalCatalogState(LocalPublicationFormat.EPUB, sha256(bytes), bytes.size.toLong(), true)
+            val restarted = PublicationOriginalStore(roots(root))
+            assertEquals(PublicationJobStatus.RECLAIMED, restarted.recover(mapOf(publicationId to expected)).single().status)
+            assertFalse(pending.exists())
+            assertArrayEquals(bytes, restarted.original(publicationId)!!.openInputStream().use { it.readBytes() })
+        } finally { root.deleteRecursively() }
+    }
+
     @Test
     fun archive_round_trip_checks_transfer_bytes_and_restores_verified_originals() = runBlocking {
         val root = temporaryRoot()

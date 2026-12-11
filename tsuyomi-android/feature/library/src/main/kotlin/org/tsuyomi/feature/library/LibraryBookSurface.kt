@@ -37,15 +37,21 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import org.tsuyomi.core.ui.theme.TsuyomiSpacing
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
@@ -59,6 +65,7 @@ import org.tsuyomi.shared.librarydomain.LibraryEntry
 import org.tsuyomi.core.display.LocalDisplayEnvironment
 import org.tsuyomi.core.media.api.CoverUiState
 import org.tsuyomi.core.ui.components.CoverImage
+import org.tsuyomi.core.ui.components.hasRenderableArtwork
 import org.tsuyomi.core.ui.components.TsuyomiAdaptiveListFab
 import org.tsuyomi.core.ui.components.PaginationBar
 import org.tsuyomi.core.ui.components.TsuyomiMeasuredPager
@@ -609,7 +616,10 @@ internal fun LibraryEntry.readingStatusLabel(): String? = progress?.let { readin
     if (bounded >= 1.0) "已读完" else "读至 ${(bounded * 100).toInt()}%"
 }
 
-internal fun LibraryEntry.libraryStatusLabel(): String = readingStatusLabel()
+internal const val SourceMetadataChangedLabel = "元数据有变化"
+
+internal fun LibraryEntry.libraryStatusLabel(): String = SourceMetadataChangedLabel.takeIf { sourceMetadataChanged }
+    ?: readingStatusLabel()
     ?: when {
         readLater -> "稍后再读"
         book.identity is BookIdentity.Remote && !sourceAvailable -> "来源未安装"
@@ -683,14 +693,25 @@ internal fun LibraryBookGridCard(
         colors = CardDefaults.cardColors(containerColor = targetContainer),
         border = BorderStroke(2.dp, targetOutline),
     ) {
-        TsuyomiCoverCardContent(
-            title = entry.book.title,
-            supportingText = status,
-            cover = {
-                ProductionBookCover(entry, coverState, onCoverVisibility, Modifier.fillMaxSize())
-            },
-            metadataModifier = Modifier.testTag("library-book-metadata-${identity.storageKey}"),
-            artworkOverlay = {
+        ProductionBookCoverSlot(entry, coverState, onCoverVisibility) { resolvedCover, renderCover ->
+            val editorialTopOverlayInset = if (!wide && !resolvedCover.hasRenderableArtwork) {
+                when {
+                    !selected && update != null -> 44.dp
+                    selected -> 36.dp
+                    update != null -> 26.dp
+                    else -> 0.dp
+                }
+            } else {
+                0.dp
+            }
+            TsuyomiCoverCardContent(
+                title = entry.book.title,
+                supportingText = status,
+                cover = { renderCover(Modifier.fillMaxSize()) },
+                showTitleOverlay = resolvedCover.hasRenderableArtwork,
+                metadataModifier = Modifier.testTag("library-book-metadata-${identity.storageKey}"),
+                editorialTopOverlayInset = editorialTopOverlayInset,
+                artworkOverlay = {
                 update?.let { unresolved ->
                     Surface(
                         modifier = Modifier.align(Alignment.TopStart)
@@ -734,6 +755,7 @@ internal fun LibraryBookGridCard(
                 }
             },
         )
+        }
 
     }
 }
@@ -831,7 +853,8 @@ internal fun LibraryCompactBookRow(
     ListItem(
         headlineContent = { Text(entry.book.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
         supportingContent = {
-            val supporting = entry.readingStatusLabel() ?: entry.book.authors.joinToString("、")
+            val supporting = SourceMetadataChangedLabel.takeIf { entry.sourceMetadataChanged }
+                ?: entry.readingStatusLabel() ?: entry.book.authors.joinToString("、")
             if (supporting.isNotBlank()) Text(supporting, maxLines = 1, overflow = TextOverflow.Ellipsis)
         },
         trailingContent = when {
@@ -869,8 +892,21 @@ internal fun ProductionBookCover(
     onCoverVisibility: (LibraryEntry, Boolean) -> Unit,
     modifier: Modifier,
 ) {
-    val visible = LocalTsuyomiPagerItemVisible.current
-    DisposableEffect(entryKey(entry), visible) {
+    ProductionBookCoverSlot(entry, coverState, onCoverVisibility) { _, renderCover ->
+        renderCover(modifier)
+    }
+}
+
+@Composable
+private fun ProductionBookCoverSlot(
+    entry: LibraryEntry,
+    coverState: @Composable (LibraryEntry) -> CoverUiState,
+    onCoverVisibility: (LibraryEntry, Boolean) -> Unit,
+    content: @Composable (CoverUiState, @Composable (Modifier) -> Unit) -> Unit,
+) {
+    var placed by remember(entryKey(entry)) { mutableStateOf(false) }
+    val visible = LocalTsuyomiPagerItemVisible.current && placed
+    DisposableEffect(entryKey(entry), entry.book.coverUrl, entry.book.canonicalUrl, entry.book.coverPurpose, visible) {
         if (visible) onCoverVisibility(entry, true)
         onDispose { if (visible) onCoverVisibility(entry, false) }
     }
@@ -883,11 +919,19 @@ internal fun ProductionBookCover(
             else -> R.string.remote_library_pending_other_description
         },
     ) else null
-    CoverImage(
-        state = coverState(entry),
-        modifier = modifier,
-        unresolvedBadge = unresolved,
-        unresolvedDescription = unresolvedDescription,
-    )
+    CompositionLocalProvider(LocalTsuyomiPagerItemVisible provides visible) {
+        val resolved = coverState(entry)
+        content(resolved) { modifier ->
+            CoverImage(
+                state = resolved,
+                modifier = modifier.onGloballyPositioned {
+                    val bounds = it.boundsInWindow()
+                    placed = bounds.width > 0f && bounds.height > 0f
+                },
+                unresolvedBadge = unresolved,
+                unresolvedDescription = unresolvedDescription,
+            )
+        }
+    }
 }
 

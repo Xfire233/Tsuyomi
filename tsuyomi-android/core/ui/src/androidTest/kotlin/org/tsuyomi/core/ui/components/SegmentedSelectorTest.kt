@@ -33,6 +33,15 @@ import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.pressKey
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.input.InputModeManager
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.performScrollTo
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.compose.ui.unit.dp
@@ -207,5 +216,45 @@ class SegmentedSelectorTest {
         composeRule.onNodeWithText("上一页").performClick()
         composeRule.onNodeWithText("下一页").performClick()
         composeRule.onNodeWithText(options.last().label).assertIsSelected().assertIsDisplayed()
+    }
+    @Test
+    fun wrappedRadioRowKeepsTheCompleteLabelAndOneSelectedAction() {
+        val label = "完整选项名称，不得截断：按发布时间由新到旧排列"
+        var activated = 0
+        lateinit var inputModeManager: InputModeManager
+        val environment = DisplayEnvironment(
+            preferences = DisplayPreferences(displayPreference = DisplayPreference.STANDARD),
+            effectiveProfile = DisplayProfile.STANDARD,
+            decisionReason = DisplayDecisionReason.MANUAL_STANDARD,
+            detectedDeviceLabel = null, dynamicColorEligible = false,
+            dynamicColorEffective = false, effectiveDarkTheme = false,
+            motionPolicy = MotionPolicy.STANDARD, redrawEpoch = 0L,
+        )
+        composeRule.setContent {
+            inputModeManager = LocalInputModeManager.current
+            val density = LocalDensity.current
+            CompositionLocalProvider(LocalDensity provides Density(density.density, 2f)) {
+                DisplayEnvironmentProvider(environment) {
+                    TsuyomiTheme(environment) {
+                        Column(Modifier.width(240.dp)) {
+                            TsuyomiRadioRow(label, selected = true, onClick = { activated++ })
+                            TsuyomiRadioRow("不可用选项：扩展需要升级", selected = false, onClick = { activated++ }, enabled = false)
+                        }
+                    }
+                }
+            }
+        }
+        val option = composeRule.onNodeWithText(label)
+        option.assertIsSelected().performClick()
+        composeRule.runOnIdle { assertTrue(inputModeManager.requestInputMode(InputMode.Keyboard)) }
+        option.performSemanticsAction(SemanticsActions.RequestFocus) { it() }
+        option.assertIsFocused().performKeyInput { pressKey(Key.DirectionCenter) }
+        val node = option.fetchSemanticsNode()
+        assertEquals(Role.RadioButton, node.config[SemanticsProperties.Role])
+        val density = composeRule.density.density
+        assertTrue(node.touchBoundsInRoot.height >= 48f * density)
+        assertTrue(node.boundsInRoot.height > 48f * density)
+        composeRule.onNodeWithText("不可用选项：扩展需要升级").assertIsNotEnabled()
+        composeRule.runOnIdle { assertEquals(2, activated) }
     }
 }

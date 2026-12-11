@@ -428,7 +428,11 @@ class ReaderDefaultsScreenTest {
             "typography" -> listOf("font-family-system", "font-family-sans", "font-family-serif", "font-family-monospace",
                 "font-weight-regular", "font-weight-medium", "text-alignment-start", "text-alignment-justify",
                 "text-alignment-center", "text-alignment-end")
-            "page" -> listOf("flow-scroll", "flow-paged", "flow-dual", "theme-paper", "theme-warm", "theme-night", "theme-black", "theme-ink-green")
+            "page" -> listOf(
+                "flow-scroll", "flow-paged", "flow-dual",
+                "theme-paper", "theme-sepia", "theme-warm", "theme-ink-green", "theme-mist-blue",
+                "theme-blush-paper", "theme-warm-night", "theme-midnight-blue", "theme-night", "theme-black", "theme-custom",
+            )
             else -> emptyList()
         }
         val visitedChoices = mutableSetOf<String>()

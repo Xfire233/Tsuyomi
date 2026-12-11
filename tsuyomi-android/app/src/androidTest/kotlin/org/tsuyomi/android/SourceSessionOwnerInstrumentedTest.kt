@@ -12,7 +12,6 @@ import kotlinx.coroutines.cancelAndJoin
 import org.junit.Assert.assertFalse
 import org.tsuyomi.core.network.DirectActionTokenRegistry
 import org.tsuyomi.feature.book.SourceBookState
-import org.tsuyomi.feature.search.SearchResultState
 import org.tsuyomi.shared.sourcecontract.SourceBookDetail
 import org.tsuyomi.shared.sourcecontract.SourceChapter
 import org.tsuyomi.shared.sourcecontract.SourceDirectory
@@ -96,7 +95,6 @@ internal class SourceSessionOwnerInstrumentedTest : SourceFlowInstrumentedTestFi
         val releaseOpen = CompletableDeferred<Unit>()
         var openCalls = 0
         val session = FakeSession(
-            searchResult = { _, _ -> listOf(book) },
             detail = { requested -> SourceBookDetail(requested, "简介", listOf("标签"), "连载") },
             directoryResult = { SourceDirectory(book.identity, listOf(chapter)) },
         )
@@ -117,11 +115,7 @@ internal class SourceSessionOwnerInstrumentedTest : SourceFlowInstrumentedTestFi
             assertEquals(SourceSessionOpenResult.ALREADY_OPEN, second.await())
             assertEquals(1, openCalls)
 
-            controller.updateQuery("Ready race")
-            controller.search()
-            val results = controller.searchState as SearchResultState.Results
-            assertEquals(listOf(book), results.items)
-            val selected = results.items.single()
+            val selected = book
             controller.prepareBook(selected)
             val detail = controller.requestDetail(selected)
             assertTrue(detail is SourceBookState.Content)
@@ -147,7 +141,7 @@ internal class SourceSessionOwnerInstrumentedTest : SourceFlowInstrumentedTestFi
                 opening.complete(Unit)
                 awaitCancellation()
             }
-            FakeSession(searchResult = { _, _ -> listOf(book) })
+            FakeSession(detail = { SourceBookDetail(book, null, emptyList(), null) })
         }
         try {
             val cancelled = async(start = CoroutineStart.UNDISPATCHED) { controller.open(packageInfo) }
@@ -158,9 +152,7 @@ internal class SourceSessionOwnerInstrumentedTest : SourceFlowInstrumentedTestFi
             cancelled.cancelAndJoin()
             assertEquals(SourceSessionOpenResult.PACKAGE_CHANGED, observer.await())
             assertEquals(2, openCalls)
-            controller.updateQuery("取消打开")
-            controller.search()
-            assertEquals(listOf(book), (controller.searchState as SearchResultState.Results).items)
+            assertEquals(book, (controller.requestDetail(book) as SourceBookState.Content).value.summary)
         } finally {
             controller.close()
         }
@@ -175,7 +167,7 @@ internal class SourceSessionOwnerInstrumentedTest : SourceFlowInstrumentedTestFi
         val flow = controller {
             opening.complete(Unit)
             releaseOpen.await()
-            FakeSession(searchResult = { _, _ -> listOf(book) })
+            FakeSession(detail = { SourceBookDetail(book, null, emptyList(), null) })
         }
         try {
             val home = async(start = CoroutineStart.UNDISPATCHED) { flow.openHome(packageInfo) }
@@ -184,9 +176,7 @@ internal class SourceSessionOwnerInstrumentedTest : SourceFlowInstrumentedTestFi
             cancelledWaiter.cancelAndJoin()
             releaseOpen.complete(Unit)
             assertTrue(home.await() in setOf(SourceSessionOpenResult.OPENED, SourceSessionOpenResult.PACKAGE_CHANGED, SourceSessionOpenResult.ALREADY_OPEN))
-            flow.updateQuery("存活来源")
-            flow.search()
-            assertEquals(listOf(book), (flow.searchState as SearchResultState.Results).items)
+            assertEquals(book, (flow.requestDetail(book) as SourceBookState.Content).value.summary)
         } finally {
             releaseOpen.complete(Unit)
             flow.close()
@@ -208,7 +198,7 @@ internal class SourceSessionOwnerInstrumentedTest : SourceFlowInstrumentedTestFi
             }
             replacementOpening.complete(Unit)
             releaseReplacement.await()
-            FakeSession(searchResult = { _, _ -> listOf(book) })
+            FakeSession(detail = { SourceBookDetail(book, null, emptyList(), null) })
         }
         try {
             val initializer = async(start = CoroutineStart.UNDISPATCHED) { flow.open(packageInfo) }
@@ -223,9 +213,7 @@ internal class SourceSessionOwnerInstrumentedTest : SourceFlowInstrumentedTestFi
             val ready = setOf(SourceSessionOpenResult.OPENED, SourceSessionOpenResult.PACKAGE_CHANGED, SourceSessionOpenResult.ALREADY_OPEN)
             assertTrue(first.await() in ready)
             assertTrue(second.await() in ready)
-            flow.updateQuery("替代会话")
-            flow.search()
-            assertEquals(listOf(book), (flow.searchState as SearchResultState.Results).items)
+            assertEquals(book, (flow.requestDetail(book) as SourceBookState.Content).value.summary)
         } finally {
             releaseReplacement.complete(Unit)
             flow.close()
@@ -246,9 +234,9 @@ internal class SourceSessionOwnerInstrumentedTest : SourceFlowInstrumentedTestFi
             if (candidate.packageSha256 == firstPackage.packageSha256) {
                 firstEntered.complete(Unit)
                 releaseFirst.await()
-                FakeSession(searchResult = { _, _ -> listOf(firstBook) })
+                FakeSession(detail = { SourceBookDetail(firstBook, null, emptyList(), null) })
             } else {
-                FakeSession(searchResult = { _, _ -> listOf(secondBook) })
+                FakeSession(detail = { SourceBookDetail(secondBook, null, emptyList(), null) })
             }
         }
         try {
@@ -257,12 +245,10 @@ internal class SourceSessionOwnerInstrumentedTest : SourceFlowInstrumentedTestFi
             val newOpen = async(start = CoroutineStart.UNDISPATCHED) { controller.open(secondPackage) }
             assertEquals(SourceSessionOpenResult.PACKAGE_CHANGED, newOpen.await())
 
-            controller.updateQuery("新来源")
-            controller.search()
-            assertEquals(listOf(secondBook), (controller.searchState as SearchResultState.Results).items)
+            assertEquals(secondBook, (controller.requestDetail(secondBook) as SourceBookState.Content).value.summary)
             releaseFirst.complete(Unit)
             assertEquals(SourceSessionOpenResult.SUPERSEDED, oldOpen.await())
-            assertEquals(listOf(secondBook), (controller.searchState as SearchResultState.Results).items)
+            assertEquals(secondBook, (controller.requestDetail(secondBook) as SourceBookState.Content).value.summary)
         } finally {
             releaseFirst.complete(Unit)
             controller.close()
@@ -353,13 +339,13 @@ internal class SourceSessionOwnerInstrumentedTest : SourceFlowInstrumentedTestFi
         val releaseOldHome = CompletableDeferred<Unit>()
         var oldRequest: kotlinx.coroutines.Job? = null
         val openedSourceIds = mutableListOf<String>()
-        val searchedSourceIds = mutableListOf<String>()
+        val requestedSourceIds = mutableListOf<String>()
         val controller = controller { candidate ->
             openedSourceIds += candidate.manifest.sourceId.value
             FakeSession(
-                searchResult = { _, _ ->
-                    searchedSourceIds += candidate.manifest.sourceId.value
-                    emptyList()
+                detail = { requested ->
+                    requestedSourceIds += candidate.manifest.sourceId.value
+                    SourceBookDetail(requested, null, emptyList(), null)
                 },
                 homeResult = { _, _, _ ->
                     if (candidate.manifest.sourceId == firstPackage.manifest.sourceId) {
@@ -383,9 +369,9 @@ internal class SourceSessionOwnerInstrumentedTest : SourceFlowInstrumentedTestFi
             oldHomeStarted.await()
 
             val prepared = requireNotNull(controller.prepareSourceSession(secondPackage))
-            controller.updateQuery("still-first")
-            controller.search()
-            assertEquals(listOf(firstPackage.manifest.sourceId.value), searchedSourceIds)
+            val foregroundBook = summary(firstPackage.manifest.sourceId.value, "still-first", "Foreground")
+            assertTrue(controller.requestDetail(foregroundBook) is SourceBookState.Content)
+            assertEquals(listOf(firstPackage.manifest.sourceId.value), requestedSourceIds)
 
             assertTrue(controller.commitPreparedSourceSession(prepared))
             controller.commitSourceSwitch(secondPackage)
@@ -410,6 +396,99 @@ internal class SourceSessionOwnerInstrumentedTest : SourceFlowInstrumentedTestFi
         } finally {
             releaseOldHome.complete(Unit)
             controller.close()
+        }
+    }
+
+    @Test
+    fun removingPreparedOtherSourcePreservesForegroundSessionAndReadingState() = runBlocking {
+        val foreground = installFixture()
+        val other = installSignedSwitchOverlay(fixtureInstaller, "source-switch-home")
+        controller { FakeSession() }.use { flow ->
+            flow.open(foreground)
+            val book = summary(foreground.manifest.sourceId.value, "foreground", "保留的阅读状态")
+            flow.selectBook(book)
+            assertTrue(flow.detailState is SourceBookState.Content)
+            assertEquals(book.identity, flow.selectedBook?.identity)
+            val session = flow.sourceMediaSession(foreground)
+            val generation = flow.mediaOwnerGeneration
+            val retirement = flow.mediaRetirement
+            val prepared = requireNotNull(flow.prepareSourceSession(other))
+            flow.removeSource(other.manifest.sourceId.value)
+            assertFalse(flow.commitPreparedSourceSession(prepared))
+            assertEquals(book.identity, flow.selectedBook?.identity)
+            assertTrue(flow.detailState is SourceBookState.Content)
+            org.junit.Assert.assertSame(session, flow.sourceMediaSession(foreground))
+            assertEquals(generation, flow.mediaOwnerGeneration)
+            assertEquals(retirement, flow.mediaRetirement)
+            assertTrue(flow.requestDetail(book) is SourceBookState.Content)
+        }
+    }
+
+    @Test
+    fun removingOtherSourceFencesOnlyItsInFlightPreparation() = runBlocking {
+        val foreground = installFixture()
+        val other = installSignedSwitchOverlay(fixtureInstaller, "source-switch-home")
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        controller { candidate ->
+            if (candidate.manifest.sourceId == other.manifest.sourceId) {
+                entered.complete(Unit)
+                release.await()
+            }
+            FakeSession()
+        }.use { flow ->
+            flow.open(foreground)
+            val session = flow.sourceMediaSession(foreground)
+            val generation = flow.mediaOwnerGeneration
+            val retirement = flow.mediaRetirement
+            val preparation = async(start = CoroutineStart.UNDISPATCHED) { flow.prepareSourceSession(other) }
+            try {
+                entered.await()
+                flow.removeSource(other.manifest.sourceId.value)
+                release.complete(Unit)
+                assertEquals(null, preparation.await())
+                org.junit.Assert.assertSame(session, flow.sourceMediaSession(foreground))
+                assertEquals(generation, flow.mediaOwnerGeneration)
+                assertEquals(retirement, flow.mediaRetirement)
+                assertTrue(flow.requestDetail(summary(foreground.manifest.sourceId.value, "foreground", "保留的来源")) is SourceBookState.Content)
+            } finally {
+                release.complete(Unit)
+                preparation.cancelAndJoin()
+            }
+        }
+    }
+
+    @Test
+    fun throwingSessionCloseStillRetiresForegroundAndClosesEveryPreparedHandle() = runBlocking {
+        val foreground = installFixture()
+        val other = installSignedSwitchOverlay(fixtureInstaller, "source-switch-home")
+        val closed = mutableListOf<String>()
+        controller { candidate ->
+            object : SourceFlowSession by FakeSession() {
+                override fun close() {
+                    closed += candidate.manifest.sourceId.value
+                    error("session close failed")
+                }
+            }
+        }.use { flow ->
+            flow.open(foreground)
+            val book = summary(foreground.manifest.sourceId.value, "foreground", "保留的书籍")
+            assertTrue(flow.requestDetail(book) is SourceBookState.Content)
+            val prepared = requireNotNull(flow.prepareSourceSession(other))
+            val retirement = flow.mediaRetirement
+            val failure = try {
+                flow.removeSource(foreground.manifest.sourceId.value)
+                error("Expected the close failure to remain observable")
+            } catch (error: IllegalStateException) {
+                error
+            }
+            assertEquals("session close failed", failure.message)
+            assertEquals(1, failure.suppressed.size)
+            assertEquals(listOf(foreground.manifest.sourceId.value, other.manifest.sourceId.value), closed)
+            assertEquals(null, flow.operationPackage)
+            assertEquals(null, flow.selectedBook)
+            assertTrue(flow.mediaRetirement > retirement)
+            assertFalse(flow.commitPreparedSourceSession(prepared))
         }
     }
 

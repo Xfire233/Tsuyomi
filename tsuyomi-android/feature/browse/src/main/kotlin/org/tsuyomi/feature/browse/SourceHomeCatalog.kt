@@ -42,7 +42,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.SaveableStateHolder
 import androidx.compose.runtime.setValue
@@ -71,17 +71,17 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.Job
 import org.tsuyomi.core.display.LocalDisplayEnvironment
 import org.tsuyomi.core.media.api.CoverUiState
 import org.tsuyomi.core.ui.components.CoverImage
+import org.tsuyomi.core.ui.components.hasRenderableArtwork
 import org.tsuyomi.core.ui.components.StateView
 import org.tsuyomi.core.ui.components.TsuyomiAdaptiveListFab
 import org.tsuyomi.core.ui.components.TsuyomiAnimatedContent
 import org.tsuyomi.core.ui.components.TsuyomiButton
 import org.tsuyomi.core.ui.components.TsuyomiButtonStyle
 import org.tsuyomi.core.ui.components.TsuyomiCoverGridCard
+import org.tsuyomi.core.ui.components.TsuyomiCoverListRow
 import org.tsuyomi.core.ui.components.TsuyomiCollapsibleChrome
 import org.tsuyomi.core.ui.components.TsuyomiEnterAlwaysChromeState
 import org.tsuyomi.core.ui.components.rememberTsuyomiEnterAlwaysChromeState
@@ -160,9 +160,12 @@ internal fun SourceHomeStandardContent(
     }
     val initialPage = primaryValues.indexOf(state.selectedPrimary).coerceAtLeast(0)
     val pagerState = rememberPagerState(initialPage = initialPage, pageCount = primaryValues::size)
-    val scope = rememberCoroutineScope()
     val instantMotion = LocalDisplayEnvironment.current.instantMotion || rememberSystemReducedMotion()
-    var primaryTransitionJob by remember { mutableStateOf<Job?>(null) }
+    var primarySelectionRevision by remember { mutableIntStateOf(0) }
+    var primaryTransitionPending by remember { mutableStateOf(false) }
+    var primaryTransitionOwner by remember { mutableIntStateOf(0) }
+    val currentSelectedPrimary by rememberUpdatedState(state.selectedPrimary)
+    val currentOnSelectPrimary by rememberUpdatedState(onSelectPrimary)
     var primaryChromeHeight by remember { mutableIntStateOf(0) }
     var pageChromeHeight by remember { mutableIntStateOf(0) }
     var panelExpanded by remember { mutableStateOf(false) }
@@ -182,21 +185,28 @@ internal fun SourceHomeStandardContent(
     }
     LaunchedEffect(state.selectedPrimary) { chrome.reveal() }
 
-    LaunchedEffect(state.selectedPrimary, primaryValues, instantMotion) {
-        val target = primaryValues.indexOf(state.selectedPrimary)
-        if (target >= 0 && pagerState.settledPage != target) {
-            if (instantMotion) pagerState.scrollToPage(target) else pagerState.animateScrollToPage(target)
+    LaunchedEffect(state.selectedPrimary, primarySelectionRevision, primaryValues, instantMotion) {
+        val owner = ++primaryTransitionOwner
+        primaryTransitionPending = true
+        try {
+            val target = primaryValues.indexOf(state.selectedPrimary)
+            if (target >= 0 && (pagerState.settledPage != target || pagerState.isScrollInProgress)) {
+                TsuyomiTextTabPagerDefaults.animateScrollToTab(pagerState, target, instantMotion)
+            }
+        } finally {
+            // A drag may cancel motion; an older effect must not release a newer click's ownership.
+            if (primaryTransitionOwner == owner) primaryTransitionPending = false
         }
     }
     LaunchedEffect(pagerState, primaryValues) {
         snapshotFlow {
-            pagerState.settledPage.takeIf {
-                !pagerState.isScrollInProgress && pagerState.currentPageOffsetFraction == 0f
+            primaryValues.getOrNull(pagerState.settledPage)?.takeIf { settled ->
+                !primaryTransitionPending && !pagerState.isScrollInProgress &&
+                    pagerState.currentPageOffsetFraction == 0f && settled != currentSelectedPrimary
             }
         }
             .filterNotNull()
-            .distinctUntilChanged()
-            .collect { index -> primaryValues.getOrNull(index)?.let(onSelectPrimary) }
+            .collect { settled -> currentOnSelectPrimary(settled) }
     }
 
     Column(
@@ -222,17 +232,17 @@ internal fun SourceHomeStandardContent(
                     onSelect = { selected ->
                         chrome.reveal()
                         val target = primaryValues.indexOf(selected)
-                        if (target >= 0 &&
-                            (target != pagerState.settledPage || pagerState.isScrollInProgress)
-                        ) {
-                            primaryTransitionJob?.cancel()
-                            primaryTransitionJob = scope.launch {
-                                if (instantMotion) pagerState.scrollToPage(target)
-                                else pagerState.animateScrollToPage(target)
-                            }
+                        if (target >= 0) {
+                            // Selection starts the owned read now; the single effect above owns motion only.
+                            primaryTransitionPending = true
+                            primaryTransitionOwner += 1
+                            primarySelectionRevision += 1
+                            onSelectPrimary(selected)
                         }
                     },
                     modifier = Modifier.testTag("source-home-primary-tabs"),
+                    pagerState = pagerState,
+                    lockedTargetIndex = if (primaryTransitionPending) primaryValues.indexOf(state.selectedPrimary).takeIf { it >= 0 } else null,
                 )
             }
         }
@@ -361,7 +371,7 @@ internal fun SourceHomeEinkContent(
             val count = statusStart + statusCount
             TsuyomiMeasuredPager(
                 itemCount = count,
-                itemKey = ::itemKey,
+                itemKey = { itemKey(it) },
                 state = contentState,
                 modifier = Modifier.fillMaxSize().onGloballyPositioned { catalogTop = it.positionInRoot().y },
                 verticalSpacing = TsuyomiSpacing.Sm,
@@ -386,7 +396,7 @@ internal fun SourceHomeEinkContent(
                                     repeat(columns) { column ->
                                         Box(Modifier.weight(1f)) {
                                             section.items.getOrNull(first + column)?.let { book ->
-                                                SourceHomeBookCard(book, true, coverState, onCoverVisibility, onOpenBook)
+                                                SourceHomeBookCard(book, true, coverState, onCoverVisibility, onOpenBook = onOpenBook)
                                             }
                                         }
                                     }
@@ -410,7 +420,7 @@ internal fun SourceHomeEinkContent(
                                     val failure = if (replacement) pageState.replacementFailure else pageState.appendFailure
                                     val verification = failure?.code == SourceErrorCode.SESSION_REQUIRED || failure?.code == SourceErrorCode.VERIFICATION_REQUIRED
                                     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-                                        SourceHomePagedText(stringResource(if (verification) R.string.source_home_inline_verification else R.string.source_home_inline_failure))
+                                        SourceHomePagedText(stringResource(sourceHomeFailureMessage(failure?.code, retainingContent = true, append = !replacement)))
                                         TsuyomiButton(
                                             stringResource(if (verification) R.string.source_home_open_verification else R.string.source_home_retry),
                                             if (verification) onOpenVerification else if (replacement) onRetryReplacement else ({ turnPage(onNextPage) }),
@@ -509,25 +519,40 @@ private fun SourceHomeEinkFilters(
 }
 
 @Composable
-private fun SourceHomeBookCard(
+fun SourceHomeBookCard(
     book: SourceBookSummary,
     active: Boolean,
     coverState: @Composable (SourceBookSummary) -> CoverUiState,
     onCoverVisibility: (SourceBookSummary, Boolean) -> Unit,
+    supportingContent: (@Composable () -> Unit)? = null,
+    list: Boolean = false,
     onOpenBook: (SourceBookSummary) -> Unit,
 ) {
     val visible = active && LocalTsuyomiPagerItemVisible.current
-    DisposableEffect(book.identity, book.coverUrl, book.canonicalUrl, visible) {
+    DisposableEffect(book.identity, book.coverUrl, book.canonicalUrl, book.coverPurpose, visible) {
         if (visible) onCoverVisibility(book, true)
         onDispose { if (visible) onCoverVisibility(book, false) }
     }
+    if (list) {
+        TsuyomiCoverListRow(
+            title = book.title,
+            onClick = { onOpenBook(book) },
+            cover = { CoverImage(coverState(book), Modifier.fillMaxSize()) },
+            modifier = Modifier.testTag("source-home-book-${book.identity.remoteBookId}"),
+            supportingContent = supportingContent,
+        )
+        return
+    }
+    val resolvedCover = coverState(book)
     TsuyomiCoverGridCard(
         title = book.title,
         supportingText = null,
         onClick = { onOpenBook(book) },
-        cover = { CoverImage(coverState(book), Modifier.fillMaxSize()) },
+        cover = { CoverImage(resolvedCover, Modifier.fillMaxSize()) },
         modifier = Modifier.testTag("source-home-book-${book.identity.remoteBookId}"),
         titleInsideCover = true,
+        showTitleOverlay = resolvedCover.hasRenderableArtwork,
+        supportingContent = supportingContent,
     )
 }
 
@@ -581,14 +606,8 @@ private fun SourceHomeCatalogPage(
             )
             StateView(
                 kind = TsuyomiStateKind.ERROR,
-                title = stringResource(
-                    if (verificationRequired) R.string.source_home_verification_title
-                    else R.string.source_home_failure_title,
-                ),
-                message = stringResource(
-                    if (verificationRequired) R.string.source_home_verification_message
-                    else R.string.source_home_failure_message,
-                ),
+                title = stringResource(sourceHomeFailureTitle(failure.code)),
+                message = stringResource(sourceHomeFailureMessage(failure.code)),
                 actionLabel = stringResource(
                     if (verificationRequired) R.string.source_home_open_verification
                     else R.string.source_home_retry,
@@ -684,7 +703,7 @@ private fun SourceHomeCatalogPage(
                         items = section.items,
                         key = { book -> "${section.id}:${book.identity.sourceId}:${book.identity.remoteBookId}" },
                     ) { book ->
-                        SourceHomeBookCard(book, active, coverState, onCoverVisibility, onOpenBook)
+                        SourceHomeBookCard(book, active, coverState, onCoverVisibility, onOpenBook = onOpenBook)
                     }
                 }
                 page.features.forEach { feature ->
@@ -707,7 +726,7 @@ private fun SourceHomeCatalogPage(
                             horizontalAlignment = Alignment.CenterHorizontally,
                         ) {
                             Text(
-                                text = stringResource(R.string.source_home_append_failure),
+                                text = stringResource(sourceHomeFailureMessage(pageState.appendFailure.code, retainingContent = true, append = true)),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.error,
                             )
@@ -848,10 +867,7 @@ private fun SourceHomePageControls(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = stringResource(
-                            if (verificationRequired) R.string.source_home_inline_verification
-                            else R.string.source_home_inline_failure,
-                        ),
+                        text = stringResource(sourceHomeFailureMessage(pageState.replacementFailure.code, retainingContent = true)),
                         modifier = Modifier.weight(1f),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error,

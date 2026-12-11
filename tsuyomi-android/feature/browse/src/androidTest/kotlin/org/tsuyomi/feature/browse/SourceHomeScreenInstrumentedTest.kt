@@ -126,7 +126,8 @@ class SourceHomeScreenInstrumentedTest {
         }
 
         composeRule.onNodeWithText("verification-required").assertDoesNotExist()
-        composeRule.onNodeWithText("此来源需要先完成登录或安全验证。现有本地内容未改动。").assertIsDisplayed()
+        composeRule.onNodeWithText("网站返回了验证页面").assertIsDisplayed()
+        composeRule.onNodeWithText("可打开网站查看。现有本地内容未改动。").assertIsDisplayed()
         composeRule.onNodeWithText("前往登录验证").assertIsDisplayed().performClick()
         composeRule.runOnIdle { assertTrue(verificationRequested) }
         composeRule.onNodeWithText("使用已缓存内容").assertIsDisplayed().performClick()
@@ -184,7 +185,7 @@ class SourceHomeScreenInstrumentedTest {
         }
 
         composeRule.onNodeWithText("缓存作品 1").assertIsDisplayed()
-        composeRule.onNodeWithText("登录状态已失效", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithText("需要登录来源网站后继续；现有内容仍可浏览。").assertIsDisplayed()
         composeRule.onNodeWithText("前往登录验证").performClick()
         composeRule.runOnIdle {
             assertTrue(verificationRequested)
@@ -505,10 +506,12 @@ class SourceHomeScreenInstrumentedTest {
         val recommendLabel = composeRule.onNodeWithText("推荐", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
         val categoryLabel = composeRule.onNodeWithText("分类", useUnmergedTree = true).fetchSemanticsNode().boundsInRoot
         val labelPadding = with(composeRule.density) { 8.dp.toPx() }
-        val expectedLabelGap = with(composeRule.density) { 24.dp.toPx() }
-        val visibleLabelGap = categoryLabel.left - recommendLabel.right
+        val expectedSlotLabelGap = with(composeRule.density) { 24.dp.toPx() }
+        val reservedSlotRight = firstTab.right - labelPadding
         assertTrue(abs((firstTab.left - tabRow.left) - labelPadding) <= 1f)
-        assertEquals("Visible text-label gap", expectedLabelGap, visibleLabelGap, 1f)
+        assertTrue(abs(recommendLabel.left - (firstTab.left + labelPadding)) <= 1f)
+        assertTrue(recommendLabel.right <= reservedSlotRight + 1f)
+        assertEquals("Reserved selected-slot text gap", expectedSlotLabelGap, categoryLabel.left - reservedSlotRight, 1f)
         assertTrue(lastTab.width > firstTab.width)
         assertTrue(lastTab.right < tabRow.right)
 

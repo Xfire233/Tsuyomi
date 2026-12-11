@@ -12,8 +12,6 @@ import org.tsuyomi.core.ui.components.LocalTsuyomiPagerMaxContentHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
 import org.tsuyomi.core.ui.components.TsuyomiTextField
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -32,8 +30,6 @@ import org.tsuyomi.core.display.LocalDisplayEnvironment
 import org.tsuyomi.core.ui.components.SettingsActionRow
 import org.tsuyomi.core.ui.components.SettingsGroup
 import org.tsuyomi.core.ui.components.SettingsSectionHeader
-import org.tsuyomi.core.ui.components.SettingsSwitchRow
-import org.tsuyomi.core.ui.components.TsuyomiDialog
 import org.tsuyomi.core.ui.components.TsuyomiMeasuredTextPager
 import org.tsuyomi.core.ui.components.TsuyomiMeasuredPager
 import org.tsuyomi.core.ui.theme.TsuyomiSpacing
@@ -45,19 +41,10 @@ private data class HelpPagerItem(
 
 @Composable
 fun HelpScreen(
-    introductionsEnabled: Boolean,
-    seenVersions: Set<String>,
-    onIntroductionsEnabledChanged: (Boolean) -> Unit,
-    selectedIntroductionId: String?,
-    onIntroductionSelected: (String?) -> Unit,
-    onIntroductionSeen: (String, Int) -> Unit,
-    onResetSeenVersions: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var query by rememberSaveable(stateSaver = TextFieldValue.Saver) { mutableStateOf(TextFieldValue()) }
     var expandedQuestion by rememberSaveable { mutableStateOf<String?>(null) }
-    val selectedIntroduction = selectedIntroductionId?.let { featureIntroductionDefinition(it) }
-    val introductions = featureIntroductionDefinitions()
     val questions = helpQuestions().filter { (question, answer) ->
         query.text.isBlank() || question.contains(query.text, ignoreCase = true) || answer.contains(query.text, ignoreCase = true)
     }
@@ -118,44 +105,6 @@ fun HelpScreen(
                     )
                 }
             },
-            HelpPagerItem("help:introductions") {
-                Column(Modifier.heightIn(max = LocalTsuyomiPagerMaxContentHeight.current ?: Dp.Infinity)) {
-                    SettingsSectionHeader(stringResource(R.string.settings_help_introductions_section))
-                    SettingsGroup(modifier = Modifier.weight(1f, fill = false)) {
-                        TsuyomiMeasuredPager(
-                            itemCount = introductions.size + 2,
-                            itemKey = { index -> when (index) {
-                                0 -> "help:introductions-enabled"
-                                1 -> "help:reset-seen"
-                                else -> "help:introduction:${introductions[index - 2].id}"
-                            } },
-                            fillViewport = false,
-                            itemContent = { index -> when (index) {
-                                0 -> SettingsSwitchRow(
-                                    title = stringResource(R.string.settings_help_introductions_enabled),
-                                    summary = stringResource(R.string.settings_help_introductions_enabled_summary),
-                                    checked = introductionsEnabled,
-                                    onCheckedChange = onIntroductionsEnabledChanged,
-                                )
-                                1 -> SettingsActionRow(
-                                    title = stringResource(R.string.settings_help_reset_seen),
-                                    summary = stringResource(R.string.settings_help_reset_seen_summary),
-                                    onClick = onResetSeenVersions,
-                                )
-                                else -> {
-                                    val introduction = introductions[index - 2]
-                                    SettingsActionRow(
-                                        title = introduction.title,
-                                        summary = if ("${introduction.id}:${introduction.version}" in seenVersions)
-                                            stringResource(R.string.settings_help_seen) else introduction.summary,
-                                        onClick = { onIntroductionSelected(introduction.id) },
-                                    )
-                                }
-                            } },
-                        )
-                    }
-                }
-            },
         )
 
         CenteredSettingsItems(
@@ -174,28 +123,12 @@ fun HelpScreen(
                         onQuestionClick = { question ->
                             expandedQuestion = if (expandedQuestion == question) null else question
                         },
-                        introductionsEnabled = introductionsEnabled,
-                        onIntroductionsEnabledChanged = onIntroductionsEnabledChanged,
-                        seenVersions = seenVersions,
-                        introductions = introductions,
-                        onResetSeenVersions = onResetSeenVersions,
-                        onIntroductionSelected = onIntroductionSelected,
                     )
                 }
             },
         )
     }
 
-    selectedIntroduction?.let { introduction ->
-        FeatureIntroductionDialog(
-            introduction = introduction,
-            onAcknowledged = {
-                onIntroductionSeen(introduction.id, introduction.version)
-                onIntroductionSelected(null)
-            },
-            onDismiss = { onIntroductionSelected(null) },
-        )
-    }
 }
 
 @Composable
@@ -205,12 +138,6 @@ private fun StandardHelpContent(
     questions: List<Pair<String, String>>,
     expandedQuestion: String?,
     onQuestionClick: (String) -> Unit,
-    introductionsEnabled: Boolean,
-    onIntroductionsEnabledChanged: (Boolean) -> Unit,
-    seenVersions: Set<String>,
-    introductions: List<FeatureIntroductionDefinition>,
-    onResetSeenVersions: () -> Unit,
-    onIntroductionSelected: (String) -> Unit,
 ) {
     SettingsSectionHeader(stringResource(R.string.settings_help_search_section))
     TsuyomiTextField(
@@ -244,153 +171,16 @@ private fun StandardHelpContent(
             )
         }
     }
-    SettingsSectionHeader(stringResource(R.string.settings_help_introductions_section))
-    SettingsGroup {
-        SettingsSwitchRow(
-            title = stringResource(R.string.settings_help_introductions_enabled),
-            summary = stringResource(R.string.settings_help_introductions_enabled_summary),
-            checked = introductionsEnabled,
-            onCheckedChange = onIntroductionsEnabledChanged,
-        )
-        SettingsActionRow(
-            title = stringResource(R.string.settings_help_reset_seen),
-            summary = stringResource(R.string.settings_help_reset_seen_summary),
-            onClick = onResetSeenVersions,
-        )
-        introductions.forEach { introduction ->
-            SettingsActionRow(
-                title = introduction.title,
-                summary = if ("${introduction.id}:${introduction.version}" in seenVersions) {
-                    stringResource(R.string.settings_help_seen)
-                } else {
-                    introduction.summary
-                },
-                onClick = { onIntroductionSelected(introduction.id) },
-            )
-        }
-    }
 }
-data class FeatureIntroductionDefinition(
-    val id: String,
-    val version: Int,
-    val title: String,
-    val summary: String,
-    val points: List<String>,
-)
-
-
-@Composable
-fun featureIntroductionDefinitions(): List<FeatureIntroductionDefinition> = listOf(
-    FeatureIntroductionDefinition(
-        "website-mirror",
-        1,
-        stringResource(R.string.settings_help_intro_mirror_title),
-        stringResource(R.string.settings_help_intro_mirror_summary),
-        listOf(
-            stringResource(R.string.settings_help_intro_mirror_point_1),
-            stringResource(R.string.settings_help_intro_mirror_point_2),
-        ),
-    ),
-    FeatureIntroductionDefinition(
-        "updates",
-        1,
-        stringResource(R.string.settings_help_intro_updates_title),
-        stringResource(R.string.settings_help_intro_updates_summary),
-        listOf(
-            stringResource(R.string.settings_help_intro_updates_point_1),
-            stringResource(R.string.settings_help_intro_updates_point_2),
-        ),
-    ),
-    FeatureIntroductionDefinition(
-        "smart-collection",
-        1,
-        stringResource(R.string.settings_help_intro_smart_title),
-        stringResource(R.string.settings_help_intro_smart_summary),
-        listOf(
-            stringResource(R.string.settings_help_intro_smart_point_1),
-            stringResource(R.string.settings_help_intro_smart_point_2),
-        ),
-    ),
-    FeatureIntroductionDefinition(
-        "website-writeback",
-        1,
-        stringResource(R.string.settings_help_intro_writeback_title),
-        stringResource(R.string.settings_help_intro_writeback_summary),
-        listOf(
-            stringResource(R.string.settings_help_intro_writeback_point_1),
-            stringResource(R.string.settings_help_intro_writeback_point_2),
-        ),
-    ),
-    FeatureIntroductionDefinition(
-        "data-transfer",
-        1,
-        stringResource(R.string.settings_help_intro_data_title),
-        stringResource(R.string.settings_help_intro_data_summary),
-        listOf(
-            stringResource(R.string.settings_help_intro_data_point_1),
-            stringResource(R.string.settings_help_intro_data_point_2),
-        ),
-    ),
-)
-
-@Composable
-fun featureIntroductionDefinition(id: String): FeatureIntroductionDefinition? =
-    featureIntroductionDefinitions().firstOrNull { it.id == id }
-
-@Composable
-fun FeatureIntroductionDialog(
-    introduction: FeatureIntroductionDefinition,
-    onAcknowledged: () -> Unit,
-    onDismiss: () -> Unit,
-) {
-    TsuyomiDialog(
-        onDismissRequest = onDismiss,
-        title = introduction.title,
-        body = {
-            if (LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK) {
-                val notice = stringResource(R.string.settings_help_introduction_authority_notice)
-                TsuyomiMeasuredPager(
-                    itemCount = introduction.points.size + 2,
-                    itemKey = { index -> "introduction:${introduction.id}:$index" },
-                    itemContent = { index ->
-                        val passage = when (index) {
-                            0 -> introduction.summary
-                            introduction.points.size + 1 -> notice
-                            else -> "• ${introduction.points[index - 1]}"
-                        }
-                        TsuyomiMeasuredTextPager(
-                            text = passage,
-                            modifier = Modifier.padding(top = when (index) {
-                                0 -> 0.dp
-                                introduction.points.size + 1 -> TsuyomiSpacing.Md
-                                else -> TsuyomiSpacing.Sm
-                            }),
-                            fillViewport = false,
-                            alwaysShowPageControls = false,
-                        )
-                    },
-                    modifier = Modifier.fillMaxWidth().weight(1f, fill = false),
-                    fillViewport = false,
-                )
-            } else {
-                Text(introduction.summary)
-                introduction.points.forEach { Text("• $it", modifier = Modifier.padding(top = TsuyomiSpacing.Sm)) }
-                Text(
-                    stringResource(R.string.settings_help_introduction_authority_notice),
-                    modifier = Modifier.padding(top = TsuyomiSpacing.Md),
-                )
-            }
-        },
-        confirmLabel = stringResource(R.string.settings_help_acknowledge),
-        onConfirm = onAcknowledged,
-        dismissLabel = stringResource(R.string.settings_help_later),
-    )
-}
-
 @Composable
 private fun helpQuestions(): List<Pair<String, String>> = listOf(
-    stringResource(R.string.settings_help_question_offline) to stringResource(R.string.settings_help_answer_offline),
+    stringResource(R.string.settings_help_question_shelf_model) to stringResource(R.string.settings_help_answer_shelf_model),
+    stringResource(R.string.settings_help_question_add_remove) to stringResource(R.string.settings_help_answer_add_remove),
+    stringResource(R.string.settings_help_question_smart_and_search) to stringResource(R.string.settings_help_answer_smart_and_search),
     stringResource(R.string.settings_help_question_cache) to stringResource(R.string.settings_help_answer_cache),
-    stringResource(R.string.settings_help_question_remote) to stringResource(R.string.settings_help_answer_remote),
+    stringResource(R.string.settings_help_question_sync_pause) to stringResource(R.string.settings_help_answer_sync_pause),
+    stringResource(R.string.settings_help_question_updates) to stringResource(R.string.settings_help_answer_updates),
+    stringResource(R.string.settings_help_question_offline) to stringResource(R.string.settings_help_answer_offline),
+    stringResource(R.string.settings_help_question_transfer) to stringResource(R.string.settings_help_answer_transfer),
     stringResource(R.string.settings_help_question_reset) to stringResource(R.string.settings_help_answer_reset),
 )

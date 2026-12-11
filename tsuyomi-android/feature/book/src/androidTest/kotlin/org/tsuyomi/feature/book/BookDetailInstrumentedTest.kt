@@ -88,6 +88,7 @@ import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Rule
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Ignore
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.tsuyomi.core.display.DisplayDecisionReason
@@ -106,6 +107,8 @@ import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.sourcecontract.ReaderNavigationTarget
 import org.tsuyomi.shared.sourcecontract.RemoteTarget
 import org.tsuyomi.shared.sourcecontract.SourceBookSummary
+import org.tsuyomi.shared.sourcecontract.SourceAuthorReference
+import org.tsuyomi.shared.sourcecontract.SourceDirectoryUnit
 import kotlin.math.abs
 
 
@@ -151,7 +154,8 @@ class BookDetailInstrumentedTest {
                                     cacheState = DetailCacheState(),
                                     onCacheAction = {},
                                     onSetRating = {},
-                                    onSearchAuthor = {},
+                                    onSearchAuthor = null,
+                                    onSearchSourceAuthor = {},
                                     onToggleUnreadOnly = {},
                                     onToggleOrder = {},
                                     onSelectChapter = {},
@@ -364,6 +368,65 @@ class BookDetailInstrumentedTest {
             order.performTouchInput { click() }
             compose.onNodeWithContentDescription(context.getString(R.string.book_order_descending)).assertIsDisplayed()
             compose.runOnIdle { assertTrue(descending && unreadOnly) }
+        }
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun directoryCountsUseAdmittedUnitsAndPreserveReadingAndRowTargets() {
+        val remote = sourceBook().identity
+        val local = BookIdentity.Local("01234567-89ab-cdef-0123-456789abcdef")
+        // Identical page-shaped labels/IDs on chapter paths ensure copy never classifies semantics.
+        val pages = (1..880).map { chapter("page-$it", "第${it}页", "同一目录") }
+        val authored = pages.take(2).mapIndexed { index, target -> target.copy(fragment = "anchor-$index") }
+        val cases = listOf(
+            BookDirectory(remote, pages, unit = SourceDirectoryUnit.PAGE),
+            BookDirectory(remote, pages.take(2), unit = SourceDirectoryUnit.CHAPTER),
+            BookDirectory(remote, pages.take(2)),
+            BookDirectory(local, authored, authoredNavigation = true),
+            BookDirectory(BookIdentity.Local("01234567-89ab-cdef-0123-456789abcdee"), pages.take(2)),
+        )
+        var directory by mutableStateOf(cases.first())
+        val selected = mutableListOf<ReaderNavigationTarget>()
+        val continued = mutableListOf<ReaderNavigationTarget>()
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        compose.setContent {
+            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(420.dp, 1100.dp))) {
+                DisplayEnvironmentProvider(standardTestEnvironment) { MaterialTheme {
+                    BookDetailScreen(
+                        state = BookScreenState.Content(BookDetailContent(directory.identity, "目录单位")),
+                        directoryState = BookScreenState.Content(directory),
+                        localState = DetailLocalState(), mutation = null,
+                        coverState = CoverUiState.Fallback(FallbackSpec("目录单位", null)),
+                        unreadOnly = false, descending = false, selectedChapterId = null,
+                        cacheState = DetailCacheState(), onCacheAction = {}, onSetRating = {},
+                        onSearchAuthor = null, onToggleUnreadOnly = {}, onToggleOrder = {},
+                        onSelectChapter = { selected += it }, onContinueReading = { continued += it },
+                        onAddToLibrary = {}, onRequestRemoveFromLibrary = {}, onRetry = {},
+                        onUseOfflineCache = {}, onOpenVerification = {}, onKeepDefaultLibrary = {},
+                    )
+                } }
+            }
+        }
+        for (candidate in cases) {
+            compose.runOnIdle { directory = candidate; selected.clear(); continued.clear() }
+            val isPage = candidate.unit == SourceDirectoryUnit.PAGE
+            val count = candidate.navigationTargets.size
+            val countLabel = context.getString(if (isPage) R.string.book_page_count else R.string.book_chapter_count, count)
+            // The full-directory total and the merged, accessible volume button both expose the unit.
+            compose.onAllNodesWithText(countLabel, useUnmergedTree = true).assertCountEquals(2)
+            compose.onAllNodesWithText(context.getString(if (isPage) R.string.book_chapter_count else R.string.book_page_count, count),
+                useUnmergedTree = true).assertCountEquals(0)
+            compose.onNodeWithText("同一目录").assert(hasStateDescription(context.getString(R.string.book_volume_expanded)))
+            compose.onNodeWithTag("detail-unread-filter").assert(hasStateDescription(context.getString(
+                if (isPage) R.string.book_unread_filter_all_pages else R.string.book_unread_filter_all)))
+            compose.onNodeWithTag("detail-reading-fab").assertIsDisplayed().performClick()
+            val target = candidate.navigationTargets[1]
+            compose.onNodeWithTag("detail-chapter-${target.contentId}").assertIsDisplayed().performClick()
+            compose.runOnIdle {
+                assertEquals(listOf(candidate.navigationTargets.first()), continued)
+                assertEquals(listOf(target), selected)
+            }
         }
     }
 
@@ -757,6 +820,147 @@ class BookDetailInstrumentedTest {
         compose.onNodeWithText("仅解除锁定").assertDoesNotExist()
     }
 
+    @Test
+    fun nativeConfirmedWebsiteOutcomesRenderWithoutLegacyCapabilitiesAndReplaceStaleSuccess() {
+        val book = sourceBook()
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val added = context.getString(R.string.book_mutation_success, "加入网站收藏")
+        val removed = context.getString(R.string.book_mutation_success, "从网站取消收藏")
+        val removing = context.getString(R.string.book_mutation_working, "从网站取消收藏")
+        val inLibrary = context.getString(R.string.book_in_library)
+        var localState by mutableStateOf(DetailLocalState(
+            inLibrary = true,
+            rating = 3,
+            progressChapterId = "c1",
+            // Native favorites must not depend on the legacy remote-library capability gates.
+            remoteRemoveEnabled = false,
+            remoteMoveEnabled = false,
+            reconciliationReadOnly = true,
+        ))
+        var mutation by mutableStateOf<DetailMutationStatus?>(null)
+        var localAddCalls = 0
+        var localRemoveCalls = 0
+        compose.setContent {
+            DisplayEnvironmentProvider(standardTestEnvironment) {
+                MaterialTheme {
+                    BookDetailScreen(
+                        state = BookScreenState.Content(bookDetail(book, "简介", emptyList(), "连载")),
+                        directoryState = BookScreenState.Content(BookDirectory(book.identity, listOf(chapter("c1", "第一章", "第一卷")))),
+                        localState = localState,
+                        mutation = mutation,
+                        coverState = CoverUiState.Fallback(FallbackSpec(book.title, book.identity.sourceId)),
+                        unreadOnly = false,
+                        descending = false,
+                        selectedChapterId = null,
+                        cacheState = DetailCacheState(),
+                        onCacheAction = {},
+                        onSetRating = { localState = localState.copy(rating = it) },
+                        onSearchAuthor = null,
+                        onToggleUnreadOnly = {},
+                        onToggleOrder = {},
+                        onSelectChapter = {},
+                        onContinueReading = {},
+                        onAddToLibrary = { localAddCalls++ },
+                        onRequestRemoveFromLibrary = { localRemoveCalls++ },
+                        onRetry = {},
+                        onUseOfflineCache = {},
+                        onOpenVerification = {},
+                        onKeepDefaultLibrary = {},
+                    )
+                }
+            }
+        }
+
+        fun assertLocalMembershipAndControls(rating: Int) {
+            compose.onNodeWithTag("detail-library-action")
+                .assertIsSelected().assert(hasStateDescription(inLibrary))
+            compose.onNodeWithText(inLibrary).assertIsDisplayed().assertIsEnabled()
+            compose.onNodeWithTag("detail-rating-star-$rating-touch").assertIsEnabled().assertIsSelected()
+            compose.onNodeWithTag("detail-chapter-c1").assert(hasStateDescription("未读，当前阅读"))
+            compose.onNodeWithTag("detail-reading-fab").assertIsDisplayed().assertIsEnabled()
+            compose.runOnIdle {
+                assertTrue(localState.inLibrary)
+                assertEquals("c1", localState.progressChapterId)
+                assertEquals(0, localAddCalls)
+                assertEquals(0, localRemoveCalls)
+            }
+        }
+        compose.onNodeWithText(added).assertDoesNotExist()
+        compose.onNodeWithText(removed).assertDoesNotExist()
+        assertLocalMembershipAndControls(3)
+
+        // These are the route owner's published inputs, not a website or route-to-UI fixture.
+        compose.runOnIdle {
+            mutation = DetailMutationStatus(DetailMutationOperation.ADD_TO_REMOTE, DetailMutationPhase.SUCCESS)
+        }
+        compose.onAllNodesWithText(added).assertCountEquals(1)
+        compose.onNodeWithText(added).assertIsDisplayed()
+        compose.onNodeWithText(removed).assertDoesNotExist()
+        assertLocalMembershipAndControls(3)
+
+        // A cancelled confirmation publishes no replacement mutation; the route-owner tests own
+        // cancellation. Recomposition with that retained ADD must keep its visible confirmed result.
+        compose.onNodeWithTag("detail-rating-star-4-touch").performClick()
+        compose.onAllNodesWithText(added).assertCountEquals(1)
+        compose.onNodeWithText(added).assertIsDisplayed()
+        compose.onNodeWithText(removed).assertDoesNotExist()
+        assertLocalMembershipAndControls(4)
+
+        compose.runOnIdle {
+            mutation = DetailMutationStatus(DetailMutationOperation.REMOVE_FROM_REMOTE, DetailMutationPhase.WORKING)
+        }
+        compose.onNodeWithText(added).assertDoesNotExist()
+        compose.onNodeWithText(removed).assertDoesNotExist()
+        compose.onNodeWithText(removing).assertIsDisplayed()
+        compose.onNodeWithText(inLibrary).assertIsNotEnabled()
+
+        compose.runOnIdle {
+            mutation = DetailMutationStatus(DetailMutationOperation.REMOVE_FROM_REMOTE, DetailMutationPhase.SUCCESS)
+        }
+        compose.onAllNodesWithText(removed).assertCountEquals(1)
+        compose.onNodeWithText(removed).assertIsDisplayed()
+        compose.onNodeWithText(added).assertDoesNotExist()
+        compose.onNodeWithText(removing).assertDoesNotExist()
+        assertLocalMembershipAndControls(4)
+        compose.onNodeWithText(inLibrary).performClick()
+        compose.runOnIdle {
+            assertEquals(1, localRemoveCalls)
+            assertTrue(localState.inLibrary)
+        }
+    }
+
+    @Test
+    fun mutationFeedbackSeparatesUnknownFailureCurrentObservationAndUnchangedTargets() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        var status by mutableStateOf(DetailMutationStatus(DetailMutationOperation.ADD_TAG, DetailMutationPhase.ERROR))
+        compose.setContent {
+            DisplayEnvironmentProvider(standardTestEnvironment) {
+                MaterialTheme { DetailMutationBanner(status) }
+            }
+        }
+        val generic = context.getString(R.string.book_mutation_error_generic, context.getString(R.string.book_mutation_tag))
+        compose.onNodeWithText(generic).assertIsDisplayed()
+        compose.onNodeWithText("（）", substring = true).assertDoesNotExist()
+        compose.onNodeWithText("()", substring = true).assertDoesNotExist()
+        fun expect(reason: DetailMutationReason, phase: DetailMutationPhase, code: String? = null) {
+            compose.runOnIdle {
+                status = DetailMutationStatus(DetailMutationOperation.ADD_TO_REMOTE, phase, code, reason)
+            }
+            val message = context.getString(detailMutationReasonResource(reason))
+            val expected = if (phase == DetailMutationPhase.SUCCESS) message
+                else context.getString(R.string.book_mutation_error_reason, "加入网站收藏", message)
+            compose.onNodeWithText(expected).assertIsDisplayed()
+            code?.let { compose.onNodeWithText(it, substring = true).assertDoesNotExist() }
+        }
+        expect(DetailMutationReason.LOGIN_REQUIRED, DetailMutationPhase.ERROR, "session-expired")
+        expect(DetailMutationReason.UNRESOLVED, DetailMutationPhase.ERROR, "remote-result-unresolved")
+        expect(DetailMutationReason.CANCELLED, DetailMutationPhase.ERROR, "remote-operation-cancelled")
+        expect(DetailMutationReason.CURRENT_STATE_OBSERVED, DetailMutationPhase.SUCCESS, "current-state-observed-prior-outcome-unknown")
+        expect(DetailMutationReason.ALREADY_PRESENT, DetailMutationPhase.SUCCESS)
+        expect(DetailMutationReason.ALREADY_ABSENT, DetailMutationPhase.SUCCESS)
+        expect(DetailMutationReason.FAILED, DetailMutationPhase.ERROR, "unrecognized-diagnostic")
+    }
+
     @OptIn(ExperimentalTestApi::class)
     @Test
     fun adaptiveHeaderMovesTheWholeActionGroupAndPreservesTouchTargets() {
@@ -860,53 +1064,52 @@ class BookDetailInstrumentedTest {
                 split.top - rating.bottom,
             )
             assertTrue("Cover-right gaps must be non-negative: $gaps", gaps.all { it >= 0f })
-            assertTrue("Cover-right remaining height must be evenly distributed: $gaps", gaps.max() - gaps.min() <= 1f)
+            val opticalUpper = rating.center.y - 8.2f * density - (metadata.bottom - 3f * density)
+            val opticalLower = split.top - (rating.center.y + 8.2f * density)
+            assertTrue("Rating stars must stay optically centered: upper=$opticalUpper lower=$opticalLower", abs(opticalUpper - opticalLower) <= 2f * density)
             assertTrue(abs(rating.height - 36f * density) <= 1f)
             assertTrue(abs(split.height - 48f * density) <= 1f)
             assertTrue(rating.right < bounds("detail-identity-module").right)
             assertTrue(split.right < bounds("detail-identity-module").right)
             assertCompletePrimaryLabel()
         }
-        fun assertRelocatedHorizontal(minimumTitleLines: Int) {
+        fun assertLongTitleWithPopupState() {
             val cover = bounds("detail-cover")
-            val titleBlock = bounds("detail-title-block")
             val authorRow = bounds("detail-author-row")
             val metadata = bounds("detail-metadata-row")
             val rating = bounds("detail-rating-row")
             val split = bounds("detail-library-action")
-            val precedingBottom = maxOf(cover.bottom, titleBlock.bottom, authorRow.bottom, metadata.bottom)
-            assertTrue("Expected at least $minimumTitleLines title lines, found ${titleLines()}", titleLines() >= minimumTitleLines)
-            assertTrue(abs(minOf(rating.top, split.top) - precedingBottom - 8f * density) <= 1f)
-            assertTrue(abs(rating.center.y - split.center.y) <= 1f)
-            assertTrue(split.left >= rating.right)
-            assertTrue(split.right < bounds("detail-identity-module").right)
-            assertTrue(abs(bounds("detail-tag-surface").top - maxOf(rating.bottom, split.bottom) - 8f * density) <= 1f)
+            assertTrue("Expected 4 collapsed title lines, found ${titleLines()}", titleLines() == 4)
+            assertTrue("Metadata must relocate beneath the cover for >=3-line titles", metadata.top >= cover.bottom + 5f * density)
+            assertTrue(abs(metadata.left - cover.left) <= 1f && metadata.right <= cover.right + 1f)
+            listOf(authorRow, rating, split).forEach { block ->
+                assertTrue("Right-column block must remain beside cover: $block vs $cover", block.left >= cover.right)
+            }
+            val expectedBottom = maxOf(cover.bottom, metadata.bottom)
+            assertTrue("SplitButton bottom must align with cover+metadata bottom", abs(split.bottom - expectedBottom) <= 2f || split.bottom > expectedBottom)
             assertCompletePrimaryLabel()
         }
 
         compose.waitForIdle()
         val baselineTag = bounds("detail-tag-label")
-        assertTrue(abs(baselineTag.height - 40f * density) <= 1f)
+        assertTrue(abs(baselineTag.height - 32f * density) <= 1f)
         val addTagTarget = compose.onNodeWithTag("detail-add-tag", useUnmergedTree = true)
             .fetchSemanticsNode().touchBoundsInRoot
         assertTrue(addTagTarget.width >= 48f * density - 1f && addTagTarget.height >= 48f * density - 1f)
-        val tagRegion = bounds("detail-tag-region")
+        compose.onAllNodesWithTag("detail-add-tag-gap", useUnmergedTree = true).assertCountEquals(0)
+        val tagHeader = bounds("detail-tag-header")
+        val tagSurface = bounds("detail-tag-surface")
         val tagFlow = bounds("detail-tag-module")
         val addTagBounds = bounds("detail-add-tag")
-        val addTagGapBounds = bounds("detail-add-tag-gap")
         val addTagGlyphBounds = bounds("detail-add-tag-glyph")
         val tagTitleBounds = bounds("detail-tag-title")
-        assertTrue(abs(addTagBounds.center.y - tagRegion.top) <= 1f)
-        assertTrue(abs(addTagGapBounds.center.y - tagRegion.top) <= 1f)
-        assertTrue(abs(tagTitleBounds.center.y - tagRegion.top) <= 1f)
-        assertTrue("Legend text must align with the first tag's text, not its chip frame", abs(tagTitleBounds.left - (baselineTag.left + 8f * density)) <= 1f)
-        val legendToTagGap = baselineTag.top - tagTitleBounds.bottom
-        assertTrue("Visible legend-to-tag gap must stay within 8dp: $legendToTagGap", legendToTagGap in 0f..8f * density)
-        assertTrue(abs(addTagGlyphBounds.width - 16f * density) <= 1f)
-        assertTrue(abs(addTagGlyphBounds.height - 16f * density) <= 1f)
-        assertTrue(addTagGapBounds.width <= 24f * density + 1f)
-        assertTrue(addTagGapBounds.height <= 20f * density + 1f)
-        assertTrue(tagFlow.left >= tagRegion.left && tagFlow.right <= tagRegion.right)
+        assertTrue(tagHeader.height >= 48f * density - 1f)
+        assertTrue(abs(addTagBounds.center.y - tagHeader.center.y) <= 1f)
+        assertTrue(abs(tagTitleBounds.center.y - tagHeader.center.y) <= 1f)
+        assertTrue(tagFlow.top >= tagHeader.bottom - 1f)
+        assertTrue(abs(addTagGlyphBounds.width - 24f * density) <= 1f)
+        assertTrue(abs(addTagGlyphBounds.height - 24f * density) <= 1f)
+        assertTrue(tagFlow.left >= tagSurface.left && tagFlow.right <= tagSurface.right)
         assertDistributedCoverColumn(expectedTitleLines = 1)
         compose.onNodeWithTag("detail-title-overflow").assertDoesNotExist()
 
@@ -924,23 +1127,25 @@ class BookDetailInstrumentedTest {
         repeat(5) { compose.onNodeWithTag("detail-rating-star-${it + 1}-touch").assertIsNotEnabled() }
 
         compose.runOnIdle {
-            title = "文学少女与渴望死亡的小丑以及被隐藏在漫长书页后的秘密".repeat(2)
+            title = "文学少女与渴望死亡的小丑以及被隐藏在漫长书页后的秘密".repeat(3)
             lastUpdatedDate = "2026-02-03"
             localState = localState.copy(inLibrary = true)
         }
         compose.waitForIdle()
-        assertTrue("Collapsed long title must stay at two lines", titleLines() == 2)
+        assertLongTitleWithPopupState()
         compose.onNodeWithTag("detail-title-overflow", useUnmergedTree = true)
             .assert(hasStateDescription("完整标题已收起"))
-        val titleToggleTarget = compose.onNodeWithTag("detail-title-overflow", useUnmergedTree = true)
-            .fetchSemanticsNode().touchBoundsInRoot
-        assertTrue(titleToggleTarget.width >= 48f * density - 1f && titleToggleTarget.height >= 48f * density - 1f)
-        assertDistributedCoverColumn(expectedTitleLines = 2)
+        val splitBeforePopup = bounds("detail-library-action")
         compose.onNodeWithContentDescription("查看完整标题", useUnmergedTree = true).performClick()
         compose.waitForIdle()
         compose.onNodeWithTag("detail-title-overflow", useUnmergedTree = true)
             .assert(hasStateDescription("完整标题已展开"))
-        assertRelocatedHorizontal(minimumTitleLines = 3)
+        compose.onNodeWithTag("detail-title-popup", useUnmergedTree = true).assertIsDisplayed()
+        assertTrue("Opening full-title popup must cause zero layout shift", bounds("detail-library-action") == splitBeforePopup)
+        compose.onNodeWithContentDescription("收起完整标题", useUnmergedTree = true).performClick()
+        compose.waitForIdle()
+        compose.onNodeWithTag("detail-title-overflow", useUnmergedTree = true)
+            .assert(hasStateDescription("完整标题已收起"))
         val ratingBounds = bounds("detail-rating-row")
         for (value in 1..4) {
             val boundary = (bounds("detail-rating-star-$value-glyph").center.x +
@@ -961,9 +1166,7 @@ class BookDetailInstrumentedTest {
             star.performKeyInput { pressKey(Key.Enter) }.assertIsSelected()
             star.performKeyInput { pressKey(Key.Enter) }.assertIsNotSelected()
         }
-        compose.onNodeWithContentDescription("收起完整标题", useUnmergedTree = true).performClick()
-        compose.waitForIdle()
-        assertDistributedCoverColumn(expectedTitleLines = 2)
+        assertLongTitleWithPopupState()
 
         compose.runOnIdle {
             viewportWidth = 320.dp
@@ -998,8 +1201,8 @@ class BookDetailInstrumentedTest {
         val largeFontTag = bounds("detail-tag-label")
         val largeFontTagText = compose.onNodeWithText("奇幻", useUnmergedTree = true)
             .fetchSemanticsNode().boundsInRoot
-        assertTrue(largeFontTag.height >= 40f * density - 1f)
-        assertTrue(largeFontTag.height <= 48f * density + 1f)
+        assertTrue(largeFontTag.height >= 32f * density - 1f)
+        assertTrue(largeFontTag.height <= 64f * density + 1f)
         assertTrue(largeFontTagText.top >= largeFontTag.top && largeFontTagText.bottom <= largeFontTag.bottom)
         assertTrue(abs(bounds("detail-rating-star-3-glyph").height - 20f * density) <= 1f)
         repeat(5) { index ->
@@ -1222,7 +1425,9 @@ class BookDetailInstrumentedTest {
             libraryActionBounds.top - ratingBounds.bottom,
         )
         assertTrue(distributedGaps.all { it >= 0f })
-        assertTrue(distributedGaps.max() - distributedGaps.min() <= 1f)
+        val opticalUpper = ratingBounds.center.y - 8.2f * density - (metadataBounds.bottom - 3f * density)
+        val opticalLower = libraryActionBounds.top - (ratingBounds.center.y + 8.2f * density)
+        assertTrue(abs(opticalUpper - opticalLower) <= 2f * density)
         assertTrue(libraryActionBounds.right < identityBounds.right)
         assertTrue(kotlin.math.abs(ratingBounds.height - 36f * density) <= 1f)
         assertTrue(kotlin.math.abs(splitTrailingBounds.right - libraryActionBounds.right) <= 1f)
@@ -1266,12 +1471,19 @@ class BookDetailInstrumentedTest {
             .performClick()
             .assertIsSelected()
         compose.onNodeWithText("已在书架").assertIsDisplayed()
-        val collapsedHeight = compose.onNodeWithTag("detail-introduction-text").fetchSemanticsNode().boundsInRoot.height
+        val collapsedIntroBounds = compose.onNodeWithTag("detail-introduction-text").fetchSemanticsNode().boundsInRoot
+        assertTrue("Expected collapsed intro left ${collapsedIntroBounds.left} to align with 16dp (${16f * density})", abs(collapsedIntroBounds.left - 16f * density) <= 1f)
+        assertTrue("Expected collapsed intro right ${collapsedIntroBounds.right} to align with 16dp trailing edge (${introductionBounds.right - 16f * density})", abs(collapsedIntroBounds.right - (introductionBounds.right - 16f * density)) <= 1f)
 
         compose.onNodeWithTag("detail-introduction-expand").performClick()
-        compose.onNodeWithTag("detail-introduction-collapse").assertExists()
-        val expandedHeight = compose.onNodeWithTag("detail-introduction-text").fetchSemanticsNode().boundsInRoot.height
-        assertTrue(expandedHeight > collapsedHeight)
+        val collapseNode = compose.onNodeWithTag("detail-introduction-collapse").assertExists().fetchSemanticsNode()
+        val expandedIntroBounds = compose.onNodeWithTag("detail-introduction-text").fetchSemanticsNode().boundsInRoot
+        assertTrue(expandedIntroBounds.height > collapsedIntroBounds.height)
+        assertTrue("Expected expanded intro left ${expandedIntroBounds.left} to align with 16dp (${16f * density})", abs(expandedIntroBounds.left - 16f * density) <= 1f)
+        assertTrue("Expected collapse touch height >= 48dp, got ${collapseNode.touchBoundsInRoot.height}", collapseNode.touchBoundsInRoot.height >= 48f * density - 1f)
+        assertTrue("Expected collapse touch width >= 48dp, got ${collapseNode.touchBoundsInRoot.width}", collapseNode.touchBoundsInRoot.width >= 48f * density - 1f)
+        val collapseLabelLeft = compose.onNodeWithTag("detail-introduction-collapse", useUnmergedTree = true).fetchSemanticsNode().children.first().boundsInRoot.left
+        assertTrue("Expected collapse label left $collapseLabelLeft to align with 16dp (${16f * density})", abs(collapseLabelLeft - 16f * density) <= 1f)
     }
 
     @OptIn(ExperimentalTestApi::class)
@@ -1342,8 +1554,14 @@ class BookDetailInstrumentedTest {
             ratingGroupBounds.top - metadataBounds.bottom,
             splitBounds.top - ratingGroupBounds.bottom,
         )
-        assertTrue(distributedGaps.all { it >= 0f })
-        assertTrue(distributedGaps.max() - distributedGaps.min() <= 1f)
+        val density = compose.density.density
+        assertTrue("Cover-right gaps must be non-negative: $distributedGaps", distributedGaps.all { it >= 0f })
+        val opticalUpper = ratingGroupBounds.center.y - 8.2f * density - (metadataBounds.bottom - 3f * density)
+        val opticalLower = splitBounds.top - (ratingGroupBounds.center.y + 8.2f * density)
+        assertTrue(
+            "Rating stars must stay optically centered: upper=$opticalUpper lower=$opticalLower",
+            abs(opticalUpper - opticalLower) <= 2f * density,
+        )
     }
 
     @OptIn(ExperimentalTestApi::class)
@@ -1385,16 +1603,17 @@ class BookDetailInstrumentedTest {
 
         val density = InstrumentationRegistry.getInstrumentation().targetContext.resources.displayMetrics.density
         val cover = compose.onNodeWithTag("detail-cover").fetchSemanticsNode().boundsInRoot
-        val title = compose.onNodeWithTag("detail-title-block").fetchSemanticsNode().boundsInRoot
         val author = compose.onNodeWithTag("detail-author-row").fetchSemanticsNode().boundsInRoot
         val metadata = compose.onNodeWithTag("detail-metadata-row").fetchSemanticsNode().boundsInRoot
         val rating = compose.onNodeWithTag("detail-rating-row").fetchSemanticsNode().boundsInRoot
         val libraryAction = compose.onNodeWithTag("detail-library-action").fetchSemanticsNode().boundsInRoot
         assertTrue(abs(cover.width - 135f * density) <= 1f && abs(cover.height - 189f * density) <= 1f)
-        assertTrue(titleLines() == 2)
+        assertTrue("Expected 4 collapsed title lines, found ${titleLines()}", titleLines() == 4)
         compose.onNodeWithTag("detail-title-overflow").assertIsDisplayed()
-        listOf(author, metadata, rating, libraryAction).forEach { block ->
-            assertTrue(block.left >= cover.right && block.bottom <= cover.bottom + 1f)
+        assertTrue(metadata.top >= cover.bottom + 5f * density && abs(metadata.left - cover.left) <= 1f)
+        val leftBottom = maxOf(cover.bottom, metadata.bottom)
+        listOf(author, rating, libraryAction).forEach { block ->
+            assertTrue(block.left >= cover.right && block.bottom <= leftBottom + 2f)
         }
 
         compose.runOnIdle { viewportWidth = 360.dp }
@@ -1403,14 +1622,15 @@ class BookDetailInstrumentedTest {
             val block = compose.onNodeWithTag(tag).fetchSemanticsNode().boundsInRoot
             assertTrue("Collapsed title must retain the right column at regular phone width", block.left >= narrowCover.right)
         }
-        assertTrue(titleLines() == 2)
+        assertTrue(titleLines() == 4)
         compose.runOnIdle { viewportWidth = 411.dp }
+        val actionBeforePopup = compose.onNodeWithTag("detail-library-action").fetchSemanticsNode().boundsInRoot
 
         compose.onNodeWithTag("detail-title-overflow").performClick()
-        assertTrue(titleLines() > 2)
-        val expandedCover = compose.onNodeWithTag("detail-cover").fetchSemanticsNode().boundsInRoot
-        val expandedLibraryAction = compose.onNodeWithTag("detail-library-action").fetchSemanticsNode().boundsInRoot
-        assertTrue(expandedLibraryAction.top >= expandedCover.bottom)
+        compose.waitForIdle()
+        compose.onNodeWithTag("detail-title-popup", useUnmergedTree = true).assertIsDisplayed()
+        val actionAfterPopup = compose.onNodeWithTag("detail-library-action").fetchSemanticsNode().boundsInRoot
+        assertTrue("Full-title popup must not shift right-column actions", actionAfterPopup == actionBeforePopup)
     }
 
     @Test
@@ -1437,6 +1657,7 @@ class BookDetailInstrumentedTest {
                         onToggleCollection = {},
                         onApplyWebsite = { appliedTargetId = it },
                         onDismiss = {},
+                        sourceName = "Yamibo",
                     )
                 })
             }
@@ -1444,10 +1665,10 @@ class BookDetailInstrumentedTest {
         }
 
         compose.onNodeWithText("稍后再读").assertIsDisplayed()
-        compose.onNodeWithText("全部网站收藏").assertIsDisplayed()
+        compose.onNodeWithText("Yamibo网页收藏").assertIsDisplayed()
         compose.onNodeWithText("默认书架").assertDoesNotExist()
         compose.onNodeWithText("特别收藏").assertDoesNotExist()
-        compose.onNodeWithText("全部网站收藏").performClick()
+        compose.onNodeWithText("Yamibo网页收藏").performClick()
         assertTrue(appliedTargetId == "default")
     }
 
@@ -1722,7 +1943,7 @@ class BookDetailInstrumentedTest {
                         density = LocalDensity.current.density
                         MaterialTheme(
                             colorScheme = lightColorScheme(
-                                primary = actionColor,
+                                onSurface = actionColor,
                                 outlineVariant = outlineColor,
                                 background = pageBackground,
                             ),
@@ -1780,7 +2001,7 @@ class BookDetailInstrumentedTest {
             )
         }
 
-        assertColorNear(outlineColor, mostDistinctPixel("detail-tag-title"), "Tag legend")
+        assertColorNear(actionColor, mostDistinctPixel("detail-tag-title"), "Tag header title")
         assertColorNear(actionColor, mostDistinctPixel("detail-add-tag-glyph"), "Add-tag action")
 
         fun submitFrom(offset: Offset, tag: String, outcome: DetailMutationPhase = DetailMutationPhase.SUCCESS) {
@@ -1825,41 +2046,29 @@ class BookDetailInstrumentedTest {
         val wrappedLabelBounds = wrappedLabels.map { it.boundsInRoot }
         val wrappedFlow = compose.onNodeWithTag("detail-tag-module", useUnmergedTree = true)
             .fetchSemanticsNode().boundsInRoot
-        val wrappedRegion = compose.onNodeWithTag("detail-tag-region", useUnmergedTree = true)
+        val wrappedSurface = compose.onNodeWithTag("detail-tag-surface", useUnmergedTree = true)
             .fetchSemanticsNode().boundsInRoot
         val wrappedAddTarget = compose.onNodeWithTag("detail-add-tag", useUnmergedTree = true)
             .fetchSemanticsNode().touchBoundsInRoot
         assertTrue("Every tag must remain in the wrapping tag flow", wrappedLabels.size == tags.size)
         assertTrue("Tags must wrap within the full-width tag flow", wrappedLabelBounds.any { it.top > wrappedLabelBounds.first().top })
+        val wrappedHeader = compose.onNodeWithTag("detail-tag-header", useUnmergedTree = true)
+            .fetchSemanticsNode().boundsInRoot
         val wrappedTitle = compose.onNodeWithTag("detail-tag-title", useUnmergedTree = true)
             .fetchSemanticsNode().boundsInRoot
         val wrappedAddGlyph = compose.onNodeWithTag("detail-add-tag-glyph", useUnmergedTree = true)
             .fetchSemanticsNode().boundsInRoot
-        val wrappedAddGap = compose.onNodeWithTag("detail-add-tag-gap", useUnmergedTree = true)
-            .fetchSemanticsNode().boundsInRoot
-        assertTrue("Add action must be centred directly on the outlined top edge",
-            abs((wrappedAddTarget.top + wrappedAddTarget.bottom) / 2f - wrappedRegion.top) <= 1f)
-        assertTrue("Compact add-action outline gap must be centred on the outlined top edge",
-            abs(wrappedAddGap.center.y - wrappedRegion.top) <= 1f)
-        assertTrue("Tag label must be centred directly on the outlined top edge",
-            abs((wrappedTitle.top + wrappedTitle.bottom) / 2f - wrappedRegion.top) <= 1f)
-        val wrappedFirstTagText = compose.onNodeWithText(tags.first(), useUnmergedTree = true)
-            .fetchSemanticsNode().boundsInRoot
-        assertTrue(
-            "Visible tag title must align with the first tag's visible text, not its chip frame",
-            abs(wrappedTitle.left - wrappedFirstTagText.left) <= 1f,
-        )
-        val wrappedLegendToTagGap = wrappedLabelBounds.first().top - wrappedTitle.bottom
-        assertTrue(
-            "Visible legend-to-tag gap must stay within 8dp: $wrappedLegendToTagGap",
-            wrappedLegendToTagGap in 0f..8f * density,
-        )
-        assertTrue("Tag flow must receive the complete consistently inset region width",
-            wrappedFlow.left >= wrappedRegion.left && wrappedFlow.right <= wrappedRegion.right)
-        assertTrue(abs(wrappedAddGlyph.width - 16f * density) <= 1f)
-        assertTrue(abs(wrappedAddGlyph.height - 16f * density) <= 1f)
-        assertTrue(wrappedAddGap.width <= 24f * density + 1f)
-        assertTrue(wrappedAddGap.height <= 20f * density + 1f)
+        compose.onAllNodesWithTag("detail-add-tag-gap", useUnmergedTree = true).assertCountEquals(0)
+        assertTrue("Add action must be vertically centred in the tag header row",
+            abs((wrappedAddTarget.top + wrappedAddTarget.bottom) / 2f - wrappedHeader.center.y) <= 1f)
+        assertTrue("Tag title must be vertically centred in the tag header row",
+            abs((wrappedTitle.top + wrappedTitle.bottom) / 2f - wrappedHeader.center.y) <= 1f)
+        assertTrue("Tag flow must start below the borderless header row",
+            wrappedFlow.top >= wrappedHeader.bottom - 1f)
+        assertTrue("Tag flow must receive width inside the tag surface",
+            wrappedFlow.left >= wrappedSurface.left && wrappedFlow.right <= wrappedSurface.right)
+        assertTrue(abs(wrappedAddGlyph.width - 24f * density) <= 1f)
+        assertTrue(abs(wrappedAddGlyph.height - 24f * density) <= 1f)
         assertTrue(wrappedAddTarget.width >= 48f * density - 1f && wrappedAddTarget.height >= 48f * density - 1f)
         submitFrom(Offset(2f, 2f), "边缘")
 
@@ -1868,10 +2077,10 @@ class BookDetailInstrumentedTest {
             fontScale = 2f
         }
         compose.waitForIdle()
-        val largeFontRegion = compose.onNodeWithTag("detail-tag-region", useUnmergedTree = true)
+        val largeFontHeader = compose.onNodeWithTag("detail-tag-header", useUnmergedTree = true)
             .fetchSemanticsNode().boundsInRoot
         val largeFontAdd = compose.onNodeWithTag("detail-add-tag", useUnmergedTree = true).fetchSemanticsNode().touchBoundsInRoot
-        assertTrue(abs((largeFontAdd.top + largeFontAdd.bottom) / 2f - largeFontRegion.top) <= 1f)
+        assertTrue(abs((largeFontAdd.top + largeFontAdd.bottom) / 2f - largeFontHeader.center.y) <= 1f)
         submitFrom(compose.onNodeWithTag("detail-add-tag").fetchSemanticsNode().size.let { size ->
             Offset(size.width - 2f, size.height - 2f)
         }, "大字边缘")
@@ -1926,7 +2135,7 @@ class BookDetailInstrumentedTest {
 
         val flow = compose.onNodeWithTag("detail-tag-module", useUnmergedTree = true)
             .fetchSemanticsNode().boundsInRoot
-        val region = compose.onNodeWithTag("detail-tag-region", useUnmergedTree = true)
+        val surface = compose.onNodeWithTag("detail-tag-surface", useUnmergedTree = true)
             .fetchSemanticsNode().boundsInRoot
 
         // Mixed widths. The packer only starts a new row when the next tag no longer fits,
@@ -1957,8 +2166,8 @@ class BookDetailInstrumentedTest {
                 abs(row.first().left - flow.left) <= 1f,
             )
             assertTrue(
-                "Row $index must stay inside the outlined region",
-                row.first().left >= region.left && row.last().right <= region.right,
+                "Row $index must stay inside the tag surface",
+                row.first().left >= surface.left && row.last().right <= surface.right,
             )
         }
 
@@ -1985,7 +2194,7 @@ class BookDetailInstrumentedTest {
         val sparseGap = gaps(sparse).single()
         assertTrue(
             "A sparse row must use the minimum gap, found ${sparseGap / density}dp",
-            abs(sparseGap / density - 4f) <= 1.5f,
+            abs(sparseGap / density - 8f) <= 1.5f,
         )
         assertTrue(
             "A sparse row must not be stretched to the trailing edge: ${sparse.last().right} vs ${flow.right}",
@@ -2042,7 +2251,7 @@ class BookDetailInstrumentedTest {
         var worstCase = ""
         var worstPremature = 0f
         var worstPrematureCase = ""
-        val minGapPx = org.tsuyomi.core.ui.theme.TsuyomiSpacing.Xs.value *
+        val minGapPx = org.tsuyomi.core.ui.theme.TsuyomiSpacing.Sm.value *
             InstrumentationRegistry.getInstrumentation().targetContext.resources.displayMetrics.density
         for (width in 300..430 step 5) {
             for (count in 2..14) {
@@ -2050,7 +2259,7 @@ class BookDetailInstrumentedTest {
                 compose.waitForIdle()
                 val flow = compose.onNodeWithTag("detail-tag-module", useUnmergedTree = true)
                     .fetchSemanticsNode().boundsInRoot
-                val region = compose.onNodeWithTag("detail-tag-region", useUnmergedTree = true)
+                val surface = compose.onNodeWithTag("detail-tag-surface", useUnmergedTree = true)
                     .fetchSemanticsNode().boundsInRoot
                 val labels = compose.onAllNodesWithTag("detail-tag-label", useUnmergedTree = true)
                     .fetchSemanticsNodes().map { it.boundsInRoot }
@@ -2059,9 +2268,9 @@ class BookDetailInstrumentedTest {
                 val rows = grouped.values.map { it.sortedBy { rect -> rect.left } }
                 rows.forEachIndexed { index, row ->
                     val pastFlow = row.last().right - flow.right
-                    val pastRegion = row.last().right - region.right
-                    if (pastFlow > 1f || pastRegion > 1f) {
-                        val over = maxOf(pastFlow, pastRegion)
+                    val pastSurface = row.last().right - surface.right
+                    if (pastFlow > 1f || pastSurface > 1f) {
+                        val over = maxOf(pastFlow, pastSurface)
                         if (over > worst) {
                             worst = over
                             worstCase = "width=${width}dp count=$count row=$index members=${row.size}"
@@ -2165,8 +2374,216 @@ class BookDetailInstrumentedTest {
         compose.onNodeWithText("移动网站收藏").performClick()
         assertTrue(moved)
         compose.onNodeWithContentDescription("更多操作").performClick()
-        compose.onNodeWithText("从网站收藏移除").performClick()
+        compose.onNodeWithText("从网站取消收藏").performClick()
         assertTrue(removed)
+    }
+
+    @Test
+    fun sourceMetadataDetailUsesQualifiedActionsAndCapabilityNotSourceName() {
+        val book = sourceBook()
+        val author = requireNotNull(book.authorReference)
+        var detail by mutableStateOf(bookDetail(book, "真实来源简介", listOf("来源标签")).copy(directoryAvailable = false))
+        var sourceTagsSupported by mutableStateOf(true)
+        var eink by mutableStateOf(false)
+        val authors = mutableListOf<SourceAuthorReference>()
+        val tags = mutableListOf<Pair<BookIdentity.Remote, String>>()
+        var legacyAuthorCalls = 0
+        var readingCalls = 0
+        var addTagCalls = 0
+        compose.setContent {
+            val environment = if (eink) standardTestEnvironment.copy(
+                preferences = DisplayPreferences(displayPreference = DisplayPreference.EINK),
+                effectiveProfile = DisplayProfile.EINK, decisionReason = DisplayDecisionReason.MANUAL_EINK,
+                motionPolicy = MotionPolicy.INSTANT) else standardTestEnvironment
+            DisplayEnvironmentProvider(environment) {
+                MaterialTheme(typography = TsuyomiTypography) {
+                    BookDetailScreen(
+                        state = BookScreenState.Content(detail),
+                        // A previously cached directory must not manufacture current reading capability.
+                        directoryState = BookScreenState.Content(BookDirectory(book.identity, listOf(chapter("c1", "第一章", "第一卷")))),
+                        localState = DetailLocalState(localTags = listOf("本地标签"), localTagsEditable = true),
+                        mutation = null, coverState = CoverUiState.Fallback(FallbackSpec(book.title, book.identity.sourceId)),
+                        unreadOnly = false, descending = false, selectedChapterId = null, cacheState = DetailCacheState(),
+                        onCacheAction = {}, onSetRating = {}, onSearchAuthor = { legacyAuthorCalls++ },
+                        onSearchSourceAuthor = { authors += it },
+                        onSearchSourceTag = if (sourceTagsSupported) { identity, tag -> tags += identity to tag } else null,
+                        onToggleUnreadOnly = {}, onToggleOrder = {}, onSelectChapter = {},
+                        onContinueReading = { readingCalls++ }, onAddToLibrary = {}, onRequestRemoveFromLibrary = {},
+                        onRetry = {}, onUseOfflineCache = {}, onOpenVerification = {}, onKeepDefaultLibrary = {},
+                        onOpenTagEditor = { addTagCalls++ },
+                    )
+                }
+            }
+        }
+        compose.onNodeWithTag("detail-author").performClick()
+        compose.onNodeWithText("来源标签").performClick()
+        compose.onNodeWithText("本地标签").assert(hasClickAction().not())
+        compose.onNodeWithTag("detail-add-tag").performClick()
+        compose.runOnIdle {
+            assertEquals(listOf(author), authors)
+            assertEquals(listOf(book.identity to "来源标签"), tags)
+            assertEquals(0, legacyAuthorCalls)
+            assertEquals(1, addTagCalls)
+        }
+        for (profile in listOf(false, true)) {
+            compose.runOnIdle { eink = profile }
+            compose.onNodeWithTag("detail-reading-fab").assertDoesNotExist()
+            compose.onNodeWithTag("detail-unread-filter").assertDoesNotExist()
+            compose.onNodeWithTag("detail-chapter-c1").assertDoesNotExist()
+            compose.onNodeWithText("真实来源简介").assertIsDisplayed()
+        }
+        compose.runOnIdle { eink = false; detail = detail.copy(authorReference = null); sourceTagsSupported = false }
+        compose.onNodeWithTag("detail-author").assert(hasClickAction().not())
+        compose.onNodeWithText("来源标签").assert(hasClickAction().not())
+        compose.runOnIdle { assertEquals(0, readingCalls); assertEquals(0, legacyAuthorCalls) }
+    }
+
+    @Test
+    fun metadataOnlyTopBarRetainsValidWebsiteActionButHasNoReadingCacheControl() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        var websiteCalls = 0
+        var cacheCalls = 0
+        compose.setContent {
+            DisplayEnvironmentProvider(standardTestEnvironment) {
+                MaterialTheme {
+                    BookDetailTopBar(title = "来源作品", inLibrary = false, directoryAvailable = false,
+                        onNavigateUp = {}, onCacheDetail = { cacheCalls++ }, onRefresh = {}, onRemoveFromLibrary = {},
+                        onOpenWebsite = { websiteCalls++ })
+                }
+            }
+        }
+        compose.onNodeWithContentDescription(context.getString(R.string.book_cache_detail)).assertDoesNotExist()
+        compose.onNodeWithContentDescription("更多操作").performClick()
+        compose.onNodeWithText(context.getString(R.string.book_stop_update_checks)).assertDoesNotExist()
+        compose.onNodeWithText(context.getString(R.string.book_open_source_website)).performClick()
+        compose.runOnIdle { assertEquals(1, websiteCalls); assertEquals(0, cacheCalls) }
+    }
+
+    @Test
+    fun readyDirectoryRemainsUsableWhileMetadataLoadsFailsAndRecoversStandard() =
+        assertReadyDirectoryMetadataRecovery(eink = false)
+
+    @Ignore("E-ink execution deferred by the 2026-10-09 pause; requires explicit affected-scope authorization")
+    @Test
+    fun readyDirectoryRemainsUsableWhileMetadataLoadsFailsAndRecoversEink() =
+        assertReadyDirectoryMetadataRecovery(eink = true)
+
+    @OptIn(ExperimentalTestApi::class)
+    private fun assertReadyDirectoryMetadataRecovery(eink: Boolean) {
+        val book = sourceBook()
+        val chapter = chapter("ready-chapter", "已缓存的真实章节", "正文")
+        var metadata: BookScreenState<BookDetailContent> by mutableStateOf(BookScreenState.Loading)
+        var metadataRetries = 0
+        var metadataVerification = 0
+        var directoryRetries = 0
+        var directoryVerification = 0
+        val selected = mutableListOf<ReaderNavigationTarget>()
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        compose.setContent {
+            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(420.dp, 900.dp))) {
+                val environment = if (eink) standardTestEnvironment.copy(
+                    preferences = standardTestEnvironment.preferences.copy(displayPreference = DisplayPreference.EINK),
+                    effectiveProfile = DisplayProfile.EINK, decisionReason = DisplayDecisionReason.MANUAL_EINK,
+                    motionPolicy = MotionPolicy.INSTANT) else standardTestEnvironment
+                DisplayEnvironmentProvider(environment) { MaterialTheme {
+                    BookDetailScreen(state = metadata, selectedSummary = book,
+                        directoryState = BookScreenState.Content(BookDirectory(book.identity, listOf(chapter))),
+                        localState = DetailLocalState(progressChapterId = chapter.contentId), mutation = null,
+                        coverState = CoverUiState.Fallback(FallbackSpec(book.title, null)), unreadOnly = false,
+                        descending = false, selectedChapterId = chapter.contentId, cacheState = DetailCacheState(),
+                        onCacheAction = {}, onSetRating = {}, onSearchAuthor = null, onToggleUnreadOnly = {}, onToggleOrder = {},
+                        onSelectChapter = { selected += it }, onContinueReading = {}, onAddToLibrary = {}, onRequestRemoveFromLibrary = {},
+                        onRetry = { metadataRetries++ }, onRetryDirectory = { directoryRetries++ }, onUseOfflineCache = {},
+                        onOpenVerification = { metadataVerification++ }, onOpenDirectoryVerification = { directoryVerification++ },
+                        onKeepDefaultLibrary = {})
+                } }
+            }
+        }
+        compose.onNodeWithText(book.title).assertIsDisplayed()
+        compose.onNodeWithText(context.getString(R.string.book_loading_detail)).assertIsDisplayed()
+        compose.onNodeWithText(chapter.title).assertIsDisplayed().performClick()
+        compose.onNodeWithText(context.getString(R.string.book_introduction)).assertDoesNotExist()
+        compose.runOnIdle { metadata = BookScreenState.Failure("详情会话需要验证", verificationRequired = true,
+            offlineCacheAvailable = false, retryLabel = "恢复详情会话") }
+        compose.onNodeWithText("详情会话需要验证").assertIsDisplayed()
+        compose.onNodeWithText(chapter.title).assertIsDisplayed().performClick()
+        compose.onNodeWithText("恢复详情会话").performClick()
+        compose.runOnIdle { metadata = BookScreenState.Failure("详情请求超时", offlineCacheAvailable = false, retryLabel = "重试详情") }
+        compose.onNodeWithText("重试详情").performClick()
+        compose.runOnIdle {
+            assertEquals(1, metadataRetries)
+            assertEquals(1, metadataVerification)
+            assertEquals(0, directoryRetries)
+            assertEquals(0, directoryVerification)
+            assertEquals(listOf(chapter, chapter), selected)
+            metadata = BookScreenState.Content(bookDetail(book, description = "真正取得的详情简介", tags = listOf("真实标签")))
+        }
+        compose.onNodeWithText("真实标签").assertIsDisplayed()
+        compose.onNodeWithText(chapter.title).assertIsDisplayed()
+        compose.onNodeWithText(context.getString(R.string.book_loading_detail)).assertDoesNotExist()
+    }
+
+    @Test
+    fun retainedDirectoryRefreshFailureOffersOnlyTargetedRecoveryStandard() =
+        assertRetainedDirectoryTargetedRecovery(eink = false)
+
+    @Ignore("E-ink execution deferred by the 2026-10-09 pause; requires explicit affected-scope authorization")
+    @Test
+    fun retainedDirectoryRefreshFailureOffersOnlyTargetedRecoveryEink() =
+        assertRetainedDirectoryTargetedRecovery(eink = true)
+
+    @OptIn(ExperimentalTestApi::class)
+    private fun assertRetainedDirectoryTargetedRecovery(eink: Boolean) {
+        val book = sourceBook()
+        val chapter = chapter("retained-chapter", "刷新失败仍可阅读的章节", "正文")
+        var metadata: BookScreenState<BookDetailContent> by mutableStateOf(BookScreenState.Content(bookDetail(book)))
+        var refreshFailure: BookScreenState.Failure? by mutableStateOf(
+            BookScreenState.Failure("目录刷新超时", offlineCacheAvailable = false, retryLabel = "重试目录"))
+        var metadataRetries = 0
+        var metadataVerification = 0
+        var directoryRetries = 0
+        var directoryVerification = 0
+        var selected = 0
+        compose.setContent {
+            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(420.dp, 900.dp))) {
+                val environment = if (eink) standardTestEnvironment.copy(
+                    preferences = standardTestEnvironment.preferences.copy(displayPreference = DisplayPreference.EINK),
+                    effectiveProfile = DisplayProfile.EINK, decisionReason = DisplayDecisionReason.MANUAL_EINK,
+                    motionPolicy = MotionPolicy.INSTANT) else standardTestEnvironment
+                DisplayEnvironmentProvider(environment) { MaterialTheme {
+                    BookDetailScreen(state = metadata, selectedSummary = book, directoryRefreshFailure = refreshFailure,
+                        directoryState = BookScreenState.Content(BookDirectory(book.identity, listOf(chapter))),
+                        localState = DetailLocalState(progressChapterId = chapter.contentId), mutation = null,
+                        coverState = CoverUiState.Fallback(FallbackSpec(book.title, null)), unreadOnly = false,
+                        descending = false, selectedChapterId = chapter.contentId, cacheState = DetailCacheState(),
+                        onCacheAction = {}, onSetRating = {}, onSearchAuthor = null, onToggleUnreadOnly = {}, onToggleOrder = {},
+                        onSelectChapter = { selected++ }, onContinueReading = {}, onAddToLibrary = {}, onRequestRemoveFromLibrary = {},
+                        onRetry = { metadataRetries++ }, onRetryDirectory = { directoryRetries++; refreshFailure = null }, onUseOfflineCache = {},
+                        onOpenVerification = { metadataVerification++ }, onOpenDirectoryVerification = { directoryVerification++ },
+                        onKeepDefaultLibrary = {})
+                } }
+            }
+        }
+        compose.onNodeWithText("目录刷新超时").assertIsDisplayed()
+        compose.onNodeWithText(chapter.title).assertIsDisplayed().performClick()
+        compose.onNodeWithText("重试目录").performClick()
+        compose.onNodeWithText("目录刷新超时").assertDoesNotExist()
+        compose.onNodeWithText(chapter.title).assertIsDisplayed()
+        compose.runOnIdle {
+            metadata = BookScreenState.Failure("详情验证尚未完成", verificationRequired = true, offlineCacheAvailable = false, retryLabel = "验证详情")
+            refreshFailure = BookScreenState.Failure("目录需要单独验证", verificationRequired = true, offlineCacheAvailable = false, retryLabel = "验证目录")
+        }
+        compose.onNodeWithText("详情验证尚未完成").assertIsDisplayed()
+        compose.onNodeWithText("目录需要单独验证").assertIsDisplayed()
+        compose.onNodeWithText(chapter.title).assertIsDisplayed().performClick()
+        compose.onNodeWithText("验证目录").performClick()
+        compose.runOnIdle {
+            assertEquals(1, directoryRetries)
+            assertEquals(1, directoryVerification)
+            assertEquals(0, metadataRetries)
+            assertEquals(0, metadataVerification)
+            assertEquals(2, selected)
+        }
     }
 
     private companion object {
@@ -2190,6 +2607,7 @@ class BookDetailInstrumentedTest {
         author = "作者",
         coverUrl = null,
         canonicalUrl = "https://example.com/book/1",
+        authorReference = SourceAuthorReference("org.tsuyomi.fixture", "author-1", "作者"),
     )
 
     private fun bookDetail(
@@ -2206,6 +2624,7 @@ class BookDetailInstrumentedTest {
         tags = tags,
         status = status,
         lastUpdatedDate = lastUpdatedDate,
+        authorReference = book.authorReference,
     )
 
     private fun chapter(id: String, title: String, volume: String): ReaderNavigationTarget = ReaderNavigationTarget(

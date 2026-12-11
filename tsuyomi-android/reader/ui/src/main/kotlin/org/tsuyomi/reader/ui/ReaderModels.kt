@@ -6,6 +6,49 @@ package org.tsuyomi.reader.ui
 
 import androidx.compose.runtime.Immutable
 import kotlin.math.roundToInt
+import org.tsuyomi.core.ui.components.TsuyomiReaderThemePalette
+import org.tsuyomi.core.ui.components.readerThemePaletteFor
+import org.tsuyomi.shared.sourcecontract.ReaderDocument
+import org.tsuyomi.shared.sourcecontract.canonicalAnchorText
+
+/** Chapter-local canonical characters; presentation headers, avatars and signatures have no weight. */
+internal class ReaderScrollPositions(document: ReaderDocument) {
+    private val starts = LongArray(document.blocks.size + 1)
+
+    init {
+        document.blocks.forEachIndexed { index, block ->
+            val text = block.canonicalAnchorText()
+            starts[index + 1] = starts[index] + text.codePointCount(0, text.length)
+        }
+    }
+
+    fun target(progress: Int): Pair<Int, Int> {
+        if (starts.last() == 0L) {
+            return ((starts.lastIndex - 1) * (progress.coerceIn(0, 100) / 100.0)).roundToInt() to 0
+        }
+        val offset = (starts.last() * (progress.coerceIn(0, 100) / 100.0)).toLong()
+        var low = 0
+        var high = starts.lastIndex - 1
+        while (low < high) {
+            val middle = (low + high + 1) / 2
+            if (starts[middle] <= offset) low = middle else high = middle - 1
+        }
+        return low to (offset - starts[low]).toInt()
+    }
+
+    fun fraction(blockIndex: Int, codePointOffset: Int): Double {
+        val root = blockIndex.coerceIn(0, starts.lastIndex - 1)
+        if (starts.last() == 0L) return if (starts.lastIndex == 1) 0.0 else root.toDouble() / (starts.lastIndex - 1)
+        val offset = starts[root] + codePointOffset.toLong().coerceIn(0, starts[root + 1] - starts[root])
+        return offset.toDouble() / starts.last()
+    }
+
+    fun position(blockIndex: Int, codePointOffset: Int): ReaderPosition {
+        val progress = (fraction(blockIndex, codePointOffset) * 100).roundToInt()
+        // SCROLL exposes percentages, never a fabricated top-level-post page count.
+        return ReaderPosition(progress, progress + 1, 101)
+    }
+}
 
 @Immutable
 enum class ReaderFlow(val label: String) {
@@ -81,7 +124,35 @@ enum class ReaderAuxiliaryTab(val label: String) {
 }
 
 @Immutable
-enum class ReaderTheme { PAPER, WARM_GRAY, NIGHT_INK, BLACK, INK_GREEN }
+enum class ReaderTheme {
+    PAPER,
+    SEPIA,
+    WARM_GRAY,
+    INK_GREEN,
+    MIST_BLUE,
+    BLUSH_PAPER,
+    WARM_NIGHT,
+    MIDNIGHT_BLUE,
+    NIGHT_INK,
+    BLACK,
+    CUSTOM,
+}
+
+internal fun ReaderTheme.palette(): TsuyomiReaderThemePalette = readerThemePaletteFor(
+    when (this) {
+        ReaderTheme.PAPER -> "paper"
+        ReaderTheme.SEPIA -> "sepia"
+        ReaderTheme.WARM_GRAY -> "warmGray"
+        ReaderTheme.INK_GREEN -> "inkGreen"
+        ReaderTheme.MIST_BLUE -> "mistBlue"
+        ReaderTheme.BLUSH_PAPER -> "blushPaper"
+        ReaderTheme.WARM_NIGHT -> "warmNight"
+        ReaderTheme.MIDNIGHT_BLUE -> "midnightBlue"
+        ReaderTheme.NIGHT_INK -> "nightInk"
+        ReaderTheme.BLACK -> "black"
+        ReaderTheme.CUSTOM -> "custom"
+    },
+)
 
 @Immutable
 data class ReaderSettingsUiState(

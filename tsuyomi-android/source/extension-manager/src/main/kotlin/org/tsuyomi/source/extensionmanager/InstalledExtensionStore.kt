@@ -43,6 +43,16 @@ class InstalledExtensionStore(private val files: QuotaFileStore) {
         }
         .sortedBy { it.value }
 
+    internal fun writeActivationJournal(bytes: ByteArray) {
+        try {
+            files.write("activation/rollback", bytes)
+        } catch (error: StorageException) {
+            throw ExtensionInstallException(ExtensionInstallError.STORAGE_UNAVAILABLE, error)
+        }
+    }
+    internal fun readActivationJournal(): ByteArray? = files.read("activation/rollback")
+    internal fun clearActivationJournal() { check(files.delete("activation/rollback")) }
+
     private fun path(sourceId: SourceId): String = "active/${sourceId.value}.hxp"
 }
 

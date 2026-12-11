@@ -1,0 +1,1346 @@
+{
+  "description": "Synthetic revision-2 generic policy admission. No live source or website mutation authority. Retired site-family/extraction profiles are negative fixtures, not alternate engines.",
+  "cases": [
+    {
+      "name": "synthetic-full-policy",
+      "expect": "valid",
+      "value": {
+        "schemaVersion": 1,
+        "sourceId": "org.tsuyomi.fixture",
+        "home": {
+          "version": 2
+        },
+        "account": {
+          "version": 1,
+          "read": {
+            "origin": "https://source.example",
+            "path": [
+              {
+                "kind": "literal",
+                "value": "account"
+              }
+            ],
+            "query": [],
+            "queryEncoding": "utf-8",
+            "method": "GET",
+            "body": null,
+            "headers": [],
+            "decode": "utf-8",
+            "cache": "network-only",
+            "referrer": null,
+            "redirects": []
+          }
+        },
+        "history": {
+          "version": 1,
+          "read": {
+            "origin": "https://source.example",
+            "path": [
+              {
+                "kind": "literal",
+                "value": "history"
+              }
+            ],
+            "query": [],
+            "queryEncoding": "utf-8",
+            "method": "GET",
+            "body": null,
+            "headers": [],
+            "decode": "utf-8",
+            "cache": "network-only",
+            "referrer": null,
+            "redirects": []
+          }
+        },
+        "favorites": {
+          "version": 1,
+          "topology": "flat",
+          "read": {
+            "origin": "https://source.example",
+            "path": [
+              {
+                "kind": "literal",
+                "value": "favorites"
+              },
+              {
+                "kind": "binding",
+                "name": "page",
+                "type": "positiveInteger"
+              }
+            ],
+            "query": [
+              {
+                "name": "cursor",
+                "value": {
+                  "kind": "binding",
+                  "name": "cursor",
+                  "type": "cursor"
+                },
+                "presence": "when-present"
+              }
+            ],
+            "queryEncoding": "utf-8",
+            "method": "GET",
+            "body": null,
+            "headers": [],
+            "decode": "utf-8",
+            "cache": "network-only",
+            "referrer": null,
+            "redirects": []
+          },
+          "add": {
+            "stateRead": {
+              "origin": "https://source.example",
+              "path": [
+                {
+                  "kind": "literal",
+                  "value": "favorites"
+                }
+              ],
+              "query": [
+                {
+                  "name": "book",
+                  "value": {
+                    "kind": "binding",
+                    "name": "bookId",
+                    "type": "id"
+                  },
+                  "presence": "required"
+                }
+              ],
+              "queryEncoding": "utf-8",
+              "method": "GET",
+              "body": null,
+              "headers": [],
+              "decode": "utf-8",
+              "cache": "network-only",
+              "referrer": null,
+              "redirects": []
+            },
+            "verifyRead": {
+              "origin": "https://source.example",
+              "path": [
+                {
+                  "kind": "literal",
+                  "value": "favorites"
+                }
+              ],
+              "query": [
+                {
+                  "name": "book",
+                  "value": {
+                    "kind": "binding",
+                    "name": "bookId",
+                    "type": "id"
+                  },
+                  "presence": "required"
+                }
+              ],
+              "queryEncoding": "utf-8",
+              "method": "GET",
+              "body": null,
+              "headers": [],
+              "decode": "utf-8",
+              "cache": "network-only",
+              "referrer": null,
+              "redirects": []
+            },
+            "preflight": {
+              "nonMutating": true,
+              "request": {
+                "origin": "https://source.example",
+                "path": [
+                  {
+                    "kind": "literal",
+                    "value": "add-preflight"
+                  }
+                ],
+                "query": [],
+                "queryEncoding": "utf-8",
+                "method": "POST",
+                "body": {
+                  "encoding": "multipart-utf8",
+                  "fields": [
+                    {
+                      "name": "book",
+                      "value": {
+                        "kind": "binding",
+                        "name": "bookId",
+                        "type": "id"
+                      }
+                    },
+                    {
+                      "name": "action",
+                      "value": {
+                        "kind": "binding",
+                        "name": "action",
+                        "type": "action"
+                      }
+                    }
+                  ]
+                },
+                "headers": [],
+                "decode": "utf-8",
+                "cache": "network-only",
+                "referrer": null,
+                "redirects": []
+              }
+            },
+            "mutate": {
+              "origin": "https://source.example",
+              "method": "POST"
+            },
+            "maxMutations": 1
+          },
+          "remove": {
+            "stateRead": {
+              "origin": "https://source.example",
+              "path": [
+                {
+                  "kind": "literal",
+                  "value": "favorites"
+                }
+              ],
+              "query": [
+                {
+                  "name": "book",
+                  "value": {
+                    "kind": "binding",
+                    "name": "bookId",
+                    "type": "id"
+                  },
+                  "presence": "required"
+                }
+              ],
+              "queryEncoding": "utf-8",
+              "method": "GET",
+              "body": null,
+              "headers": [],
+              "decode": "utf-8",
+              "cache": "network-only",
+              "referrer": null,
+              "redirects": []
+            },
+            "verifyRead": {
+              "origin": "https://source.example",
+              "path": [
+                {
+                  "kind": "literal",
+                  "value": "favorites"
+                }
+              ],
+              "query": [
+                {
+                  "name": "book",
+                  "value": {
+                    "kind": "binding",
+                    "name": "bookId",
+                    "type": "id"
+                  },
+                  "presence": "required"
+                }
+              ],
+              "queryEncoding": "utf-8",
+              "method": "GET",
+              "body": null,
+              "headers": [],
+              "decode": "utf-8",
+              "cache": "network-only",
+              "referrer": null,
+              "redirects": []
+            },
+            "preflight": {
+              "nonMutating": true,
+              "request": {
+                "origin": "https://source.example",
+                "path": [
+                  {
+                    "kind": "literal",
+                    "value": "remove-preflight"
+                  }
+                ],
+                "query": [],
+                "queryEncoding": "utf-8",
+                "method": "POST",
+                "body": {
+                  "encoding": "multipart-utf8",
+                  "fields": [
+                    {
+                      "name": "book",
+                      "value": {
+                        "kind": "binding",
+                        "name": "bookId",
+                        "type": "id"
+                      }
+                    },
+                    {
+                      "name": "action",
+                      "value": {
+                        "kind": "binding",
+                        "name": "action",
+                        "type": "action"
+                      }
+                    }
+                  ]
+                },
+                "headers": [],
+                "decode": "utf-8",
+                "cache": "network-only",
+                "referrer": null,
+                "redirects": []
+              }
+            },
+            "mutate": {
+              "origin": "https://source.example",
+              "method": "POST"
+            },
+            "maxMutations": 1
+          }
+        },
+        "forum": {
+          "version": 1,
+          "modes": [
+            "owner",
+            "replies"
+          ],
+          "navigationVersion": 1,
+          "pageVersion": 1,
+          "ownerCatalogueCandidates": true,
+          "limits": {
+            "maxCandidates": 256,
+            "maxDistinctPagesPerBuild": 256,
+            "maxPhysicalPagesPerSpan": 128,
+            "maxPostsPerOperation": 2000,
+            "maxNormalizedBytesPerOperation": 16777216,
+            "deadlineMs": 120000
+          }
+        },
+        "revision": 2,
+        "nativeReads": {
+          "version": 1,
+          "routes": [
+            {
+              "operation": "directory.read",
+              "read": {
+                "origin": "https://source.example",
+                "path": [
+                  {
+                    "kind": "literal",
+                    "value": "history"
+                  }
+                ],
+                "query": [],
+                "queryEncoding": "utf-8",
+                "method": "GET",
+                "body": null,
+                "headers": [],
+                "decode": "utf-8",
+                "cache": "network-only",
+                "referrer": null,
+                "redirects": []
+              },
+              "filters": []
+            },
+            {
+              "operation": "chapter.read",
+              "read": {
+                "origin": "https://source.example",
+                "method": "GET",
+                "decode": "utf-8",
+                "cache": "network-only"
+              },
+              "filters": []
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "missing-reform-revision",
+      "expect": "invalid",
+      "base": "synthetic-full-policy",
+      "changes": [
+        {
+          "path": [
+            "revision"
+          ],
+          "remove": true
+        }
+      ]
+    },
+    {
+      "name": "wrong-reform-revision",
+      "expect": "invalid",
+      "base": "synthetic-full-policy",
+      "changes": [
+        {
+          "path": [
+            "revision"
+          ],
+          "value": 1
+        }
+      ]
+    },
+    {
+      "name": "revision-literal-type",
+      "expect": "invalid",
+      "base": "synthetic-full-policy",
+      "changes": [
+        {
+          "path": [
+            "revision"
+          ],
+          "value": "2"
+        }
+      ]
+    },
+    {
+      "name": "closed-policy-root",
+      "expect": "invalid",
+      "base": "synthetic-full-policy",
+      "changes": [
+        {
+          "path": [
+            "unknown"
+          ],
+          "value": true
+        }
+      ]
+    },
+    {
+      "name": "raw-response-no-fixed-profile",
+      "expect": "invalid",
+      "base": "synthetic-full-policy",
+      "changes": [
+        {
+          "path": [
+            "account",
+            "read",
+            "publicResponseView"
+          ],
+          "value": {
+            "version": 1,
+            "profile": "discuz-mobile"
+          }
+        }
+      ]
+    },
+    {
+      "name": "no-native-response-extraction",
+      "expect": "invalid",
+      "base": "synthetic-full-policy",
+      "changes": [
+        {
+          "path": [
+            "favorites",
+            "add",
+            "preflight",
+            "response"
+          ],
+          "value": {
+            "slots": []
+          }
+        }
+      ]
+    },
+    {
+      "name": "no-native-header-slots",
+      "expect": "invalid",
+      "base": "synthetic-full-policy",
+      "changes": [
+        {
+          "path": [
+            "account",
+            "read",
+            "headers"
+          ],
+          "value": [
+            {
+              "name": "Authorization",
+              "slot": "csrf",
+              "prefix": ""
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "no-site-directory-family",
+      "expect": "invalid",
+      "base": "synthetic-full-policy",
+      "changes": [
+        {
+          "path": [
+            "nativeReads",
+            "routes",
+            1,
+            "directoryChapter"
+          ],
+          "value": {
+            "version": 1,
+            "family": "wenku8"
+          }
+        }
+      ]
+    },
+    {
+      "name": "no-unused-chapter-template",
+      "expect": "invalid",
+      "base": "synthetic-full-policy",
+      "changes": [
+        {
+          "path": [
+            "nativeReads",
+            "routes",
+            1,
+            "read",
+            "path"
+          ],
+          "value": []
+        }
+      ]
+    },
+    {
+      "name": "bounded-chapter-read-post",
+      "expect": "valid",
+      "base": "synthetic-full-policy",
+      "changes": [
+        {
+          "path": [
+            "nativeReads",
+            "routes",
+            1,
+            "read",
+            "method"
+          ],
+          "value": "POST"
+        }
+      ]
+    },
+    {
+      "name": "semantic-get-mutation-is-still-one-use",
+      "expect": "valid",
+      "base": "synthetic-full-policy",
+      "changes": [
+        {
+          "path": [
+            "favorites",
+            "add",
+            "mutate",
+            "method"
+          ],
+          "value": "GET"
+        }
+      ]
+    },
+    {
+      "name": "mutation-no-request-template",
+      "expect": "invalid",
+      "base": "synthetic-full-policy",
+      "changes": [
+        {
+          "path": [
+            "favorites",
+            "add",
+            "mutate",
+            "path"
+          ],
+          "value": []
+        }
+      ]
+    },
+    {
+      "name": "preflight-cannot-declare-mutation",
+      "expect": "invalid",
+      "base": "synthetic-full-policy",
+      "changes": [
+        {
+          "path": [
+            "favorites",
+            "add",
+            "preflight",
+            "nonMutating"
+          ],
+          "value": false
+        }
+      ]
+    },
+    {
+      "name": "single-mutation-ceiling",
+      "expect": "invalid",
+      "base": "synthetic-full-policy",
+      "changes": [
+        {
+          "path": [
+            "favorites",
+            "add",
+            "maxMutations"
+          ],
+          "value": 2
+        }
+      ]
+    },
+    {
+      "name": "closed-read-method",
+      "expect": "invalid",
+      "base": "synthetic-full-policy",
+      "changes": [
+        {
+          "path": [
+            "account",
+            "read",
+            "method"
+          ],
+          "value": "DELETE"
+        }
+      ]
+    },
+    {
+      "name": "query-name-duplicate",
+      "expect": "semantic-invalid",
+      "base": "synthetic-full-policy",
+      "changes": [
+        {
+          "path": [
+            "account",
+            "read",
+            "query"
+          ],
+          "value": [
+            {
+              "name": "same",
+              "value": {
+                "kind": "literal",
+                "value": "a"
+              },
+              "presence": "required"
+            },
+            {
+              "name": "same",
+              "value": {
+                "kind": "literal",
+                "value": "b"
+              },
+              "presence": "required"
+            }
+          ]
+        }
+      ],
+      "issues": [
+        "duplicate-query"
+      ]
+    },
+    {
+      "name": "source-mismatch",
+      "expect": "semantic-invalid",
+      "base": "synthetic-full-policy",
+      "changes": [
+        {
+          "path": [
+            "sourceId"
+          ],
+          "value": "org.tsuyomi.other"
+        }
+      ],
+      "issues": [
+        "source"
+      ]
+    },
+    {
+      "name": "foreign-mutation-origin",
+      "expect": "semantic-invalid",
+      "base": "synthetic-full-policy",
+      "changes": [
+        {
+          "path": [
+            "favorites",
+            "add",
+            "mutate",
+            "origin"
+          ],
+          "value": "https://foreign.example"
+        }
+      ],
+      "issues": [
+        "origin"
+      ]
+    },
+    {
+      "name": "foreign-chapter-origin",
+      "expect": "semantic-invalid",
+      "base": "synthetic-full-policy",
+      "changes": [
+        {
+          "path": [
+            "nativeReads",
+            "routes",
+            1,
+            "read",
+            "origin"
+          ],
+          "value": "https://foreign.example"
+        }
+      ],
+      "issues": [
+        "origin"
+      ]
+    },
+    {
+      "name": "old-host-floor",
+      "expect": "semantic-invalid",
+      "base": "synthetic-full-policy",
+      "changes": [
+        {
+          "path": [
+            "revision"
+          ],
+          "value": 2
+        }
+      ],
+      "issues": [
+        "host-api"
+      ],
+      "context": {
+        "hostMinimum": "1.3.0"
+      }
+    },
+    {
+      "name": "host-prerelease-below-required-release",
+      "expect": "semantic-invalid",
+      "base": "synthetic-full-policy",
+      "changes": [],
+      "issues": ["host-api"],
+      "context": { "hostMinimum": "1.4.0-alpha" }
+    },
+    {
+      "name": "host-build-metadata-does-not-change-release-floor",
+      "expect": "valid",
+      "base": "synthetic-full-policy",
+      "changes": [],
+      "context": { "hostMinimum": "1.4.0+metadata" }
+    },
+    {
+      "name": "home-capability-required",
+      "expect": "semantic-invalid",
+      "base": "synthetic-full-policy",
+      "changes": [
+        {
+          "path": [
+            "revision"
+          ],
+          "value": 2
+        }
+      ],
+      "issues": [
+        "home-capability"
+      ],
+      "context": {
+        "homeEnabled": false
+      }
+    },
+    {
+      "name": "targeted-library-is-disjoint",
+      "expect": "semantic-invalid",
+      "base": "synthetic-full-policy",
+      "changes": [
+        {
+          "path": [
+            "revision"
+          ],
+          "value": 2
+        }
+      ],
+      "issues": [
+        "legacy-root"
+      ],
+      "context": {
+        "legacyRead": true
+      }
+    },
+    {
+      "name": "unsigned-independent-reads",
+      "expect": "valid",
+      "value": {
+        "schemaVersion": 1,
+        "sourceId": "org.tsuyomi.fixture",
+        "home": {
+          "version": 2
+        },
+        "account": {
+          "version": 1,
+          "read": {
+            "origin": "https://source.example",
+            "path": [
+              {
+                "kind": "literal",
+                "value": "account"
+              }
+            ],
+            "query": [],
+            "queryEncoding": "utf-8",
+            "method": "GET",
+            "body": null,
+            "headers": [],
+            "decode": "utf-8",
+            "cache": "network-only",
+            "referrer": null,
+            "redirects": []
+          }
+        },
+        "history": {
+          "version": 1,
+          "read": {
+            "origin": "https://source.example",
+            "path": [
+              {
+                "kind": "literal",
+                "value": "history"
+              }
+            ],
+            "query": [],
+            "queryEncoding": "utf-8",
+            "method": "GET",
+            "body": null,
+            "headers": [],
+            "decode": "utf-8",
+            "cache": "network-only",
+            "referrer": null,
+            "redirects": []
+          }
+        },
+        "favorites": null,
+        "forum": {
+          "version": 1,
+          "modes": [
+            "owner",
+            "replies"
+          ],
+          "navigationVersion": 1,
+          "pageVersion": 1,
+          "ownerCatalogueCandidates": true,
+          "limits": {
+            "maxCandidates": 256,
+            "maxDistinctPagesPerBuild": 256,
+            "maxPhysicalPagesPerSpan": 128,
+            "maxPostsPerOperation": 2000,
+            "maxNormalizedBytesPerOperation": 16777216,
+            "deadlineMs": 120000
+          }
+        },
+        "revision": 2,
+        "nativeReads": {
+          "version": 1,
+          "routes": [
+            {
+              "operation": "directory.read",
+              "read": {
+                "origin": "https://source.example",
+                "path": [
+                  {
+                    "kind": "literal",
+                    "value": "history"
+                  }
+                ],
+                "query": [],
+                "queryEncoding": "utf-8",
+                "method": "GET",
+                "body": null,
+                "headers": [],
+                "decode": "utf-8",
+                "cache": "network-only",
+                "referrer": null,
+                "redirects": []
+              },
+              "filters": []
+            },
+            {
+              "operation": "chapter.read",
+              "read": {
+                "origin": "https://source.example",
+                "method": "GET",
+                "decode": "utf-8",
+                "cache": "network-only"
+              },
+              "filters": []
+            }
+          ]
+        }
+      },
+      "context": {
+        "signed": false
+      }
+    },
+    {
+      "name": "credential-bound-honest-identity-mode",
+      "expect": "valid",
+      "value": {
+        "schemaVersion": 1,
+        "sourceId": "org.tsuyomi.fixture",
+        "home": {
+          "version": 2
+        },
+        "account": {
+          "version": 1,
+          "read": {
+            "origin": "https://source.example",
+            "path": [
+              {
+                "kind": "literal",
+                "value": "account"
+              }
+            ],
+            "query": [],
+            "queryEncoding": "utf-8",
+            "method": "GET",
+            "body": null,
+            "headers": [],
+            "decode": "utf-8",
+            "cache": "network-only",
+            "referrer": null,
+            "redirects": []
+          }
+        },
+        "history": {
+          "version": 1,
+          "read": {
+            "origin": "https://source.example",
+            "path": [
+              {
+                "kind": "literal",
+                "value": "history"
+              }
+            ],
+            "query": [],
+            "queryEncoding": "utf-8",
+            "method": "GET",
+            "body": null,
+            "headers": [],
+            "decode": "utf-8",
+            "cache": "network-only",
+            "referrer": null,
+            "redirects": []
+          }
+        },
+        "favorites": {
+          "version": 1,
+          "topology": "flat",
+          "read": {
+            "origin": "https://source.example",
+            "path": [
+              {
+                "kind": "literal",
+                "value": "favorites"
+              },
+              {
+                "kind": "binding",
+                "name": "page",
+                "type": "positiveInteger"
+              }
+            ],
+            "query": [
+              {
+                "name": "cursor",
+                "value": {
+                  "kind": "binding",
+                  "name": "cursor",
+                  "type": "cursor"
+                },
+                "presence": "when-present"
+              }
+            ],
+            "queryEncoding": "utf-8",
+            "method": "GET",
+            "body": null,
+            "headers": [],
+            "decode": "utf-8",
+            "cache": "network-only",
+            "referrer": null,
+            "redirects": []
+          },
+          "add": {
+            "stateRead": {
+              "origin": "https://source.example",
+              "path": [
+                {
+                  "kind": "literal",
+                  "value": "favorites"
+                }
+              ],
+              "query": [
+                {
+                  "name": "book",
+                  "value": {
+                    "kind": "binding",
+                    "name": "bookId",
+                    "type": "id"
+                  },
+                  "presence": "required"
+                }
+              ],
+              "queryEncoding": "utf-8",
+              "method": "GET",
+              "body": null,
+              "headers": [],
+              "decode": "utf-8",
+              "cache": "network-only",
+              "referrer": null,
+              "redirects": []
+            },
+            "verifyRead": {
+              "origin": "https://source.example",
+              "path": [
+                {
+                  "kind": "literal",
+                  "value": "favorites"
+                }
+              ],
+              "query": [
+                {
+                  "name": "book",
+                  "value": {
+                    "kind": "binding",
+                    "name": "bookId",
+                    "type": "id"
+                  },
+                  "presence": "required"
+                }
+              ],
+              "queryEncoding": "utf-8",
+              "method": "GET",
+              "body": null,
+              "headers": [],
+              "decode": "utf-8",
+              "cache": "network-only",
+              "referrer": null,
+              "redirects": []
+            },
+            "preflight": {
+              "nonMutating": true,
+              "request": {
+                "origin": "https://source.example",
+                "path": [
+                  {
+                    "kind": "literal",
+                    "value": "add-preflight"
+                  }
+                ],
+                "query": [],
+                "queryEncoding": "utf-8",
+                "method": "POST",
+                "body": {
+                  "encoding": "multipart-utf8",
+                  "fields": [
+                    {
+                      "name": "book",
+                      "value": {
+                        "kind": "binding",
+                        "name": "bookId",
+                        "type": "id"
+                      }
+                    },
+                    {
+                      "name": "action",
+                      "value": {
+                        "kind": "binding",
+                        "name": "action",
+                        "type": "action"
+                      }
+                    }
+                  ]
+                },
+                "headers": [],
+                "decode": "utf-8",
+                "cache": "network-only",
+                "referrer": null,
+                "redirects": []
+              }
+            },
+            "mutate": {
+              "origin": "https://source.example",
+              "method": "POST"
+            },
+            "maxMutations": 1
+          },
+          "remove": {
+            "stateRead": {
+              "origin": "https://source.example",
+              "path": [
+                {
+                  "kind": "literal",
+                  "value": "favorites"
+                }
+              ],
+              "query": [
+                {
+                  "name": "book",
+                  "value": {
+                    "kind": "binding",
+                    "name": "bookId",
+                    "type": "id"
+                  },
+                  "presence": "required"
+                }
+              ],
+              "queryEncoding": "utf-8",
+              "method": "GET",
+              "body": null,
+              "headers": [],
+              "decode": "utf-8",
+              "cache": "network-only",
+              "referrer": null,
+              "redirects": []
+            },
+            "verifyRead": {
+              "origin": "https://source.example",
+              "path": [
+                {
+                  "kind": "literal",
+                  "value": "favorites"
+                }
+              ],
+              "query": [
+                {
+                  "name": "book",
+                  "value": {
+                    "kind": "binding",
+                    "name": "bookId",
+                    "type": "id"
+                  },
+                  "presence": "required"
+                }
+              ],
+              "queryEncoding": "utf-8",
+              "method": "GET",
+              "body": null,
+              "headers": [],
+              "decode": "utf-8",
+              "cache": "network-only",
+              "referrer": null,
+              "redirects": []
+            },
+            "preflight": {
+              "nonMutating": true,
+              "request": {
+                "origin": "https://source.example",
+                "path": [
+                  {
+                    "kind": "literal",
+                    "value": "remove-preflight"
+                  }
+                ],
+                "query": [],
+                "queryEncoding": "utf-8",
+                "method": "POST",
+                "body": {
+                  "encoding": "multipart-utf8",
+                  "fields": [
+                    {
+                      "name": "book",
+                      "value": {
+                        "kind": "binding",
+                        "name": "bookId",
+                        "type": "id"
+                      }
+                    },
+                    {
+                      "name": "action",
+                      "value": {
+                        "kind": "binding",
+                        "name": "action",
+                        "type": "action"
+                      }
+                    }
+                  ]
+                },
+                "headers": [],
+                "decode": "utf-8",
+                "cache": "network-only",
+                "referrer": null,
+                "redirects": []
+              }
+            },
+            "mutate": {
+              "origin": "https://source.example",
+              "method": "POST"
+            },
+            "maxMutations": 1
+          },
+          "writeIdentity": {
+            "version": 1,
+            "mode": "credential-bound"
+          }
+        },
+        "forum": {
+          "version": 1,
+          "modes": [
+            "owner",
+            "replies"
+          ],
+          "navigationVersion": 1,
+          "pageVersion": 1,
+          "ownerCatalogueCandidates": true,
+          "limits": {
+            "maxCandidates": 256,
+            "maxDistinctPagesPerBuild": 256,
+            "maxPhysicalPagesPerSpan": 128,
+            "maxPostsPerOperation": 2000,
+            "maxNormalizedBytesPerOperation": 16777216,
+            "deadlineMs": 120000
+          }
+        },
+        "revision": 2,
+        "nativeReads": {
+          "version": 1,
+          "routes": [
+            {
+              "operation": "directory.read",
+              "read": {
+                "origin": "https://source.example",
+                "path": [
+                  {
+                    "kind": "literal",
+                    "value": "history"
+                  }
+                ],
+                "query": [],
+                "queryEncoding": "utf-8",
+                "method": "GET",
+                "body": null,
+                "headers": [],
+                "decode": "utf-8",
+                "cache": "network-only",
+                "referrer": null,
+                "redirects": []
+              },
+              "filters": []
+            },
+            {
+              "operation": "chapter.read",
+              "read": {
+                "origin": "https://source.example",
+                "method": "GET",
+                "decode": "utf-8",
+                "cache": "network-only"
+              },
+              "filters": []
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "single-entry-forum-catalogue-budget",
+      "expect": "valid",
+      "base": "synthetic-full-policy",
+      "changes": [
+        {
+          "path": [
+            "forum",
+            "limits",
+            "maxCandidates"
+          ],
+          "value": 1
+        }
+      ]
+    },
+    {
+      "name": "zero-entry-forum-catalogue-budget",
+      "expect": "invalid",
+      "base": "synthetic-full-policy",
+      "changes": [
+        {
+          "path": [
+            "forum",
+            "limits",
+            "maxCandidates"
+          ],
+          "value": 0
+        }
+      ]
+    },
+    {
+      "name": "forum-v2-complete-4096-candidate-budget",
+      "expect": "valid",
+      "base": "synthetic-full-policy",
+      "changes": [
+        { "path": ["forum", "pageVersion"], "value": 2 },
+        { "path": ["forum", "limits", "maxCandidates"], "value": 4096 }
+      ],
+      "context": { "hostMinimum": "1.5.0" }
+    },
+    {
+      "name": "forum-v2-4097-candidate-budget-rejected",
+      "expect": "invalid",
+      "base": "forum-v2-complete-4096-candidate-budget",
+      "changes": [
+        { "path": ["forum", "limits", "maxCandidates"], "value": 4097 }
+      ]
+    },
+    {
+      "name": "immutable-forum-v1-257-candidate-budget-rejected",
+      "expect": "invalid",
+      "base": "synthetic-full-policy",
+      "changes": [
+        { "path": ["forum", "limits", "maxCandidates"], "value": 257 }
+      ]
+    },
+    {
+      "name": "large-forum-v2-requires-host-api-15",
+      "expect": "semantic-invalid",
+      "base": "forum-v2-complete-4096-candidate-budget",
+      "changes": [],
+      "context": { "hostMinimum": "1.4.0" },
+      "issues": ["host-api"]
+    },
+    {
+      "name": "forum-page-version-remains-required",
+      "expect": "invalid",
+      "base": "synthetic-full-policy",
+      "changes": [
+        { "path": ["forum", "pageVersion"], "remove": true }
+      ]
+    },
+    {
+      "name": "forum-v3-complete-4096-candidate-budget",
+      "expect": "valid",
+      "base": "forum-v2-complete-4096-candidate-budget",
+      "changes": [{ "path": ["forum", "pageVersion"], "value": 3 }],
+      "context": { "hostMinimum": "1.6.0" }
+    },
+    {
+      "name": "forum-v3-requires-host-api-16-even-for-one-candidate",
+      "expect": "semantic-invalid",
+      "base": "forum-v3-complete-4096-candidate-budget",
+      "changes": [{ "path": ["forum", "limits", "maxCandidates"], "value": 1 }],
+      "context": { "hostMinimum": "1.5.0" },
+      "issues": ["host-api"]
+    },
+    {
+      "name": "forum-v3-prerelease-minimum-rejected",
+      "expect": "semantic-invalid",
+      "base": "forum-v3-complete-4096-candidate-budget",
+      "changes": [],
+      "context": { "hostMinimum": "1.6.0-alpha" },
+      "issues": ["host-api"]
+    },
+    {
+      "name": "forum-v3-4097-candidate-budget-rejected",
+      "expect": "invalid",
+      "base": "forum-v3-complete-4096-candidate-budget",
+      "changes": [{ "path": ["forum", "limits", "maxCandidates"], "value": 4097 }]
+    },
+    {
+      "name": "forum-v3-later-minimum-compatible",
+      "expect": "valid",
+      "base": "forum-v3-complete-4096-candidate-budget",
+      "changes": [],
+      "context": { "hostMinimum": "1.7.0" }
+    },
+    {
+      "name": "unknown-forum-page-version-rejected",
+      "expect": "invalid",
+      "base": "forum-v3-complete-4096-candidate-budget",
+      "changes": [{ "path": ["forum", "pageVersion"], "value": 4 }]
+    }
+  ]
+}

@@ -397,6 +397,8 @@ private class PagerItemMap(val keys: List<String>) {
  * reused; off-page measurement is never placed or exposed as visible content.
  *
  * Item keys must be unique, stable strings that the Compose saveable-state registry can retain.
+ * Saved child state is retained only while its item key remains in the admitted item map, including
+ * off-page items; removing a key retires its state even if that key is admitted again later.
  * Each indexed item is measured at its actual finite cell width to learn its natural complete
  * height, then checked against the finite remaining viewport. Expose oversized content as indexed
  * pieces at actual text-line or control seams; an item taller than the viewport is rejected rather
@@ -439,6 +441,8 @@ fun TsuyomiMeasuredPager(
     val observedKeys = List(itemCount, itemKey)
     val itemMap = remember(observedKeys) { PagerItemMap(observedKeys) }
     val itemKeys = itemMap.keys
+    // Restore ownership alongside the holder even when recreation admits a different item map.
+    var savedItemKeys by rememberSaveable { mutableStateOf(itemKeys) }
     var previousItemMap by remember { mutableStateOf(itemMap) }
     val delegated = registerTsuyomiNestedPager(state)
     val itemNavigations = remember(itemMap, itemContent) { HashMap<String, TsuyomiPagerItemNavigation>() }
@@ -720,6 +724,15 @@ fun TsuyomiMeasuredPager(
     }
 
     SideEffect {
+        if (savedItemKeys != itemKeys) {
+            // Apply has retired the old keyed subcompositions before this effect, so their providers
+            // cannot save removed rows back into the holder after retirement. Keep surviving rows.
+            val retainedKeys = itemKeys.toHashSet()
+            savedItemKeys.forEach { key ->
+                if (key !in retainedKeys) itemStateHolder.removeState(key)
+            }
+            savedItemKeys = itemKeys
+        }
         if (previousItemMap != itemMap) {
             previousItemMap = itemMap
             visibleKeys = emptySet()

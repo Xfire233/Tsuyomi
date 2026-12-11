@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.LaunchedEffect
@@ -163,10 +164,11 @@ fun <T> SegmentedSelector(
         instant = environment.instantMotion,
         label = "segmentIndicator",
     )
-    val selectedSurface = if (environment.effectiveDarkTheme) {
-        MaterialTheme.colorScheme.surfaceContainerLow
+    val isDarkSurface = environment.effectiveDarkTheme || MaterialTheme.colorScheme.surface.luminance() < 0.5f
+    val selectedSurface = if (isDarkSurface) {
+        MaterialTheme.colorScheme.surfaceContainerHighest
     } else {
-        MaterialTheme.colorScheme.surface
+        MaterialTheme.colorScheme.surfaceContainerLowest
     }
     var trackWidthPx by remember { mutableIntStateOf(0) }
     var viewportWidthPx by remember { mutableIntStateOf(0) }

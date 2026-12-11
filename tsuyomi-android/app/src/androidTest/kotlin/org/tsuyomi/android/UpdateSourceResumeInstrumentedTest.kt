@@ -40,12 +40,12 @@ internal class UpdateSourceResumeInstrumentedTest : SourceFlowInstrumentedTestFi
         )
 
         val captureRuntime = UpdateSourceRuntime(context, library)
-        val candidate = captureRuntime.candidates().single { it.identity == identity }
+        val candidate = captureRuntime.candidates().books.single { it.identity == identity }
         assertTrue(candidate.eligible)
         val availability = requireNotNull(library.sourceAvailability(sourceId))
         assertTrue(availability.available)
 
-        val store = RoomUpdateStore(database)
+        val store = RoomUpdateStore(database, captureRuntime)
         val now = System.currentTimeMillis()
         val sessionLease = requireNotNull(
             store.startSession(
@@ -83,7 +83,7 @@ internal class UpdateSourceResumeInstrumentedTest : SourceFlowInstrumentedTestFi
         assertEquals("UNAVAILABLE", item.state)
         assertEquals("source-unavailable", item.reason)
         assertNull(item.anchor)
-        assertNull(store.previousAnchor(identity))
+        assertNull(store.previousAnchor(candidate))
         assertTrue(snapshot.updates.isEmpty())
         assertEquals(0, Phase2SourceGateway.sourceRequestCount())
         assertEquals(0, Phase2SourceGateway.liveTransportRequestCount())

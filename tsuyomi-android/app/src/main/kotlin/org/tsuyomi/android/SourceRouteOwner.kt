@@ -5,6 +5,8 @@
 
 package org.tsuyomi.android
 
+import android.os.Bundle
+import android.os.SystemClock
 import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -14,6 +16,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -23,9 +26,12 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStoreOwner
 import androidx.navigation.NavHostController
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.tsuyomi.shared.librarydomain.LibraryEntry
 import org.tsuyomi.core.database.RoomLibraryRepository
 import org.tsuyomi.core.webview.CapturedVerifiedPage
@@ -37,16 +43,67 @@ import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.feature.book.SourceBookState
 import org.tsuyomi.feature.library.LibraryDropDestination
 import org.tsuyomi.shared.sourcecontract.SourceChapter
+import org.tsuyomi.shared.sourcecontract.SourceDirectory
 import org.tsuyomi.shared.sourcecontract.SourceException
 
 
-internal const val VerifiedSearchResultSequenceKey = "source.search.verified-page-sequence"
-internal const val SearchCredentialsReopenedSequenceKey = "source.search.credentials-reopened-sequence"
 internal const val VerifiedDetailResultSequenceKey = "source.detail.verified-page-sequence"
 internal const val VerifiedDirectoryResultSequenceKey = "source.directory.verified-page-sequence"
 internal const val VerifiedChapterResultSequenceKey = "source.chapter.verified-page-sequence"
+/** Null means no admitted current snapshot; false means absent from an admitted complete snapshot. */
 internal const val RemoteBookMembershipKey = "source.detail.remote-book-membership"
+/** The saved pending bit is only a hint; live same-Detail recovery owns metadata suppression. */
+internal const val DetailFavoriteReadPendingKey = "source.detail.favorite-read-pending"
 internal const val UpdateFocusChapterIdKey = "updates.detail.focus-chapter-id"
+internal const val VerificationSourceIdKey = "source.verification.source-id"
+internal const val VerificationPackageShaKey = "source.verification.package-sha"
+internal const val NativeReadVerificationKey = "source.verification.native-read"
+internal const val NativeReadSessionOnlyKey = "source.native-read.explicit-return"
+internal const val NativeReadRenewalRetryKey = "source.native-read.renewal-retry"
+internal const val CookieMetadataVerificationKey = "source.verification.cookie-metadata"
+internal const val CookieReadPreviewKey = "source.verification.cookie-read-preview"
+private const val CookieRecoverySessionOnlyKey = "source.verification.cookie-recovery-session-only"
+
+private class CookieMetadataVerificationBinding(
+    val entryId: String, val originId: String, val packageInfo: VerifiedHxpPackage,
+    val ownerGeneration: Long, val retirement: Long, val current: () -> Boolean,
+)
+
+private class CookieReadPreviewBinding(val entryId: String, val originId: String, initialUrl: String,
+    val current: () -> Boolean, val saveOwnerCurrent: () -> Boolean) {
+    var url by mutableStateOf(initialUrl)
+    var page = 1
+    var cursor: String? = null
+    val cursors = hashSetOf<String>()
+    val books = linkedMapOf<BookIdentity.Remote, SourceBookSummary>()
+    var bytes = 0
+    var allRows = true
+    var lastPage: org.tsuyomi.source.extensionmanager.SourceBrowserReadPreview? = null
+    var pending: CookieReadPreviewResult? = null
+    var saved = false
+}
+
+internal class CookieReadPreviewResult(val accountName: String?, val books: List<SourceBookSummary>, val allRows: Boolean)
+private class CookieReadPreviewDisplay(val originId: String, val current: () -> Boolean, val data: CookieReadPreviewResult, val favorites: Boolean)
+
+internal class NativeReadVerificationBinding(
+    val entryId: String, val originId: String, val packageInfo: VerifiedHxpPackage,
+    val capability: org.tsuyomi.source.extensionmanager.SourceReadVerification,
+    val ownerGeneration: Long, val retirement: Long, val current: () -> Boolean, val clear: () -> Unit,
+    automaticRenewal: Boolean,
+    val originState: androidx.lifecycle.SavedStateHandle,
+    val retry: (suspend () -> Unit)?,
+) {
+    var automaticRenewal by mutableStateOf(automaticRenewal)
+    override fun toString(): String = "NativeReadVerificationBinding(redacted)"
+}
+
+private class NativeReadRenewalRetryAdmission(
+    val originId: String, val token: Long, val packageInfo: VerifiedHxpPackage,
+    val ownerGeneration: Long, val retirement: Long,
+    val retry: (suspend () -> Unit)?,
+    val capability: org.tsuyomi.source.extensionmanager.SourceReadVerification,
+)
 
 
 internal enum class SourceHomeSwitchResult {
@@ -61,6 +118,8 @@ internal enum class SourceHomeSwitchResult {
 data class VerifiedPageUseResult(
     val accepted: Boolean,
     val diagnostic: SourceDiagnostic? = null,
+    val nextPreviewUrl: String? = null,
+    val positivePreview: Boolean = false,
 )
 
 @Stable
@@ -72,19 +131,484 @@ internal class SourceRouteOwner(
     private val requestImportAction: () -> Unit,
     private val library: RoomLibraryRepository,
     private val onLibraryChanged: suspend () -> Unit,
+    val searchProvider: SourceSearchSessionProvider = flow.searchProvider(installer),
+    val searchStore: SourceSearchStore = flow.searchStore,
+    private val automaticRenewalStarted: MutableMap<String, Long> = mutableMapOf(),
 ) {
+    init {
+        coverCache.setStateListener(flow::configureCoverRepository)
+    }
+
     private val sourceHomeSwitchMutex = Mutex()
+    private var searchVerification by mutableStateOf<SearchVerificationBinding?>(null)
+    val verificationSearchBinding: SearchVerificationBinding? get() = searchVerification
+    private var nativeVerification by mutableStateOf<NativeReadVerificationBinding?>(null)
+    private var renewalRetryAdmission: NativeReadRenewalRetryAdmission? = null
+    private var cookieMetadataVerification by mutableStateOf<CookieMetadataVerificationBinding?>(null)
+    private var cookiePreviewBinding by mutableStateOf<CookieReadPreviewBinding?>(null)
+    private var cookiePreviewDisplay by mutableStateOf<CookieReadPreviewDisplay?>(null)
+    private class VerifiedChapterHandoff(
+        val entryId: String, val originId: String, val packageInfo: VerifiedHxpPackage,
+        val originState: androidx.lifecycle.SavedStateHandle, val sourceCurrent: () -> Boolean,
+    )
+    private var verifiedChapterHandoff: VerifiedChapterHandoff? = null
+
+    private fun verifiedChapterHandoffCurrent(handoff: VerifiedChapterHandoff): Boolean =
+        verifiedChapterHandoff === handoff && navController.currentBackStackEntry?.id == handoff.entryId &&
+            navController.previousBackStackEntry?.id == handoff.originId &&
+            navController.currentDestination?.route == Routes.VerifiedChapterPage &&
+            installer.trustedInstalledPackages.any {
+                it.manifest.sourceId == handoff.packageInfo.manifest.sourceId &&
+                    it.packageSha256 == handoff.packageInfo.packageSha256 &&
+                    it.effectiveGrantFingerprint == handoff.packageInfo.effectiveGrantFingerprint
+            }
+
+    private fun chapterVerifiedPageHandoff(): VerifiedChapterHandoff? {
+        val entry = navController.currentBackStackEntry?.takeIf { it.destination.route == Routes.VerifiedChapterPage } ?: return null
+        val origin = navController.previousBackStackEntry?.takeIf { it.destination.route == Routes.Reader } ?: return null
+        verifiedChapterHandoff?.takeIf { it.entryId == entry.id && it.originId == origin.id }?.let { return it }
+        val packageInfo = flow.operationPackage?.takeIf { it.sourcePolicy == null } ?: return null
+        if (origin.savedStateHandle.get<String>(ReaderSourceIdKey) != packageInfo.manifest.sourceId.value ||
+            origin.savedStateHandle.get<String>(ReaderPackageShaKey) != packageInfo.packageSha256 ||
+            origin.savedStateHandle.get<String>(ReaderGrantKey) != packageInfo.effectiveGrantFingerprint.orEmpty()) return null
+        val current = flow.controlledBrowserOwner(packageInfo)
+        val selection = flow.chapterVerifiedPageSelectionOwner()
+        return VerifiedChapterHandoff(entry.id, origin.id, packageInfo, origin.savedStateHandle,
+            { current() && selection() }).also { verifiedChapterHandoff = it }
+    }
+    fun cookieMetadataVerificationIsCurrent(entryId: String): Boolean = cookieMetadataVerification?.let {
+        it.entryId == entryId && navController.currentBackStackEntry?.id == entryId &&
+            navController.previousBackStackEntry?.id == it.originId && it.current() &&
+            installer.trustedInstalledPackages.any { installed -> installed.manifest.sourceId == it.packageInfo.manifest.sourceId &&
+                installed.packageSha256 == it.packageInfo.packageSha256 &&
+                installed.effectiveGrantFingerprint == it.packageInfo.effectiveGrantFingerprint }
+    } == true
+    fun clearCookieMetadataVerification(entryId: String) {
+        if (cookieMetadataVerification?.entryId == entryId) cookieMetadataVerification = null
+    }
+    fun cookieReadPreviewAvailable(): Boolean = navController.currentBackStackEntry?.id
+        ?.let { flow.modern.cookieReadPreviewUrl(it) } != null
+
+    fun navigateToCookieReadPreviewOrLogin() {
+        val modern = flow.modern
+        val source = modern.cookieMetadataRequiredPackage ?: return
+        val origin = navController.currentBackStackEntry ?: return
+        val current = flow.controlledBrowserOwner(source)
+        if (!current()) return
+        val url = modern.cookieReadPreviewUrl(origin.id)
+        val previewCurrent = modern.cookieReadPreviewOwner(origin.id)
+        if (url != null && !installer.isSourceEnabled(source.manifest.sourceId.value)) return
+        if (url != null && origin.destination.route == Routes.LibraryMirror &&
+            installer.sourcePolicies[source.manifest.sourceId.value]?.favoritesPullEnabled == false) return
+        clearCookieReadPreviewDisplay(origin.id)
+        modern.dismissCookieMetadataPrompt()
+        nativeVerification?.let { clearNativeReadVerification(it.entryId) }
+        renewalRetryAdmission = null
+        origin.savedStateHandle[NativeReadSessionOnlyKey] = source.packageSha256
+        openOrdinaryVerification(source)
+        val entry = navController.currentBackStackEntry ?: return
+        entry.savedStateHandle[CookieRecoverySessionOnlyKey] = true
+        if (url != null) {
+            entry.savedStateHandle[CookieReadPreviewKey] = true
+            val sourceStillCurrent = flow.sourceMediaCurrent(source, flow.sourceMediaSession(source))
+            fun previewStillCurrent() = previewCurrent() && installer.isSourceEnabled(source.manifest.sourceId.value) &&
+                installer.trustedInstalledPackages.any { it.packageSha256 == source.packageSha256 &&
+                    it.effectiveGrantFingerprint == source.effectiveGrantFingerprint }
+            cookiePreviewBinding = CookieReadPreviewBinding(entry.id, origin.id, url,
+                current = { current() && previewStillCurrent() },
+                // Saving replaces the captured credential revision, not the preview owner.
+                saveOwnerCurrent = { sourceStillCurrent() && previewStillCurrent() },
+            )
+        }
+    }
+
+    fun cookieReadPreviewUrl(entryId: String): String? = cookiePreviewBinding?.takeIf {
+        it.entryId == entryId && navController.currentBackStackEntry?.id == entryId &&
+            navController.previousBackStackEntry?.id == it.originId && it.current()
+    }?.url
+
+    suspend fun admitCookieReadPreviewUrl(entryId: String): String? {
+        val binding = cookiePreviewBinding ?: return null
+        val url = cookieReadPreviewUrl(entryId) ?: return null
+        if (flow.modern.admitCookieReadPreview(binding.originId, binding.cursor, binding.page) != url || cookiePreviewBinding !== binding) return null
+        return cookieReadPreviewUrl(entryId)
+    }
+
+    fun clearCookieReadPreviewBinding(entryId: String) {
+        if (cookiePreviewBinding?.entryId == entryId) cookiePreviewBinding = null
+    }
+
+    suspend fun useCookieReadPreview(entryId: String, snapshot: CapturedVerifiedPage, currentPage: () -> Boolean): VerifiedPageUseResult {
+        val binding = cookiePreviewBinding ?: return VerifiedPageUseResult(false)
+        if (cookieReadPreviewUrl(entryId) != snapshot.requestUrl || !currentPage()) return VerifiedPageUseResult(false)
+        val data = flow.modern.parseCookieReadPreview(binding.originId, snapshot, binding.cursor, binding.page)
+        if (cookiePreviewBinding !== binding || cookieReadPreviewUrl(entryId) != snapshot.requestUrl || !currentPage())
+            return VerifiedPageUseResult(false)
+        if (binding.lastPage?.hasSameDisplayActor(data) == false || data.books.any { it.identity in binding.books })
+            return VerifiedPageUseResult(false)
+        val bytes = binding.bytes + data.books.sumOf { SourceSearchStore.itemBytes(it) }
+        if (binding.books.size + data.books.size > 2000 || bytes > 4 * 1024 * 1024) return VerifiedPageUseResult(false)
+        val next = data.nextCursor
+        val nextUrl = if (next == null) null else {
+            if (binding.page >= 1000 || next in binding.cursors) return VerifiedPageUseResult(false)
+            flow.modern.cookieReadPreviewUrl(binding.originId, next, binding.page + 1)?.takeIf { it != binding.url }
+                ?: return VerifiedPageUseResult(false)
+        }
+        data.books.forEach { binding.books[it.identity] = it }
+        binding.bytes = bytes
+        binding.allRows = binding.allRows && data.membershipComplete
+        binding.lastPage = data
+        if (next != null && nextUrl != null) {
+            binding.page++
+            binding.cursor = next
+            binding.cursors += next
+            binding.url = nextUrl
+            return VerifiedPageUseResult(true, nextPreviewUrl = nextUrl)
+        }
+        binding.pending = CookieReadPreviewResult(data.accountName, binding.books.values.toList(), binding.allRows)
+        return VerifiedPageUseResult(true, positivePreview = binding.books.isNotEmpty())
+    }
+
+    fun isFavoriteCookiePreview(entryId: String): Boolean = cookiePreviewBinding?.let {
+        it.entryId == entryId && flow.modern.ownsFavoriteCookieRecovery(it.originId)
+    } == true
+
+    suspend fun saveFavoriteCookiePreview(entryId: String, recordRevision: String, current: () -> Boolean): Boolean {
+        val binding = cookiePreviewBinding?.takeIf { it.entryId == entryId } ?: return false
+        val data = binding.pending ?: return false
+        val lastPage = binding.lastPage ?: return false
+        fun ownsPreview() = cookiePreviewBinding === binding && navController.currentBackStackEntry?.id == entryId &&
+            navController.previousBackStackEntry?.id == binding.originId && binding.saveOwnerCurrent() && current()
+        if (!ownsPreview()) return false
+        val saved = try {
+            flow.modern.cacheBrowserFavorites(binding.originId, recordRevision, data.books, lastPage, ::ownsPreview)
+        } catch (_: org.tsuyomi.core.security.CredentialStorageException) { false }
+        if (saved) {
+            binding.saved = true
+            flow.modern.restoreFavorites()
+            notifyLibraryChanged()
+        }
+        return saved
+    }
+
+    fun completeCookieReadPreview(entryId: String) {
+        val binding = cookiePreviewBinding ?: return
+        val data = binding.pending ?: return
+        if (cookieReadPreviewUrl(entryId) == null) return
+        val favorites = isFavoriteCookiePreview(entryId)
+        cookiePreviewBinding = null
+        if (!binding.saved) cookiePreviewDisplay = CookieReadPreviewDisplay(binding.originId, binding.current, data, favorites)
+        if (!navController.navigateUp()) clearCookieReadPreviewDisplay(binding.originId)
+        if (binding.saved) flow.modern.completeSavedFavoritePreview(binding.originId)
+    }
+
+    fun cookieReadPreviewDisplay(originId: String): CookieReadPreviewResult? =
+        cookiePreviewDisplay?.takeIf { navController.currentBackStackEntry?.id == originId && it.originId == originId && it.current() }?.data
+
+    /** Explicit local pin; never transfers preview membership, artwork, or website authority. */
+    suspend fun keepFavoritePreviewBook(originId: String, preview: CookieReadPreviewResult, book: SourceBookSummary): Boolean {
+        fun current() = cookiePreviewDisplay?.favorites == true && cookieReadPreviewDisplay(originId) === preview && book in preview.books
+        if (!current()) return false
+        val now = java.time.Instant.now()
+        val added = try {
+            library.pinPreviewBook(book.identity, book.title, book.author, book.canonicalUrl, now) {
+                if (!withContext(Dispatchers.Main.immediate) { current() }) throw CancellationException("Preview retired")
+            }
+        } catch (_: CancellationException) {
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            return false
+        } catch (_: android.database.sqlite.SQLiteException) { return false }
+        if (added) notifyLibraryChanged()
+        return true
+    }
+
+    fun clearCookieReadPreviewDisplay(originId: String) {
+        if (cookiePreviewDisplay?.originId == originId) cookiePreviewDisplay = null
+    }
+
+    fun navigateToCookieMetadataCompletion() {
+        val modern = flow.modern
+        val packageInfo = modern.cookieMetadataRequiredPackage ?: return
+        val origin = navController.currentBackStackEntry ?: return
+        val current = flow.controlledBrowserOwner(packageInfo)
+        if (!current() || installer.trustedInstalledPackages.none { it.manifest.sourceId == packageInfo.manifest.sourceId &&
+                it.packageSha256 == packageInfo.packageSha256 && it.effectiveGrantFingerprint == packageInfo.effectiveGrantFingerprint }) return
+        if (!org.tsuyomi.core.webview.ControlledWebLoginSession.isCookieMetadataSupported()) {
+            modern.cookieMetadataProviderUnavailable()
+            return
+        }
+        nativeVerification?.let { clearNativeReadVerification(it.entryId) }
+        renewalRetryAdmission = null
+        origin.savedStateHandle[NativeReadSessionOnlyKey] = packageInfo.packageSha256
+        modern.dismissCookieMetadataPrompt()
+        navController.navigate(Routes.Verification)
+        val entry = navController.currentBackStackEntry ?: return
+        entry.savedStateHandle[CookieMetadataVerificationKey] = true
+        entry.savedStateHandle[VerificationSourceIdKey] = packageInfo.manifest.sourceId.value
+        entry.savedStateHandle[VerificationPackageShaKey] = packageInfo.packageSha256
+        cookieMetadataVerification = CookieMetadataVerificationBinding(entry.id, origin.id, packageInfo,
+            flow.mediaOwnerGeneration, flow.mediaRetirement, current)
+    }
+    fun nativeReadVerification(entryId: String): NativeReadVerificationBinding? = nativeVerification?.takeIf { it.entryId == entryId }
+    fun nativeReadVerificationIsCurrent(entryId: String): Boolean = nativeReadVerification(entryId)?.let { nativeReadVerificationCurrent(it) } == true
+    fun hasNativeReadVerificationFrom(originId: String): Boolean = nativeVerification?.let {
+        it.originId == originId && it.entryId == navController.currentBackStackEntry?.id
+    } == true
+    fun hasCurrentNativeReadRecoveryFrom(originId: String, packageInfo: VerifiedHxpPackage?): Boolean {
+        if (packageInfo == null) return false
+        val verification = nativeVerification?.takeIf { it.originId == originId }
+        if (verification != null && verification.packageInfo.packageSha256 == packageInfo.packageSha256 &&
+            verification.packageInfo.effectiveGrantFingerprint == packageInfo.effectiveGrantFingerprint && nativeReadVerificationCurrent(verification)) return true
+        return hasNativeReadRenewalRetry(originId, packageInfo)
+    }
+
+    fun hasNativeReadRenewalRetry(originId: String, packageInfo: VerifiedHxpPackage): Boolean {
+        val admitted = renewalRetryAdmission ?: return false
+        return navController.currentBackStackEntry?.savedStateHandle?.get<Long>(NativeReadRenewalRetryKey) == admitted.token &&
+            nativeReadRenewalRetryIsCurrent(admitted, originId, packageInfo)
+    }
+
+    private fun nativeReadRenewalRetryIsCurrent(admitted: NativeReadRenewalRetryAdmission, originId: String, packageInfo: VerifiedHxpPackage): Boolean =
+        admitted.originId == originId && navController.currentBackStackEntry?.id == originId &&
+            admitted.packageInfo.manifest.sourceId == packageInfo.manifest.sourceId &&
+            admitted.packageInfo.packageSha256 == packageInfo.packageSha256 &&
+            admitted.packageInfo.effectiveGrantFingerprint == packageInfo.effectiveGrantFingerprint &&
+            flow.mediaOwnerGeneration == admitted.ownerGeneration && flow.mediaRetirement == admitted.retirement &&
+            flow.operationPackage?.packageSha256 == packageInfo.packageSha256 &&
+            flow.operationPackage?.effectiveGrantFingerprint == packageInfo.effectiveGrantFingerprint &&
+            installer.trustedInstalledPackages.any { it.manifest.sourceId == packageInfo.manifest.sourceId &&
+                it.packageSha256 == packageInfo.packageSha256 && it.effectiveGrantFingerprint == packageInfo.effectiveGrantFingerprint }
+
+    fun requiresExplicitNativeRead(packageInfo: VerifiedHxpPackage? = flow.operationPackage): Boolean = packageInfo != null &&
+        navController.currentBackStackEntry?.savedStateHandle?.get<String>(NativeReadSessionOnlyKey) == packageInfo.packageSha256
+    fun beginExplicitNativeRead() { navController.currentBackStackEntry?.savedStateHandle?.remove<String>(NativeReadSessionOnlyKey) }
+
+    fun consumeNativeReadRenewalRetry(originId: String, token: Long, packageInfo: VerifiedHxpPackage,
+        fallback: suspend () -> Unit): (suspend () -> Unit)? {
+        val admitted = renewalRetryAdmission?.takeIf { it.originId == originId && it.token == token } ?: return null
+        renewalRetryAdmission = null
+        if (!nativeReadRenewalRetryIsCurrent(admitted, originId, packageInfo)) return null
+        return admitted.retry ?: {
+            admitted.capability.withRetryBudget(packageInfo.manifest.sourceId.value, packageInfo.packageSha256,
+                packageInfo.effectiveGrantFingerprint, admission = {
+                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                    if (!nativeReadRenewalRetryIsCurrent(admitted, originId, packageInfo)) {
+                        throw CancellationException("Native read renewal retired")
+                    }
+                }) { fallback() }
+        }
+    }
+
+    fun clearNativeReadVerification(entryId: String, completed: Boolean = false) {
+        verifiedChapterHandoff?.takeIf { it.entryId == entryId }?.let { handoff ->
+            handoff.originState[NativeReadSessionOnlyKey] = handoff.packageInfo.packageSha256
+            verifiedChapterHandoff = null
+            flow.discardChapterVerifiedPage()
+        }
+        val binding = nativeReadVerification(entryId) ?: return
+        val ownsSource = flow.mediaOwnerGeneration == binding.ownerGeneration && flow.mediaRetirement == binding.retirement &&
+            flow.operationPackage?.packageSha256 == binding.packageInfo.packageSha256 &&
+            flow.operationPackage?.effectiveGrantFingerprint == binding.packageInfo.effectiveGrantFingerprint
+        if (!completed && ownsSource) downgradeAutomaticNativeReadRenewal(binding)
+        nativeVerification = null
+        if (ownsSource && binding.current()) binding.clear()
+    }
+
+    fun navigateToModernReadVerification(surface: String, fallbackPackage: VerifiedHxpPackage? = null) {
+        val originId = navController.currentBackStackEntry?.id ?: return
+        if (flow.modern.cookieMetadataRequiredPackage != null) {
+            if (flow.modern.cookieMetadataProviderUnsupported) navigateToCookieReadPreviewOrLogin()
+            else navigateToCookieMetadataCompletion()
+            return
+        }
+        val modern = flow.modern
+        if (modern.verificationNavigationBlocked) {
+            (flow.operationPackage ?: fallbackPackage)?.let { navController.currentBackStackEntry?.savedStateHandle?.set(NativeReadSessionOnlyKey, it.packageSha256) }
+            if (fallbackPackage != null && flow.operationPackage?.manifest?.sourceId != fallbackPackage.manifest.sourceId) {
+                openOrdinaryVerification(fallbackPackage)
+            } else navigateToVerification()
+            return
+        }
+        val capability = modern.readVerification(surface, originId)
+        if (capability == null) {
+            if (modern.failure == "verification-required") (flow.operationPackage ?: fallbackPackage)?.let {
+                navController.currentBackStackEntry?.savedStateHandle?.set(NativeReadSessionOnlyKey, it.packageSha256)
+            }
+            if (fallbackPackage != null && flow.operationPackage?.manifest?.sourceId != fallbackPackage.manifest.sourceId) {
+                openOrdinaryVerification(fallbackPackage)
+            } else navigateToVerification()
+            return
+        }
+        val packageInfo = flow.operationPackage ?: fallbackPackage ?: return
+        navigateToNativeReadVerification(packageInfo, capability,
+            { modern.readVerification(surface, originId) === capability }, modern::clearReadVerification)
+    }
+
+    fun autoRenewNativeRead(packageInfo: VerifiedHxpPackage,
+        capability: org.tsuyomi.source.extensionmanager.SourceReadVerification,
+        current: () -> Boolean, clear: () -> Unit, originId: String,
+        route: String = Routes.Verification): Boolean {
+        val origin = navController.currentBackStackEntry ?: return false
+        if (!capability.automaticResumeAllowed || !SourceGatewayFactory.automaticVerifiedGetAllowed(packageInfo)) return false
+        if (origin.id != originId || !origin.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED) ||
+            nativeVerification != null || !current() ||
+            flow.operationPackage?.packageSha256 != packageInfo.packageSha256 ||
+            flow.operationPackage?.effectiveGrantFingerprint != packageInfo.effectiveGrantFingerprint) return false
+        val sourceId = packageInfo.manifest.sourceId.value
+        val now = SystemClock.elapsedRealtime()
+        if (automaticRenewalStarted[sourceId]?.let { now - it < 10 * 60_000L } == true) return false
+        automaticRenewalStarted[sourceId] = now
+        navigateToNativeReadVerification(packageInfo, capability, current, clear, route, automaticRenewal = true)
+        return true
+    }
+
+    fun abortAutomaticNativeReadRenewal(entryId: String) {
+        nativeReadVerification(entryId)?.takeIf(::nativeReadVerificationCurrent)?.let(::downgradeAutomaticNativeReadRenewal)
+    }
+
+    private fun downgradeAutomaticNativeReadRenewal(binding: NativeReadVerificationBinding) {
+        if (!binding.automaticRenewal) return
+        // This handle was captured with originId, so Back/pop/disposal cannot redirect the downgrade.
+        binding.originState[NativeReadSessionOnlyKey] = binding.packageInfo.packageSha256
+        binding.automaticRenewal = false
+    }
+
+    fun navigateToNativeReadVerification(packageInfo: VerifiedHxpPackage,
+        capability: org.tsuyomi.source.extensionmanager.SourceReadVerification,
+        current: () -> Boolean, clear: () -> Unit, route: String = Routes.Verification, automaticRenewal: Boolean = false) {
+        val origin = navController.currentBackStackEntry ?: return
+        if (!current() || flow.operationPackage?.packageSha256 != packageInfo.packageSha256 ||
+            flow.operationPackage?.effectiveGrantFingerprint != packageInfo.effectiveGrantFingerprint) return
+        val automatic = automaticRenewal && capability.automaticResumeAllowed
+        nativeVerification?.let { clearNativeReadVerification(it.entryId) }
+        if (!automatic) origin.savedStateHandle[NativeReadSessionOnlyKey] = packageInfo.packageSha256
+        navController.navigate(route)
+        val entry = navController.currentBackStackEntry ?: return
+        entry.savedStateHandle.apply {
+            set(NativeReadVerificationKey, true)
+            set(VerificationSourceIdKey, packageInfo.manifest.sourceId.value)
+            set(VerificationPackageShaKey, packageInfo.packageSha256)
+        }
+        nativeVerification = NativeReadVerificationBinding(entry.id, origin.id, packageInfo, capability,
+            flow.mediaOwnerGeneration, flow.mediaRetirement, current, clear, automatic, origin.savedStateHandle,
+            flow.modern.renewalReadRetry(capability, origin.id) { navController.currentBackStackEntry?.id == origin.id })
+    }
+
+    suspend fun nativeReadVerificationUrl(entryId: String): String? {
+        val binding = nativeReadVerification(entryId) ?: return null
+        if (!nativeReadVerificationCurrent(binding)) { clearNativeReadVerification(entryId); return null }
+        return try {
+            val requested = binding.capability.requestUrl(binding.packageInfo.manifest.sourceId.value,
+                binding.packageInfo.packageSha256, binding.packageInfo.effectiveGrantFingerprint)
+            val url = if (binding.capability.automaticResumeAllowed) requested else {
+                // A semantic POST challenge opens login, never a GET substituted for its body.
+                val origins = binding.packageInfo.manifest.capabilities.webLogin.origins
+                binding.packageInfo.manifest.homepage?.takeIf { homepage ->
+                    val uri = java.net.URI(homepage)
+                    origins.any { origin ->
+                        val allowed = java.net.URI(origin.canonical)
+                        uri.scheme.equals(allowed.scheme, true) && uri.host.equals(allowed.host, true) &&
+                            (if (uri.port == -1) 443 else uri.port) == (if (allowed.port == -1) 443 else allowed.port)
+                    }
+                } ?: origins.firstOrNull()?.canonical
+            }
+            if (nativeReadVerificationCurrent(binding)) url else { clearNativeReadVerification(entryId); null }
+        } catch (cancelled: CancellationException) {
+            clearNativeReadVerification(entryId)
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            null
+        } catch (_: org.tsuyomi.source.extensionmanager.SourceProjectionException) { clearNativeReadVerification(entryId); null }
+    }
+
+    suspend fun classifyNativeReadRenewal(entryId: String, snapshot: CapturedVerifiedPage): Boolean {
+        val binding = nativeReadVerification(entryId) ?: return false
+        if (!binding.automaticRenewal || !nativeReadVerificationCurrent(binding)) return false
+        val accepted = flow.classifyNativeReadVerification(binding.packageInfo, binding.capability, snapshot)
+        return accepted && binding.automaticRenewal && nativeReadVerificationCurrent(binding)
+    }
+
+    private fun nativeReadVerificationCurrent(binding: NativeReadVerificationBinding): Boolean =
+        nativeVerification === binding && navController.currentBackStackEntry?.id == binding.entryId &&
+            navController.previousBackStackEntry?.id == binding.originId && binding.current() &&
+            flow.mediaOwnerGeneration == binding.ownerGeneration &&
+            flow.mediaRetirement == binding.retirement &&
+            flow.operationPackage?.packageSha256 == binding.packageInfo.packageSha256 &&
+            flow.operationPackage?.effectiveGrantFingerprint == binding.packageInfo.effectiveGrantFingerprint &&
+            installer.trustedInstalledPackages.any { it.manifest.sourceId == binding.packageInfo.manifest.sourceId &&
+                it.packageSha256 == binding.packageInfo.packageSha256 && it.effectiveGrantFingerprint == binding.packageInfo.effectiveGrantFingerprint }
+
+    fun openSearchVerification(search: SourceSearchRouteOwner, sourceId: String) {
+        val binding = search.verification(sourceId) ?: return
+        searchVerification = binding
+        navController.navigate(Routes.VerifiedPage)
+    }
+
+    suspend fun openSearchBook(search: SourceSearchRouteOwner, book: SourceBookSummary): Boolean {
+        val packageInfo = search.packageFor(book) ?: return false
+        if (flow.open(packageInfo) in setOf(SourceSessionOpenResult.UNAVAILABLE, SourceSessionOpenResult.SUPERSEDED)) return false
+        flow.prepareBook(book)
+        if (search.packageFor(book)?.packageSha256 != packageInfo.packageSha256) return false
+        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main.immediate) {
+            navController.navigateToBookRoute(Routes.Detail)
+            navController.currentBackStackEntry?.savedStateHandle?.set(DetailSourceIdKey, book.identity.sourceId)
+            navController.currentBackStackEntry?.savedStateHandle?.set(DetailPackageShaKey, packageInfo.packageSha256)
+        }
+        return true
+    }
+
     var credentialGeneration by mutableLongStateOf(0L)
         private set
 
     val remoteLibraryAvailable: Boolean
-        get() = installer.activePackage?.manifest?.capabilities?.remoteLibrary?.policies
-            ?.containsKey(RemoteOperation.READ) == true
+        get() = installer.activePackage?.let { it.hasWebsiteFavorites && installer.isSourceEnabled(it.manifest.sourceId.value) } == true
     val sourceHomeAvailable: Boolean
-        get() = installer.activePackage?.manifest?.capabilities?.home?.enabled == true
+        get() = installer.activePackage?.let { it.hasSourceHome && installer.isSourceEnabled(it.manifest.sourceId.value) } == true
 
-    /** The active source's bounded, credential-partitioned cover cache. */
-    fun coverCacheState(): SourceCoverCacheState = coverCache.resolve(installer.activePackage)
+    suspend fun setSourceOption(sourceId: String, enabled: Boolean, favoritesPull: Boolean) {
+        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+            val before = library.sourceRemotePolicy(sourceId) ?: return@withContext
+            val saved = installer.setSourceOption(sourceId, enabled, favoritesPull) ?: return@withContext
+            flow.sourceOptionsChanged(sourceId,
+                sourceEnabledChanged = before.sourceEnabledRevision != saved.sourceEnabledRevision,
+                favoritesPullChanged = before.favoritesPullRevision != saved.favoritesPullRevision)
+        }
+    }
+
+    /** Covers use the requested Detail/Reader package without changing the Browse preference. */
+    fun coverCacheState(packageInfo: VerifiedHxpPackage? = installer.activePackage, capturedCredentialPartition: String? = null): SourceCoverCacheState =
+        coverCache.resolve(packageInfo, capturedCredentialPartition, flow.mediaOwnerGeneration, flow.mediaRetirement)
+
+    /** Canonical ordinary Reader entry retains its source independently of the Browse preference. */
+    fun openReader(
+        packageInfo: VerifiedHxpPackage, book: SourceBookSummary, chapter: SourceChapter, offlineOnly: Boolean,
+    ): Boolean = navigateReader(packageInfo, book, chapter, offlineOnly, preparedResume = null)
+
+    private fun navigateReader(
+        packageInfo: VerifiedHxpPackage, book: SourceBookSummary, chapter: SourceChapter, offlineOnly: Boolean,
+        preparedResume: SourceReaderLoad?,
+    ): Boolean {
+        if (packageInfo.manifest.sourceId.value != book.identity.sourceId ||
+            flow.selectedBook?.identity != book.identity || flow.selectedChapter != chapter ||
+            !flow.controlledBrowserOwner(packageInfo)() || preparedResume?.sourceOwner?.invoke() == false) return false
+        val arguments = Bundle().apply {
+            putString(ReaderSourceIdKey, book.identity.sourceId)
+            putString(ReaderPackageShaKey, packageInfo.packageSha256)
+            putString(ReaderGrantKey, packageInfo.effectiveGrantFingerprint.orEmpty())
+            putString(ReaderHandoverGenerationKey, SourceGatewayFactory.savedNavigationGeneration(flow.applicationContext, packageInfo))
+            putString(ReaderSummaryKey, SourceValueCodec.encodeSummary(book).toString())
+            putByteArray(ReaderChapterKey, SourceValueCodec.encodeDirectory(SourceDirectory(book.identity, listOf(chapter))))
+            putBoolean(ReaderOfflineKey, offlineOnly)
+        }
+        val preparedToken = preparedResume?.let(flow::stagePreparedResumeLoad)
+        preparedToken?.let { arguments.putString(ReaderPreparedResumeKey, it) }
+        try {
+            navController.navigateToBookRoute(Routes.Reader, arguments)
+        } catch (error: Exception) {
+            preparedToken?.let(flow::discardPreparedResumeLoad)
+            throw error
+        }
+        return true
+    }
 
     fun navigateBackFromHomeFeature(): Boolean = flow.home.navigateBackFromFeature { filters, cursor ->
         flow.loadHome(filters, cursor)
@@ -94,18 +618,54 @@ internal class SourceRouteOwner(
     fun requestImport() {
         requestImportAction()
     }
-    suspend fun navigateToSourceHome() {
-        installer.activePackage?.let { packageInfo ->
-            flow.commitHomeSource(packageInfo)
-            navController.navigate(Routes.SourceHome)
-        }
+    suspend fun navigateToSourceHome() = sourceHomeSwitchMutex.withLock {
+        val packageInfo = installer.activePackage ?: return@withLock
+        if (!installer.isSourceEnabled(packageInfo.manifest.sourceId.value)) return@withLock
+        val origin = navController.currentBackStackEntry ?: return@withLock
+        fun current() = navController.currentBackStackEntry === origin &&
+            installer.activePackage?.packageSha256 == packageInfo.packageSha256 &&
+            installer.activePackage?.effectiveGrantFingerprint == packageInfo.effectiveGrantFingerprint
+        val active = flow.operationPackage
+        if (active?.packageSha256 != packageInfo.packageSha256 ||
+            active?.effectiveGrantFingerprint != packageInfo.effectiveGrantFingerprint) {
+            val prepared = prepareSourceSession(packageInfo) ?: return@withLock
+            try {
+                if (!current() || !flow.commitPreparedSourceSession(prepared)) return@withLock
+                flow.commitSourceSwitch(packageInfo)
+            } finally {
+                flow.discardPreparedSourceSession(prepared)
+            }
+        } else flow.commitHomeSource(packageInfo)
+        if (current()) navController.navigate(Routes.SourceHome)
     }
     fun navigateToRemoteLibrary() {
-        val sourceId = installer.activePackage?.manifest?.sourceId?.value ?: return
+        val sourceId = (flow.operationPackage ?: installer.activePackage)?.manifest?.sourceId?.value ?: return
         navController.navigate(Routes.libraryMirror(sourceId))
     }
     fun navigateToVerification() {
+        if (navController.currentDestination?.route == Routes.SourceHome && flow.operationPackage?.sourcePolicy?.home != null &&
+            navController.currentBackStackEntry?.id?.let { flow.modern.ownsReadFailure("home", it) } == true) {
+            val modern = flow.modern
+            if (!modern.verificationNavigationBlocked && navController.currentBackStackEntry?.id?.let { modern.readVerification("home", it) } != null) {
+                navigateToModernReadVerification("home")
+                return
+            }
+            // A retired paused handle blocks replay, not an explicit session-only login visit.
+            if (modern.failure == "verification-required" || modern.verificationNavigationBlocked)
+                flow.operationPackage?.let { navController.currentBackStackEntry?.savedStateHandle?.set(NativeReadSessionOnlyKey, it.packageSha256) }
+        }
+        val packageInfo = flow.operationPackage ?: installer.activePackage ?: return
+        openOrdinaryVerification(packageInfo)
+    }
+
+    fun navigateToVerificationFor(packageInfo: VerifiedHxpPackage) = openOrdinaryVerification(packageInfo)
+
+    private fun openOrdinaryVerification(packageInfo: VerifiedHxpPackage) {
         navController.navigate(Routes.Verification)
+        navController.currentBackStackEntry?.savedStateHandle?.apply {
+            set(VerificationSourceIdKey, packageInfo.manifest.sourceId.value)
+            set(VerificationPackageShaKey, packageInfo.packageSha256)
+        }
     }
 
     suspend fun refreshInstalledSources() {
@@ -117,67 +677,71 @@ internal class SourceRouteOwner(
         }
     }
 
-    suspend fun uninstallSource(sourceId: String): Boolean = sourceHomeSwitchMutex.withLock {
-        val removedActiveSource = installer.activePackage?.manifest?.sourceId?.value == sourceId
-        val removed = installer.uninstall(sourceId) {
-            flow.removeSource(sourceId)
-        }
-        if (removed) {
-            if (removedActiveSource) coverCache.clear()
-            if (navController.currentDestination?.route != Routes.Browse) {
-                navController.navigate(Routes.Browse) {
-                    popUpTo(Routes.Browse) { inclusive = true }
-                    launchSingleTop = true
+    suspend fun uninstallSource(sourceId: String, managementRevision: Long): Boolean = sourceHomeSwitchMutex.withLock {
+        val removedForegroundSource = flow.operationPackage?.manifest?.sourceId?.value == sourceId ||
+            flow.selectedBook?.identity?.sourceId == sourceId
+        val removalEntryId = navController.currentBackStackEntry?.id
+        installer.uninstall(sourceId, managementRevision) {
+            // The installer's committed NonCancellable tail owns all mandatory removal cleanup.
+            try {
+                flow.removeSource(sourceId)
+            } finally {
+                if (removedForegroundSource) coverCache.clear()
+                try {
+                    if (removedForegroundSource && navController.currentBackStackEntry?.id == removalEntryId &&
+                        navController.currentDestination?.route != Routes.Browse) {
+                        navController.navigate(Routes.Browse) {
+                            popUpTo(Routes.Browse) { inclusive = true }
+                            launchSingleTop = true
+                        }
+                    }
+                } finally {
+                    onLibraryChanged()
                 }
             }
-            onLibraryChanged()
         }
-        removed
     }
 
 
     suspend fun openInstalledSource() {
-        installer.activePackage?.let { packageInfo ->
-            flow.open(packageInfo)
-            navController.navigate(Routes.Search)
-        }
+        val sourceId = installer.activePackage?.manifest?.sourceId?.value ?: return
+        navController.navigate(Routes.Search)
+        navController.currentBackStackEntry?.let { sourceSearchRouteOwner(it, this).enterSource(sourceId) }
+    }
+    fun openSourceSearch(sourceId: String) {
+        navController.navigate(Routes.Search)
+        navController.currentBackStackEntry?.let { sourceSearchRouteOwner(it, this).enterSource(sourceId) }
+    }
+
+    suspend fun openModernTagSearch(sourceId: String, tag: String) {
+        navController.navigate(Routes.Search)
+        val entry = navController.currentBackStackEntry ?: return
+        val search = sourceSearchRouteOwner(entry, this)
+        search.submitTag(sourceId, tag)
     }
 
     suspend fun switchSourceHome(sourceId: String): SourceHomeSwitchResult = sourceHomeSwitchMutex.withLock {
+        if (!installer.isSourceEnabled(sourceId)) return@withLock SourceHomeSwitchResult.UNAVAILABLE
         val current = installer.activePackage ?: return@withLock SourceHomeSwitchResult.UNAVAILABLE
+        val originId = navController.currentBackStackEntry?.id ?: return@withLock SourceHomeSwitchResult.UNAVAILABLE
         if (current.manifest.sourceId.value == sourceId) return@withLock SourceHomeSwitchResult.CURRENT_SOURCE
         val stagedPackage = installer.resolveInstalledSource(sourceId)
             ?.takeIf { it.manifest.sourceId.value == sourceId }
             ?: return@withLock SourceHomeSwitchResult.UNAVAILABLE
-        var prepared = prepareSourceSession(stagedPackage)
+        val prepared = prepareSourceSession(stagedPackage)
             ?: return@withLock SourceHomeSwitchResult.UNAVAILABLE
         try {
-            if (!isStillOnSourceHome(current)) return@withLock SourceHomeSwitchResult.UNAVAILABLE
+            if (!isStillOnSourceHome(current, originId)) return@withLock SourceHomeSwitchResult.UNAVAILABLE
 
-            val selected = installer.activateInstalledSource(sourceId)
-                ?.takeIf {
-                    it.manifest.sourceId.value == sourceId &&
-                        installer.activePackage?.packageSha256 == it.packageSha256
+            val selected = installer.activateInstalledSource(sourceId, stagedPackage.packageSha256) { candidate ->
+                if (!isStillOnSourceHome(current, originId)) false
+                else if (!flow.commitPreparedSourceSession(prepared)) false
+                else {
+                    flow.commitSourceSwitch(candidate)
+                    true
                 }
-                ?: run {
-                    restorePreviousSource(current)
-                    return@withLock SourceHomeSwitchResult.UNAVAILABLE
-                }
-            if (selected.packageSha256 != prepared.packageInfo.packageSha256) {
-                restorePreviousSource(current)
-                return@withLock SourceHomeSwitchResult.UNAVAILABLE
-            }
-            if (!isStillOnSourceHome(selected)) {
-                restorePreviousSource(current)
-                return@withLock SourceHomeSwitchResult.UNAVAILABLE
-            }
-            if (!flow.commitPreparedSourceSession(prepared)) {
-                restorePreviousSource(current)
-                return@withLock SourceHomeSwitchResult.UNAVAILABLE
-            }
-
-            flow.commitSourceSwitch(selected)
-            if (selected.manifest.capabilities.home.enabled) {
+            } ?: return@withLock SourceHomeSwitchResult.UNAVAILABLE
+            if (selected.hasSourceHome) {
                 SourceHomeSwitchResult.OPENED_HOME
             } else {
                 navController.navigate(Routes.Search) {
@@ -186,6 +750,8 @@ internal class SourceRouteOwner(
                 }
                 SourceHomeSwitchResult.OPENED_SEARCH
             }
+        } catch (_: java.io.IOException) {
+            SourceHomeSwitchResult.UNAVAILABLE
         } finally {
             flow.discardPreparedSourceSession(prepared)
         }
@@ -201,50 +767,100 @@ internal class SourceRouteOwner(
         null
     }
 
-    private fun isStillOnSourceHome(packageInfo: VerifiedHxpPackage): Boolean =
+    private fun isStillOnSourceHome(packageInfo: VerifiedHxpPackage, entryId: String): Boolean =
         navController.currentDestination?.route == Routes.SourceHome &&
+            navController.currentBackStackEntry?.id == entryId &&
             installer.activePackage?.packageSha256 == packageInfo.packageSha256
 
-    private suspend fun restorePreviousSource(current: VerifiedHxpPackage) {
-        installer.activateInstalledSource(current.manifest.sourceId.value)
-    }
     suspend fun refreshSourceHome() {
         if (installer.activePackage == null) return
+        if (installer.activePackage?.sourcePolicy?.home != null) {
+            beginExplicitNativeRead()
+            flow.modern.loadHome(selected = flow.modern.home?.selectedFilters, recoveryOwnerId = navController.currentBackStackEntry?.id)
+            return
+        }
         flow.home.refresh { filters, cursor ->
             flow.loadHome(filters, cursor)
         }
     }
+    private var openingFavorite = false
+    private var pendingFavoriteOpen: ((androidx.navigation.NavBackStackEntry, String) -> Boolean)? = null
+
+    fun consumeFavoriteOpen(entry: androidx.navigation.NavBackStackEntry, bookKey: String): Boolean {
+        val pending = pendingFavoriteOpen ?: return false
+        pendingFavoriteOpen = null
+        return pending(entry, bookKey)
+    }
+
+    suspend fun openFavoriteDetail(packageInfo: VerifiedHxpPackage, book: SourceBookSummary, origin: androidx.navigation.NavBackStackEntry): Boolean {
+        if (openingFavorite || navController.currentBackStackEntry !== origin ||
+            packageInfo.manifest.sourceId.value != book.identity.sourceId) return false
+        openingFavorite = true
+        try {
+            // The visible mirror already mounted a session. Do not reopen under a new actor for an old row.
+            val owner = flow.controlledBrowserOwner(packageInfo)
+            fun current() = owner() && navController.currentBackStackEntry === origin
+            if (!current()) return false
+            fun admit() { if (!current()) throw CancellationException("Favorite selection retired") }
+            if (!flow.prepareDetail(book.identity, admission = ::admit)) flow.prepareBook(book, admission = ::admit)
+            if (!current() || flow.selectedBook?.identity != book.identity) return false
+            pendingFavoriteOpen = { entry, key ->
+                navController.currentBackStackEntry === entry && navController.previousBackStackEntry === origin &&
+                    key == book.identity.storageKey && flow.selectedBook?.identity == book.identity && owner()
+            }
+            navController.navigateToBookRoute(Routes.Detail, Bundle().apply {
+                putString(DetailSourceIdKey, book.identity.sourceId)
+                putString(DetailPackageShaKey, packageInfo.packageSha256)
+                putString(DetailFavoriteBookOpenKey, book.identity.storageKey)
+            })
+            return true
+        } finally { openingFavorite = false }
+    }
+
     suspend fun openLibraryDetail(entry: LibraryEntry): Boolean {
         val identity = entry.book.identity as? BookIdentity.Remote ?: return false
-        val packageInfo = installer.activePackage
-            ?.takeIf { it.manifest.sourceId.value == identity.sourceId }
-            ?: return false
-        flow.open(packageInfo)
+        val origin = navController.currentBackStackEntry
+        val packageInfo = installer.resolveInstalledSource(identity.sourceId) ?: return false
+        if (flow.open(packageInfo) in setOf(SourceSessionOpenResult.UNAVAILABLE, SourceSessionOpenResult.SUPERSEDED)) return false
+        val current = flow.controlledBrowserOwner(packageInfo)
         val preparedFromCache = flow.prepareDetail(identity)
         if (!preparedFromCache) {
             val canonicalUrl = entry.book.canonicalUrl ?: return false
-            flow.prepareLocalDetail(
+            flow.prepareBook(
                 SourceBookSummary(
                     identity = identity,
                     title = entry.book.title,
                     author = entry.book.author,
                     coverUrl = entry.book.coverUrl,
+                    coverPurpose = entry.book.coverPurpose,
                     canonicalUrl = canonicalUrl,
                 ),
             )
         } else {
             onLibraryChanged()
         }
+        if (!current() || flow.selectedBook?.identity != identity || navController.currentBackStackEntry !== origin) return false
         navController.navigateToBookRoute(Routes.Detail)
+        navController.currentBackStackEntry?.savedStateHandle?.apply {
+            set(DetailSourceIdKey, identity.sourceId)
+            set(DetailPackageShaKey, packageInfo.packageSha256)
+        }
         return true
     }
 
     suspend fun openUpdateDetail(identity: BookIdentity, focusChapterId: String?): Boolean {
+        val origin = navController.currentBackStackEntry
         return try {
-            val book = resolveUpdateBook(identity) ?: return false
-            val chapters = prepareUpdateDirectory(book, focusChapterId) ?: return false
+            val (packageInfo, book) = resolveUpdateBook(identity) ?: return false
+            val chapters = prepareUpdateDirectory(packageInfo, book, focusChapterId) ?: return false
             if (focusChapterId != null && chapters.none { it.chapterId == focusChapterId }) return false
+            if (navController.currentBackStackEntry !== origin || flow.selectedBook?.identity != book.identity ||
+                !flow.controlledBrowserOwner(packageInfo)()) return false
             navController.navigateToBookRoute(Routes.Detail)
+            navController.currentBackStackEntry?.savedStateHandle?.apply {
+                set(DetailSourceIdKey, book.identity.sourceId)
+                set(DetailPackageShaKey, packageInfo.packageSha256)
+            }
             focusChapterId?.let { chapterId ->
                 navController.currentBackStackEntry?.savedStateHandle?.set(UpdateFocusChapterIdKey, chapterId)
             }
@@ -257,15 +873,17 @@ internal class SourceRouteOwner(
     }
 
     suspend fun openUpdateChapter(identity: BookIdentity, newChapterIds: List<String>): Boolean {
+        val origin = navController.currentBackStackEntry
         return try {
-            val book = resolveUpdateBook(identity) ?: return false
+            val (packageInfo, book) = resolveUpdateBook(identity) ?: return false
             val completed = library.completedChapterIds(identity)
             val targetChapterId = newChapterIds.firstOrNull { it !in completed } ?: return false
-            val chapters = prepareUpdateDirectory(book, targetChapterId) ?: return false
+            val chapters = prepareUpdateDirectory(packageInfo, book, targetChapterId) ?: return false
+            val current = flow.controlledBrowserOwner(packageInfo)
             val target = chapters.firstOrNull { it.chapterId == targetChapterId } ?: return false
             flow.prepareChapter(target)
-            navController.navigateToBookRoute(Routes.Reader)
-            true
+            if (!current() || navController.currentBackStackEntry !== origin) return false
+            openReader(packageInfo, book, target, offlineOnly = false)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
@@ -273,46 +891,62 @@ internal class SourceRouteOwner(
         }
     }
 
-    private suspend fun resolveUpdateBook(identity: BookIdentity): SourceBookSummary? {
+    private suspend fun resolveUpdateBook(identity: BookIdentity): Pair<VerifiedHxpPackage, SourceBookSummary>? {
         val remote = identity as? BookIdentity.Remote ?: return null
-        val book = library.book(identity)
-            ?: library.remoteMirrorSnapshot(remote.sourceId)
+        val packageInfo = installer.resolveInstalledSource(remote.sourceId) ?: return null
+        if (flow.open(packageInfo) in setOf(SourceSessionOpenResult.UNAVAILABLE, SourceSessionOpenResult.SUPERSEDED)) return null
+        val current = flow.controlledBrowserOwner(packageInfo)
+        val book = library.libraryEntry(identity)?.takeIf { it.localMembership }?.book
+            ?: flow.remoteMirrorSnapshot(packageInfo)
                 ?.books
                 ?.firstOrNull { it.book.identity == identity }
                 ?.book
             ?: return null
+        if (!current()) return null
         val canonicalUrl = book.canonicalUrl?.takeIf(String::isNotBlank) ?: return null
-        return SourceBookSummary(
+        return packageInfo to SourceBookSummary(
             identity = remote,
             title = book.title,
             author = book.author,
             coverUrl = book.coverUrl,
+            coverPurpose = book.coverPurpose,
             canonicalUrl = canonicalUrl,
         )
     }
 
-    private suspend fun prepareUpdateDirectory(book: SourceBookSummary, exactChapterId: String?): List<SourceChapter>? {
-        val packageInfo = installer.activateInstalledSource(book.identity.sourceId) ?: return null
-        flow.open(packageInfo)
-        val cacheReady = flow.prepareDetail(book.identity)
-        val cachedChapters = (flow.directoryState as? SourceBookState.Content)?.value?.chapters.orEmpty()
-        if (cacheReady && (exactChapterId == null || cachedChapters.any { it.chapterId == exactChapterId })) {
+    private suspend fun prepareUpdateDirectory(packageInfo: VerifiedHxpPackage, book: SourceBookSummary, exactChapterId: String?): List<SourceChapter>? {
+        if (packageInfo.manifest.sourceId.value != book.identity.sourceId) return null
+        val current = flow.controlledBrowserOwner(packageInfo)
+        if (!current()) return null
+        flow.prepareBook(book)
+        if (!current()) return null
+        flow.prepareDetail(book.identity)
+        val cachedDirectory = (flow.directoryState as? SourceBookState.Content)?.value?.takeIf { it.bookIdentity == book.identity }
+        val cachedChapters = cachedDirectory?.chapters.orEmpty()
+        if (!current()) return null
+        if (cachedDirectory != null && (exactChapterId == null || cachedChapters.any { it.chapterId == exactChapterId })) {
             return cachedChapters
         }
-        flow.prepareLocalDetail(book)
-        val refreshed = flow.requestDirectory()
+        if (!current()) return null
+        val refreshed = flow.requestDirectory(current = current)
+        if (!current() || flow.selectedBook?.identity != book.identity) return null
         return (refreshed as? SourceBookState.Content)?.value?.chapters
     }
 
     suspend fun resumeReading(entry: LibraryEntry): Boolean {
         val identity = entry.book.identity as? BookIdentity.Remote ?: return false
-        val packageInfo = installer.activePackage
-            ?.takeIf { it.manifest.sourceId.value == identity.sourceId }
-            ?: return false
-        flow.open(packageInfo)
-        if (!flow.prepareResume(identity)) return false
-        navController.navigateToBookRoute(Routes.Reader)
-        return true
+        val origin = navController.currentBackStackEntry
+        val packageInfo = installer.resolveInstalledSource(identity.sourceId) ?: return false
+        // Keep forum Continue on Detail's Reader entry; only the forum owner may admit its PID/page/span.
+        if (packageInfo.sourcePolicy?.forum != null || navController.currentBackStackEntry !== origin) return false
+        if (flow.open(packageInfo) in setOf(SourceSessionOpenResult.UNAVAILABLE, SourceSessionOpenResult.SUPERSEDED)) return false
+        val current = flow.controlledBrowserOwner(packageInfo)
+        val history = library.readerHistoryEntry(identity) ?: return false
+        val prepared = flow.prepareResumeLoad(history) { navController.currentBackStackEntry === origin } ?: return false
+        if (!current() || navController.currentBackStackEntry !== origin) return false
+        val book = flow.selectedBook?.takeIf { it.identity == identity } ?: return false
+        val chapter = flow.selectedChapter ?: return false
+        return navigateReader(packageInfo, book, chapter, offlineOnly = prepared.offlineOnly, preparedResume = prepared)
     }
 
 
@@ -324,33 +958,62 @@ internal class SourceRouteOwner(
         }
     }
 
-    suspend fun openRemoteDestination(entry: LibraryEntry, destination: LibraryDropDestination.RemoteMirror) {
-        val identity = entry.book.identity as? BookIdentity.Remote ?: return
-        val packageInfo = installer.activePackage
-            ?.takeIf { it.manifest.sourceId.value == identity.sourceId }
-            ?: return
-        flow.open(packageInfo)
-        flow.prepareBook(
-            org.tsuyomi.shared.sourcecontract.SourceBookSummary(
-                identity = identity,
-                title = entry.book.title,
-                author = entry.book.author,
-                coverUrl = entry.book.coverUrl,
-                canonicalUrl = entry.book.canonicalUrl.orEmpty(),
-            ),
+    internal fun remoteDestinationUnavailableReason(packageInfo: VerifiedHxpPackage): String? =
+        if (!installer.isSourceEnabled(packageInfo.manifest.sourceId.value)) "source-disabled"
+        else if (packageInfo.sourcePolicy != null) flow.modern.favoriteWriteUnavailableReason(packageInfo, true)
+        else if (RemoteOperation.ADD !in packageInfo.manifest.capabilities.remoteLibrary.policies) "unsupported" else null
+
+    fun prepareRemoteDestination(entry: LibraryEntry, destination: LibraryDropDestination.RemoteMirror): suspend () -> String? {
+        val identity = entry.book.identity as? BookIdentity.Remote ?: return { "source-identity-mismatch" }
+        if (identity.sourceId != destination.sourceId) return { "source-identity-mismatch" }
+        val options = installer.sourcePolicies[identity.sourceId] ?: return { "source-changed" }
+        if (!options.sourceEnabled) return { "source-disabled" }
+        val requestedPackage = installer.trustedInstalledPackages.firstOrNull { it.manifest.sourceId.value == identity.sourceId }
+            ?: return { "source-not-installed" }
+        if (requestedPackage.sourcePolicy != null && destination.targetId != null) return { "unsupported" }
+        val origin = navController.currentBackStackEntry
+        val book = org.tsuyomi.shared.sourcecontract.SourceBookSummary(
+            identity = identity,
+            title = entry.book.title,
+            author = entry.book.author,
+            coverUrl = entry.book.coverUrl,
+            coverPurpose = entry.book.coverPurpose,
+            canonicalUrl = entry.book.canonicalUrl.orEmpty(),
         )
-        navController.navigateToBookRoute(Routes.Detail)
-        navController.currentBackStackEntry?.savedStateHandle?.apply {
-            set(RemoteDestinationTargetIdKey, destination.targetId)
-            set(RemoteDestinationRequestKey, (get<Long>(RemoteDestinationRequestKey) ?: 0L) + 1L)
+        // Capture the exact option/source/package/grant/credential owner before the drag queues work.
+        val favoritePreparation = if (requestedPackage.sourcePolicy != null) {
+            flow.modern.prepareFavoriteAction(requestedPackage, book, true, options) ?: run {
+                val reason = flow.modern.failure ?: "favorite-owner-retired"
+                return { reason }
+            }
+        } else null
+        val unavailable = remoteDestinationUnavailableReason(requestedPackage)
+        if (unavailable != null) return { unavailable }
+        val nativeOwner = if (requestedPackage.sourcePolicy != null) flow.controlledBrowserOwner(requestedPackage) else null
+        return open@ {
+            val packageInfo = installer.resolveInstalledSource(identity.sourceId)?.takeIf {
+                it.packageSha256 == requestedPackage.packageSha256 && it.effectiveGrantFingerprint == requestedPackage.effectiveGrantFingerprint
+            } ?: return@open "source-changed"
+            if (navController.currentBackStackEntry !== origin || nativeOwner?.invoke() == false) return@open "favorite-owner-retired"
+            if (flow.open(packageInfo) in setOf(SourceSessionOpenResult.UNAVAILABLE, SourceSessionOpenResult.SUPERSEDED)) return@open "source-changed"
+            val current = flow.controlledBrowserOwner(packageInfo)
+            val favoriteLease = if (favoritePreparation != null) favoritePreparation()
+                ?: return@open flow.modern.failure ?: "favorite-owner-retired" else null
+            flow.prepareBook(book)
+            if (!current() || nativeOwner?.invoke() == false || navController.currentBackStackEntry !== origin) return@open "favorite-owner-retired"
+            if (favoriteLease != null) flow.rememberFavoriteAction(favoriteLease)
+            navController.navigateToBookRoute(Routes.Detail)
+            navController.currentBackStackEntry?.savedStateHandle?.apply {
+                set(DetailSourceIdKey, identity.sourceId)
+                set(DetailPackageShaKey, packageInfo.packageSha256)
+                if (packageInfo.sourcePolicy == null) set(RemoteDestinationTargetIdKey, destination.targetId)
+                set(RemoteDestinationRequestKey, (get<Long>(RemoteDestinationRequestKey) ?: 0L) + 1L)
+            }
+            null
         }
     }
 
 
-    suspend fun retrySelectedBookRemoteAdd() {
-        flow.retrySelectedBookRemoteAdd()
-        onLibraryChanged()
-    }
 
 
     suspend fun removeSelectedBook() {
@@ -361,20 +1024,284 @@ internal class SourceRouteOwner(
         onLibraryChanged()
     }
 
-    suspend fun completeVerification() {
-        if (flow.reopenWithStoredCredentials()) {
-            credentialGeneration++
-            val searchEntry = navController.previousBackStackEntry
-                ?.takeIf { it.destination.route == Routes.Search }
-            if (searchEntry != null) {
-                searchEntry.savedStateHandle[SearchCredentialsReopenedSequenceKey] =
-                    (searchEntry.savedStateHandle[SearchCredentialsReopenedSequenceKey] ?: 0L) + 1L
-            }
+    fun controlledBrowserRouteOwner(entryId: String, packageInfo: VerifiedHxpPackage): () -> Boolean {
+        val browsePackage = installer.activePackage
+        val sourceId = packageInfo.manifest.sourceId.value
+        val enabledRevision = installer.sourcePolicies[sourceId]?.sourceEnabledRevision
+        return {
+            navController.currentBackStackEntry?.id == entryId &&
+                installer.isSourceEnabled(sourceId) && sourceId !in installer.sourceOptionsWorking &&
+                enabledRevision == installer.sourcePolicies[sourceId]?.sourceEnabledRevision &&
+                installer.activePackage?.packageSha256 == browsePackage?.packageSha256 &&
+                installer.activePackage?.effectiveGrantFingerprint == browsePackage?.effectiveGrantFingerprint &&
+                installer.trustedInstalledPackages.any {
+                    it.manifest.sourceId == packageInfo.manifest.sourceId &&
+                        it.packageSha256 == packageInfo.packageSha256 &&
+                        it.effectiveGrantFingerprint == packageInfo.effectiveGrantFingerprint
+                }
         }
-        navController.navigateUp()
     }
 
-    suspend fun completeVerifiedPage() {
+    suspend fun openControlledBrowserBook(
+        packageInfo: VerifiedHxpPackage,
+        url: String,
+        current: () -> Boolean,
+        saveSession: suspend () -> Unit,
+    ): Boolean = flow.openControlledBrowserBook(packageInfo, url, current, saveSession) {
+        credentialGeneration++
+        searchVerification = null
+        navController.popBackStack()
+        navController.navigateToBookRoute(Routes.Detail)
+        navController.currentBackStackEntry?.savedStateHandle?.apply {
+            set(DetailSourceIdKey, packageInfo.manifest.sourceId.value)
+            set(DetailPackageShaKey, packageInfo.packageSha256)
+        }
+    }
+
+    /** Interactive return is owned by the installed binding, not the retired read or credential lease. */
+    suspend fun completeInteractiveVerification(
+        entryId: String,
+        packageInfo: VerifiedHxpPackage,
+        current: () -> Boolean,
+        saveSession: suspend () -> Unit,
+    ): Boolean {
+        val entry = navController.currentBackStackEntry?.takeIf { it.id == entryId } ?: return false
+        val origin = navController.previousBackStackEntry ?: return false
+        val searchBinding = searchVerification.takeIf { entry.destination.route == Routes.VerifiedPage }
+        fun admitted() = current() && navController.currentBackStackEntry === entry &&
+            navController.previousBackStackEntry === origin
+        if (!admitted()) return false
+        saveSession()
+        if (!admitted()) return false
+        withContext(Dispatchers.IO) {
+            SourceGatewayFactory.recordExplicitForegroundVerification(navController.context, packageInfo)
+        }
+        clearCookieMetadataVerification(entryId)
+        clearNativeReadVerification(entryId)
+        searchBinding?.owner?.credentialsReturned(searchBinding, retainResults = false)
+        if (!admitted()) return false
+        // Reopening is not a replay of the originating paused read. That lease is gone.
+        if (searchBinding == null || flow.operationPackage?.manifest?.sourceId == packageInfo.manifest.sourceId) {
+            if (flow.operationPackage?.packageSha256 != packageInfo.packageSha256 || !flow.reopenWithStoredCredentials()) {
+                flow.open(packageInfo)
+            }
+        }
+        if (!admitted()) return false
+        if (packageInfo.sourcePolicy == null &&
+            entry.savedStateHandle.get<Boolean>(CookieMetadataVerificationKey) != true &&
+            entry.savedStateHandle.get<Boolean>(CookieRecoverySessionOnlyKey) != true &&
+            entry.savedStateHandle.get<Boolean>(NativeReadVerificationKey) != true &&
+            origin.savedStateHandle.get<String>(NativeReadSessionOnlyKey) == packageInfo.packageSha256) {
+            origin.savedStateHandle.remove<String>(NativeReadSessionOnlyKey)
+        }
+        if (searchVerification === searchBinding) searchVerification = null
+        credentialGeneration++
+        onLibraryChanged()
+        return admitted() && navController.navigateUp()
+    }
+
+    suspend fun completeVerification(
+        entryId: String,
+        current: () -> Boolean,
+        saveSession: suspend () -> Unit,
+    ): Boolean {
+        val entry = navController.currentBackStackEntry?.takeIf { it.id == entryId } ?: return false
+        if (!current()) return false
+        if (entry.destination.route == Routes.VerifiedPage) {
+            return completeSearchVerification(acceptedPage = false, saveSession = saveSession)
+        }
+        val origin = navController.previousBackStackEntry ?: return false
+        val metadata = entry.savedStateHandle.get<Boolean>(CookieMetadataVerificationKey) == true
+        val metadataBinding = cookieMetadataVerification
+        val nativeRequest = entry.savedStateHandle.get<Boolean>(NativeReadVerificationKey) == true
+        val native = nativeReadVerification(entry.id)
+        val packageInfo = when {
+            metadata -> metadataBinding?.takeIf {
+                it.originId == origin.id && cookieMetadataVerificationIsCurrent(entry.id)
+            }?.packageInfo ?: return false
+            nativeRequest -> native?.takeIf {
+                it.originId == origin.id && nativeReadVerificationCurrent(it)
+            }?.packageInfo ?: return false
+            else -> flow.operationPackage ?: return false
+        }
+        fun routeBindingCurrent() = entry.destination.route != Routes.Verification ||
+            entry.savedStateHandle.get<String>(VerificationSourceIdKey) == packageInfo.manifest.sourceId.value &&
+                entry.savedStateHandle.get<String>(VerificationPackageShaKey) == packageInfo.packageSha256
+        if (!routeBindingCurrent() || !flow.controlledBrowserOwner(packageInfo)()) return false
+        val sourceCurrent = flow.sourceMediaCurrent(packageInfo, flow.sourceMediaSession(packageInfo))
+        val browserCurrent = controlledBrowserRouteOwner(entry.id, packageInfo)
+        fun ownsBrowser() = browserCurrent() && navController.previousBackStackEntry === origin && routeBindingCurrent()
+        val expected = ActiveSourceSession(packageInfo, flow.mediaOwnerGeneration)
+        if (!ownsBrowser()) return false
+        // Admission uses the old credential revision; this intentional save replaces it.
+        // The captured memory owner still rejects replacement, retirement, package and grant changes.
+        saveSession()
+        if (!ownsBrowser() || !sourceCurrent() ||
+            metadata && cookieMetadataVerification !== metadataBinding ||
+            nativeRequest && (nativeVerification !== native || native?.current?.invoke() != true)) return false
+        if (native?.automaticRenewal != true) {
+            withContext(Dispatchers.IO) {
+                SourceGatewayFactory.recordExplicitForegroundVerification(navController.context, packageInfo)
+            }
+        }
+        if (metadata) clearCookieMetadataVerification(entry.id)
+        if (nativeRequest) clearNativeReadVerification(entry.id, completed = true)
+        // Keep only normalized filter intent; old pages, paused handles and writes stay retired.
+        flow.modern.retire(retainHomeSelection = origin.destination.route == Routes.SourceHome)
+        val retirement = flow.mediaRetirement
+        var retryIssued = false
+        try {
+            val reopened = flow.reopenAfterVerifiedPage(false, expected) {
+                ownsBrowser() && flow.mediaRetirement == retirement
+            }
+            if (!reopened) return false
+            credentialGeneration++
+            onLibraryChanged()
+            return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main.immediate) {
+                if (!ownsBrowser() || flow.mediaRetirement != retirement ||
+                    flow.mediaOwnerGeneration != expected.ownerGeneration + 1 ||
+                    flow.operationPackage?.packageSha256 != packageInfo.packageSha256 ||
+                    flow.operationPackage?.effectiveGrantFingerprint != packageInfo.effectiveGrantFingerprint ||
+                    native?.automaticRenewal == true && !entry.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) return@withContext false
+                if (native?.automaticRenewal == true) {
+                    val token = SystemClock.elapsedRealtimeNanos()
+                    renewalRetryAdmission = NativeReadRenewalRetryAdmission(origin.id, token, packageInfo,
+                        flow.mediaOwnerGeneration, flow.mediaRetirement, native.retry, native.capability)
+                    origin.savedStateHandle[NativeReadRenewalRetryKey] = token
+                    retryIssued = true
+                } else if (!metadata && entry.savedStateHandle.get<Boolean>(CookieRecoverySessionOnlyKey) != true &&
+                    origin.savedStateHandle.get<String>(NativeReadSessionOnlyKey) == packageInfo.packageSha256) {
+                    origin.savedStateHandle.remove<String>(NativeReadSessionOnlyKey)
+                }
+                navController.navigateUp()
+            }
+        } finally {
+            if (!retryIssued && native != null && flow.mediaRetirement == retirement &&
+                flow.mediaOwnerGeneration in expected.ownerGeneration..(expected.ownerGeneration + 1) &&
+                flow.operationPackage?.packageSha256 == packageInfo.packageSha256 &&
+                flow.operationPackage?.effectiveGrantFingerprint == packageInfo.effectiveGrantFingerprint)
+                downgradeAutomaticNativeReadRenewal(native)
+        }
+    }
+
+    private suspend fun completeSearchVerification(acceptedPage: Boolean, saveSession: suspend () -> Unit): Boolean {
+        val entry = navController.currentBackStackEntry?.takeIf { it.destination.route == Routes.VerifiedPage } ?: return false
+        val origin = navController.previousBackStackEntry?.takeIf { it.destination.route == Routes.Search } ?: return false
+        val binding = searchVerification ?: return false
+        val expected = flow.operationPackage?.takeIf {
+            it.manifest.sourceId == binding.packageInfo.manifest.sourceId &&
+                it.packageSha256 == binding.packageInfo.packageSha256 &&
+                it.effectiveGrantFingerprint == binding.packageInfo.effectiveGrantFingerprint
+        }?.let { ActiveSourceSession(it, flow.mediaOwnerGeneration) }
+        val retirement = flow.mediaRetirement
+        val browserCurrent = controlledBrowserRouteOwner(entry.id, binding.packageInfo)
+        val sourceCurrent = expected?.let { flow.sourceMediaCurrent(it.packageInfo, flow.sourceMediaSession(it.packageInfo)) }
+        fun ownsBrowser() = searchVerification === binding && navController.currentBackStackEntry === entry &&
+            navController.previousBackStackEntry === origin && browserCurrent()
+        fun ownsForeground(active: ActiveSourceSession): Boolean {
+            val packageInfo = flow.operationPackage ?: return false
+            return flow.mediaOwnerGeneration == active.ownerGeneration &&
+                packageInfo.manifest.sourceId == active.packageInfo.manifest.sourceId &&
+                packageInfo.packageSha256 == active.packageInfo.packageSha256 &&
+                packageInfo.effectiveGrantFingerprint == active.packageInfo.effectiveGrantFingerprint
+        }
+        if (!ownsBrowser()) return false
+        saveSession()
+        if (!ownsBrowser() || sourceCurrent?.invoke() == false) return false
+        withContext(Dispatchers.IO) {
+            SourceGatewayFactory.recordExplicitForegroundVerification(navController.context, binding.packageInfo)
+        }
+        if (acceptedPage) binding.owner.revalidateLeases() else binding.owner.credentialsReturned(binding)
+        if (!ownsBrowser()) return false
+        if (expected != null && ownsForeground(expected) && flow.mediaRetirement == retirement) {
+            flow.modern.retire()
+            val postRetirement = flow.mediaRetirement
+            val reopened = flow.reopenAfterVerifiedPage(false, expected) {
+                ownsBrowser() && flow.mediaRetirement == postRetirement
+            }
+            val replacement = ActiveSourceSession(expected.packageInfo, expected.ownerGeneration + 1)
+            if (reopened && ownsBrowser() && ownsForeground(replacement) && flow.mediaRetirement == postRetirement)
+                credentialGeneration++
+        }
+        if (!ownsBrowser()) return false
+        onLibraryChanged()
+        return kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main.immediate) {
+            if (ownsBrowser()) {
+                searchVerification = null
+                navController.navigateUp()
+            } else false
+        }
+    }
+
+    suspend fun completeVerifiedPage(explicitPageReturn: Boolean = true) {
+        if (navController.currentDestination?.route == Routes.VerifiedChapterPage) {
+            val entry = navController.currentBackStackEntry ?: return
+            val origin = navController.previousBackStackEntry?.takeIf { it.destination.route == Routes.Reader } ?: return
+            val handoff = verifiedChapterHandoff
+            var completed = false
+            var returnToReader = false
+            try {
+                if (handoff != null && verifiedChapterHandoffCurrent(handoff)) {
+                    withContext(Dispatchers.IO) {
+                        SourceGatewayFactory.recordExplicitForegroundVerification(navController.context, handoff.packageInfo)
+                    }
+                    completed = flow.completeChapterVerifiedPage()
+                    if (completed) credentialGeneration++
+                }
+            } finally {
+                if (verifiedChapterHandoff === handoff) {
+                    verifiedChapterHandoff = null
+                    if (!completed) flow.discardChapterVerifiedPage()
+                    if (navController.currentBackStackEntry === entry && navController.previousBackStackEntry === origin) {
+                        returnToReader = true
+                        if (completed) {
+                            origin.savedStateHandle[VerifiedChapterResultSequenceKey] =
+                                (origin.savedStateHandle[VerifiedChapterResultSequenceKey] ?: 0L) + 1L
+                        } else {
+                            // A missing or retired completion is explicit recovery, never ordinary reload.
+                            origin.savedStateHandle[NativeReadSessionOnlyKey] =
+                                handoff?.packageInfo?.packageSha256 ?: origin.savedStateHandle.get<String>(ReaderPackageShaKey)
+                        }
+                    }
+                }
+            }
+            if (returnToReader) navController.navigateUp()
+            return
+        }
+        if (navController.currentDestination?.route == Routes.VerifiedPage) {
+            if (explicitPageReturn) {
+                completeSearchVerification(acceptedPage = true, saveSession = {})
+            } else if (navController.previousBackStackEntry?.destination?.route == Routes.Search) {
+                // No credentials changed; keep the existing Search lease and restore the in-memory verified-GET grant.
+                val binding = searchVerification
+                val entry = navController.currentBackStackEntry
+                val origin = navController.previousBackStackEntry
+                val browserCurrent = if (entry?.destination?.route == Routes.VerifiedPage && binding != null) {
+                    controlledBrowserRouteOwner(entry.id, binding.packageInfo)
+                } else null
+                if (binding != null && browserCurrent != null) {
+                    if (browserCurrent()) {
+                        withContext(Dispatchers.IO) {
+                            SourceGatewayFactory.recordExplicitForegroundVerification(navController.context, binding.packageInfo)
+                        }
+                        if (searchVerification === binding && navController.currentBackStackEntry === entry &&
+                            navController.previousBackStackEntry === origin && browserCurrent()) {
+                            searchVerification = null
+                            navController.navigateUp()
+                        }
+                    }
+                } else if (binding == null) {
+                    searchVerification = null
+                    navController.navigateUp()
+                }
+            }
+            return
+        }
+        flow.operationPackage?.let { activePackage ->
+            withContext(Dispatchers.IO) {
+                SourceGatewayFactory.recordExplicitForegroundVerification(navController.context, activePackage)
+            }
+        }
         if (flow.reopenAfterVerifiedPage(
                 retainVerifiedHome = navController.currentDestination?.route == Routes.VerifiedHomePage,
             )
@@ -401,21 +1328,25 @@ internal class SourceRouteOwner(
         )
     }
 
-    suspend fun searchVerifiedPageRequestUrl(): String? = flow.searchVerifiedPageRequestUrl()
 
-    suspend fun useSearchVerifiedPage(snapshot: CapturedVerifiedPage): VerifiedPageUseResult {
-        val previous = navController.previousBackStackEntry
-            ?.takeIf { it.destination.route == Routes.Search }
-            ?: return VerifiedPageUseResult(accepted = false)
-        val accepted = flow.searchVerifiedPage(snapshot)
-        if (accepted) {
-            previous.savedStateHandle[VerifiedSearchResultSequenceKey] =
-                (previous.savedStateHandle[VerifiedSearchResultSequenceKey] ?: 0L) + 1L
-        }
-        return VerifiedPageUseResult(
-            accepted = accepted,
-            diagnostic = (flow.searchState as? org.tsuyomi.feature.search.SearchResultState.Failure)?.diagnostic,
+    suspend fun useSearchVerifiedPage(
+        binding: SearchVerificationBinding,
+        snapshot: CapturedVerifiedPage,
+        foregroundCurrent: (() -> Boolean)?,
+        current: () -> Boolean,
+    ): VerifiedPageUseResult {
+        val origin = navController.previousBackStackEntry?.takeIf { it.destination.route == Routes.Search }
+            ?: return VerifiedPageUseResult(false)
+        fun ownsBrowser() = searchVerification === binding && navController.previousBackStackEntry === origin && current()
+        if (!ownsBrowser() || foregroundCurrent?.invoke() == false) return VerifiedPageUseResult(false)
+        val result = binding.owner.resume(
+            binding, snapshot, terminalPageOnly = foregroundCurrent != null,
+            foregroundCurrent = foregroundCurrent?.let { { ownsBrowser() && it() } },
         )
+        if (!result.accepted && ownsBrowser()) searchVerification = binding.owner.verification(binding.sourceId)?.takeIf {
+            it.revision == binding.revision && it.requestId == binding.requestId
+        }
+        return result
     }
     suspend fun detailVerifiedPageRequestUrl(): String? = flow.detailVerifiedPageRequestUrl()
 
@@ -450,22 +1381,23 @@ internal class SourceRouteOwner(
             diagnostic = (flow.directoryState as? org.tsuyomi.feature.book.SourceBookState.Failure)?.diagnostic,
         )
     }
-    suspend fun chapterVerifiedPageRequestUrl(chapter: org.tsuyomi.shared.sourcecontract.SourceChapter? = flow.selectedChapter): String? =
-        flow.chapterVerifiedPageRequestUrl(chapter)
+    suspend fun chapterVerifiedPageRequestUrl(chapter: org.tsuyomi.shared.sourcecontract.SourceChapter? = flow.selectedChapter): String? {
+        val handoff = chapterVerifiedPageHandoff() ?: return null
+        if (!verifiedChapterHandoffCurrent(handoff) || !handoff.sourceCurrent()) return null
+        return flow.chapterVerifiedPageRequestUrl(chapter)
+    }
 
     suspend fun useChapterVerifiedPage(snapshot: CapturedVerifiedPage, chapter: org.tsuyomi.shared.sourcecontract.SourceChapter? = flow.selectedChapter): VerifiedPageUseResult {
-        val previous = navController.previousBackStackEntry
-            ?.takeIf { it.destination.route == Routes.Reader }
-            ?: return VerifiedPageUseResult(accepted = false)
-        val accepted = flow.chapterVerifiedPage(snapshot, chapter)
-        if (accepted) {
-            previous.savedStateHandle[VerifiedChapterResultSequenceKey] =
-                (previous.savedStateHandle[VerifiedChapterResultSequenceKey] ?: 0L) + 1L
+        val original = chapterVerifiedPageHandoff() ?: return VerifiedPageUseResult(accepted = false)
+        if (!verifiedChapterHandoffCurrent(original) || !original.sourceCurrent()) {
+            flow.discardChapterVerifiedPage()
+            return VerifiedPageUseResult(accepted = false)
         }
-        return VerifiedPageUseResult(
-            accepted = accepted,
-            diagnostic = flow.chapterVerifiedPageDiagnostic(),
-        )
+        val handoff = VerifiedChapterHandoff(original.entryId, original.originId, original.packageInfo,
+            original.originState, original.sourceCurrent)
+        verifiedChapterHandoff = handoff
+        val accepted = flow.chapterVerifiedPage(snapshot, chapter) { verifiedChapterHandoffCurrent(handoff) }
+        return VerifiedPageUseResult(accepted = accepted, diagnostic = flow.chapterVerifiedPageDiagnostic())
     }
 
 
@@ -479,8 +1411,12 @@ private class SourceRuntimeOwner(application: TsuyomiApplication) : ViewModel() 
         context = application.applicationContext,
         library = application.libraryRepository,
         snapshotStore = SourceFlowSnapshotStore(application.preferencesDataStore),
+        remoteCapabilitySetFingerprint = installer::remoteCapabilitySetFingerprint,
     )
-    val coverCache = SourceCoverCache(application.applicationContext)
+    val searchProvider = application.sourceSearchProviderFactory?.invoke(installer) ?: flow.searchProvider(installer)
+    val coverCache = SourceCoverCache(application.applicationContext, sourceSession = flow::sourceMediaSession,
+        sourceLease = flow::sourceMediaLease, sourceCurrent = flow::sourceMediaCurrent)
+    val automaticRenewalStarted = mutableMapOf<String, Long>()
 
     override fun onCleared() {
         coverCache.clear()
@@ -535,6 +1471,8 @@ internal fun rememberSourceRouteOwner(
             requestImportAction = { extensionPicker.launch(arrayOf("application/zip", "application/octet-stream")) },
             library = application.libraryRepository,
             onLibraryChanged = { currentOnLibraryChanged() },
+            searchProvider = runtime.searchProvider,
+            automaticRenewalStarted = runtime.automaticRenewalStarted,
         )
     }
     return owner
@@ -544,3 +1482,14 @@ internal const val RemoteDestinationRequestKey = "remote-destination-request"
 internal const val RemoteDestinationTargetIdKey = "remote-destination-target-id"
 internal const val RemoteRemoveRequestKey = "remote-remove-request"
 internal const val RemoteMoveRequestKey = "remote-move-request"
+internal const val DetailSourceIdKey = "source.detail.requested-source-id"
+internal const val DetailPackageShaKey = "source.detail.requested-package-sha"
+internal const val DetailFavoriteBookOpenKey = "source.detail.favorite-book-open"
+internal const val ReaderSourceIdKey = "source.reader.requested-source-id"
+internal const val ReaderPackageShaKey = "source.reader.requested-package-sha"
+internal const val ReaderGrantKey = "source.reader.requested-grant"
+internal const val ReaderHandoverGenerationKey = "source.reader.handover-generation"
+internal const val ReaderSummaryKey = "source.reader.summary"
+internal const val ReaderChapterKey = "source.reader.chapter"
+internal const val ReaderOfflineKey = "source.reader.offline"
+internal const val ReaderPreparedResumeKey = "source.reader.prepared-resume"

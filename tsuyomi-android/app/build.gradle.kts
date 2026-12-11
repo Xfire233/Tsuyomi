@@ -34,8 +34,8 @@ android {
     namespace = "org.tsuyomi.android"
     defaultConfig {
         applicationId = "org.tsuyomi.android"
-        versionCode = 8
-        versionName = if (buildFingerprint.isEmpty()) "0.5.0-beta.1" else "0.5.0-beta.1+$buildFingerprint"
+        versionCode = 10
+        versionName = if (buildFingerprint.isEmpty()) "0.8.0-beta.2" else "0.8.0-beta.2+$buildFingerprint"
         testInstrumentationRunnerArguments["keep_p4c_review_state"] =
             providers.gradleProperty("tsuyomi.keepP4cReviewState").orElse("false").get()
         buildConfigField("String", "OFFICIAL_REPOSITORY_KEY_ID", "\"$repositoryKeyId\"")
@@ -57,6 +57,7 @@ android {
         buildConfig = true
     }
     sourceSets.getByName("debug").assets.directories += "../source/extension-testkit/fixtures/wenku8"
+    sourceSets.getByName("androidTest").assets.directories += "../core/database/schemas"
     testOptions {
         managedDevices {
             localDevices {
@@ -116,6 +117,7 @@ dependencies {
     debugImplementation(libs.androidx.compose.ui.tooling)
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
+    androidTestImplementation(libs.androidx.room.testing)
     androidTestImplementation(libs.bouncycastle.provider)
     androidTestImplementation(libs.json.canonicalization)
     debugImplementation(libs.androidx.compose.ui.test.manifest)

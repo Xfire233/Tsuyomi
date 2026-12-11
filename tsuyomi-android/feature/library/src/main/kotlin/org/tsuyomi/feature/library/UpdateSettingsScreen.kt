@@ -44,6 +44,7 @@ import androidx.compose.ui.unit.dp
 import org.tsuyomi.core.ui.theme.TsuyomiSpacing
 import org.tsuyomi.shared.librarydomain.UpdateCadence
 import org.tsuyomi.shared.librarydomain.UpdatePolicy
+import org.tsuyomi.shared.librarydomain.UpdateSessionSummary
 import org.tsuyomi.shared.librarydomain.UpdateSnapshot
 import org.tsuyomi.shared.model.BookIdentity
 
@@ -61,6 +62,7 @@ fun UpdateSettingsScreen(
     notificationPermissionRequestable: Boolean,
     onRequestNotifications: (() -> Unit)?,
     modifier: Modifier = Modifier,
+    sourceLabels: Map<String, String> = emptyMap(),
 ) {
     val scope = rememberCoroutineScope()
     val policy = snapshot.policy
@@ -70,7 +72,7 @@ fun UpdateSettingsScreen(
         val excludedBooks = androidx.compose.runtime.remember(snapshot.excludedBooks) {
             snapshot.excludedBooks.sortedWith(compareBy(BookIdentity.Remote::sourceId, BookIdentity.Remote::remoteBookId))
         }
-        val fixedKeys = androidx.compose.runtime.remember { listOf("recent", "schedule", "cadence:OFF", "cadence:HOURS_12", "cadence:DAILY", "cadence:DAYS_3", "cadence:WEEKLY", "constraints", "unmetered", "charging", "battery", "notifications", "exclusions", "load-more") }
+        val fixedKeys = androidx.compose.runtime.remember { listOf("recent", "schedule", "cadence:OFF", "cadence:HOURS_12", "cadence:DAILY", "cadence:DAYS_3", "cadence:WEEKLY", "scope", "include-remote-favorites", "constraints", "unmetered", "charging", "battery", "notifications", "exclusions", "load-more") }
         val reportStart = fixedKeys.size
         val booksStart = reportStart + snapshot.sessionItems.size
         val sourcesStart = booksStart + excludedBooks.size
@@ -86,8 +88,7 @@ fun UpdateSettingsScreen(
             modifier = modifier.fillMaxSize().testTag("library-update-settings"),
             itemContent = { index -> when {
                 index == 0 -> snapshot.session?.let { session ->
-                    UpdatePagedText(stringResource(R.string.updates_recent_summary, updateSessionStateLabel(session.state), session.completed, session.total, session.updated, session.failed),
-                        Modifier.testTag("updates-session-summary"))
+                    UpdatePagedText(updateSessionSummary(session), Modifier.testTag("updates-session-summary"))
                 }
                 index == 1 -> SettingsSectionHeader(stringResource(R.string.updates_schedule_heading), Modifier.testTag("updates-section-schedule"))
                 index in 2..6 -> {
@@ -95,22 +96,30 @@ fun UpdateSettingsScreen(
                     TsuyomiMenuItem(cadence.label(), { scope.launch { onSetPolicy(policy.copy(cadence = cadence)) } }, selected = policy.cadence == cadence,
                         modifier = Modifier.testTag("updates-cadence-${cadence.name}"))
                 }
-                index == 7 -> SettingsSectionHeader(stringResource(R.string.updates_constraints_heading), Modifier.testTag("updates-section-constraints"))
-                index == 8 -> SettingsSwitchRow(title = stringResource(R.string.updates_unmetered), summary = stringResource(R.string.updates_unmetered_summary),
+                index == 7 -> SettingsSectionHeader(stringResource(R.string.updates_scope_heading), Modifier.testTag("updates-section-scope"))
+                index == 8 -> SettingsSwitchRow(
+                    title = stringResource(R.string.updates_include_remote_favorites),
+                    summary = stringResource(R.string.updates_include_remote_favorites_summary),
+                    checked = policy.includeRemoteFavorites,
+                    onCheckedChange = { scope.launch { onSetPolicy(policy.copy(includeRemoteFavorites = it)) } },
+                    modifier = Modifier.testTag("updates-include-remote-favorites"),
+                )
+                index == 9 -> SettingsSectionHeader(stringResource(R.string.updates_constraints_heading), Modifier.testTag("updates-section-constraints"))
+                index == 10 -> SettingsSwitchRow(title = stringResource(R.string.updates_unmetered), summary = stringResource(R.string.updates_unmetered_summary),
                     checked = policy.unmeteredOnly, enabled = automaticEnabled, disabledReason = stringResource(R.string.updates_constraints_disabled),
                     onCheckedChange = { scope.launch { onSetPolicy(policy.copy(unmeteredOnly = it)) } }, modifier = Modifier.testTag("updates-unmetered"))
-                index == 9 -> SettingsSwitchRow(title = stringResource(R.string.updates_charging), summary = stringResource(R.string.updates_charging_summary),
+                index == 11 -> SettingsSwitchRow(title = stringResource(R.string.updates_charging), summary = stringResource(R.string.updates_charging_summary),
                     checked = policy.requiresCharging, enabled = automaticEnabled, disabledReason = stringResource(R.string.updates_constraints_disabled),
                     onCheckedChange = { scope.launch { onSetPolicy(policy.copy(requiresCharging = it)) } }, modifier = Modifier.testTag("updates-charging"))
-                index == 10 -> SettingsSwitchRow(title = stringResource(R.string.updates_battery_not_low), summary = stringResource(R.string.updates_battery_not_low_summary),
+                index == 12 -> SettingsSwitchRow(title = stringResource(R.string.updates_battery_not_low), summary = stringResource(R.string.updates_battery_not_low_summary),
                     checked = policy.batteryNotLow, enabled = automaticEnabled, disabledReason = stringResource(R.string.updates_constraints_disabled),
                     onCheckedChange = { scope.launch { onSetPolicy(policy.copy(batteryNotLow = it)) } }, modifier = Modifier.testTag("updates-battery"))
-                index == 11 && notificationsUnavailable && onRequestNotifications != null -> SettingsActionRow(
+                index == 13 && notificationsUnavailable && onRequestNotifications != null -> SettingsActionRow(
                     title = stringResource(if (notificationPermissionRequestable) R.string.updates_notifications_enable else R.string.updates_notifications_open_settings),
                     summary = stringResource(if (notificationPermissionRequestable) R.string.updates_notifications_summary else R.string.updates_notifications_settings_summary),
                     onClick = onRequestNotifications, modifier = Modifier.testTag("updates-notifications-enable"))
-                index == 12 -> UpdatePagedText(stringResource(R.string.updates_exclusions_summary))
-                index == 13 && snapshot.hasMoreSessionItems -> TsuyomiButton(stringResource(R.string.updates_load_more_reports, snapshot.sessionItems.size, snapshot.totalSessionItems),
+                index == 14 -> UpdatePagedText(stringResource(R.string.updates_exclusions_summary))
+                index == 15 && snapshot.hasMoreSessionItems -> TsuyomiButton(stringResource(R.string.updates_load_more_reports, snapshot.sessionItems.size, snapshot.totalSessionItems),
                     { scope.launch { onLoadMoreSessionItems() } }, modifier = Modifier.testTag("updates-load-more"), style = TsuyomiButtonStyle.SECONDARY)
                 index < reportStart -> Unit
                 index < booksStart -> {
@@ -122,12 +131,12 @@ fun UpdateSettingsScreen(
                     val identity = excludedBooks[index - booksStart]
                     TsuyomiMenuItem(bookLabels[identity] ?: identity.remoteBookId, { scope.launch { onExcludeBook(identity, false) } },
                         modifier = Modifier.testTag("updates-restore-book-${updateIdentityKey(identity)}").semantics {
-                            contentDescription = "${bookLabels[identity] ?: identity.remoteBookId}, ${identity.sourceId}"
+                            contentDescription = "${bookLabels[identity] ?: identity.remoteBookId}, ${sourceLabels[identity.sourceId] ?: identity.sourceId}"
                         })
                 }
                 else -> {
                     val sourceId = manageableSourceIds[index - sourcesStart]
-                    TsuyomiMenuItem(sourceId, { scope.launch { onExcludeSource(sourceId, sourceId !in snapshot.excludedSources) } },
+                    TsuyomiMenuItem(sourceLabels[sourceId] ?: sourceId, { scope.launch { onExcludeSource(sourceId, sourceId !in snapshot.excludedSources) } },
                         selected = sourceId in snapshot.excludedSources, modifier = Modifier.testTag("updates-source-${sourceId.hashCode()}"))
                 }
             } })
@@ -137,48 +146,41 @@ fun UpdateSettingsScreen(
         modifier = modifier.fillMaxSize().testTag("library-update-settings"),
         contentPadding = PaddingValues(bottom = TsuyomiSpacing.Lg),
     ) {
+        if (snapshot.session != null || snapshot.sessionItems.isNotEmpty()) {
+            item { SettingsSectionHeader(stringResource(R.string.updates_recent_heading)) }
+        }
         snapshot.session?.let { session ->
             item {
-                SettingsSectionHeader(stringResource(R.string.updates_recent_heading))
                 SettingsGroup(Modifier.padding(horizontal = TsuyomiSpacing.Md)) {
                     Text(
-                        stringResource(
-                            R.string.updates_recent_summary,
-                            updateSessionStateLabel(session.state),
-                            session.completed,
-                            session.total,
-                            session.updated,
-                            session.failed,
-                        ),
+                        updateSessionSummary(session),
                         modifier = Modifier.padding(TsuyomiSpacing.Md),
                         style = MaterialTheme.typography.bodyMedium,
                     )
                 }
             }
-            if (snapshot.sessionItems.isNotEmpty()) {
-                items(snapshot.sessionItems, key = { item -> "${item.identity.sourceId}:${item.identity.remoteBookId}" }) { item ->
-                    SettingsInfoRow(
-                        title = item.title,
-                        summary = listOfNotNull(
-                            updateItemStateLabel(item.state),
-                            updateReasonLabel(item.reason),
-                        ).distinct().joinToString(" · "),
-                    )
-                }
-            }
-            if (snapshot.hasMoreSessionItems) {
-                item {
-                    TsuyomiButton(
-                        text = stringResource(
-                            R.string.updates_load_more_reports,
-                            snapshot.sessionItems.size,
-                            snapshot.totalSessionItems,
-                        ),
-                        onClick = { scope.launch { onLoadMoreSessionItems() } },
-                        modifier = Modifier.padding(TsuyomiSpacing.Md),
-                        style = TsuyomiButtonStyle.SECONDARY,
-                    )
-                }
+        }
+        items(snapshot.sessionItems, key = { item -> "${item.identity.sourceId}:${item.identity.remoteBookId}" }) { item ->
+            SettingsInfoRow(
+                title = item.title,
+                summary = listOfNotNull(
+                    updateItemStateLabel(item.state),
+                    updateReasonLabel(item.reason),
+                ).distinct().joinToString(" · "),
+            )
+        }
+        if (snapshot.hasMoreSessionItems) {
+            item {
+                TsuyomiButton(
+                    text = stringResource(
+                        R.string.updates_load_more_reports,
+                        snapshot.sessionItems.size,
+                        snapshot.totalSessionItems,
+                    ),
+                    onClick = { scope.launch { onLoadMoreSessionItems() } },
+                    modifier = Modifier.padding(TsuyomiSpacing.Md),
+                    style = TsuyomiButtonStyle.SECONDARY,
+                )
             }
         }
         item {
@@ -190,6 +192,18 @@ fun UpdateSettingsScreen(
                     onSelect = { cadence -> scope.launch { onSetPolicy(policy.copy(cadence = cadence)) } },
                     label = stringResource(R.string.updates_cadence),
                     modifier = Modifier.padding(TsuyomiSpacing.Md).testTag("updates-cadence"),
+                )
+            }
+        }
+        item {
+            SettingsSectionHeader(stringResource(R.string.updates_scope_heading))
+            SettingsGroup(Modifier.padding(horizontal = TsuyomiSpacing.Md)) {
+                SettingsSwitchRow(
+                    title = stringResource(R.string.updates_include_remote_favorites),
+                    summary = stringResource(R.string.updates_include_remote_favorites_summary),
+                    checked = policy.includeRemoteFavorites,
+                    onCheckedChange = { checked -> scope.launch { onSetPolicy(policy.copy(includeRemoteFavorites = checked)) } },
+                    modifier = Modifier.testTag("updates-include-remote-favorites"),
                 )
             }
         }
@@ -274,7 +288,7 @@ fun UpdateSettingsScreen(
             items(snapshot.excludedBooks.toList().sortedWith(compareBy(BookIdentity.Remote::sourceId, BookIdentity.Remote::remoteBookId)), key = ::updateIdentityKey) { identity ->
                 SettingsActionRow(
                     title = bookLabels[identity] ?: identity.remoteBookId,
-                    summary = stringResource(R.string.updates_excluded_book_summary, identity.sourceId),
+                    summary = stringResource(R.string.updates_excluded_book_summary, sourceLabels[identity.sourceId] ?: identity.sourceId),
                     onClick = { scope.launch { onExcludeBook(identity, false) } },
                     modifier = Modifier.testTag("updates-restore-book-${updateIdentityKey(identity)}"),
                 )
@@ -285,7 +299,7 @@ fun UpdateSettingsScreen(
             items(manageableSourceIds, key = { it }) { sourceId ->
                 val excluded = sourceId in snapshot.excludedSources
                 SettingsActionRow(
-                    title = sourceId,
+                    title = sourceLabels[sourceId] ?: sourceId,
                     summary = stringResource(
                         if (excluded) R.string.updates_excluded_source_summary else R.string.updates_exclude_source_summary,
                     ),
@@ -295,6 +309,15 @@ fun UpdateSettingsScreen(
             }
         }
     }
+}
+
+@Composable
+private fun updateSessionSummary(session: UpdateSessionSummary): String {
+    val summary = stringResource(R.string.updates_recent_summary, updateSessionStateLabel(session.state),
+        session.completed, session.total, session.updated, session.failed)
+    if (session.unavailableMirrorReasons.isEmpty()) return summary
+    val labels = session.unavailableMirrorReasons.mapNotNull { updateReasonLabel(it) }.distinct().joinToString(" · ")
+    return "$summary\n${stringResource(R.string.updates_mirror_unavailable, labels)}"
 }
 
 @Composable
@@ -339,13 +362,8 @@ internal fun updateItemStateLabelRes(state: String): Int = when (state) {
 private val UPDATE_DIAGNOSTIC_REASON = Regex("^[a-z][a-z0-9._-]{0,127}$")
 
 @Composable
-private fun updateReasonLabel(reason: String?): String? = reason?.let { reason ->
-    val label = stringResource(updateReasonLabelRes(reason.substringBefore('.')))
-    if (reason.startsWith("source-") && '.' in reason && UPDATE_DIAGNOSTIC_REASON.matches(reason)) {
-        stringResource(R.string.updates_reason_diagnostic, label, reason)
-    } else {
-        label
-    }
+private fun updateReasonLabel(reason: String?): String? = reason?.let { value ->
+    stringResource(updateReasonLabelRes(value.substringBefore('.')))
 }
 
 @StringRes
@@ -355,16 +373,25 @@ internal fun updateReasonLabelRes(code: String): Int = when {
         "ineligible",
         "source-not-installed",
         "source-unavailable",
+        "source-authority-unavailable",
         "source-unverified",
+        "protected-mirror-proof-unavailable",
+        "mirror-snapshot-unavailable",
         "source-credentials-unavailable",
+        "source-access-denied",
+        "source-execution-not-approved",
+        "source-maintenance",
+        "source-server-unavailable",
+        "source-rate-limited",
+        "source-rate-limited-skipped",
         "source-lease-unavailable",
         "source-extension-cancelled",
     ) -> R.string.updates_reason_source_unavailable
     code.startsWith("source-network-") -> R.string.updates_reason_network
-    code == "source-session-required" || code == "source-verification-required" ->
+    code in setOf("source-session-required", "source-login-required", "source-session-expired", "source-verification-required", "source-reverification-required") ->
         R.string.updates_reason_verification
-    code == "updates-not-supported" -> R.string.updates_reason_unsupported
-    code == "stale-source-lease" || code == "source-evidence-mismatch" ->
+    code in setOf("updates-not-supported", "source-unsupported", "source-upgrade-required") -> R.string.updates_reason_unsupported
+    code in setOf("stale-source-lease", "source-evidence-mismatch", "source-authority-retired") ->
         R.string.updates_reason_source_changed
     code == "prior-anchor-invalid" || code == "prior-anchor-not-prefix" ->
         R.string.updates_reason_directory_changed

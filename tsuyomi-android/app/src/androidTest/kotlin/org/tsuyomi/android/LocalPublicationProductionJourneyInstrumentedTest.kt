@@ -11,6 +11,7 @@ import android.content.ClipData
 import android.content.Intent
 import android.net.Uri
 import android.util.Base64
+import android.view.accessibility.AccessibilityEvent
 import androidx.core.content.FileProvider
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.SavedStateHandle
@@ -39,6 +40,12 @@ import java.time.Instant
 import java.util.UUID
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
@@ -61,6 +68,9 @@ import org.tsuyomi.feature.backup.TransferUiState
 import org.tsuyomi.feature.library.LocalBookImportAction
 import org.tsuyomi.shared.backup.PortableReaderPreferences
 import org.tsuyomi.shared.backup.TransferBook
+import org.tsuyomi.shared.backup.ImportKind
+import org.tsuyomi.shared.backup.ImportPlan
+import org.tsuyomi.shared.backup.TransferProgress
 import org.tsuyomi.shared.backup.TransferCodec
 import org.tsuyomi.shared.backup.TransferLocalPublicationMetadata
 import org.tsuyomi.shared.backup.TransferSnapshot
@@ -73,6 +83,9 @@ import org.tsuyomi.core.publication.PublicationParseResult
 import org.tsuyomi.shared.sourcecontract.ReaderResourceRef
 import org.tsuyomi.shared.sourcecontract.ReaderBlock
 import org.tsuyomi.shared.sourcecontract.ReaderInlineKind
+import org.tsuyomi.reader.engine.ReaderDocumentSession
+import org.tsuyomi.reader.engine.ReaderPresentation
+import org.tsuyomi.shared.sourcecontract.ReaderDocumentPresentation
 
 /** Actual provider grants, MainActivity intake, canonical Detail/Reader and durable Room state. */
 @RunWith(AndroidJUnit4::class)
@@ -174,6 +187,332 @@ class LocalPublicationProductionJourneyInstrumentedTest {
             }
             inputs.forEach(File::delete)
         }
+    }
+
+    @Test fun lazy_fixed_window_preserves_progress_bounded_memory_and_origin_after_later_failure() {
+        deliver(fixedEpub(malformed = 4), Intent.ACTION_VIEW)
+        confirm()
+        val identity = newestBook()
+        val store = ViewModelStore()
+        val flow = LocalBookFlow(application, SavedStateHandle()).also { store.put("lazy-fixed-flow", it) }
+        try {
+            awaitMain {
+                flow.open(identity.publicationId)?.join()
+                val parsed = checkNotNull(flow.publication)
+                assertEquals(1, parsed.sections.size)
+                assertEquals(5, parsed.sectionSegments.size)
+                flow.read()?.join()
+                val first = checkNotNull(flow.document)
+                assertEquals(listOf("image:0:0"), first.blocks.map { it.blockId })
+                val firstLocator = ReaderDocumentSession(first, null, ReaderPresentation.SCROLL).capture()
+                assertEquals("Page 0", flow.contentPositionLabel(firstLocator, flow.lifecycleOwner, first))
+                assertFalse(flow.chapterCompletionEnabled)
+                assertFalse(flow.complete(first.identity.contentId, flow.documentGeneration))
+                for (index in 1..3) {
+                    val target = flow.navigationTargets[index]
+                    flow.read(target.contentId, fragment = target.fragment, sectionStart = true,
+                        segmentRequest = index.takeIf { it == 3 })?.join()
+                    assertEquals(first.identity, flow.document!!.identity)
+                    assertTrue(checkNotNull(flow.loadedSegmentRange).count() <= 3)
+                    assertEquals(ReaderDocumentPresentation.FIXED_IMAGE, flow.document!!.presentation)
+                    val mounted = checkNotNull(flow.document)
+                    assertEquals("Page $index", flow.contentPositionLabel(checkNotNull(flow.restoredLocator), flow.lifecycleOwner, mounted))
+                }
+                val retained = checkNotNull(flow.document)
+                assertEquals(listOf("image:1:0", "image:2:0", "image:3:0"), retained.blocks.map { it.blockId })
+                assertEquals(1, flow.dualPageLeadingSkip)
+                for (presentation in listOf(ReaderPresentation.PAGED, ReaderPresentation.SCROLL)) {
+                    val reader = ReaderDocumentSession(retained, null, presentation)
+                    reader.navigateToBlock(1)
+                    assertEquals("image:1:0", reader.navigateByBlock(-1).locator.blockId)
+                }
+                val prefix = flow.navigationTargets[1]
+                flow.read(prefix.contentId, fragment = prefix.fragment, sectionStart = true)?.join()
+                assertEquals(0, flow.dualPageLeadingSkip)
+                assertEquals("image:1:0", flow.restoredLocator?.blockId)
+                assertTrue(flow.document!!.blocks.any { it.blockId == flow.restoredLocator?.blockId })
+                assertEquals("Page 1", flow.contentPositionLabel(checkNotNull(flow.restoredLocator), flow.lifecycleOwner, flow.document))
+                val locator = ReaderDocumentSession(retained, null, ReaderPresentation.SCROLL)
+                    .navigateToBlock(retained.blocks.lastIndex).locator
+                assertEquals("image:3:0", locator.blockId)
+                flow.saveProgress(locator, locator.precision, flow.documentGeneration)
+                flow.toggleBookmark(locator)
+                val progress = checkNotNull(application.libraryRepository.progress(identity)).locator
+                assertEquals(locator.blockId, progress.blockId)
+                assertEquals(null, progress.chapterProgress)
+                val bad = flow.navigationTargets[4]
+                flow.read(bad.contentId, fragment = bad.fragment, sectionStart = true)?.join()
+                assertNotNull(flow.failure)
+                assertEquals(retained, flow.document)
+                assertEquals(progress, application.libraryRepository.progress(identity)!!.locator)
+                flow.retryRead()?.join()
+                assertEquals(retained, flow.document)
+                flow.close()
+                flow.open(identity.publicationId)?.join()
+                flow.read()?.join()
+                assertEquals(first.identity, flow.document!!.identity)
+                assertEquals("image:3:0", flow.restoredLocator?.blockId)
+                assertTrue(flow.document!!.blocks.any { it.blockId == "image:3:0" })
+                assertEquals("Page 3", flow.contentPositionLabel(checkNotNull(flow.restoredLocator), flow.lifecycleOwner, flow.document))
+                assertEquals(null, flow.contentPositionLabel(progress.copy(blockId = "missing"), flow.lifecycleOwner, flow.document))
+                assertEquals(listOf(progress.blockId), application.libraryRepository.bookmarks(identity).map { it.blockId })
+                val retiredOwner = flow.lifecycleOwner
+                val retiredDocument = flow.document
+                flow.close()
+                flow.observeSegment(locator, retiredOwner, retiredDocument)
+                assertEquals(null, flow.document)
+                assertEquals(null, flow.loadedSegmentRange)
+                assertEquals(null, flow.contentPositionLabel(locator, retiredOwner, retiredDocument))
+            }
+        } finally { awaitMain { flow.close(); store.clear() } }
+    }
+
+    @Test fun final_lazy_fixed_segment_enables_completion_without_loading_the_whole_canonical_unit() {
+        deliver(fixedEpub(directoryPages = 0..0, directoryTitle = "Lazy Fixed fixture"), Intent.ACTION_VIEW)
+        confirm()
+        val identity = newestBook()
+        val store = ViewModelStore()
+        val flow = LocalBookFlow(application, SavedStateHandle()).also { store.put("lazy-fixed-end", it) }
+        try {
+            awaitMain {
+                flow.open(identity.publicationId)?.join()
+                val parsed = checkNotNull(flow.publication)
+                val target = parsed.sectionSegments.last()
+                // Missing authored rows are still navigable, but their book-wide fallback title
+                // must not masquerade as the final segment's semantic position.
+                val fallbackTarget = flow.navigationTargets.single { it.fragment == target.startAnchor }
+                assertEquals(parsed.metadata.title, fallbackTarget.title)
+                assertFalse(parsed.tableOfContents.single { it.fragment == target.startAnchor }.titleIsAuthored)
+                assertTrue(parsed.tableOfContents.first().titleIsAuthored)
+                flow.read(target.contentId, fragment = target.startAnchor, sectionStart = true)?.join()
+                assertEquals(application.getString(R.string.publication_reader_segment_position, 5),
+                    flow.contentPositionLabel(checkNotNull(flow.restoredLocator), flow.lifecycleOwner, flow.document))
+                assertEquals(listOf("image:4:0"), flow.document!!.blocks.map { it.blockId })
+                assertEquals(4..4, flow.loadedSegmentRange)
+                assertFalse(flow.chapterContentComplete)
+                assertTrue(flow.chapterCompletionEnabled)
+                assertTrue(flow.complete(target.contentId, flow.documentGeneration))
+                assertTrue(target.contentId in application.libraryRepository.completedChapterIds(identity))
+                val authored = parsed.tableOfContents.first()
+                flow.read(authored.contentId, fragment = authored.fragment, sectionStart = true)?.join()
+                assertEquals(0..0, flow.loadedSegmentRange)
+                assertEquals(parsed.metadata.title,
+                    flow.contentPositionLabel(checkNotNull(flow.restoredLocator), flow.lifecycleOwner, flow.document))
+            }
+        } finally { awaitMain { flow.close(); store.clear() } }
+    }
+
+    @Test fun changing_or_reopening_fixed_publication_resets_segment_owner_resources_and_progress() {
+        deliver(fixedEpub(marker = "Publication A"), Intent.ACTION_VIEW)
+        confirm()
+        val firstIdentity = newestBook()
+        deliver(fixedEpub(marker = "Publication B"), Intent.ACTION_VIEW)
+        confirm()
+        val secondIdentity = newestBook()
+        assertTrue(firstIdentity != secondIdentity)
+        val store = ViewModelStore()
+        val flow = LocalBookFlow(application, SavedStateHandle()).also { store.put("owner-cutover", it) }
+        try {
+            awaitMain {
+                flow.open(firstIdentity.publicationId)?.join()
+                flow.read()?.join()
+                for (index in 1..3) flow.read(segmentRequest = index)?.join()
+                val firstDocument = checkNotNull(flow.document)
+                val firstProgress = ReaderDocumentSession(firstDocument, null, ReaderPresentation.PAGED).navigateToBlock(1).locator
+                flow.saveProgress(firstProgress, firstProgress.precision, flow.documentGeneration)
+                val retainedFirstProgress = application.libraryRepository.progress(firstIdentity)
+                val firstOwner = flow.lifecycleOwner
+                flow.open(secondIdentity.publicationId)?.join()
+                assertEquals(null, flow.document)
+                assertEquals(null, flow.loadedSegmentRange)
+                assertEquals(null, flow.restoredLocator)
+                assertEquals(0, flow.dualPageLeadingSkip)
+                assertTrue(flow.lifecycleOwner !== firstOwner)
+                flow.read()?.join()
+                val secondDocument = checkNotNull(flow.document)
+                assertEquals(secondIdentity, secondDocument.identity.book)
+                assertEquals(0..0, flow.loadedSegmentRange)
+                assertEquals(listOf("image:0:0"), secondDocument.blocks.map { it.blockId })
+                val image = secondDocument.blocks.single() as ReaderBlock.Image
+                assertEquals("Publication B page 0", image.altText)
+                val reference = image.resource as ReaderResourceRef.Local
+                assertEquals(secondIdentity.publicationId, reference.publicationId)
+                assertTrue(checkNotNull(flow.publication).openResource(reference).use { it.readBytes() }.isNotEmpty())
+                val secondProgress = ReaderDocumentSession(secondDocument, null, ReaderPresentation.SCROLL).capture()
+                assertEquals(null, secondProgress.characterOffset)
+                assertEquals(null, secondProgress.textAnchorDigest)
+                flow.saveProgress(secondProgress, secondProgress.precision, flow.documentGeneration)
+                val savedSecondProgress = application.libraryRepository.progress(secondIdentity)!!.locator
+                assertEquals(secondIdentity, savedSecondProgress.document.book)
+                assertEquals(secondProgress.blockId, savedSecondProgress.blockId)
+                assertEquals(0, savedSecondProgress.characterOffset)
+                assertEquals(secondProgress.precision, savedSecondProgress.precision)
+                assertEquals(null, savedSecondProgress.chapterProgress)
+                assertEquals(null, savedSecondProgress.bookProgress)
+                assertTrue(flow.toggleBookmark(secondProgress))
+                val bookmark = application.libraryRepository.bookmarks(secondIdentity).single()
+                assertEquals(savedSecondProgress.document, bookmark.document)
+                assertEquals(savedSecondProgress.blockId, bookmark.blockId)
+                assertEquals(savedSecondProgress.characterOffset, bookmark.characterOffset)
+                assertEquals(savedSecondProgress.precision, bookmark.precision)
+                assertEquals(null, bookmark.chapterProgress)
+                assertEquals(null, bookmark.bookProgress)
+                assertEquals(retainedFirstProgress, application.libraryRepository.progress(firstIdentity))
+                flow.open(secondIdentity.publicationId, force = true)?.join()
+                assertEquals(null, flow.loadedSegmentRange)
+                assertEquals(null, flow.document)
+                flow.read()?.join()
+                assertTrue(flow.document !== secondDocument)
+                assertEquals(secondIdentity, flow.document!!.identity.book)
+                assertEquals(secondIdentity.publicationId, ((flow.document!!.blocks.single() as ReaderBlock.Image).resource as ReaderResourceRef.Local).publicationId)
+                assertEquals(secondProgress.blockId, flow.restoredLocator?.blockId)
+                assertEquals(retainedFirstProgress, application.libraryRepository.progress(firstIdentity))
+            }
+        } finally { awaitMain { flow.close(); store.clear() } }
+    }
+
+    @Test fun local_reader_reports_import_isolation_and_storage_failures_without_unmounting_content() {
+        deliver(epub(), Intent.ACTION_VIEW)
+        confirm()
+        val identity = newestBook()
+        openLatestResult()
+        startReading()
+        val flow = ViewModelProvider(composeRule.activity)[LocalBookFlow::class.java]
+        composeRule.waitUntil(10_000) { runBlocking { application.libraryRepository.progress(identity) != null } }
+        val document = checkNotNull(flow.document)
+        val owner = checkNotNull(flow.lifecycleOwner)
+        val epoch = flow.documentGeneration
+        val first = ReaderDocumentSession(document, null, ReaderPresentation.PAGED).capture()
+        val later = ReaderDocumentSession(document, null, ReaderPresentation.PAGED).navigateToBlock(document.blocks.lastIndex).locator
+            .copy(capturedAt = Instant.now().plusSeconds(30))
+        awaitMain { assertTrue(flow.toggleBookmark(first, owner, epoch)) }
+        val progress = runBlocking { application.libraryRepository.progress(identity) }
+        val marks = runBlocking { application.libraryRepository.bookmarks(identity) }
+        val session = "local-reader-feedback-${UUID.randomUUID()}"
+        val exported = runBlocking { application.transferRepository.exportSnapshot(Instant.now(), null) }.library.single { it.identity == identity }
+        val plan = ImportPlan(ImportKind.TSUYOMI_TRANSFER, Instant.now(), listOf(exported.copy(
+            progress = TransferProgress(chapterId = document.identity.contentId, chapterProgress = 0.5, updatedAt = later.capturedAt),
+            bookmarks = listOf(first, later),
+        )), emptyList(), null)
+        runBlocking { application.transferRepository.prepare(session, plan, session, "$session.json", "{}", Instant.now()) }
+        try {
+            assertReaderWriteToast(R.string.transfer_objects_isolated) { assertFalse(flow.saveProgress(later, later.precision, epoch, owner)) }
+            assertReaderWriteToast(R.string.transfer_objects_isolated) { assertFalse(flow.toggleBookmark(later, owner, epoch)) }
+            assertReaderWriteToast(R.string.transfer_objects_isolated) { assertFalse(flow.removeBookmark(first, owner, epoch)) }
+            assertEquals(progress, runBlocking { application.libraryRepository.progress(identity) })
+            assertEquals(marks, runBlocking { application.libraryRepository.bookmarks(identity) })
+        } finally { runBlocking { application.transferRepository.abort(session, session, false) } }
+
+        withReaderWriteFailure("reading_progress", "UPDATE", identity) {
+            assertReaderWriteToast(R.string.publication_progress_write_failed) { assertFalse(flow.saveProgress(later, later.precision, epoch, owner)) }
+            assertEquals(progress, runBlocking { application.libraryRepository.progress(identity) })
+        }
+        awaitMain { assertTrue(flow.saveProgress(later, later.precision, epoch, owner)) }
+        assertEquals(later.blockId, runBlocking { application.libraryRepository.progress(identity) }!!.locator.blockId)
+        withReaderWriteFailure("reader_bookmarks", "INSERT", identity) {
+            assertReaderWriteToast(R.string.publication_bookmark_write_failed) { assertFalse(flow.toggleBookmark(later, owner, epoch)) }
+            assertEquals(marks, runBlocking { application.libraryRepository.bookmarks(identity) })
+        }
+        awaitMain { assertTrue(flow.toggleBookmark(later, owner, epoch)) }
+        val both = runBlocking { application.libraryRepository.bookmarks(identity) }
+        withReaderWriteFailure("reader_bookmarks", "DELETE", identity) {
+            assertReaderWriteToast(R.string.publication_bookmark_write_failed) { assertFalse(flow.removeBookmark(first, owner, epoch)) }
+            assertEquals(both, runBlocking { application.libraryRepository.bookmarks(identity) })
+        }
+        awaitMain { assertTrue(flow.removeBookmark(first, owner, epoch)) }
+        assertEquals(listOf(later.blockId), runBlocking { application.libraryRepository.bookmarks(identity) }.map { it.blockId })
+        assertTrue(flow.document === document)
+        assertEquals(null, flow.failure)
+        composeRule.onNodeWithTag("reader-content-surface").assertIsDisplayed()
+    }
+
+    @Test fun cancelled_and_replaced_local_reader_writes_do_not_publish_success_or_modify_retained_state() {
+        deliver(epub(), Intent.ACTION_VIEW)
+        confirm()
+        val identity = newestBook()
+        openLatestResult()
+        startReading()
+        composeRule.waitUntil(10_000) { runBlocking { application.libraryRepository.progress(identity) != null } }
+        // A second real owner lets a queued callback be retired without an unrelated mount write.
+        val store = ViewModelStore()
+        val flow = LocalBookFlow(application, SavedStateHandle()).also { store.put("queued-reader-writes", it) }
+        try {
+            awaitMain { flow.open(identity.publicationId)?.join(); flow.read()?.join() }
+            val document = checkNotNull(flow.document)
+            val owner = checkNotNull(flow.lifecycleOwner)
+            val epoch = flow.documentGeneration
+            val locator = ReaderDocumentSession(document, null, ReaderPresentation.PAGED).capture().copy(capturedAt = Instant.now().plusSeconds(30))
+            val retainedProgress = runBlocking { application.libraryRepository.progress(identity) }
+            val retainedBookmarks = runBlocking { application.libraryRepository.bookmarks(identity) }
+            assertNoReaderWriteToast {
+                awaitMain {
+                    coroutineScope {
+                        val entered = CompletableDeferred<Unit>()
+                        val release = CompletableDeferred<Unit>()
+                        val held = launch { application.localPublications.withLocalOwner(owner) { entered.complete(Unit); release.await(); true } }
+                        try {
+                            entered.await()
+                            var returned = false
+                            var cancelled = false
+                            val write = launch(start = CoroutineStart.UNDISPATCHED) {
+                                try { flow.saveProgress(locator, locator.precision, epoch, owner); returned = true }
+                                catch (error: CancellationException) { cancelled = true; throw error }
+                            }
+                            write.cancelAndJoin()
+                            assertTrue(cancelled)
+                            assertFalse(returned)
+                            val oldToggle = async(start = CoroutineStart.UNDISPATCHED) { flow.toggleBookmark(locator, owner, epoch) }
+                            val oldRemove = async(start = CoroutineStart.UNDISPATCHED) { flow.removeBookmark(locator, owner, epoch) }
+                            flow.read(document.identity.contentId, sectionStart = true, owner = owner)?.join()
+                            assertTrue(flow.documentGeneration != epoch)
+                            release.complete(Unit)
+                            held.join()
+                            assertFalse(oldToggle.await())
+                            assertFalse(oldRemove.await())
+                            assertFalse(flow.saveProgress(locator, locator.precision, epoch, owner))
+                        } finally { release.complete(Unit); held.cancelAndJoin() }
+                    }
+                    flow.close()
+                    assertRetiredCallbacks(flow, owner, locator, epoch)
+                }
+            }
+            assertEquals(retainedProgress, runBlocking { application.libraryRepository.progress(identity) })
+            assertEquals(retainedBookmarks, runBlocking { application.libraryRepository.bookmarks(identity) })
+            composeRule.onNodeWithTag("reader-content-surface").assertIsDisplayed()
+        } finally { awaitMain { flow.close(); store.clear() } }
+    }
+
+    private fun assertReaderWriteToast(message: Int, action: suspend () -> Unit) {
+        val expected = application.getString(message)
+        InstrumentationRegistry.getInstrumentation().uiAutomation.executeAndWaitForEvent(
+            { awaitMain(action) },
+            { event -> event.eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED &&
+                event.packageName?.toString() == application.packageName && event.text.any { it.toString() == expected } },
+            5_000,
+        ).recycle()
+        composeRule.onNodeWithTag("reader-content-surface").assertIsDisplayed()
+    }
+
+    private fun assertNoReaderWriteToast(action: () -> Unit) {
+        try {
+            InstrumentationRegistry.getInstrumentation().uiAutomation.executeAndWaitForEvent(
+                { action() },
+                { event -> event.eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED &&
+                    event.packageName?.toString() == application.packageName && event.className?.toString() == "android.widget.Toast" },
+                750,
+            ).recycle()
+            org.junit.Assert.fail("Retired or cancelled Reader work published feedback")
+        } catch (_: java.util.concurrent.TimeoutException) {
+            // No feedback is the expected visible outcome after the captured owner retires.
+        }
+    }
+
+    private fun withReaderWriteFailure(table: String, event: String, identity: BookIdentity.Local, action: () -> Unit) {
+        val name = "reader_failure_${UUID.randomUUID().toString().replace("-", "")}"
+        val row = if (event == "DELETE") "OLD" else "NEW"
+        fun execute(sql: String) = runBlocking(Dispatchers.IO) { application.databaseForTesting.openHelper.writableDatabase.execSQL(sql) }
+        execute("CREATE TRIGGER $name BEFORE $event ON $table WHEN $row.identity_key = '${identity.storageKey}' BEGIN SELECT RAISE(ABORT, 'fixture-reader-write-failure'); END")
+        try { action() } finally { execute("DROP TRIGGER IF EXISTS $name") }
     }
 
     @Test fun system_open_and_share_read_all_four_formats_through_the_canonical_reader() {
@@ -329,8 +668,6 @@ class LocalPublicationProductionJourneyInstrumentedTest {
         assertFalse(flow.toggleBookmark(locator, owner))
         assertFalse(flow.removeBookmark(locator, owner))
         assertFalse(flow.complete(locator.document.contentId, epoch, owner))
-        assertFalse(flow.grantResources(setOf("https://assets.example"), owner))
-        assertFalse(flow.revokeResources(owner))
         assertFalse(flow.setFlowOverride("paged", owner))
         assertEquals(null, flow.read(owner = owner))
     }
@@ -667,7 +1004,7 @@ class LocalPublicationProductionJourneyInstrumentedTest {
         val flow = ViewModelProvider(composeRule.activity)[LocalBookFlow::class.java]
         val identity = checkNotNull(flow.identity)
         composeRule.onNodeWithContentDescription("更多操作").performClick()
-        composeRule.onNodeWithText(if (originalOnly) "删除私有原书" else "彻底删除该书").performClick()
+        composeRule.onNodeWithText(if (originalOnly) "删除原书文件" else "彻底删除该书").performClick()
         composeRule.onNodeWithText("确认").performClick()
         if (originalOnly) composeRule.waitUntil(15_000) {
             runBlocking { application.libraryRepository.book(identity)?.localPublication?.originalAvailable == false } &&
@@ -816,6 +1153,36 @@ class LocalPublicationProductionJourneyInstrumentedTest {
     private fun input(name: String, bytes: ByteArray): File {
         val directory = File(application.cacheDir, "publications").apply { mkdirs() }
         return File(directory, "${UUID.randomUUID()}-$name").apply { writeBytes(bytes); inputs += this }
+    }
+
+    private fun fixedEpub(malformed: Int? = null, marker: String = "Fixed", directoryPages: IntRange = 0..4, directoryTitle: String? = null): File {
+        val file = input("fixed-${UUID.randomUUID()}.epub", byteArrayOf())
+        val manifest = (0..4).joinToString("") { "<item id=\"p$it\" href=\"page$it.xhtml\" media-type=\"application/xhtml+xml\"/>" }
+        val spine = (0..4).joinToString("") { "<itemref idref=\"p$it\"/>" }
+        val toc = directoryPages.joinToString("") { "<li><a href=\"page$it.xhtml#p$it\">${directoryTitle ?: "Page $it"}</a></li>" }
+        val entries = linkedMapOf(
+            "mimetype" to "application/epub+zip".toByteArray(),
+            "META-INF/container.xml" to """<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>""".toByteArray(),
+            "book.opf" to """<package xmlns="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/" version="3.0"><metadata><dc:title>Lazy $marker fixture</dc:title><meta property="rendition:layout">pre-paginated</meta></metadata><manifest>$manifest<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/><item id="image" href="page.png" media-type="image/png"/></manifest><spine>$spine</spine></package>""".toByteArray(),
+            "nav.xhtml" to """<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body><nav epub:type="toc"><ol>$toc</ol></nav></body></html>""".toByteArray(),
+            "page.png" to Base64.decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p4cAAAAASUVORK5CYII=", Base64.DEFAULT),
+        )
+        for (index in 0..4) entries["page$index.xhtml"] = if (index == malformed) {
+            "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><img".toByteArray()
+        } else """<html xmlns="http://www.w3.org/1999/xhtml"><body><img id="p$index" src="page.png" alt="$marker page $index"/></body></html>""".toByteArray()
+        ZipOutputStream(file.outputStream()).use { zip ->
+            for ((name, bytes) in entries) {
+                val entry = ZipEntry(name)
+                if (name == "mimetype") {
+                    entry.method = ZipEntry.STORED
+                    entry.size = bytes.size.toLong()
+                    entry.compressedSize = bytes.size.toLong()
+                    entry.crc = java.util.zip.CRC32().apply { update(bytes) }.value
+                }
+                zip.putNextEntry(entry); zip.write(bytes); zip.closeEntry()
+            }
+        }
+        return file
     }
 
     private fun epub(): File {

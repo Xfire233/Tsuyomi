@@ -5,6 +5,11 @@
 package org.tsuyomi.reader.ui
 
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.test.DeviceConfigurationOverride
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.ForcedSize
@@ -73,11 +78,111 @@ import org.tsuyomi.shared.sourcecontract.ReaderBlock
 import org.tsuyomi.shared.sourcecontract.ReaderDocument
 import org.tsuyomi.shared.sourcecontract.ReaderNavigationTarget
 import org.tsuyomi.shared.sourcecontract.ReaderResourceRef
+import org.tsuyomi.shared.sourcecontract.ReaderInlineKind
+import org.tsuyomi.shared.sourcecontract.ReaderSpan
 import org.tsuyomi.shared.model.BookIdentity
 
 class ReaderPaginationInstrumentedTest {
     @get:Rule
     val composeRule = createComposeRule()
+
+    @Test
+    fun tallRubyContinuationFillsThePageWithoutOverflowOrTextLoss() {
+        val text = "漢字\n" + (1..35).joinToString("\n") { "続きの本文第${it}行を読む。" }
+        val document = ReaderDocument(
+            DocumentIdentity(BookIdentity.Remote("org.tsuyomi.reader.test", "tall-ruby-continuation"), "body", "stable"),
+            "高いルビの続き", listOf(ReaderBlock.Paragraph("body", text,
+                List(8) { ReaderSpan(0, 2, ReaderInlineKind.Ruby("重ねた注音${it}")) })),
+        )
+        val measured = AtomicReference<ReaderPageLayout>()
+        val availableHeightPx = 320
+        val settings = ReaderSettingsUiState(fontSize = 18f, lineHeight = 1.6f, horizontalMargin = 0f,
+            verticalMargin = 0f, paragraphSpacing = 0f, flow = ReaderFlow.PAGED)
+        val environment = standardEnvironment()
+        composeRule.setContent {
+            CompositionLocalProvider(LocalDensity provides Density(1f, 1f)) {
+                DisplayEnvironmentProvider(environment) { TsuyomiTheme(environment) {
+                    val items = rememberReaderLayoutItems(document).items
+                    val layout = rememberReaderPageLayout(document, items, emptyMap(), settings,
+                        IntSize(360, availableHeightPx), dual = false, enabled = true)
+                    SideEffect { measured.set(layout) }
+                } }
+            }
+        }
+        composeRule.runOnIdle {
+            val layout = requireNotNull(measured.get())
+            assertTrue("The fixture must exercise continuation pages", layout.pages.size > 2)
+            assertTrue("Page two must fill more than 75% of its available height",
+                layout.pages[1].segments.sumOf { it.measuredHeightPx } > availableHeightPx * 0.75f)
+            layout.pages.forEachIndexed { index, page ->
+                assertTrue("Page ${index + 1} must not overflow",
+                    page.segments.sumOf { it.measuredHeightPx } <= availableHeightPx)
+            }
+            val reconstructed = buildString {
+                layout.pages.forEach { page -> page.segments.forEach { segment ->
+                    val richText = requireNotNull(layout.items[segment.itemIndex].richText)
+                    append(richText.accessibleText(segment.startCharacterIndex, segment.endCharacterIndex))
+                } }
+            }
+            assertEquals("Every source character must occur exactly once across pages", text, reconstructed)
+        }
+    }
+
+    @Test
+    @OptIn(ExperimentalTestApi::class)
+    fun measuredInitialMountRetainsAnExactRestoredTargetInsideTheVisibleLine() {
+        val text = "A measured canonical line contains several distinct exact character positions. ".repeat(80)
+        val document = ReaderDocument(DocumentIdentity(BookIdentity.Remote("org.tsuyomi.reader.test", "inside-line-mount"), "body", "stable"),
+            "Exact restored target", listOf(ReaderBlock.Paragraph("paragraph", text)))
+        val restored = mutableStateOf<ReaderLocator?>(null)
+        val generation = mutableStateOf(1L)
+        val mounts = java.util.concurrent.CopyOnWriteArrayList<ReaderLocator>()
+        val ordinaryWrites = AtomicInteger()
+        val environment = standardEnvironment()
+        composeRule.setContent {
+            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(420.dp, 760.dp))) {
+                DisplayEnvironmentProvider(environment) { TsuyomiTheme(environment) {
+                    ReaderSurface(document = document,
+                        auxiliarySheetState = rememberReaderAuxiliarySheetState(document.identity.book),
+                        restoredLocator = restored.value, restorationGeneration = generation.value,
+                        onLocatorChanged = { _, _ -> ordinaryWrites.incrementAndGet() },
+                        onMountedLocator = { locator, _ -> mounts += locator },
+                        navigationTargets = listOf(ReaderNavigationTarget("body", document.title)), currentContentId = "body",
+                        bookmarks = emptyList(), onToggleBookmark = {}, onRemoveBookmark = {}, onSelectBookmark = {},
+                        requestedFlow = "scroll", hasFlowOverride = false, onFlowOverrideChanged = {},
+                        onSelectContent = {}, onNavigateLink = {}, onNavigateUp = {}, onReturnToOrigin = {},
+                        preferences = PortableReaderPreferences(flow = "scroll", fontScale = 1.0))
+                } }
+            }
+        }
+        composeRule.waitUntil { mounts.size == 1 }
+        val layouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
+        composeRule.onNodeWithText(text, useUnmergedTree = true)
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+        val layout = layouts.single()
+        assertTrue(layout.lineCount > 3)
+        val offset = layout.getLineStart(2) + 2
+        assertTrue(offset < layout.getLineEnd(2, visibleEnd = true))
+        assertTrue(offset != layout.getLineStart(layout.getLineForOffset(offset)))
+        val resolver = org.tsuyomi.reader.engine.ReaderDocumentSession(document, null, org.tsuyomi.reader.engine.ReaderPresentation.PAGED)
+        resolver.navigateToBlock(0, offset)
+        val saved = resolver.capture(Instant.parse("2026-10-16T00:00:00Z"))
+        composeRule.runOnIdle { restored.value = saved; generation.value += 1L }
+        composeRule.waitUntil { mounts.size == 2 }
+        composeRule.waitForIdle()
+        assertEquals(saved.bookmarkPositionKey(), mounts.last().bookmarkPositionKey())
+        assertEquals(offset, mounts.last().characterOffset)
+        assertEquals(org.tsuyomi.shared.locator.LocatorPrecision.EXACT, mounts.last().precision)
+        assertEquals(0, ordinaryWrites.get())
+        val visibleLayouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
+        val paragraph = composeRule.onNodeWithText(text, useUnmergedTree = true)
+        paragraph.performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(visibleLayouts) }
+        val restoredLayout = visibleLayouts.single()
+        val line = restoredLayout.getLineForOffset(offset)
+        val targetTop = paragraph.fetchSemanticsNode().positionInRoot.y + restoredLayout.getLineTop(line)
+        val viewport = composeRule.onNodeWithTag("reader-document-scroll").fetchSemanticsNode().boundsInRoot
+        assertTrue(targetTop + restoredLayout.getLineBottom(line) - restoredLayout.getLineTop(line) > viewport.top && targetTop < viewport.bottom)
+    }
 
     @Test
     fun persistedTypographyUpdatesAndResetReachTheMountedReader() {
@@ -291,7 +396,7 @@ class ReaderPaginationInstrumentedTest {
             assertEquals(28.0, preferences.value.paragraphSpacing ?: Double.NaN, 0.0)
         }
 
-        composeRule.onNodeWithText("全部设置").performClick()
+        composeRule.onNodeWithText("展开全部设置").performClick()
         composeRule.waitForIdle()
         val fullScroll = composeRule.onNodeWithTag("reader-full-settings-scroll")
         fullScroll.assertIsDisplayed()
@@ -334,7 +439,7 @@ class ReaderPaginationInstrumentedTest {
                 TsuyomiTheme(environment.value) {
                     ReaderSettingsSheet(
                         settingsIdentity = "draft-book",
-                        state = ReaderSettingsUiState(foregroundColor = "#123456"),
+                        state = ReaderSettingsUiState(theme = ReaderTheme.CUSTOM, foregroundColor = "#123456"),
                         effectiveFlow = ReaderFlow.PAGED,
                         dualPageEligible = false,
                         hasFlowOverride = false,
@@ -362,13 +467,16 @@ class ReaderPaginationInstrumentedTest {
         composeRule.onNodeWithTag("reader-foreground-color")
             .performSemanticsAction(SemanticsActions.SetSelection) { it(1, 1, false) }
         composeRule.runOnIdle { environment.value = standardEnvironment() }
-        // The outgoing E-ink title also reads "全部设置"; target the mounted Standard quick controls.
+        val expandQuickSettings = hasText("展开全部设置") and hasAnyAncestor(hasTestTag("reader-quick-settings-scroll"))
         composeRule.waitUntil(5_000) {
             composeRule.onAllNodesWithTag("reader-settings-page").fetchSemanticsNodes().isEmpty() &&
-                composeRule.onAllNodesWithTag("reader-quick-settings-scroll").fetchSemanticsNodes().size == 1
+                runCatching {
+                    // The IME opened by editing the color draft can shrink the half-height sheet until scrolled/dismissed.
+                    composeRule.onNodeWithTag("reader-quick-settings-scroll").performScrollToNode(hasText("展开全部设置"))
+                    composeRule.onNode(expandQuickSettings).assertIsDisplayed()
+                }.isSuccess
         }
-        composeRule.onNode(hasText("全部设置") and hasAnyAncestor(hasTestTag("reader-quick-settings-scroll")))
-            .assertIsDisplayed().performClick()
+        composeRule.onNode(expandQuickSettings).performClick()
         composeRule.waitUntil(5_000) {
             composeRule.onAllNodesWithTag("reader-full-settings-scroll").fetchSemanticsNodes().size == 1
         }

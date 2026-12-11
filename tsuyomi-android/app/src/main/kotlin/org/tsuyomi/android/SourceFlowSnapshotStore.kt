@@ -17,17 +17,22 @@ import org.tsuyomi.shared.sourcecontract.SourceChapter
 data class SourceFlowSnapshot(
     val book: SourceBookSummary,
     val chapter: SourceChapter?,
+    val handoverGeneration: String? = null,
 )
 
 /** Non-secret navigation target. Content and progress remain in their dedicated stores. */
 class SourceFlowSnapshotStore(private val dataStore: DataStore<Preferences>) {
-    suspend fun saveBook(book: SourceBookSummary) {
+    suspend fun saveBook(book: SourceBookSummary, handoverGeneration: String? = null) {
         dataStore.edit { values ->
             values[SourceId] = book.identity.sourceId
             values[RemoteBookId] = book.identity.remoteBookId
+            putOptional(values, HandoverGeneration, handoverGeneration)
             values[BookTitle] = book.title
             putOptional(values, BookAuthor, book.author)
+            putOptional(values, AuthorReferenceId, book.authorReference?.id)
+            putOptional(values, AuthorReferenceName, book.authorReference?.name)
             putOptional(values, CoverUrl, book.coverUrl)
+            values[CoverPurpose] = book.coverPurpose.name
             values[CanonicalUrl] = book.canonicalUrl
             values.remove(ChapterId)
             values.remove(ChapterTitle)
@@ -35,8 +40,10 @@ class SourceFlowSnapshotStore(private val dataStore: DataStore<Preferences>) {
         }
     }
 
-    suspend fun saveChapter(chapter: SourceChapter) {
+    suspend fun saveChapter(chapter: SourceChapter, book: BookIdentity.Remote? = null, handoverGeneration: String? = null) {
         dataStore.edit { values ->
+            if (book != null && (values[SourceId] != book.sourceId || values[RemoteBookId] != book.remoteBookId ||
+                    values[HandoverGeneration] != handoverGeneration)) return@edit
             values[ChapterId] = chapter.chapterId
             values[ChapterTitle] = chapter.title
             values[ChapterUrl] = chapter.url
@@ -53,7 +60,12 @@ class SourceFlowSnapshotStore(private val dataStore: DataStore<Preferences>) {
             title = title,
             author = values[BookAuthor],
             coverUrl = values[CoverUrl],
+            coverPurpose = values[CoverPurpose]?.let(org.tsuyomi.shared.sourcecontract.MediaPurpose::valueOf)
+                ?: org.tsuyomi.shared.sourcecontract.MediaPurpose.SOURCE_AUTHENTICATED,
             canonicalUrl = canonicalUrl,
+            authorReference = values[AuthorReferenceName]?.let { name ->
+                org.tsuyomi.shared.sourcecontract.SourceAuthorReference(sourceId, values[AuthorReferenceId], name)
+            },
         )
         val chapterId = values[ChapterId]
         val chapter = if (chapterId == null) null else SourceChapter(
@@ -61,14 +73,14 @@ class SourceFlowSnapshotStore(private val dataStore: DataStore<Preferences>) {
             title = values[ChapterTitle] ?: return@map null,
             url = values[ChapterUrl] ?: return@map null,
         )
-        SourceFlowSnapshot(book, chapter)
+        SourceFlowSnapshot(book, chapter, values[HandoverGeneration])
     }.first()
 
     suspend fun removeSource(sourceId: String) {
         dataStore.edit { values ->
             if (values[SourceId] == sourceId) {
-                listOf(SourceId, RemoteBookId, BookTitle, BookAuthor, CoverUrl, CanonicalUrl,
-                    ChapterId, ChapterTitle, ChapterUrl).forEach(values::remove)
+                listOf(SourceId, RemoteBookId, BookTitle, BookAuthor, CoverUrl, CoverPurpose, CanonicalUrl,
+                    ChapterId, ChapterTitle, ChapterUrl, AuthorReferenceId, AuthorReferenceName, HandoverGeneration).forEach(values::remove)
             }
         }
     }
@@ -80,9 +92,13 @@ class SourceFlowSnapshotStore(private val dataStore: DataStore<Preferences>) {
     private companion object {
         val SourceId = stringPreferencesKey("source_flow_source_id")
         val RemoteBookId = stringPreferencesKey("source_flow_remote_book_id")
+        val HandoverGeneration = stringPreferencesKey("source_flow_handover_generation")
         val BookTitle = stringPreferencesKey("source_flow_book_title")
         val BookAuthor = stringPreferencesKey("source_flow_book_author")
+        val AuthorReferenceId = stringPreferencesKey("source_flow_author_reference_id")
+        val AuthorReferenceName = stringPreferencesKey("source_flow_author_reference_name")
         val CoverUrl = stringPreferencesKey("source_flow_cover_url")
+        val CoverPurpose = stringPreferencesKey("source_flow_cover_purpose")
         val CanonicalUrl = stringPreferencesKey("source_flow_canonical_url")
         val ChapterId = stringPreferencesKey("source_flow_chapter_id")
         val ChapterTitle = stringPreferencesKey("source_flow_chapter_title")

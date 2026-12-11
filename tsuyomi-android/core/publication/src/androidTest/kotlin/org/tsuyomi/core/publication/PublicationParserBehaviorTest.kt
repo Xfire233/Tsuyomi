@@ -7,12 +7,17 @@ package org.tsuyomi.core.publication
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.DataInputStream
+import java.nio.ByteBuffer
+import java.security.MessageDigest
+import java.util.concurrent.CancellationException
 import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
 import java.util.Base64
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -33,19 +38,237 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 @RunWith(AndroidJUnit4::class)
 class PublicationParserBehaviorTest {
     @Test
-    fun admitted_fixed_image_reopen_preserves_every_page_fragment_and_direction_without_body_reads() {
-        var source = epubSource(3)
+    fun lazy_fixed_text_notes_and_internal_links_keep_typed_projection_and_exact_target_routing() {
+        val prose = epubSource(3).archiveEntries.single { it.first == "OEBPS/Text/chapter-01.xhtml" }.second
+        val source = fixedImageSource().replaceBytes("OEBPS/Text/chapter-01.xhtml", prose)
+        val publication = (PublicationParser(PUBLICATION_ID, LocalPublicationFormat.EPUB, source).parse() as PublicationParseResult.Ready).publication
+        val section = publication.sections.single()
+        val identity = DocumentIdentity(BookIdentity.Local(PUBLICATION_ID), section.contentId, publication.contentRevision)
+        val first = publication.loadSection(section.contentId, identity)
+        assertEquals(ReaderDocumentPresentation.REFLOWABLE, first.presentation)
+        assertTrue(first.blocks.any { it is ReaderBlock.Note })
+        assertTrue(first.blocks.any { it is ReaderBlock.Listing })
+        assertTrue(first.blocks.any { it is ReaderBlock.Table })
+        assertTrue(source.openedEntries.none { it == "OEBPS/Text/chapter-02.xhtml" })
+        val target = first.blocks.filterIsInstance<ReaderBlock.Paragraph>().flatMap { it.spans }
+            .mapNotNull { (it.kind as? ReaderInlineKind.Link)?.target as? ReaderLinkTarget.Internal }.single()
+        assertEquals(section.contentId, target.contentId)
+        assertEquals(1, publication.segmentForTarget(fragment = target.fragment))
+        val later = publication.loadSection(section.contentId, identity, segments = 1..1)
+        assertNotNull(later.targetForAnchor(checkNotNull(target.fragment)))
+        assertEquals(listOf("image:1:0"), later.blocks.map { it.blockId })
+    }
+
+    @Test
+    fun first_valid_chapter_opens_before_later_malformed_body_is_requested() {
+        for (version in listOf(2, 3)) {
+            val source = epubSource(version).replace("OEBPS/Text/chapter-02.xhtml",
+                "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>broken")
+            val publication = (PublicationParser(PUBLICATION_ID, LocalPublicationFormat.EPUB, source).parse() as PublicationParseResult.Ready).publication
+            assertTrue(source.openedEntries.none { it.startsWith("OEBPS/Text/") })
+            val first = publication.sections.first()
+            val identity = DocumentIdentity(BookIdentity.Local(PUBLICATION_ID), first.contentId, publication.contentRevision)
+            val retained = publication.loadSection(first.contentId, identity)
+            assertTrue(source.openedEntries.none { it == "OEBPS/Text/chapter-02.xhtml" })
+            val later = publication.sections[1]
+            val error = runCatching { publication.loadSection(later.contentId, identity.copy(contentId = later.contentId)) }
+                .exceptionOrNull() as PublicationParseException
+            assertEquals(PublicationFailureCode.MALFORMED_XML, error.code)
+            assertEquals(retained, publication.loadSection(first.contentId, identity))
+        }
+    }
+
+    @Test
+    fun fixed_later_malformed_segment_is_local_and_does_not_change_canonical_identity() {
+        val source = fixedImageSource().replace("OEBPS/Text/chapter-02.xhtml",
+            "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><img")
+        val publication = (PublicationParser(PUBLICATION_ID, LocalPublicationFormat.EPUB, source).parse() as PublicationParseResult.Ready).publication
+        assertEquals(1, publication.sections.size)
+        assertEquals(2, publication.sectionSegments.size)
+        assertTrue(source.openedEntries.none { it.startsWith("OEBPS/Text/") })
+        val section = publication.sections.single()
+        val identity = DocumentIdentity(BookIdentity.Local(PUBLICATION_ID), section.contentId, publication.contentRevision)
+        val retained = publication.loadSection(section.contentId, identity)
+        assertEquals(listOf("image:0:0"), retained.blocks.map { it.blockId })
+        val error = runCatching { publication.loadSection(section.contentId, identity, segments = 1..1) }
+            .exceptionOrNull() as PublicationParseException
+        assertEquals(PublicationFailureCode.MALFORMED_XML, error.code)
+        assertEquals(retained, publication.loadSection(section.contentId, identity, segments = 0..0))
+    }
+
+    @Test
+    fun per_section_xml_limit_does_not_veto_other_chapters_at_admission() {
+        val source = epubSource(3).replace("OEBPS/Text/chapter-02.xhtml",
+            "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>" + "x".repeat(2 * 1024 * 1024) + "</p></body></html>")
+        val publication = (PublicationParser(PUBLICATION_ID, LocalPublicationFormat.EPUB, source).parse() as PublicationParseResult.Ready).publication
+        assertTrue(source.openedEntries.none { it.startsWith("OEBPS/Text/") })
+        val first = publication.sections.first()
+        val identity = DocumentIdentity(BookIdentity.Local(PUBLICATION_ID), first.contentId, publication.contentRevision)
+        assertTrue(publication.loadSection(first.contentId, identity).blocks.isNotEmpty())
+        val later = publication.sections[1]
+        val error = runCatching { publication.loadSection(later.contentId, identity.copy(contentId = later.contentId)) }
+            .exceptionOrNull() as PublicationParseException
+        assertEquals(PublicationFailureCode.XML_LIMIT, error.code)
+    }
+
+    @Test
+    fun archive_paths_indexes_and_zip_bomb_limits_reject_before_any_entry_body_is_opened() {
+        val source = epubSource(3)
+        val entries = source.openArchive().use { it.entries().toList() }
+        val cases = listOf(
+            (entries + entries.last().copy(name = "../escape")) to PublicationFailureCode.UNSAFE_ARCHIVE_PATH,
+            (entries + entries.last()) to PublicationFailureCode.AMBIGUOUS_ARCHIVE,
+            entries.mapIndexed { index, entry -> if (index == entries.lastIndex) entry.copy(sizeBytes = 201, compressedSizeBytes = 1) else entry } to PublicationFailureCode.ARCHIVE_LIMIT,
+            entries.mapIndexed { index, entry -> if (index == entries.lastIndex) entry.copy(sizeBytes = 8L * 1024 * 1024 + 1, compressedSizeBytes = 8L * 1024 * 1024 + 1) else entry } to PublicationFailureCode.ARCHIVE_LIMIT,
+            List(17) { index -> entries.first().copy(name = "large$index", sizeBytes = 8L * 1024 * 1024, compressedSizeBytes = 8L * 1024 * 1024) } to PublicationFailureCode.ARCHIVE_LIMIT,
+            List(8193) { index -> entries.first().copy(name = "entry$index", sizeBytes = 1, compressedSizeBytes = 1) } to PublicationFailureCode.ARCHIVE_LIMIT,
+        )
+        for ((directory, failure) in cases) {
+            source.openedEntries.clear()
+            assertFailure(source.withDirectory(directory), failure)
+            assertTrue(source.openedEntries.isEmpty())
+        }
+    }
+
+    @Test
+    fun toc_and_cross_chapter_links_resolve_only_the_requested_target_anchors() {
+        val source = epubSource(3)
+        val publication = (PublicationParser(PUBLICATION_ID, LocalPublicationFormat.EPUB, source).parse() as PublicationParseResult.Ready).publication
+        val first = publication.sections.first()
+        val later = publication.sections[1]
+        val identity = DocumentIdentity(BookIdentity.Local(PUBLICATION_ID), first.contentId, publication.contentRevision)
+        val document = publication.loadSection(first.contentId, identity)
+        assertTrue(source.openedEntries.none { it == "OEBPS/Text/chapter-02.xhtml" })
+        val target = document.blocks.filterIsInstance<ReaderBlock.Paragraph>().flatMap { it.spans }
+            .mapNotNull { (it.kind as? ReaderInlineKind.Link)?.target as? ReaderLinkTarget.Internal }
+            .single { it.contentId == later.contentId }
+        assertEquals("scene", target.fragment)
+        val destination = publication.loadSection(target.contentId, identity.copy(contentId = target.contentId))
+        assertNotNull(destination.targetForAnchor(checkNotNull(target.fragment)))
+        assertEquals(target.contentId, publication.tableOfContents.first().children.single().contentId)
+        val missing = source.replace("OEBPS/Text/chapter-02.xhtml",
+            "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><p>Missing authored anchor</p></body></html>")
+        val other = (PublicationParser(PUBLICATION_ID, LocalPublicationFormat.EPUB, missing).parse() as PublicationParseResult.Ready).publication
+        assertTrue(other.loadSection(first.contentId, identity).blocks.isNotEmpty())
+        val error = runCatching { other.loadSection(later.contentId, identity.copy(contentId = later.contentId)) }
+            .exceptionOrNull() as PublicationParseException
+        assertEquals(PublicationFailureCode.MISSING_ANCHOR, error.code)
+    }
+
+    @Test
+    fun failed_or_cancelled_fixed_segment_does_not_publish_discovered_resources() {
+        var source = fixedImageSource()
         val opf = source.archiveEntries.single { it.first == "OEBPS/package.opf" }.second.toString(StandardCharsets.UTF_8)
-            .replace("<metadata>", "<metadata><meta property=\"rendition:layout\">pre-paginated</meta>")
-            .replace("<spine>", "<spine page-progression-direction=\"rtl\">")
-        source = source.replace("OEBPS/package.opf", opf)
-            .replace("OEBPS/Text/chapter-01.xhtml", "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><img id=\"opening\" src=\"../Images/cover.png\" alt=\"page one\"/></body></html>")
-            .replace("OEBPS/Text/chapter-02.xhtml", "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><img id=\"scene\" src=\"../Images/cover.png\" alt=\"page two\"/></body></html>")
+            .replace("</manifest>", "<item id=\"later-image\" href=\"Images/later.png\" media-type=\"image/png\"/></manifest>")
+        source = MemorySource(source.archiveEntries + ("OEBPS/Images/later.png" to ONE_PIXEL_PNG), DIGEST)
+            .replace("OEBPS/package.opf", opf)
+            .replace("OEBPS/Text/chapter-02.xhtml", "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><img id=\"wrong\" src=\"../Images/later.png\"/></body></html>")
+        val publication = (PublicationParser(PUBLICATION_ID, LocalPublicationFormat.EPUB, source).parse() as PublicationParseResult.Ready).publication
+        val section = publication.sections.single()
+        val identity = DocumentIdentity(BookIdentity.Local(PUBLICATION_ID), section.contentId, publication.contentRevision)
+        val resources = publication.resources
+        val error = runCatching { publication.loadSection(section.contentId, identity, segments = 1..1) }
+            .exceptionOrNull() as PublicationParseException
+        assertEquals(PublicationFailureCode.MISSING_ANCHOR, error.code)
+        assertEquals(resources, publication.resources)
+        source.openedEntries.clear()
+        val cancellation = CancellationException("cancelled-segment")
+        val cancelled = runCatching {
+            publication.loadSection(section.contentId, identity, cancelled = {
+                if ("OEBPS/Images/later.png" in source.openedEntries) throw cancellation
+            }, segments = 1..1)
+        }.exceptionOrNull()
+        assertSame(cancellation, cancelled)
+        assertEquals(resources, publication.resources)
+        assertEquals(listOf("image:0:0"), publication.loadSection(section.contentId, identity).blocks.map { it.blockId })
+    }
+
+    @Test
+    fun archive_and_section_cancellation_propagate_without_corruption_or_partial_commit() {
+        val source = epubSource(3)
+        val cancellation = CancellationException("cancelled-directory")
+        var closed = false
+        val cancelledSource = object : PublicationSource by source {
+            override fun openArchive(): PublicationZipArchive {
+                val archive = source.openArchive()
+                return object : PublicationZipArchive by archive {
+                    override fun entries(): Sequence<PublicationZipEntry> = sequence { throw cancellation }
+                    override fun close() { closed = true; archive.close() }
+                }
+            }
+        }
+        assertSame(cancellation, runCatching { PublicationParser(PUBLICATION_ID, LocalPublicationFormat.EPUB, cancelledSource).parse() }.exceptionOrNull())
+        assertTrue(closed)
+        val publication = (PublicationParser(PUBLICATION_ID, LocalPublicationFormat.EPUB, source).parse() as PublicationParseResult.Ready).publication
+        val section = publication.sections.first()
+        val identity = DocumentIdentity(BookIdentity.Local(PUBLICATION_ID), section.contentId, publication.contentRevision)
+        source.openedEntries.clear()
+        assertSame(cancellation, runCatching {
+            publication.loadSection(section.contentId, identity, cancelled = {
+                if (source.openedEntries.any { it.startsWith("OEBPS/Text/") }) throw cancellation
+            })
+        }.exceptionOrNull())
+        assertTrue(publication.loadSection(section.contentId, identity).blocks.isNotEmpty())
+    }
+
+    @Test
+    fun legacy_v1_fixed_admission_retains_existing_exact_pages_and_rewrites_compatibly() {
+        val source = fixedImageSource()
+        val parser = PublicationParser(PUBLICATION_ID, LocalPublicationFormat.EPUB, source)
+        val publication = (parser.parse() as PublicationParseResult.Ready).publication
+        val section = publication.sections.single()
+        val identity = DocumentIdentity(BookIdentity.Local(PUBLICATION_ID), section.contentId, publication.contentRevision)
+        val pair = publication.loadSection(section.contentId, identity, segments = 0..1)
+        val catalog = checkNotNull(publication.admissionRecord?.epub)
+        val ids = catalog.contentIdByPath.values.toList()
+        val firstAlias = checkNotNull(publication.tableOfContents.first().fragment)
+        val secondAlias = checkNotNull(publication.tableOfContents.first().children.single().fragment)
+        val fixed = EpubPublicationParser.FixedImageSequence(section.contentId, pair.blocks.filterIsInstance<ReaderBlock.Image>(), pair.anchors,
+            linkedMapOf(ids[0] to EpubPublicationParser.FixedSectionTarget("page:0:0", mapOf("opening" to firstAlias)),
+                ids[1] to EpubPublicationParser.FixedSectionTarget("page:1:0", mapOf("scene" to secondAlias))))
+        val legacy = PublicationAdmissionRecord(PUBLICATION_ID, LocalPublicationFormat.EPUB, source.sha256, source.sizeBytes,
+            publication.contentRevision, PublicationCompatibilityReport(PublicationCompatibilityLevel.SUPPORTED, emptyList()),
+            epub = catalog.copy(sections = listOf(section.copy(anchors = pair.anchors)), plans = mapOf(ids.first() to catalog.plans.getValue(ids.first())),
+                fixedSequence = fixed, lazySections = false, segmentByFragment = emptyMap()))
+        val decoded = PublicationAdmissionCodec.read(ByteArrayInputStream(legacyBytes(legacy, 1))) {}
+        source.openedEntries.clear()
+        val reopened = parser.openAdmitted(decoded)
+        assertTrue(reopened.sectionSegments.isEmpty())
+        assertEquals(pair, reopened.loadSection(section.contentId, identity))
+        assertEquals(listOf("mimetype"), source.openedEntries)
+        assertEquals(publication.contentRevision, reopened.contentRevision)
+        val rewritten = ByteArrayOutputStream()
+        PublicationAdmissionCodec.write(decoded, rewritten) {}
+        val migrated = PublicationAdmissionCodec.read(ByteArrayInputStream(rewritten.toByteArray())) {}
+        assertEquals(pair, parser.openAdmitted(migrated).loadSection(section.contentId, identity))
+    }
+
+    @Test
+    fun lazy_fixed_windows_preserve_canonical_pages_fragments_direction_and_dual_pair_input() {
+        val source = fixedImageSource()
         val parser = PublicationParser(PUBLICATION_ID, LocalPublicationFormat.EPUB, source)
         val admitted = (parser.parse() as PublicationParseResult.Ready).publication
+        assertTrue(source.openedEntries.none { it.startsWith("OEBPS/Text/") })
+        assertEquals(2, admitted.sectionSegments.size)
         val bytes = ByteArrayOutputStream()
         PublicationAdmissionCodec.write(checkNotNull(admitted.admissionRecord), bytes) {}
         val record = PublicationAdmissionCodec.read(ByteArrayInputStream(bytes.toByteArray())) {}
+        val legacy = PublicationAdmissionCodec.read(ByteArrayInputStream(legacyBytes(record, 2))) {}
+        source.openedEntries.clear()
+        val legacyReopened = parser.openAdmitted(legacy)
+        assertEquals(listOf("mimetype"), source.openedEntries)
+        val legacyFirst = legacyReopened.tableOfContents.first()
+        val legacySecond = legacyFirst.children.single()
+        assertFalse(legacyFirst.titleIsAuthored)
+        assertFalse(legacySecond.titleIsAuthored)
+        assertEquals(admitted.tableOfContents.first().title, legacyFirst.title)
+        assertEquals(admitted.tableOfContents.first().fragment, legacyFirst.fragment)
+        assertEquals(admitted.tableOfContents.first().children.single().title, legacySecond.title)
+        assertEquals(admitted.tableOfContents.first().children.single().fragment, legacySecond.fragment)
+        val rewrittenLegacy = ByteArrayOutputStream()
+        PublicationAdmissionCodec.write(legacy, rewrittenLegacy) {}
+        val retainedLegacy = PublicationAdmissionCodec.read(ByteArrayInputStream(rewrittenLegacy.toByteArray())) {}
+        assertEquals(legacyReopened.tableOfContents, parser.openAdmitted(retainedLegacy).tableOfContents)
         source.openedEntries.clear()
         val reopened = parser.openAdmitted(record)
         assertEquals(listOf("mimetype"), source.openedEntries)
@@ -55,11 +278,25 @@ class PublicationParserBehaviorTest {
         val section = reopened.sections.single()
         val identity = DocumentIdentity(BookIdentity.Local(PUBLICATION_ID), section.contentId, reopened.contentRevision)
         val document = reopened.loadSection(section.contentId, identity)
-        assertEquals(listOf("image:0:0", "image:1:0"), document.blocks.map { it.blockId })
+        assertEquals(listOf("image:0:0"), document.blocks.map { it.blockId })
         assertEquals(ReaderReadingDirection.RTL, document.readingDirection)
-        assertTrue(document.anchors.keys.containsAll(listOf("page:0:0", "page:1:0")))
-        assertEquals(admitted.loadSection(section.contentId, identity), document)
-        assertEquals(listOf("mimetype"), source.openedEntries)
+        assertTrue(document.anchors.keys.contains("page:0:0"))
+        assertEquals(listOf("mimetype", "OEBPS/Text/chapter-01.xhtml"), source.openedEntries)
+        source.openedEntries.clear()
+        val pair = reopened.loadSection(section.contentId, identity, segments = 0..1)
+        assertEquals(listOf("image:0:0", "image:1:0"), pair.blocks.map { it.blockId })
+        assertEquals(ReaderDocumentPresentation.FIXED_IMAGE, pair.presentation)
+        assertEquals(listOf("OEBPS/Text/chapter-01.xhtml", "OEBPS/Text/chapter-02.xhtml"), source.openedEntries)
+        assertTrue(pair.anchors.keys.containsAll(listOf("page:0:0", "page:1:0")))
+        val first = reopened.tableOfContents.first()
+        val second = first.children.single()
+        assertNotNull(pair.targetForAnchor(checkNotNull(first.fragment)))
+        assertNotNull(pair.targetForAnchor(checkNotNull(second.fragment)))
+        assertEquals(0, reopened.segmentForTarget(fragment = first.fragment))
+        assertEquals(1, reopened.segmentForTarget(fragment = second.fragment))
+        assertEquals(1, reopened.segmentForTarget(blockId = "image:1:0"))
+        assertEquals(pair.identity, document.identity)
+        assertEquals(admitted.loadSection(section.contentId, identity, segments = 0..1), pair)
     }
 
     @Test
@@ -96,7 +333,8 @@ class PublicationParserBehaviorTest {
             source.openedEntries.clear()
             val document = reopened.loadSection(section.contentId, identity)
             assertEquals(listOf("OEBPS/Text/chapter-02.xhtml"), source.openedEntries)
-            assertEquals(section.anchors["scene"], document.targetForAnchor("scene"))
+            assertTrue(section.anchors.isEmpty())
+            assertNotNull(document.targetForAnchor("scene"))
             assertEquals(admitted.loadSection(section.contentId, identity), document)
         }
     }
@@ -113,7 +351,7 @@ class PublicationParserBehaviorTest {
             assertEquals(2, publication.sections.size)
             assertEquals("第一章", publication.tableOfContents.first().title)
             assertEquals("第二章", publication.tableOfContents.first().children.single().title)
-            assertTrue(publication.sections.first().anchors.keys.containsAll(listOf("opening", "note")))
+            assertTrue(publication.sections.all { it.anchors.isEmpty() })
             assertNotNull(publication.metadata.cover)
 
             val firstSection = publication.sections.first()
@@ -121,6 +359,7 @@ class PublicationParserBehaviorTest {
                 firstSection.contentId,
                 DocumentIdentity(BookIdentity.Local(PUBLICATION_ID), firstSection.contentId, publication.contentRevision),
             )
+            assertTrue(document.anchors.keys.containsAll(listOf("opening", "note")))
             assertTrue(document.blocks.any { it is ReaderBlock.Heading })
             assertTrue(document.blocks.any { it is ReaderBlock.Image })
             assertTrue(document.blocks.any { it is ReaderBlock.Listing })
@@ -143,7 +382,7 @@ class PublicationParserBehaviorTest {
                 secondSection.contentId,
                 DocumentIdentity(BookIdentity.Local(PUBLICATION_ID), secondSection.contentId, publication.contentRevision),
             )
-            assertEquals(secondSection.anchors["scene"], second.targetForAnchor("scene"))
+            assertNotNull(second.targetForAnchor("scene"))
         }
     }
 
@@ -259,6 +498,71 @@ class PublicationParserBehaviorTest {
             PublicationParser(PUBLICATION_ID, LocalPublicationFormat.EPUB, source).parse()
         }.exceptionOrNull() as PublicationParseException
         assertEquals(expected, error.code)
+    }
+
+    private fun fixedImageSource(): MemorySource {
+        val source = epubSource(3)
+        val opf = source.archiveEntries.single { it.first == "OEBPS/package.opf" }.second.toString(StandardCharsets.UTF_8)
+            .replace("<metadata>", "<metadata><meta property=\"rendition:layout\">pre-paginated</meta>")
+            .replace("<spine>", "<spine page-progression-direction=\"rtl\">")
+        return source.replace("OEBPS/package.opf", opf)
+            .replace("OEBPS/Text/chapter-01.xhtml", "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><img id=\"opening\" src=\"../Images/cover.png\" alt=\"page one\"/></body></html>")
+            .replace("OEBPS/Text/chapter-02.xhtml", "<html xmlns=\"http://www.w3.org/1999/xhtml\"><body><img id=\"scene\" src=\"../Images/cover.png\" alt=\"page two\"/></body></html>")
+    }
+
+    private fun MemorySource.withDirectory(directory: List<PublicationZipEntry>): PublicationSource = object : PublicationSource by this {
+        override fun openArchive(): PublicationZipArchive {
+            val archive = this@withDirectory.openArchive()
+            return object : PublicationZipArchive by archive { override fun entries() = directory.asSequence() }
+        }
+    }
+
+    /** Encode released layouts without the current display-provenance bytes. */
+    private fun legacyBytes(record: PublicationAdmissionRecord, version: Int): ByteArray {
+        require(version in 1..2)
+        val output = ByteArrayOutputStream()
+        PublicationAdmissionCodec.write(record, output) {}
+        val payload = output.toByteArray().let { it.copyOf(it.size - 32) }
+        val source = ByteArrayInputStream(payload)
+        val input = DataInputStream(source)
+        val omitted = HashSet<Int>()
+        fun skipString() { input.readFully(ByteArray(input.readInt())) }
+        fun skipOptional() { if (input.readBoolean()) skipString() }
+        input.readInt(); input.readInt()
+        repeat(3) { skipString() }
+        input.readLong()
+        repeat(3) { skipString() }
+        assertEquals(0, input.readInt())
+        skipString()
+        repeat(input.readInt()) { repeat(3) { skipString() }; skipOptional(); skipOptional() }
+        val marker = payload.size - source.available()
+        if (version == 1) omitted += marker
+        input.readBoolean()
+        repeat(2) { skipString() }
+        repeat(input.readInt()) { skipString() }
+        skipOptional(); skipOptional()
+        when (input.readUnsignedByte()) {
+            0 -> Unit
+            1 -> repeat(4) { skipString() }
+            2 -> skipString()
+            else -> error("Unexpected cover reference")
+        }
+        fun skipToc() {
+            repeat(input.readInt()) {
+                skipString(); skipString(); skipOptional()
+                omitted += payload.size - source.available()
+                input.readBoolean()
+                skipToc()
+            }
+        }
+        skipToc()
+        if (version == 1) {
+            assertTrue(checkNotNull(record.epub).segmentByFragment.isEmpty())
+            omitted += payload.size - 4 until payload.size
+        }
+        val legacy = payload.filterIndexed { index, _ -> index !in omitted }.toByteArray()
+        ByteBuffer.wrap(legacy).putInt(4, version)
+        return legacy + MessageDigest.getInstance("SHA-256").digest(legacy)
     }
 
     private fun epubSource(version: Int, extra: List<Pair<String, ByteArray>> = emptyList()): MemorySource {

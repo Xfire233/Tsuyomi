@@ -24,8 +24,10 @@ import org.tsuyomi.shared.backup.ImportPlan
 import org.tsuyomi.shared.backup.TransferBook
 import org.tsuyomi.shared.librarydomain.LibraryBook
 import org.tsuyomi.shared.librarydomain.ProgressWriteResult
+import org.tsuyomi.shared.librarydomain.ReadingProgress
 import org.tsuyomi.shared.backup.TransferProgress
 import org.tsuyomi.shared.locator.DocumentIdentity
+import org.tsuyomi.shared.locator.LocatorPrecision
 import org.tsuyomi.shared.locator.ReaderLocator
 import org.tsuyomi.shared.locator.bookmarkPositionKey
 import org.tsuyomi.shared.model.BookIdentity
@@ -40,6 +42,77 @@ class RoomReadingProgressInstrumentedTest {
 
     @After
     fun closeDatabase() = fixture.close()
+
+    @Test
+    fun mountedForumObservationRejectsFinalAdmissionAndRollsBackBothProgressAndVisit() = runBlocking {
+        val identity = BookIdentity.Remote("fixture.forum.reader", "atomic-observation")
+        repository.saveBook(LibraryBook(identity, "Forum", Instant.EPOCH, Instant.EPOCH))
+        val at = Instant.parse("2026-10-12T00:00:00Z")
+        val incoming = progress(identity, "owner-chapter-1", 42, 0.2, at)
+        var admissions = 0
+        val error = runCatching {
+            repository.saveMountedReaderProgress(incoming, at) {
+                admissions++
+                // 1 outer, 2/3 progress, 4/5 visit, 6 final combined transaction precommit.
+                if (admissions == 6) throw java.util.concurrent.CancellationException("Forum document retired before commit")
+            }
+        }.exceptionOrNull()
+        assertTrue(error is java.util.concurrent.CancellationException)
+        assertEquals(6, admissions)
+        assertEquals(null, repository.progress(identity))
+        assertTrue(repository.readerHistoryEntries().isEmpty())
+    }
+
+    @Test
+    fun mountedForumMetadataReadWriteAndFinalRetirementRollBackInsertOrUpdateWithProgressAndVisit() = runBlocking {
+        val at = Instant.parse("2026-10-13T00:00:00Z")
+        for (existing in listOf(false, true)) for (retireAt in listOf(2, 3, 8)) {
+            val identity = BookIdentity.Remote("fixture.forum.reader", "metadata-$existing-$retireAt")
+            val before = if (existing) LibraryBook(identity, "Retained title", Instant.EPOCH, Instant.EPOCH) else null
+            before?.let { repository.saveBook(it) }
+            var admissions = 0
+            val error = runCatching {
+                repository.saveMountedReaderProgress(progress(identity, "thread-page-2", 42, 0.2, at), at,
+                    preserveExact = true, bookMetadata = { current ->
+                        assertEquals(before, current)
+                        (current ?: LibraryBook(identity, "New title", at, at)).copy(title = "Incoming title", metadataUpdatedAt = at)
+                    }) {
+                    // Admission 2 follows metadata lookup, 3 metadata write, 8 the combined transaction's last DAO suspension.
+                    if (++admissions == retireAt) throw java.util.concurrent.CancellationException("Mounted metadata retired")
+                }
+            }.exceptionOrNull()
+            assertTrue(error is java.util.concurrent.CancellationException)
+            assertEquals(retireAt, admissions)
+            assertEquals(before, repository.book(identity))
+            assertEquals(null, repository.progress(identity))
+            assertTrue(repository.readerHistoryEntries().isEmpty())
+        }
+    }
+
+    @Test
+    fun optionalProgressAndVisitPrecommitAdmissionRejectsAfterDaoWrite() = runBlocking {
+        val identity = BookIdentity.Remote("fixture.forum.reader", "optional-admission")
+        repository.saveBook(LibraryBook(identity, "Forum", Instant.EPOCH, Instant.EPOCH))
+        val at = Instant.parse("2026-10-12T00:00:00Z")
+        var progressAdmissions = 0
+        assertTrue(runCatching {
+            repository.saveProgress(progress(identity, "thread-page-1", 3, 0.1, at)) {
+                if (++progressAdmissions == 2) throw java.util.concurrent.CancellationException("Progress retired")
+            }
+        }.exceptionOrNull() is java.util.concurrent.CancellationException)
+        var visitAdmissions = 0
+        assertTrue(runCatching {
+            repository.recordReaderVisit(identity, at) {
+                if (++visitAdmissions == 2) throw java.util.concurrent.CancellationException("Visit retired")
+            }
+        }.exceptionOrNull() is java.util.concurrent.CancellationException)
+        assertEquals(null, repository.progress(identity))
+        assertTrue(repository.readerHistoryEntries().isEmpty())
+        assertEquals(ProgressWriteResult.APPLIED, repository.saveMountedReaderProgress(
+            progress(identity, "thread-page-1", 3, 0.1, at), at) { })
+        assertEquals(3, repository.progress(identity)?.locator?.characterOffset)
+        assertEquals(listOf(identity), repository.readerHistoryEntries().map { it.book.identity })
+    }
     @Test
     fun newerSemanticProgressWinsEvenWhenItMovesBackwardsAndTimestampTiesKeepExisting() = runBlocking {
         val identity = BookIdentity.Remote("fixture.source", "book-42")
@@ -61,6 +134,46 @@ class RoomReadingProgressInstrumentedTest {
         assertEquals(100, stored.locator.characterOffset)
         assertEquals(0.1, stored.locator.bookProgress!!, 0.0)
         assertEquals(laterAt, stored.updatedAt)
+    }
+
+    @Test
+    fun mountedForumDecorationKeepsExactBodyButFirstDegradedCaptureAndNewExactBodyRemainWritable() = runBlocking {
+        val identity = BookIdentity.Remote("fixture.forum", "precision-retention")
+        repository.saveBook(LibraryBook(identity, "Forum body", Instant.EPOCH, Instant.EPOCH))
+        val at = Instant.parse("2026-10-12T00:00:00Z")
+        val bodyDigest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest("Stable canonical forum body for precision retention".toByteArray())
+            .joinToString("") { "%02x".format(it) }
+        val initialDegraded = ReadingProgress(identity, ReaderLocator(DocumentIdentity(identity, "thread-page-1"),
+            blockId = "post-owner", chapterProgress = 0.0, capturedAt = at))
+        assertEquals(LocatorPrecision.DEGRADED, initialDegraded.locator.precision)
+        assertEquals(ProgressWriteResult.APPLIED,
+            repository.saveMountedReaderProgress(initialDegraded, at, preserveExact = true) {})
+        val exact = progress(identity, "thread-page-1", 17, 0.1, at.plusSeconds(1)).let {
+            it.copy(locator = it.locator.copy(textAnchorDigest = bodyDigest))
+        }
+        assertEquals(LocatorPrecision.EXACT, exact.locator.precision)
+        assertEquals(ProgressWriteResult.APPLIED,
+            repository.saveMountedReaderProgress(exact, null, preserveExact = true) {})
+        val decoration = ReadingProgress(identity, initialDegraded.locator.copy(capturedAt = at.plusSeconds(2)))
+        assertEquals(ProgressWriteResult.KEPT_EXISTING,
+            repository.saveMountedReaderProgress(decoration, null, preserveExact = true) {})
+        assertEquals(exact, repository.progress(identity))
+        assertTrue(runCatching {
+            repository.saveMountedReaderProgress(decoration.copy(updatedAt = at), null, preserveExact = true) {}
+        }.isFailure)
+        assertEquals(exact, repository.progress(identity))
+        val nextBody = progress(identity, "thread-page-2", 5, 0.2, at.plusSeconds(3)).let {
+            it.copy(locator = it.locator.copy(textAnchorDigest = bodyDigest))
+        }
+        assertEquals(LocatorPrecision.EXACT, nextBody.locator.precision)
+        assertEquals(ProgressWriteResult.APPLIED,
+            repository.saveMountedReaderProgress(nextBody, null, preserveExact = true) {})
+        assertEquals(nextBody, repository.progress(identity))
+        // Non-forum callers retain their existing deliberate degraded-progress semantics.
+        val legacyDegraded = ReadingProgress(identity, decoration.locator.copy(capturedAt = at.plusSeconds(4)))
+        assertEquals(ProgressWriteResult.APPLIED, repository.saveMountedReaderProgress(legacyDegraded, null) {})
+        assertEquals(legacyDegraded, repository.progress(identity))
     }
 
     @Test
@@ -163,7 +276,7 @@ class RoomReadingProgressInstrumentedTest {
     }
 
     @Test
-    fun importReplacesInvalidProgressAndDisablesEveryRemoteAddPolicy() = runBlocking {
+    fun importReplacesInvalidProgressWithoutChangingSourcePreferences() = runBlocking {
         val identity = BookIdentity.Remote("fixture.source", "import-progress")
         val invalidTimestamp = Instant.parse("2099-01-01T00:00:00Z")
         val importedAt = Instant.parse("2026-08-09T00:00:00Z")
@@ -186,7 +299,7 @@ class RoomReadingProgressInstrumentedTest {
         )
         listOf("fixture.source", "other.source").forEach { sourceId ->
             repository.saveSourceRemotePolicy(
-                SourceRemotePolicy(sourceId, "publisher", "capability-$sourceId", "https://example.invalid", true, false),
+                SourceRemotePolicy(sourceId, "publisher", "capability-$sourceId", "https://example.invalid"),
             )
         }
         val plan = ImportPlan(
@@ -215,7 +328,7 @@ class RoomReadingProgressInstrumentedTest {
         assertEquals(importedAt, stored.updatedAt)
         assertEquals(setOf("imported-chapter-2", "imported-chapter-5"), repository.completedChapterIds(identity))
         listOf("fixture.source", "other.source").forEach { sourceId ->
-            assertFalse(requireNotNull(repository.sourceRemotePolicy(sourceId)).addWritebackEnabled)
+            assertTrue(requireNotNull(repository.sourceRemotePolicy(sourceId)).sourceEnabled)
         }
     }
 

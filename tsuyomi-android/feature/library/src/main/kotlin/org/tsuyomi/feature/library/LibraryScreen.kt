@@ -22,12 +22,18 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import org.tsuyomi.core.ui.components.TsuyomiCheckboxRow
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.State
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -78,8 +84,35 @@ data class LibraryMirrorShortcut(
     val sourceId: String,
     val targetId: String?,
     val label: String,
-    val count: Int,
+    val count: Int?,
     val frozen: Boolean,
+    val dropUnavailableReason: String? = null,
+    val icon: ImageVector? = null,
+)
+
+enum class LocalRemoveScope {
+    ROOT_SHELF,
+    MANUAL_COLLECTION,
+    READ_LATER,
+}
+
+data class BatchUnfavoriteEligibility(
+    val sourceId: String,
+    val sourceName: String,
+    val accountLabel: String?,
+    val count: Int,
+)
+
+data class BatchUnfavoriteReport(
+    val sourceId: String,
+    val sourceName: String,
+    val durableOwner: String,
+    val ownerGeneration: String,
+    val localProcessed: List<String>,
+    val remoteConfirmed: List<String>,
+    val remoteUnresolved: List<String>,
+    val notAttempted: List<String>,
+    val stopReason: String? = null,
 )
 
 data class LibraryUiState(
@@ -174,6 +207,7 @@ fun LibraryScreen(
     modifier: Modifier = Modifier,
     currentCollectionId: String? = null,
     primaryTabStates: Map<SystemLibraryFilter, LibraryUiState> = emptyMap(),
+    topBar: (@Composable (SystemLibraryFilter) -> Unit)? = null,
     onSelectTab: suspend (SystemLibraryFilter) -> Unit = {},
     onOpenCollection: (LibraryCollection) -> Unit,
     onOpenBook: (LibraryEntry) -> Unit,
@@ -190,6 +224,8 @@ fun LibraryScreen(
     onLongPressCollection: (String) -> Unit = {},
     onToggleCollectionSelection: (String) -> Unit = {},
     onDropBooks: (LibraryDragPayload, LibraryDropDestination) -> Unit = { _, _ -> },
+    onDropRejected: ((String) -> Unit)? = null,
+    onDismissRefreshFailure: ((String) -> Unit)? = null,
     reorderEnabled: Boolean = false,
     onDismissSelectionDialog: () -> Unit = {},
     onCreateCollectionFromSelection: (String) -> Unit = {},
@@ -201,6 +237,11 @@ fun LibraryScreen(
     deletionSubtree: Boolean = false,
     onDeletionPolicyChange: (Boolean) -> Unit = {},
     onRemoveSelection: () -> Unit = {},
+    onRemoveSelectionWithRemote: ((Boolean) -> Unit)? = null,
+    batchUnfavoriteEligibility: BatchUnfavoriteEligibility? = null,
+    batchUnfavoriteReport: BatchUnfavoriteReport? = null,
+    onDismissBatchUnfavoriteReport: () -> Unit = {},
+    batchUnfavoriteInFlight: Boolean = false,
     onViewportChanged: (LibraryViewport) -> Unit = {},
     onViewportSettled: suspend (Int, Int) -> Unit = { _, _ -> },
     coverState: @Composable (LibraryEntry) -> CoverUiState = { entry ->
@@ -211,19 +252,27 @@ fun LibraryScreen(
     onIgnoreUpdate: suspend (org.tsuyomi.shared.librarydomain.UnresolvedUpdate) -> org.tsuyomi.shared.librarydomain.UpdateUndo? = { null },
     onUndoUpdate: suspend (org.tsuyomi.shared.librarydomain.UpdateUndo) -> Unit = {},
 ) {
-    when {
-        state.loading -> StateView(TsuyomiStateKind.LOADING, stringResource(R.string.library_loading), modifier = modifier)
-        state.failure != null -> StateView(
-            TsuyomiStateKind.ERROR,
-            stringResource(R.string.library_load_failed),
-            message = state.failure,
-            actionLabel = stringResource(R.string.library_retry),
-            onAction = onRetry,
-            modifier = modifier,
-        )
-        else -> LibraryPresentation(
-            state = state,
-            primaryTabStates = primaryTabStates,
+    val selectedTab = state.filter.takeIf { it in SystemLibraryFilter.primaryTabs } ?: SystemLibraryFilter.ALL
+    var pagerTabSource by remember { mutableStateOf<State<SystemLibraryFilter>?>(null) }
+    val body: @Composable (Modifier) -> Unit = { contentModifier ->
+        when {
+            state.loading -> StateView(
+                TsuyomiStateKind.LOADING,
+                stringResource(R.string.library_loading),
+                modifier = contentModifier,
+            )
+            state.failure != null -> StateView(
+                TsuyomiStateKind.ERROR,
+                stringResource(R.string.library_load_failed),
+                message = state.failure,
+                actionLabel = stringResource(R.string.library_retry),
+                onAction = onRetry,
+                modifier = contentModifier,
+            )
+            else -> LibraryPresentation(
+                state = state,
+                onDisplayedTabSourceChanged = { pagerTabSource = it },
+                primaryTabStates = primaryTabStates,
             collections = collections,
             currentCollectionId = currentCollectionId,
             showNavigationNodes = showNavigationNodes,
@@ -250,14 +299,29 @@ fun LibraryScreen(
             onUndoUpdate = onUndoUpdate,
             onToggleCollectionSelection = onToggleCollectionSelection,
             onDropBooks = onDropBooks,
+            onDropRejected = onDropRejected,
+            onDismissRefreshFailure = onDismissRefreshFailure,
             reorderEnabled = reorderEnabled,
             onIgnoreUpdate = onIgnoreUpdate,
             onViewportChanged = onViewportChanged,
             onViewportSettled = onViewportSettled,
             coverState = coverState,
             onCoverVisibility = onCoverVisibility,
-            modifier = modifier,
-        )
+                modifier = contentModifier,
+            )
+        }
+    }
+    if (topBar == null) {
+        body(modifier)
+    } else {
+        Column(modifier) {
+            LibraryTopBarSlot(
+                topBar = topBar,
+                selectedTab = selectedTab,
+                pagerTabSource = pagerTabSource.takeIf { !state.loading && state.failure == null && showNavigationNodes },
+            )
+            body(Modifier.weight(1f).fillMaxWidth())
+        }
     }
     LibrarySelectionDialogs(
         state = state,
@@ -270,9 +334,30 @@ fun LibraryScreen(
         deletionConfirmEnabled = deletionConfirmEnabled,
         deletionSubtree = deletionSubtree,
         onDeletionPolicyChange = onDeletionPolicyChange,
+        currentCollectionId = currentCollectionId,
         onAddToCollection = onAddSelectionToCollection,
-        onRemove = onRemoveSelection,
+        onRemove = { alsoRemote ->
+            if (onRemoveSelectionWithRemote != null) onRemoveSelectionWithRemote(alsoRemote)
+            else onRemoveSelection()
+        },
+        batchUnfavoriteEligibility = batchUnfavoriteEligibility,
+        batchUnfavoriteInFlight = batchUnfavoriteInFlight,
     )
+    if (batchUnfavoriteReport != null) {
+        BatchUnfavoriteReportDialog(
+            report = batchUnfavoriteReport,
+            onDismiss = onDismissBatchUnfavoriteReport,
+        )
+    }
+}
+
+@Composable
+private fun LibraryTopBarSlot(
+    topBar: @Composable (SystemLibraryFilter) -> Unit,
+    selectedTab: SystemLibraryFilter,
+    pagerTabSource: State<SystemLibraryFilter>?,
+) {
+    topBar(pagerTabSource?.value ?: selectedTab)
 }
 
 @Composable
@@ -287,8 +372,11 @@ private fun LibrarySelectionDialogs(
     deletionConfirmEnabled: Boolean,
     deletionSubtree: Boolean,
     onDeletionPolicyChange: (Boolean) -> Unit,
+    currentCollectionId: String?,
     onAddToCollection: (String) -> Unit,
-    onRemove: () -> Unit,
+    onRemove: (Boolean) -> Unit,
+    batchUnfavoriteEligibility: BatchUnfavoriteEligibility?,
+    batchUnfavoriteInFlight: Boolean = false,
 ) {
     when (state.selectionDialog) {
         LibrarySelectionDialog.CREATE_COLLECTION -> {
@@ -352,18 +440,53 @@ private fun LibrarySelectionDialogs(
         LibrarySelectionDialog.CONFIRM_REMOVE -> {
             val selectingCollections = deletionFolderCount != null || state.selectionKind == LibrarySelectionKind.COLLECTION
             val eInk = LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK
-            val deletionCopy = if (selectingCollections) {
-                if (deletionFolderCount == null) stringResource(R.string.collection_delete_loading)
+            val currentCollection = currentCollectionId?.let { id -> collections.firstOrNull { it.collectionId == id } }
+            val removeScope = when {
+                currentCollection?.kind == CollectionKind.MANUAL -> LocalRemoveScope.MANUAL_COLLECTION
+                state.filter == SystemLibraryFilter.READ_LATER -> LocalRemoveScope.READ_LATER
+                else -> LocalRemoveScope.ROOT_SHELF
+            }
+            val bookCount = state.selectedBookIds.size
+            val eligibility = batchUnfavoriteEligibility?.takeIf { !selectingCollections && it.count == bookCount && it.count > 0 }
+            var alsoUnfavoriteRemote by rememberSaveable(
+                eligibility?.sourceId,
+                eligibility?.accountLabel,
+                eligibility?.count,
+                removeScope,
+            ) { mutableStateOf(false) }
+            val deletionTitle = when {
+                selectingCollections -> stringResource(
+                    if (deletionSubtree) R.string.collection_delete_subtree_title else R.string.collection_delete_reparent_title,
+                )
+                removeScope == LocalRemoveScope.MANUAL_COLLECTION -> stringResource(R.string.library_remove_manual_title)
+                removeScope == LocalRemoveScope.READ_LATER -> stringResource(R.string.library_remove_read_later_title)
+                else -> stringResource(R.string.library_remove_root_title)
+            }
+            val deletionCopy = when {
+                selectingCollections -> if (deletionFolderCount == null) stringResource(R.string.collection_delete_loading)
                 else stringResource(R.string.collection_delete_preview, deletionFolderCount, deletionMembershipCount) + "\n" +
                     stringResource(if (deletionSubtree) R.string.collection_delete_subtree_consequence
                         else R.string.collection_delete_reparent_consequence)
-            } else "将处理 ${state.selectedBookIds.size} 本书。网站书架不会被修改。"
+                removeScope == LocalRemoveScope.MANUAL_COLLECTION -> stringResource(
+                    R.string.library_remove_manual_message,
+                    currentCollection?.title.orEmpty(),
+                    bookCount,
+                )
+                removeScope == LocalRemoveScope.READ_LATER -> stringResource(R.string.library_remove_read_later_message, bookCount)
+                else -> stringResource(R.string.library_remove_root_message, bookCount)
+            }
+            val disclosureText = eligibility?.let { info ->
+                val account = info.accountLabel?.takeIf(String::isNotBlank)
+                if (account != null) {
+                    stringResource(R.string.library_batch_unfavorite_disclosure_with_account, info.sourceName, account, info.count)
+                } else {
+                    stringResource(R.string.library_batch_unfavorite_disclosure, info.sourceName, info.count)
+                }
+            }
             TsuyomiDialog(
                 onDismissRequest = onDismiss,
-                title = if (selectingCollections) stringResource(
-                    if (deletionSubtree) R.string.collection_delete_subtree_title else R.string.collection_delete_reparent_title,
-                ) else "移除所选书籍？",
-                text = if (selectingCollections && eInk) null else deletionCopy,
+                title = deletionTitle,
+                text = if ((selectingCollections || eligibility != null) && eInk) null else deletionCopy,
                 body = {
                     if (selectingCollections) {
                         if (eInk) {
@@ -393,21 +516,89 @@ private fun LibrarySelectionDialogs(
                                 enabled = deletionConfirmEnabled || deletionMessage != null,
                             )
                         }
+                    } else if (eligibility != null && disclosureText != null) {
+                        val checkboxRow: @Composable () -> Unit = {
+                            val optionLabel = stringResource(R.string.library_batch_unfavorite_option)
+                            TsuyomiCheckboxRow(
+                                label = optionLabel,
+                                checked = alsoUnfavoriteRemote,
+                                onCheckedChange = { alsoUnfavoriteRemote = it },
+                                modifier = Modifier.fillMaxWidth().testTag("library-batch-unfavorite-checkbox"),
+                                labelContent = {
+                                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(optionLabel, style = MaterialTheme.typography.bodyLarge)
+                                        Text(
+                                            disclosureText,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                },
+                            )
+                        }
+                        if (eInk) {
+                            TsuyomiMeasuredPager(
+                                itemCount = 2,
+                                itemKey = { "remove-remote:$it" },
+                                modifier = Modifier.fillMaxWidth().weight(1f, fill = false).testTag("library-batch-unfavorite-pager"),
+                                fillViewport = false,
+                                itemContent = { index ->
+                                    if (index == 0) TsuyomiMeasuredTextPager(deletionCopy, fillViewport = false, alwaysShowPageControls = false)
+                                    else checkboxRow()
+                                },
+                            )
+                        } else {
+                            checkboxRow()
+                        }
                     }
                 },
                 confirmLabel = if (selectingCollections) stringResource(
                     if (deletionSubtree) R.string.collection_delete_subtree_confirm
                     else R.string.collection_delete_reparent_confirm,
                 ) else "移除",
-                onConfirm = onRemove,
-                confirmEnabled = !selectingCollections || (deletionFolderCount != null && deletionConfirmEnabled),
+                onConfirm = { onRemove(eligibility != null && alsoUnfavoriteRemote) },
+                confirmEnabled = if (selectingCollections) (deletionFolderCount != null && deletionConfirmEnabled) else !batchUnfavoriteInFlight,
                 dismissLabel = stringResource(R.string.collection_delete_cancel),
-                destructive = selectingCollections,
+                destructive = selectingCollections || (eligibility != null && alsoUnfavoriteRemote),
             )
         }
         null -> Unit
     }
 }
+
+@Composable
+private fun BatchUnfavoriteReportDialog(
+    report: BatchUnfavoriteReport,
+    onDismiss: () -> Unit,
+) {
+    val eInk = LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK
+    val sections = buildList {
+        report.stopReason?.takeIf(String::isNotBlank)?.let { add(it) }
+        add(formatBatchCategory(stringResource(R.string.library_batch_unfavorite_local_done, report.localProcessed.size), report.localProcessed))
+        add(formatBatchCategory(stringResource(R.string.library_batch_unfavorite_remote_confirmed, report.remoteConfirmed.size), report.remoteConfirmed))
+        add(formatBatchCategory(stringResource(R.string.library_batch_unfavorite_remote_unresolved, report.remoteUnresolved.size), report.remoteUnresolved))
+        add(formatBatchCategory(stringResource(R.string.library_batch_unfavorite_not_attempted, report.notAttempted.size), report.notAttempted))
+    }
+    val combined = sections.joinToString("\n\n")
+    TsuyomiDialog(
+        onDismissRequest = onDismiss,
+        title = "${stringResource(R.string.library_batch_unfavorite_report_title)} · ${report.sourceName}",
+        text = if (eInk) null else combined,
+        body = if (eInk) ({
+            TsuyomiMeasuredTextPager(
+                text = combined,
+                modifier = Modifier.fillMaxWidth().testTag("library-batch-unfavorite-report-pager"),
+                fillViewport = false,
+                alwaysShowPageControls = false,
+            )
+        }) else null,
+        dismissLabel = stringResource(R.string.library_batch_unfavorite_close),
+    )
+}
+
+private fun formatBatchCategory(heading: String, titles: List<String>): String =
+    if (titles.isEmpty()) "$heading：无"
+    else heading + "\n" + titles.joinToString("\n") { "• $it" }
 
 
 

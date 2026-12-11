@@ -55,6 +55,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import androidx.room.withTransaction
 import org.tsuyomi.core.preferences.LibraryPreferencesRepository
 import org.tsuyomi.core.preferences.LibraryRootNodePreference
 import org.tsuyomi.core.preferences.LibraryTabPresentationPreferences
@@ -519,9 +520,7 @@ class LibraryProductionJourneyInstrumentedTest {
             composeRule.onNodeWithContentDescription("搜索").performClick()
             waitForText("搜索书架")
             composeRule.onNode(hasSetTextAction()).performTextReplacement("深层规则-$id")
-            waitForText("深层规则-$id")
-            composeRule.onNode(hasText("深层规则-$id") and hasClickAction() and !hasSetTextAction())
-                .performClick()
+            openLibraryCollectionSearchResult("深层规则-$id")
             composeRule.onNodeWithContentDescription("更多操作").performClick()
             composeRule.onNodeWithText("编辑规则").performClick()
             waitForText("编辑智能收藏夹")
@@ -623,8 +622,7 @@ class LibraryProductionJourneyInstrumentedTest {
             composeRule.onNodeWithContentDescription("搜索").performClick()
             waitForText("搜索书架")
             composeRule.onNode(hasSetTextAction()).performTextReplacement(originalTitle)
-            waitForText(originalTitle)
-            composeRule.onNode(hasText(originalTitle) and hasClickAction() and !hasSetTextAction()).performClick()
+            openLibraryCollectionSearchResult(originalTitle)
             composeRule.onNodeWithContentDescription("更多操作").performClick()
             composeRule.onNodeWithText("编辑规则").performClick()
             composeRule.waitUntil(30_000) {
@@ -854,8 +852,7 @@ class LibraryProductionJourneyInstrumentedTest {
             composeRule.onNodeWithContentDescription("搜索").performClick()
             waitForText("搜索书架")
             composeRule.onNode(hasSetTextAction()).performTextReplacement(title)
-            waitForText(title)
-            composeRule.onNode(hasText(title) and hasClickAction() and !hasSetTextAction()).performClick()
+            openLibraryCollectionSearchResult(title)
             composeRule.onNodeWithContentDescription("更多操作").performClick()
             composeRule.onNodeWithText("编辑规则").performClick()
             composeRule.waitUntil(10_000) {
@@ -877,8 +874,7 @@ class LibraryProductionJourneyInstrumentedTest {
             composeRule.onNodeWithContentDescription("搜索").performClick()
             waitForText("搜索书架")
             composeRule.onNode(hasSetTextAction()).performTextReplacement(title)
-            waitForText(title)
-            composeRule.onNode(hasText(title) and hasClickAction() and !hasSetTextAction()).performClick()
+            openLibraryCollectionSearchResult(title)
             composeRule.onNodeWithContentDescription("更多操作").performClick()
             composeRule.onNodeWithText("编辑规则").performClick()
             composeRule.waitUntil(10_000) {
@@ -977,7 +973,7 @@ class LibraryProductionJourneyInstrumentedTest {
             waitForText("搜索书架")
             composeRule.onNode(hasSetTextAction()).performTextReplacement(title)
             waitForText("智能收藏夹")
-            composeRule.onNode(hasText(title) and hasClickAction() and !hasSetTextAction()).performClick()
+            openLibraryCollectionSearchResult(title)
             composeRule.waitUntil(10_000) {
                 composeRule.onAllNodesWithContentDescription("更多操作").fetchSemanticsNodes().isNotEmpty()
             }
@@ -1575,10 +1571,13 @@ class LibraryProductionJourneyInstrumentedTest {
 
     @Test
     fun mirror_roots_are_default_visible_while_remote_folders_stay_nested() = runBlocking {
-        val repository = (composeRule.activity.application as TsuyomiApplication).libraryRepository
+        val application = composeRule.activity.application as TsuyomiApplication
+        val repository = application.libraryRepository
         val original = libraryPreferences.preferences.first()
         val sourceId = "fixture.mirror.typed-root"
+        val durableOwner = "fixture-owner"
         val now = Instant.parse("2091-01-01T00:00:00Z")
+        check(sourceId !in repository.remoteMirrorSourceRoots())
         try {
             libraryPreferences.updateRootNodes(emptyList())
             libraryPreferences.clearWebsiteGroupingOverride(sourceId)
@@ -1599,11 +1598,16 @@ class LibraryProductionJourneyInstrumentedTest {
                         ),
                     ),
                     updatedAt = now,
+                    durableOwner = durableOwner,
                 ),
             )
             val controller = LibraryFlowController(repository, libraryPreferences)
+            controller.configureSourceMirrorSnapshots { requestedSource ->
+                if (requestedSource != sourceId) null
+                else repository.remoteMirrorSnapshot(sourceId, expectedDurableOwner = durableOwner)
+            }
             controller.configureInstalledMirrorRoots {
-                listOf(org.tsuyomi.feature.library.LibraryMirrorShortcut(sourceId, null, "测试网站", 0, false))
+                listOf(org.tsuyomi.feature.library.LibraryMirrorShortcut(sourceId, null, "测试网站", null, false))
             }
             controller.reload("failed")
 
@@ -1627,6 +1631,11 @@ class LibraryProductionJourneyInstrumentedTest {
             assertTrue(controller.isWebsiteGroupingEnabled(sourceId))
             assertEquals(1, controller.state.rootNodePlacements.count { it.id == rootId })
         } finally {
+            application.databaseForTesting.withTransaction {
+                val database = application.databaseForTesting.openHelper.writableDatabase
+                database.execSQL("DELETE FROM remote_mirror_targets WHERE source_id = ? AND durable_owner = ?", arrayOf(sourceId, durableOwner))
+                database.execSQL("DELETE FROM remote_mirror_bindings WHERE source_id = ? AND durable_owner = ?", arrayOf(sourceId, durableOwner))
+            }
             libraryPreferences.updateRootNodes(original.rootNodes)
             original.websiteGroupingBySource[sourceId]?.let { enabled ->
                 libraryPreferences.updateWebsiteGrouping(sourceId, enabled)
@@ -1860,14 +1869,20 @@ class LibraryProductionJourneyInstrumentedTest {
         val controller = LibraryFlowController(repository, libraryPreferences)
         val bitmap = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888)
         try {
-            controller.configureCoverRepository(
-                repository = object : CoverRepository {
+            controller.configureCoverRepositories(
+                provider = { sourceId -> LibraryCoverLease(SourceCoverCacheState(
+                    repository = object : CoverRepository {
+                    override suspend fun cacheForOffline(request: CoverRequest, commit: suspend (suspend () -> Unit) -> Unit) =
+                        throw AssertionError("Cover-only journey must not download Reader resources")
+                    override suspend fun readOffline(request: CoverRequest, admission: () -> Unit): CoverUiState.Ready? =
+                        throw AssertionError("Cover-only journey must not read Reader offline resources")
                     override fun cached(request: CoverRequest) = CoverUiState.Ready(bitmap)
                     override fun observe(request: CoverRequest) = flowOf(CoverUiState.Ready(bitmap))
-                },
-                sourceId = "fixture.cover",
-                packageRevision = "package-revision",
-                credentialRevision = "credential-revision",
+                    },
+                    sourceId = sourceId,
+                    packageRevision = "package-revision",
+                    credentialRevision = "credential-revision",
+                ), {}) },
                 scope = this,
                 localPublications = null,
                 publicationGeneration = 0L,
@@ -1904,10 +1919,16 @@ class LibraryProductionJourneyInstrumentedTest {
         val bitmap = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888)
         val secondObservationStarted = CompletableDeferred<Unit>()
         var observations = 0
+        val requests = mutableListOf<CoverRequest>()
         val coverRepository = object : CoverRepository {
+            override suspend fun cacheForOffline(request: CoverRequest, commit: suspend (suspend () -> Unit) -> Unit) =
+                throw AssertionError("Cover-only journey must not download Reader resources")
+            override suspend fun readOffline(request: CoverRequest, admission: () -> Unit): CoverUiState.Ready? =
+                throw AssertionError("Cover-only journey must not read Reader offline resources")
             override fun cached(request: CoverRequest): CoverUiState.Ready? = null
 
             override fun observe(request: CoverRequest): Flow<CoverUiState> = flow {
+                requests += request
                 observations += 1
                 if (observations == 1) {
                     emit(CoverUiState.Ready(bitmap))
@@ -1930,11 +1951,13 @@ class LibraryProductionJourneyInstrumentedTest {
             reconciliation = null,
         )
         try {
-            controller.configureCoverRepository(
-                repository = coverRepository,
-                sourceId = "fixture.cover",
-                packageRevision = "package",
-                credentialRevision = "credential",
+            controller.configureCoverRepositories(
+                provider = { sourceId -> LibraryCoverLease(SourceCoverCacheState(
+                    repository = coverRepository,
+                    sourceId = sourceId,
+                    packageRevision = "package",
+                    credentialRevision = "credential",
+                ), {}) },
                 scope = this,
                 localPublications = null,
                 publicationGeneration = 0L,
@@ -1950,8 +1973,95 @@ class LibraryProductionJourneyInstrumentedTest {
             val retained = controller.coverState(entry)
             assertTrue(retained is CoverUiState.StaleReady)
             assertSame(bitmap, (retained as CoverUiState.StaleReady).bitmap)
-        } finally {
+
+            val replacement = entry.copy(book = entry.book.copy(
+                coverUrl = "https://example.com/replacement.png",
+                canonicalUrl = "https://example.com/book/replacement"))
             controller.setCoverVisible(entry, false)
+            controller.setCoverVisible(replacement, true)
+            yield()
+            assertTrue(controller.coverState(replacement) is CoverUiState.Loading)
+            assertEquals(replacement.book.coverUrl, requests.last().transportUrl)
+            assertEquals(replacement.book.canonicalUrl, requests.last().referrerUrl)
+        } finally {
+            controller.closeCoverRepositories()
+            bitmap.recycle()
+        }
+    }
+
+    @Test
+    fun library_covers_use_visible_books_own_sources_and_release_retired_leases() = runBlocking {
+        val repository = (composeRule.activity.application as TsuyomiApplication).libraryRepository
+        val controller = LibraryFlowController(repository, libraryPreferences)
+        val bitmap = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888)
+        val requests = mutableListOf<CoverRequest>()
+        val acquired = mutableListOf<String>()
+        val closed = mutableListOf<String>()
+        val cancelled = mutableListOf<String>()
+        val enabled = mutableSetOf("fixture.cover.a", "fixture.cover.b")
+        fun lease(sourceId: String): LibraryCoverLease? {
+            if (sourceId !in enabled) return null
+            acquired += sourceId
+            val covers = object : CoverRepository {
+                override suspend fun cacheForOffline(request: CoverRequest, commit: suspend (suspend () -> Unit) -> Unit) =
+                    throw AssertionError("Library covers must not crawl metadata or Reader resources")
+                override suspend fun readOffline(request: CoverRequest, admission: () -> Unit): CoverUiState.Ready? =
+                    throw AssertionError("Library covers must not read Reader resources")
+                override fun cached(request: CoverRequest): CoverUiState.Ready? = null
+                override fun observe(request: CoverRequest): Flow<CoverUiState> = flow {
+                    requests += request
+                    emit(CoverUiState.Ready(bitmap))
+                    try { awaitCancellation() } finally { cancelled += sourceId }
+                }
+            }
+            return LibraryCoverLease(SourceCoverCacheState(covers, sourceId, "package-$sourceId", "credential-$sourceId")) {
+                closed += sourceId
+            }
+        }
+        val first = book(BookIdentity.Remote("fixture.cover.a", "a"), "来源 A").copy(
+            coverUrl = "https://example.com/a.png", canonicalUrl = "https://example.com/book/a")
+        val second = book(BookIdentity.Remote("fixture.cover.b", "b"), "来源 B").copy(
+            coverUrl = "https://example.com/b.png", canonicalUrl = "https://example.com/book/b")
+        val absent = book(BookIdentity.Remote("fixture.cover.absent", "none"), "无实际封面")
+        try {
+            controller.configureCoverRepositories(::lease, this, null, 0L)
+            controller.setCoverVisible(first, true)
+            controller.setCoverVisible(first, true)
+            controller.setCoverVisible(second, true)
+            controller.setCoverVisible(absent, true)
+            yield()
+            assertEquals(listOf("fixture.cover.a", "fixture.cover.b"), acquired)
+            assertEquals(2, requests.size)
+            listOf(first, second).forEach { book ->
+                val identity = book.identity as BookIdentity.Remote
+                val sourceId = identity.sourceId
+                val request = requests.single { it.sourceId == sourceId }
+                assertEquals("package-$sourceId", request.packageRevision)
+                assertEquals("credential-$sourceId", request.credentialRevision)
+                assertEquals(book.coverUrl, request.transportUrl)
+                assertEquals(book.canonicalUrl, request.referrerUrl)
+                assertEquals(org.tsuyomi.core.media.api.SourceMediaReference.Cover(sourceId,
+                    identity.remoteBookId, book.coverUrl, book.canonicalUrl), request.sourceReference)
+                assertTrue(controller.coverState(book) is CoverUiState.Ready)
+            }
+            assertTrue(controller.coverState(absent) is CoverUiState.Absent)
+            controller.setCoverVisible(first, false)
+            assertTrue(closed.isEmpty())
+            controller.setCoverVisible(first, false)
+            yield()
+            assertTrue("Active authorized lease stays warm while started so tab switches do not drop memory cache", closed.isEmpty())
+            assertEquals(listOf("fixture.cover.a"), cancelled)
+            assertTrue(controller.coverState(second) is CoverUiState.Ready)
+
+            enabled.remove("fixture.cover.b")
+            controller.configureCoverRepositories({ lease(it) }, this, null, 0L)
+            yield()
+            assertEquals(setOf("fixture.cover.a", "fixture.cover.b"), closed.toSet())
+            assertEquals(listOf("fixture.cover.a", "fixture.cover.b"), cancelled)
+            assertTrue(controller.coverState(second) is CoverUiState.Fallback)
+            assertEquals(2, requests.size)
+        } finally {
+            controller.closeCoverRepositories()
             bitmap.recycle()
         }
     }
@@ -2106,6 +2216,15 @@ class LibraryProductionJourneyInstrumentedTest {
         val action = if (composeRule.onAllNodesWithText("创建智能收藏夹").fetchSemanticsNodes().isNotEmpty())
             "创建智能收藏夹" else "保存智能收藏夹"
         composeRule.onNodeWithText(action).performScrollTo().performClick()
+    }
+
+    private fun openLibraryCollectionSearchResult(title: String) {
+        // The draft field already exposes the title before debounced results are displayed.
+        val result = composeRule.onNode(hasText(title) and hasClickAction() and !hasSetTextAction())
+        composeRule.waitUntil(conditionDescription = "Visible Library collection result for $title", timeoutMillis = 10_000) {
+            result.isDisplayed()
+        }
+        result.performClick()
     }
 
     private fun waitForText(text: String) {

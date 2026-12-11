@@ -15,7 +15,11 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
+import org.tsuyomi.shared.librarydomain.UnresolvedUpdate
+import org.tsuyomi.shared.librarydomain.UpdateReadAuthority
+import org.tsuyomi.shared.librarydomain.UpdateRequest
 import org.tsuyomi.shared.librarydomain.UpdateCandidate
+import org.tsuyomi.shared.librarydomain.UpdateCandidateCapture
 import org.tsuyomi.shared.librarydomain.UpdatePolicy
 import org.tsuyomi.shared.librarydomain.UpdateProbe
 import org.tsuyomi.shared.librarydomain.UpdateProbeResult
@@ -33,14 +37,16 @@ import org.tsuyomi.shared.model.BookIdentity
 class UpdateCoordinator(
     private val store: UpdateStore,
     private val probe: UpdateProbe,
-    private val candidates: suspend () -> List<UpdateCandidate>,
+    private val candidates: suspend (UpdateRequest) -> UpdateCandidateCapture,
     private val clock: () -> Long = { System.currentTimeMillis() },
     private val sessionId: () -> String = { UUID.randomUUID().toString() },
     private val leaseDurationMillis: Long = DEFAULT_LEASE_DURATION_MILLIS,
     private val leaseHeartbeatMillis: Long = leaseDurationMillis / 3,
+    private val sourceProbeIntervalMillis: Long = SOURCE_PROBE_INTERVAL_MILLIS,
 ) {
     init {
         require(leaseDurationMillis > 0) { "Update lease duration must be positive" }
+        require(sourceProbeIntervalMillis >= 0)
         require(leaseHeartbeatMillis in 1 until leaseDurationMillis) {
             "Update lease heartbeat must occur before expiry"
         }
@@ -49,38 +55,48 @@ class UpdateCoordinator(
 
     private val sourceLane = Mutex()
 
-    suspend fun run(trigger: String = "manual") {
-        runDetailed(trigger)
+    suspend fun run(trigger: String = "manual", request: UpdateRequest = UpdateRequest()) {
+        runDetailed(trigger, request)
     }
 
 
     suspend fun runDetailed(
         trigger: String = "manual",
+        request: UpdateRequest = UpdateRequest(),
         onSessionStarted: suspend (UpdateSessionLease) -> Boolean = { true },
     ): UpdateRunOutcome {
-        if (!sourceLane.tryLock()) return UpdateRunOutcome.COALESCED
+        if (!sourceLane.tryLock()) return if (store.coversActiveSession(clock(), request)) {
+            UpdateRunOutcome.COALESCED
+        } else UpdateRunOutcome.BUSY
         try {
             val now = clock()
             store.recoverExpiredSessions(now)
             val leaseExpiresAt = now + leaseDurationMillis
-            val lease = store.claimQueuedSession(now, leaseExpiresAt) ?: store.startSession(
-                id = sessionId(),
-                trigger = trigger,
-                candidates = captureCandidates(),
-                now = now,
-                leaseExpiresAt = leaseExpiresAt,
-            ) ?: return UpdateRunOutcome.BUSY
+            val lease = store.claimQueuedSession(now, leaseExpiresAt, request) ?: run {
+                val capture = candidates(request)
+                store.startSession(
+                    id = sessionId(),
+                    trigger = trigger,
+                    candidates = capture.books,
+                    now = now,
+                    leaseExpiresAt = leaseExpiresAt,
+                    unavailableMirrors = capture.unavailableMirrors,
+                    request = request,
+                ) ?: return if (store.coversActiveSession(clock(), request)) UpdateRunOutcome.COALESCED else UpdateRunOutcome.BUSY
+            }
 
             try {
                 if (!onSessionStarted(lease)) {
                     store.relinquishLease(lease, clock())
                     return UpdateRunOutcome.RELINQUISHED
                 }
+                val lastProbeAt = mutableMapOf<String, Long>()
                 while (true) {
                     val page = store.pendingCandidates(lease, CANDIDATE_PAGE_SIZE)
                     if (page.isEmpty()) return UpdateRunOutcome.COMPLETED
                     for (candidate in page) {
-                        val beforeProbe = clock()
+                        val sourceId = candidate.identity.sourceId
+                        var beforeProbe = clock()
                         if (!store.renewLease(lease, beforeProbe, beforeProbe + leaseDurationMillis)) {
                             return UpdateRunOutcome.RELINQUISHED
                         }
@@ -90,8 +106,25 @@ class UpdateCoordinator(
                             }
                             continue
                         }
+                        val waitMillis = lastProbeAt[sourceId]?.let { previous ->
+                            (sourceProbeIntervalMillis - (beforeProbe - previous)).coerceAtLeast(0L)
+                        } ?: 0L
+                        if (waitMillis > 0L) {
+                            delay(waitMillis)
+                            beforeProbe = clock()
+                            if (!store.renewLease(lease, beforeProbe, beforeProbe + leaseDurationMillis)) {
+                                return UpdateRunOutcome.RELINQUISHED
+                            }
+                            if (!store.canProbe(lease, candidate, beforeProbe)) {
+                                if (!store.recordSkipped(lease, candidate, EXCLUDED_OR_INELIGIBLE, beforeProbe)) {
+                                    return UpdateRunOutcome.RELINQUISHED
+                                }
+                                continue
+                            }
+                        }
 
                         val probeResult = try {
+                            lastProbeAt[sourceId] = beforeProbe
                             probeWithLeaseHeartbeat(lease, candidate) ?: return UpdateRunOutcome.RELINQUISHED
                         } catch (cancelled: CancellationException) {
                             throw cancelled
@@ -108,16 +141,18 @@ class UpdateCoordinator(
                                 if (!store.renewLease(lease, beforeCommit, beforeCommit + leaseDurationMillis)) {
                                     return UpdateRunOutcome.RELINQUISHED
                                 }
-                                store.recordUnavailable(lease, candidate, probeResult, beforeCommit)
+                                if (!store.recordUnavailable(lease, candidate, probeResult, beforeCommit)) {
+                                    return UpdateRunOutcome.RELINQUISHED
+                                }
                             }
                             is UpdateProbeResult.Checked -> {
-                                if (!isStillValid(lease, candidate)) continue
                                 val beforeCommit = clock()
                                 if (!store.renewLease(lease, beforeCommit, beforeCommit + leaseDurationMillis)) {
                                     return UpdateRunOutcome.RELINQUISHED
                                 }
-                                if (!isStillValid(lease, candidate)) continue
-                                store.recordProbe(lease, candidate, probeResult.evidence, beforeCommit)
+                                if (!store.recordProbe(lease, candidate, probeResult.evidence, beforeCommit, probeResult.publication)) {
+                                    store.recordFailure(lease, candidate, STALE_SOURCE_LEASE, clock())
+                                }
                             }
                         }
                     }
@@ -154,15 +189,19 @@ class UpdateCoordinator(
 
     suspend fun loadMoreSessionItems(): Boolean = store.loadMoreSessionItems()
 
-    suspend fun ignore(identity: BookIdentity.Remote, anchor: String): UpdateUndo? =
-        store.ignore(identity, anchor)
+    suspend fun ignore(update: UnresolvedUpdate): UpdateUndo? = store.ignore(update)
 
     suspend fun undo(token: UpdateUndo) {
         store.undo(token)
     }
 
-    suspend fun reconcileCompleted(identity: BookIdentity.Remote, chapterIds: Set<String>) {
-        store.reconcileCompleted(identity, chapterIds)
+    suspend fun reconcileCompleted(
+        identity: BookIdentity.Remote,
+        chapterIds: Set<String>,
+        authority: UpdateReadAuthority,
+        isCurrent: () -> Boolean = { true },
+    ) {
+        store.reconcileCompleted(identity, chapterIds, authority, isCurrent)
     }
 
     suspend fun setPolicy(policy: UpdatePolicy) {
@@ -184,7 +223,7 @@ class UpdateCoordinator(
                 }
             }
             try {
-                probe.check(candidate, store.previousAnchor(candidate.identity))
+                probe.check(candidate, store.previousAnchor(candidate))
             } finally {
                 heartbeat.cancelAndJoin()
             }
@@ -201,26 +240,7 @@ class UpdateCoordinator(
         store.excludeSource(sourceId, excluded)
     }
 
-    private suspend fun isStillValid(lease: UpdateSessionLease, candidate: UpdateCandidate): Boolean =
-        try {
-            if (probe.isStillValid(candidate)) {
-                true
-            } else {
-                store.recordFailure(lease, candidate, STALE_SOURCE_LEASE, clock())
-                false
-            }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Throwable) {
-            store.recordFailure(lease, candidate, STALE_SOURCE_LEASE, clock())
-            false
-        }
 
-    private suspend fun captureCandidates(): List<UpdateCandidate> {
-        val unique = LinkedHashMap<BookIdentity, UpdateCandidate>()
-        candidates().forEach { candidate -> unique.putIfAbsent(candidate.identity, candidate) }
-        return unique.values.toList()
-    }
 
     private class UpdateLeaseLostException : RuntimeException()
 
@@ -230,5 +250,6 @@ class UpdateCoordinator(
         const val PROBE_FAILED = "probe-failed"
         const val STALE_SOURCE_LEASE = "stale-source-lease"
         const val CANDIDATE_PAGE_SIZE = 32
+        const val SOURCE_PROBE_INTERVAL_MILLIS = 400L
     }
 }

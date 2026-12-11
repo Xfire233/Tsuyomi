@@ -20,6 +20,7 @@ FULL_BUILD_TASKS = (
     ":core:database:lintDebug",
     ":shared:model:test",
     ":shared:locator:test",
+    ":shared:library-domain:test",
     ":shared:smart-shelf:test",
     ":shared:backup:test",
     ":shared:source-contract:test",
@@ -33,6 +34,7 @@ FULL_BUILD_TASKS = (
     ":core:preferences:testDebugUnitTest",
     ":core:publication:testDebugUnitTest",
     ":feature:library:testDebugUnitTest",
+    ":feature:reader:testDebugUnitTest",
     ":source:extension-manager:testDebugUnitTest",
     ":source:extension-testkit:testDebugUnitTest",
     ":core:ui:validateDebugScreenshotTest",
@@ -46,6 +48,7 @@ FULL_INSTRUMENTATION_TASKS = (
     ":feature:book:connectedDebugAndroidTest",
     ":feature:browse:connectedDebugAndroidTest",
     ":feature:library:connectedDebugAndroidTest",
+    ":feature:reader:connectedDebugAndroidTest",
     ":feature:search:connectedDebugAndroidTest",
     ":feature:settings:connectedDebugAndroidTest",
     ":reader:ui:connectedDebugAndroidTest",
@@ -55,6 +58,7 @@ FULL_INSTRUMENTATION_TASKS = (
     ":core:database:connectedDebugAndroidTest",
     ":core:publication:connectedDebugAndroidTest",
     ":core:webview:connectedDebugAndroidTest",
+    ":source:extension-manager:connectedDebugAndroidTest",
     ":source:quickjs-runtime:connectedDebugAndroidTest",
 )
 JVM_TASKS = {
@@ -73,6 +77,7 @@ JVM_TASKS = {
     ":core:network": ":core:network:testDebugUnitTest",
     ":core:publication": ":core:publication:testDebugUnitTest",
     ":feature:library": ":feature:library:testDebugUnitTest",
+    ":feature:reader": ":feature:reader:testDebugUnitTest",
     ":source:extension-manager": ":source:extension-manager:testDebugUnitTest",
     ":source:extension-testkit": ":source:extension-testkit:testDebugUnitTest",
 }
@@ -97,6 +102,7 @@ INSTRUMENTED_MODULES = {
     ":core:database",
     ":core:publication",
     ":core:webview",
+    ":source:extension-manager",
     ":source:quickjs-runtime",
 }
 GLOBAL_ANDROID_INPUTS = {
@@ -104,6 +110,7 @@ GLOBAL_ANDROID_INPUTS = {
     "tools/android_ci_plan.py",
     "tools/android_api29.py",
     "tools/android_api29_profile.json",
+    "tools/ci-android.sh",
     "tsuyomi-android/build.gradle.kts",
     "tsuyomi-android/settings.gradle.kts",
     "tsuyomi-android/gradle.properties",

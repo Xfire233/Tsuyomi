@@ -17,6 +17,7 @@ import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -149,9 +150,12 @@ internal class LibraryDragCoordinator {
         private set
     var externalDestination by mutableStateOf<LibraryDropDestination?>(null)
         private set
+    var dropRejectionReason by mutableStateOf<String?>(null)
+        private set
 
     var onLongPress: (BookIdentity) -> Unit = {}
     var onDrop: (LibraryDragPayload, LibraryDropDestination) -> Unit = { _, _ -> }
+    var onDropRejected: ((String) -> Unit)? = null
 
     private var activeCanRemove = false
     private var activeLibraryReorderSource = false
@@ -215,6 +219,12 @@ internal class LibraryDragCoordinator {
         shortcutBounds[id] = target
         if (activePayload != null) dragShortcutBounds = dragShortcutBounds + (id to target)
         updateTarget()
+    }
+
+    fun updateShortcutMirror(id: String, mirror: LibraryMirrorShortcut?) {
+        val target = shortcutBounds[id] ?: return
+        if (target.mirror == mirror) return
+        registerShortcut(id, target.index, target.kind, target.bookIdentity, target.bounds, mirror)
     }
 
     fun unregisterShortcut(id: String) {
@@ -314,6 +324,8 @@ internal class LibraryDragCoordinator {
         }
         if (payload != null && destination != null && dragDistance >= minimumDragDistance) {
             onDrop(payload, destination)
+        } else if (payload is LibraryDragPayload.Books && dragDistance >= minimumDragDistance) {
+            dropRejectionReason?.let { onDropRejected?.invoke(it) }
         }
         cancel()
     }
@@ -334,6 +346,7 @@ internal class LibraryDragCoordinator {
         activeShelfTargetId = null
         isOverDelete = false
         externalDestination = null
+        dropRejectionReason = null
         dragShortcutBounds = emptyMap()
         dragCollectionBounds = emptyMap()
         dragBookBounds = emptyMap()
@@ -341,6 +354,7 @@ internal class LibraryDragCoordinator {
     }
 
     private fun updateTarget() {
+        dropRejectionReason = null
         val pointer = pointerInWindow
         isOverDelete = pointer != null && activeCanRemove && deleteBounds?.contains(pointer) == true
         if (isOverDelete) {
@@ -391,14 +405,9 @@ internal class LibraryDragCoordinator {
             }
             val mirror = hit?.value?.mirror
             if (mirror != null) {
-                externalDestination = if (
-                    activeBookIds.size == 1 &&
-                        (activeBookIds.singleOrNull() as? BookIdentity.Remote)?.sourceId == mirror.sourceId
-                ) {
-                    LibraryDropDestination.RemoteMirror(mirror.sourceId, mirror.targetId, mirror.label)
-                } else {
-                    null
-                }
+                dropRejectionReason = if (activePayload is LibraryDragPayload.Books) mirrorRejectionReason(mirror) else null
+                externalDestination = if (activePayload is LibraryDragPayload.Books && dropRejectionReason == null)
+                    LibraryDropDestination.RemoteMirror(mirror.sourceId, mirror.targetId, mirror.label) else null
                 collectionTargetId = null
                 bookTargetIdentity = null
                 bookTargetShortcutId = null
@@ -412,6 +421,7 @@ internal class LibraryDragCoordinator {
                 bookTargetIdentity = null
                 bookTargetShortcutId = null
                 rootInsertionIndex = -1
+                externalDestination = null
                 return
             }
             if (activeBookIds.isNotEmpty() && hit?.value?.kind == LibraryShortcutDropKind.BOOK &&
@@ -421,6 +431,7 @@ internal class LibraryDragCoordinator {
                 bookTargetIdentity = hit.value.bookIdentity
                 bookTargetShortcutId = hit.key
                 rootInsertionIndex = -1
+                externalDestination = null
                 return
             }
             collectionTargetId = null
@@ -444,18 +455,14 @@ internal class LibraryDragCoordinator {
             val targets = if (dragShortcutBounds.isNotEmpty()) dragShortcutBounds else shortcutBounds
             targets.values.firstOrNull { it.mirror != null && it.bounds.contains(point) }?.mirror
         }
-        if (visibleMirror != null && activeBookIds.size == 1 &&
-            (activeBookIds.singleOrNull() as? BookIdentity.Remote)?.sourceId == visibleMirror.sourceId
-        ) {
-            externalDestination = LibraryDropDestination.RemoteMirror(
+        if (visibleMirror != null && activePayload is LibraryDragPayload.Books) {
+            clearDestinationExceptDelete()
+            dropRejectionReason = mirrorRejectionReason(visibleMirror)
+            if (dropRejectionReason == null) externalDestination = LibraryDropDestination.RemoteMirror(
                 visibleMirror.sourceId,
                 visibleMirror.targetId,
                 visibleMirror.label,
             )
-            collectionTargetId = null
-            bookTargetIdentity = null
-            bookTargetShortcutId = null
-            libraryInsertionIndex = -1
             return
         }
         rootInsertionIndex = -1
@@ -467,6 +474,7 @@ internal class LibraryDragCoordinator {
             bookTargetIdentity = null
             bookTargetShortcutId = null
             libraryInsertionIndex = -1
+            externalDestination = null
             return
         }
         collectionTargetId = null
@@ -518,6 +526,14 @@ internal class LibraryDragCoordinator {
             }
             if (before) index else index + 1
         } ?: 0
+    }
+
+    private fun mirrorRejectionReason(mirror: LibraryMirrorShortcut): String? = when {
+        mirror.dropUnavailableReason != null -> mirror.dropUnavailableReason
+        mirror.frozen -> "网站收藏当前不可用"
+        activeBookIds.size != 1 -> "网站收藏一次只能接收一本同来源书籍"
+        (activeBookIds.singleOrNull() as? BookIdentity.Remote)?.sourceId != mirror.sourceId -> "书籍与网站收藏的来源不一致"
+        else -> null
     }
 
     private fun clearDestinationExceptDelete() {
@@ -788,6 +804,7 @@ internal fun Modifier.libraryShortcutDropTarget(
     DisposableEffect(coordinator, id) {
         onDispose { coordinator.unregisterShortcut(id) }
     }
+    SideEffect { coordinator.updateShortcutMirror(id, mirror) }
     onGloballyPositioned {
         coordinator.registerShortcut(id, index, kind, bookIdentity, it.boundsInWindow(), mirror)
     }

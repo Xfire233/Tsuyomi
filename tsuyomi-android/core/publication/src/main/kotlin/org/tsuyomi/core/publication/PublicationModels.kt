@@ -45,7 +45,16 @@ data class PublicationTocEntry(
     val contentId: String,
     val fragment: String? = null,
     val children: List<PublicationTocEntry> = emptyList(),
+    /** Display provenance only; false includes generated labels and legacy records without proof. */
+    val titleIsAuthored: Boolean = true,
 )
+/** One declared part of a canonical fixed-layout reading unit; no body or resource is preloaded. */
+data class PublicationSectionSegment(
+    val ordinal: Int,
+    val contentId: String,
+    val startAnchor: String,
+)
+
 
 /** Internal image payload metadata. Entry names and private paths are never exposed. */
 data class PublicationResourceRecord(
@@ -150,7 +159,7 @@ class PublicationParseException(
     cause: Throwable? = null,
 ) : IllegalArgumentException(message, cause)
 
-/** Parsed catalog/index. Prose normalizes on demand; fixed sequences retain only image refs/anchors. */
+/** Parsed catalog/index. EPUB spine bodies and their resource/anchor projection load on demand. */
 class ParsedPublication internal constructor(
     val publicationId: String,
     val format: LocalPublicationFormat,
@@ -161,14 +170,23 @@ class ParsedPublication internal constructor(
     val metadata: PublicationMetadata,
     val sections: List<PublicationSection>,
     val tableOfContents: List<PublicationTocEntry>,
-    val resources: List<PublicationResourceRecord>,
-    val compatibility: PublicationCompatibilityReport,
+    resources: List<PublicationResourceRecord>,
+    compatibility: PublicationCompatibilityReport,
     val txtPreview: TxtCharsetCandidate? = null,
     val presentation: ReaderDocumentPresentation = ReaderDocumentPresentation.REFLOWABLE,
     val admissionRecord: PublicationAdmissionRecord? = null,
     private val loadSectionBlock: (String, DocumentIdentity, () -> Unit) -> org.tsuyomi.shared.sourcecontract.ReaderDocument,
     private val openResourceStream: (ReaderResourceRef.Local, () -> Unit) -> java.io.InputStream,
+    private val resourceRecords: () -> List<PublicationResourceRecord> = { resources },
+    private val compatibilityReport: () -> PublicationCompatibilityReport = { compatibility },
+    val sectionSegments: List<PublicationSectionSegment> = emptyList(),
+    private val resolveSegment: (String?, String?) -> Int? = { _, _ -> null },
+    private val loadSegmentBlock: ((String, DocumentIdentity, IntRange, () -> Unit) -> org.tsuyomi.shared.sourcecontract.ReaderDocument)? = null,
 ) {
+    /** Immutable snapshots include resources and findings admitted by successful section loads. */
+    val resources: List<PublicationResourceRecord> get() = resourceRecords()
+    val compatibility: PublicationCompatibilityReport get() = compatibilityReport()
+
     val localMetadata: LocalPublicationMetadata
         get() = LocalPublicationMetadata(
             format, originalSha256, originalSizeBytes, originalAvailable = true,
@@ -176,12 +194,17 @@ class ParsedPublication internal constructor(
             coverResourceId = (metadata.cover as? ReaderResourceRef.Local)?.resourceId,
         )
 
-    /** Resolve only this canonical reading unit and inject the caller-owned document identity. */
+    /** Resolve only the requested reading unit/window and inject the caller-owned identity. */
     fun loadSection(
         contentId: String,
         identity: DocumentIdentity,
         cancelled: () -> Unit = {},
-    ): org.tsuyomi.shared.sourcecontract.ReaderDocument = loadSectionBlock(contentId, identity, cancelled)
+        segments: IntRange? = null,
+    ): org.tsuyomi.shared.sourcecontract.ReaderDocument = if (segments == null) loadSectionBlock(contentId, identity, cancelled)
+        else requireNotNull(loadSegmentBlock) { "This publication has no segmented reading unit" }(contentId, identity, segments, cancelled)
+
+    /** Resolve saved global block IDs and authored directory/link fragments without reading bodies. */
+    fun segmentForTarget(blockId: String? = null, fragment: String? = null): Int? = resolveSegment(blockId, fragment)
 
     /** Resolve an opaque Local resource against this publication's immutable private original. */
     fun openResource(

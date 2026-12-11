@@ -8,11 +8,23 @@ import org.junit.Test
 import org.tsuyomi.shared.locator.DocumentIdentity
 import org.tsuyomi.shared.locator.LocatorPrecision
 import org.tsuyomi.shared.locator.ReaderLocator
+import org.tsuyomi.shared.locator.bookmarkPositionKey
 import org.tsuyomi.shared.sourcecontract.ReaderBlock
 import org.tsuyomi.shared.sourcecontract.ReaderDocument
 
 import org.tsuyomi.shared.model.BookIdentity
 class ReaderDocumentSessionTest {
+    @Test
+    fun canonicalBodyDigestDistinguishesPublicAndSourceAuthenticatedMediaAtTheSameUrl() {
+        val url = "https://images.example.org/illustration.png"
+        val publicImage = ReaderBlock.Image("image", org.tsuyomi.shared.sourcecontract.ReaderResourceRef.RemoteHttps(
+            url, org.tsuyomi.shared.sourcecontract.MediaPurpose.PUBLIC))
+        val authenticatedImage = publicImage.copy(resource = org.tsuyomi.shared.sourcecontract.ReaderResourceRef.RemoteHttps(
+            url, org.tsuyomi.shared.sourcecontract.MediaPurpose.SOURCE_AUTHENTICATED))
+        org.junit.Assert.assertNotEquals(readerBodyDigest(listOf(publicImage)), readerBodyDigest(listOf(authenticatedImage)))
+        assertEquals(readerBodyDigest(listOf(publicImage)), readerBodyDigest(listOf(publicImage.copy())))
+    }
+
     @Test
     fun presentations_share_one_semantic_locator() {
         val session = ReaderDocumentSession(document(), null, ReaderPresentation.SCROLL)
@@ -69,6 +81,16 @@ class ReaderDocumentSessionTest {
         assertEquals(LocatorPrecision.DEGRADED, session.position.precision)
         assertEquals(2, session.position.blockIndex)
         assertEquals(5, session.position.characterOffset)
+
+        val captured = session.capture(Instant.EPOCH)
+        assertEquals(null, captured.textAnchorDigest)
+        assertEquals(null, captured.characterOffset)
+        assertEquals(1.0, requireNotNull(captured.chapterProgress), 0.0)
+        val reopened = ReaderDocumentSession(document(), captured, ReaderPresentation.DUAL_PAGE)
+        assertEquals(LocatorPrecision.DEGRADED, reopened.position.precision)
+        assertEquals(2, reopened.position.blockIndex)
+        assertEquals(5, reopened.position.characterOffset)
+        assertEquals(captured.bookmarkPositionKey(), reopened.capture().bookmarkPositionKey())
     }
 
     @Test
@@ -127,6 +149,47 @@ class ReaderDocumentSessionTest {
         val invalid = ReaderDocumentSession(old, captured.copy(characterOffset = 99), ReaderPresentation.PAGED)
         assertEquals(5, invalid.position.characterOffset)
         assertEquals(LocatorPrecision.DEGRADED, invalid.position.precision)
+    }
+
+    @Test
+    fun changedDigestUsesBoundedOffsetOnFirstOpenWithoutPromotingFallbackBookmark() {
+        val original = document()
+        val saved = ReaderDocumentSession(original, null, ReaderPresentation.SCROLL).navigateToBlock(2, 4).locator
+        val changed = original.copy(blocks = original.blocks.dropLast(1) + ReaderBlock.Paragraph("p-3", "three"))
+        val oldFallback = saved.copy(textAnchorDigest = null, characterOffset = null)
+        for (input in listOf(saved, oldFallback, saved.copy(characterOffset = null))) {
+            val first = ReaderDocumentSession(changed, input, ReaderPresentation.PAGED)
+            assertEquals(2, first.position.blockIndex)
+            assertEquals(4, first.position.characterOffset)
+            assertEquals(LocatorPrecision.DEGRADED, first.position.precision)
+            assertEquals(oldFallback.bookmarkPositionKey(), first.capture().bookmarkPositionKey())
+        }
+        val noProgress = saved.copy(characterOffset = null, chapterProgress = null)
+        assertEquals(0, ReaderDocumentSession(changed, noProgress, ReaderPresentation.PAGED).position.characterOffset)
+        val shorter = changed.copy(blocks = changed.blocks.dropLast(1) + ReaderBlock.Paragraph("p-3", "甲😀"))
+        assertEquals(2, ReaderDocumentSession(shorter, saved, ReaderPresentation.PAGED).position.characterOffset)
+    }
+
+    @Test
+    fun fallbackReopenHandlesFractionalProgressAndZeroText() {
+        val original = document()
+        val text = original.copy(blocks = listOf(ReaderBlock.Paragraph("body", "😀".repeat(23))))
+        val session = ReaderDocumentSession(text, null, ReaderPresentation.PAGED)
+        for (offset in 0..23) {
+            session.navigateToBlock(0, offset, exact = false)
+            val captured = session.capture()
+            for (locator in listOf(captured, captured.copy(blockId = null))) {
+                val reopened = ReaderDocumentSession(text, locator, ReaderPresentation.SCROLL)
+                assertEquals(offset, reopened.position.characterOffset)
+            }
+        }
+        val noText = original.copy(blocks = listOf(ReaderBlock.Divider("first"), ReaderBlock.Divider("last")))
+        val empty = ReaderDocumentSession(noText, null, ReaderPresentation.PAGED)
+        empty.navigateToBlock(1, exact = false)
+        val reopened = ReaderDocumentSession(noText, empty.capture(), ReaderPresentation.SCROLL)
+        assertEquals(1, reopened.position.blockIndex)
+        assertEquals(0, reopened.position.characterOffset)
+        assertEquals(empty.capture().bookmarkPositionKey(), reopened.capture().bookmarkPositionKey())
     }
 
     @Test

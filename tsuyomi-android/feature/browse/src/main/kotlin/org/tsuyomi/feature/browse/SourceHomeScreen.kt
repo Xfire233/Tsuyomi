@@ -210,14 +210,8 @@ private fun SourceHomeFailureView(
     )
     StateView(
         kind = TsuyomiStateKind.ERROR,
-        title = stringResource(
-            if (verificationRequired) R.string.source_home_verification_title
-            else R.string.source_home_failure_title,
-        ),
-        message = stringResource(
-            if (verificationRequired) R.string.source_home_verification_message
-            else R.string.source_home_failure_message,
-        ),
+        title = stringResource(sourceHomeFailureTitle(failure.code)),
+        message = stringResource(sourceHomeFailureMessage(failure.code)),
         actionLabel = stringResource(
             if (verificationRequired) R.string.source_home_open_verification
             else R.string.source_home_retry,
@@ -227,5 +221,23 @@ private fun SourceHomeFailureView(
         onSecondaryAction = onUseOfflineCache,
         modifier = modifier.fillMaxSize(),
     )
+}
+
+internal fun sourceHomeFailureTitle(code: SourceErrorCode?): Int = when (code) {
+    SourceErrorCode.SESSION_REQUIRED -> R.string.source_home_login_title
+    SourceErrorCode.VERIFICATION_REQUIRED -> R.string.source_home_verification_title
+    else -> R.string.source_home_failure_title
+}
+
+internal fun sourceHomeFailureMessage(code: SourceErrorCode?, retainingContent: Boolean = false, append: Boolean = false): Int = when (code) {
+    SourceErrorCode.SESSION_REQUIRED -> if (retainingContent) R.string.source_home_inline_login else R.string.source_home_login_message
+    SourceErrorCode.VERIFICATION_REQUIRED -> if (retainingContent) R.string.source_home_inline_verification else R.string.source_home_verification_message
+    SourceErrorCode.ACCESS_DENIED -> R.string.source_home_access_denied
+    SourceErrorCode.EMPTY_SOURCE_RESPONSE -> R.string.source_home_content_missing
+    else -> when {
+        append -> R.string.source_home_append_failure
+        retainingContent -> R.string.source_home_inline_failure
+        else -> R.string.source_home_failure_message
+    }
 }
 

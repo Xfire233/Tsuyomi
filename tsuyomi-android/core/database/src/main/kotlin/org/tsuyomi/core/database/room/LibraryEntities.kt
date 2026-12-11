@@ -25,6 +25,7 @@ internal data class BookEntity(
     @ColumnInfo(name = "authors_json", defaultValue = "'[]'") val authorsJson: String,
     @ColumnInfo(name = "author_sort_key") val authorSortKey: ByteArray?,
     @ColumnInfo(name = "cover_url") val coverUrl: String? = null,
+    @ColumnInfo(name = "cover_purpose", defaultValue = "'SOURCE_AUTHENTICATED'") val coverPurpose: String = "SOURCE_AUTHENTICATED",
     @ColumnInfo(name = "canonical_url") val canonicalUrl: String? = null,
     val status: String? = null,
     @ColumnInfo(name = "remote_tags_json", defaultValue = "'[]'") val remoteTagsJson: String,
@@ -211,26 +212,37 @@ internal data class SourceRemotePolicyEntity(
     @ColumnInfo(name = "trusted_publisher_fingerprint") val trustedPublisherFingerprint: String,
     @ColumnInfo(name = "capability_set_fingerprint") val capabilitySetFingerprint: String,
     @ColumnInfo(name = "approved_origin") val approvedOrigin: String,
-    @ColumnInfo(name = "add_writeback_enabled") val addWritebackEnabled: Boolean,
-    @ColumnInfo(name = "first_import_prompt_dismissed") val firstImportPromptDismissed: Boolean,
-    @ColumnInfo(name = "remove_writeback_enabled", defaultValue = "0") val removeWritebackEnabled: Boolean = false,
-    @ColumnInfo(name = "move_writeback_enabled", defaultValue = "0") val moveWritebackEnabled: Boolean = false,
+    @ColumnInfo(name = "source_enabled", defaultValue = "1") val sourceEnabled: Boolean = true,
+    @ColumnInfo(name = "favorites_pull_enabled", defaultValue = "1") val favoritesPullEnabled: Boolean = true,
+    @ColumnInfo(name = "source_enabled_revision", defaultValue = "0") val sourceEnabledRevision: Long = 0,
+    @ColumnInfo(name = "favorites_pull_revision", defaultValue = "0") val favoritesPullRevision: Long = 0,
 )
 
-@Entity(tableName = "remote_mirror_bindings")
+@Entity(tableName = "remote_mirror_bindings", primaryKeys = ["source_id", "durable_owner"])
 internal data class RemoteMirrorBindingEntity(
-    @PrimaryKey @ColumnInfo(name = "source_id") val sourceId: String,
+    @ColumnInfo(name = "source_id") val sourceId: String,
+    @ColumnInfo(name = "durable_owner") val durableOwner: String,
     @ColumnInfo(name = "display_name") val displayName: String,
     val frozen: Boolean,
     @ColumnInfo(name = "updated_at_epoch_second") val updatedAtEpochSecond: Long,
+    @ColumnInfo(name = "mirror_alignment") val mirrorAlignment: String?,
 )
 
 @Entity(
     tableName = "remote_mirror_targets",
-    primaryKeys = ["source_id", "target_id"],
+    primaryKeys = ["source_id", "durable_owner", "target_id"],
+    foreignKeys = [
+        ForeignKey(
+            entity = RemoteMirrorBindingEntity::class,
+            parentColumns = ["source_id", "durable_owner"],
+            childColumns = ["source_id", "durable_owner"],
+            onDelete = ForeignKey.CASCADE,
+        ),
+    ],
 )
 internal data class RemoteMirrorTargetEntity(
     @ColumnInfo(name = "source_id") val sourceId: String,
+    @ColumnInfo(name = "durable_owner") val durableOwner: String,
     @ColumnInfo(name = "target_id") val targetId: String,
     @ColumnInfo(name = "display_name") val displayName: String,
     @ColumnInfo(name = "parent_id") val parentId: String?,
@@ -241,7 +253,7 @@ internal data class RemoteMirrorTargetEntity(
 
 @Entity(
     tableName = "remote_mirror_items",
-    primaryKeys = ["source_id", "remote_book_id"],
+    primaryKeys = ["source_id", "durable_owner", "remote_book_id"],
     foreignKeys = [
         ForeignKey(
             entity = BookEntity::class,
@@ -249,19 +261,33 @@ internal data class RemoteMirrorTargetEntity(
             childColumns = ["source_id", "remote_book_id"],
             onDelete = ForeignKey.CASCADE,
         ),
+        ForeignKey(
+            entity = RemoteMirrorBindingEntity::class,
+            parentColumns = ["source_id", "durable_owner"],
+            childColumns = ["source_id", "durable_owner"],
+            onDelete = ForeignKey.CASCADE,
+        ),
     ],
     indices = [Index(value = ["source_id", "remote_book_id"])],
 )
 internal data class RemoteMirrorItemEntity(
     @ColumnInfo(name = "source_id") val sourceId: String,
+    @ColumnInfo(name = "durable_owner") val durableOwner: String,
     @ColumnInfo(name = "remote_book_id") val remoteBookId: String,
     @ColumnInfo(name = "target_id") val targetId: String?,
     @ColumnInfo(name = "updated_at_epoch_second") val updatedAtEpochSecond: Long,
+    @ColumnInfo(name = "first_observed_at_epoch_second") val firstObservedAtEpochSecond: Long?,
 )
 
 internal data class RemoteMirrorBookRow(
     @androidx.room.Embedded val book: BookEntity,
     @ColumnInfo(name = "mirror_target_id") val targetId: String?,
+    @ColumnInfo(name = "first_observed_at_epoch_second") val firstObservedAtEpochSecond: Long?,
+)
+
+internal data class RemoteMirrorSourceRootRow(
+    @ColumnInfo(name = "source_id") val sourceId: String,
+    @ColumnInfo(name = "display_name") val displayName: String,
 )
 
 @Entity(
@@ -283,6 +309,13 @@ internal data class RemoteLibraryReconciliationEntity(
     @ColumnInfo(name = "operation", defaultValue = "'ADD'") val operation: String = "ADD",
     @ColumnInfo(name = "target_id") val targetId: String? = null,
     @ColumnInfo(name = "target_name") val targetName: String? = null,
+    @ColumnInfo(name = "credential_authority") val credentialAuthority: String? = null,
+    @ColumnInfo(name = "credential_storage_revision") val credentialStorageRevision: String? = null,
+    @ColumnInfo(name = "account_id") val accountId: String? = null,
+    @ColumnInfo(name = "write_identity_mode") val writeIdentityMode: String? = null,
+    @ColumnInfo(name = "captured_owner_generation") val capturedOwnerGeneration: Long? = null,
+    @ColumnInfo(name = "durable_owner") val durableOwner: String? = null,
+    @ColumnInfo(name = "revision", defaultValue = "0") val revision: Long = 0,
 )
 
 @Entity(
@@ -356,4 +389,13 @@ internal data class ImportWarningEntity(
     @ColumnInfo(name = "safe_record_ref") val safeRecordRef: String?,
     @ColumnInfo(name = "field_name") val fieldName: String?,
     val severity: String,
+)
+
+/** The exact pending transfer scope; never exported and never a source capability. */
+@Entity(tableName = "import_isolation", primaryKeys = ["session_id", "kind", "key_one", "key_two"])
+internal data class ImportIsolationEntity(
+    @ColumnInfo(name = "session_id") val sessionId: String,
+    val kind: String,
+    @ColumnInfo(name = "key_one") val keyOne: String,
+    @ColumnInfo(name = "key_two") val keyTwo: String = "",
 )

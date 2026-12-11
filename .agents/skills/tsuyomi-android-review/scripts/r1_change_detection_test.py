@@ -39,6 +39,48 @@ class ReviewBuildIdentityTest(unittest.TestCase):
         self.assertNotEqual(expected, r1.compute_review_build_id(production))
         self.assertNotEqual(expected, r1.compute_review_build_id(contract))
 
+    def test_native_parser_packaged_resources_and_proguard_affect_build_identity(self) -> None:
+        base = {
+            "tsuyomi-android/app/src/main/kotlin/App.kt": "app-v1",
+            "tsuyomi-android/source/quickjs-runtime/src/main/cpp/tsuyomi_quickjs_jni.cpp": "cpp-v1",
+            "tsuyomi-android/source/quickjs-runtime/src/main/cpp/CMakeLists.txt": "cmake-v1",
+            "tsuyomi-android/core/publication/parser-js/src/entry.ts": "ts-v1",
+            "tsuyomi-android/core/publication/parser-js/build.mjs": "mjs-v1",
+            "tsuyomi-android/core/publication/parser-js/package-lock.json": "lock-v1",
+            "tsuyomi-android/app/src/main/res/drawable-nodpi/artwork.png": "png-v1",
+            "tsuyomi-android/app/src/main/assets/bundle.bin": "asset-v1",
+            "tsuyomi-android/app/src/main/jniLibs/arm64-v8a/libfoo.so": "so-v1",
+            "tsuyomi-android/app/proguard-rules.pro": "pro-v1",
+            "tsuyomi-android/source/quickjs-runtime/src/test/cpp/unit_test.c": "ctest-v1",
+            "tsuyomi-android/core/publication/parser-js/node_modules/pkg/index.js": "nm-v1",
+            "tsuyomi-android/core/publication/parser-js/src/entry.test.ts": "jstest-v1",
+            "tsuyomi-android/app/src/screenshotTestDebug/kotlin/Preview.kt": "ss-v1",
+            "tsuyomi-android/build/outputs/apk/app.apk": "apk-v1",
+        }
+        expected = r1.compute_review_build_id(base)
+        for ignored in (
+            "tsuyomi-android/source/quickjs-runtime/src/test/cpp/unit_test.c",
+            "tsuyomi-android/core/publication/parser-js/node_modules/pkg/index.js",
+            "tsuyomi-android/core/publication/parser-js/src/entry.test.ts",
+            "tsuyomi-android/app/src/screenshotTestDebug/kotlin/Preview.kt",
+            "tsuyomi-android/build/outputs/apk/app.apk",
+        ):
+            with self.subTest(ignored=ignored):
+                self.assertEqual(expected, r1.compute_review_build_id({**base, ignored: "changed"}))
+        for included in (
+            "tsuyomi-android/source/quickjs-runtime/src/main/cpp/tsuyomi_quickjs_jni.cpp",
+            "tsuyomi-android/source/quickjs-runtime/src/main/cpp/CMakeLists.txt",
+            "tsuyomi-android/core/publication/parser-js/src/entry.ts",
+            "tsuyomi-android/core/publication/parser-js/build.mjs",
+            "tsuyomi-android/core/publication/parser-js/package-lock.json",
+            "tsuyomi-android/app/src/main/res/drawable-nodpi/artwork.png",
+            "tsuyomi-android/app/src/main/assets/bundle.bin",
+            "tsuyomi-android/app/src/main/jniLibs/arm64-v8a/libfoo.so",
+            "tsuyomi-android/app/proguard-rules.pro",
+        ):
+            with self.subTest(included=included):
+                self.assertNotEqual(expected, r1.compute_review_build_id({**base, included: "changed"}))
+
     def test_local_device_and_evidence_files_do_not_enter_review_inputs(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

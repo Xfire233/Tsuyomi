@@ -6,6 +6,7 @@
 package org.tsuyomi.android
 
 import android.net.Uri
+import android.os.Bundle
 import androidx.compose.foundation.background
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
@@ -47,6 +48,8 @@ internal object Routes {
     const val About = "more/about"
     const val Search = "source/search"
     const val SourceHome = "source/home"
+    const val SourceAccount = "source/account"
+    const val SourceHistory = "source/history"
     const val Detail = "source/detail"
     const val Reader = "source/reader"
     const val Verification = "source/verification"
@@ -55,7 +58,6 @@ internal object Routes {
     const val VerifiedDetailPage = "source/verification/verified-detail-page"
     const val VerifiedDirectoryPage = "source/verification/verified-directory-page"
     const val VerifiedChapterPage = "source/verification/verified-chapter-page"
-    const val RemoteLibrary = "source/remote-library"
     const val Transfer = "more/data"
     const val LibraryMirror = "library/mirror/{bindingId}"
     const val LibraryMirrorFolder = "library/mirror/{bindingId}/folder/{targetId}"
@@ -92,6 +94,8 @@ internal fun rootRouteFor(route: String): String = when (route) {
     -> Routes.Library
     Routes.Display, Routes.ReaderSettings, Routes.Help, Routes.About, Routes.Transfer -> Routes.More
     Routes.SourceHome,
+    Routes.SourceAccount,
+    Routes.SourceHistory,
     Routes.Search,
     Routes.Detail,
     Routes.Reader,
@@ -101,7 +105,6 @@ internal fun rootRouteFor(route: String): String = when (route) {
     Routes.VerifiedDetailPage,
     Routes.VerifiedDirectoryPage,
     Routes.VerifiedChapterPage,
-    Routes.RemoteLibrary,
     -> Routes.Browse
     else -> route
 }
@@ -111,13 +114,20 @@ internal const val BookCallerEntryKey = "book.caller.entry"
 internal const val BookCallerRouteKey = "book.caller.route"
 
 /** Keep the caller entry's own bounded query, ordering and position state on its back stack. */
-internal fun NavHostController.navigateToBookRoute(route: String) {
+internal fun NavHostController.navigateToBookRoute(route: String, arguments: Bundle? = null) {
     require(route == Routes.Detail || route == Routes.Reader)
     val caller = currentBackStackEntry
     val callerRoute = caller?.destination?.route
     val originRoot = caller?.savedStateHandle?.get<String>(BookCallerRootKey)
         ?: callerRoute?.let(::rootRouteFor)
         ?: Routes.Library
+    if (arguments != null) {
+        arguments.putString(BookCallerRootKey, originRoot)
+        caller?.id?.let { arguments.putString(BookCallerEntryKey, it) }
+        callerRoute?.let { arguments.putString(BookCallerRouteKey, it) }
+        navigate(requireNotNull(graph.findNode(route)).id, arguments)
+        return
+    }
     navigate(route)
     currentBackStackEntry?.savedStateHandle?.apply {
         set(BookCallerRootKey, originRoot)
@@ -129,10 +139,9 @@ internal fun NavHostController.navigateToBookRoute(route: String) {
 internal fun routeOwnsSourceFlow(route: String): Boolean = route == Routes.Browse || rootRouteFor(route) == Routes.Browse
 
 internal fun restorationTargetForRoute(route: String): SourceRestorationTarget? = when (route) {
-    Routes.Search -> SourceRestorationTarget.SEARCH
     Routes.Detail -> SourceRestorationTarget.DETAIL
     Routes.Reader -> SourceRestorationTarget.READER
-    Routes.RemoteLibrary, Routes.LibraryMirror, Routes.LibraryMirrorFolder -> SourceRestorationTarget.SEARCH
+    Routes.LibraryMirror, Routes.LibraryMirrorFolder -> SourceRestorationTarget.SESSION
     else -> null
 }
 
@@ -184,7 +193,7 @@ internal fun routeTitle(route: String): String = when (route) {
     Routes.VerifiedDirectoryPage,
     Routes.VerifiedChapterPage,
     -> stringResource(R.string.title_verification)
-    Routes.RemoteLibrary, Routes.LibraryMirror, Routes.LibraryMirrorFolder -> stringResource(R.string.title_remote_library)
+    Routes.LibraryMirror, Routes.LibraryMirrorFolder -> stringResource(R.string.title_remote_library)
     else -> stringResource(R.string.app_name)
 }
 
@@ -206,9 +215,10 @@ internal fun NavHostController.selectRoot(route: String) {
 }
 
 internal fun destinationOwnsAppBar(route: String): Boolean = when (route) {
+    Routes.SourceAccount,
+    Routes.SourceHistory,
     Routes.Detail,
     Routes.Reader,
-    Routes.RemoteLibrary,
     Routes.LibraryMirror,
     Routes.LibraryMirrorFolder,
     Routes.Verification,

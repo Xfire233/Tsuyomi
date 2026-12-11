@@ -64,6 +64,9 @@ import org.tsuyomi.core.ui.theme.rememberSystemReducedMotion
 import org.tsuyomi.core.ui.theme.tsuyomiFocusRing
 
 import org.tsuyomi.core.ui.theme.activeAccent
+import org.tsuyomi.core.ui.theme.accentContainer
+import org.tsuyomi.core.ui.theme.accentContainerBorder
+import org.tsuyomi.core.ui.theme.onAccentContainer
 import androidx.compose.ui.semantics.selected
 /** Visual weight of a [TsuyomiButton]. Only one primary action should be visible per surface. */
 enum class TsuyomiButtonStyle {
@@ -409,6 +412,7 @@ fun TsuyomiToggleChip(
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
     compact: Boolean = false,
+    fillWidth: Boolean = false,
     leadingIcon: ImageVector? = null,
     labelContent: (@Composable () -> Unit)? = null,
     role: Role = Role.Checkbox,
@@ -431,18 +435,25 @@ fun TsuyomiToggleChip(
     val useCompact = compact && !isEInk
     val scheme = MaterialTheme.colorScheme
     val chipModifier = modifier
+        .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier)
         .heightIn(min = if (useCompact) 40.dp else 48.dp)
         .semantics { this.stateDescription = stateDescription }
-    val chip: @Composable () -> Unit = {
-        FilterChip(
+    FilterChip(
             selected = selected,
             onClick = onClick,
             enabled = enabled,
             modifier = chipModifier,
-            colors = if (isEInk) FilterChipDefaults.filterChipColors() else FilterChipDefaults.filterChipColors(
+            colors = FilterChipDefaults.filterChipColors(
                 labelColor = scheme.onSurfaceVariant,
-                selectedContainerColor = scheme.surfaceVariant,
-                selectedLabelColor = scheme.activeAccent,
+                selectedContainerColor = scheme.accentContainer,
+                selectedLabelColor = scheme.onAccentContainer,
+            ),
+            border = FilterChipDefaults.filterChipBorder(
+                enabled = enabled,
+                selected = selected,
+                borderColor = scheme.outlineVariant,
+                selectedBorderColor = scheme.accentContainerBorder,
+                selectedBorderWidth = 1.5.dp,
             ),
             label = {
                 if (labelContent != null) {
@@ -450,7 +461,7 @@ fun TsuyomiToggleChip(
                 } else {
                     Text(
                         text = text,
-                        modifier = if (useCompact) Modifier else Modifier.fillMaxWidth(),
+                        modifier = if (fillWidth && !useCompact) Modifier.fillMaxWidth() else Modifier,
                         textAlign = TextAlign.Center,
                         maxLines = 1,
                     )
@@ -461,22 +472,12 @@ fun TsuyomiToggleChip(
                     Icon(
                         imageVector = icon,
                         contentDescription = null,
-                        tint = if (selected) MaterialTheme.colorScheme.activeAccent else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp),
+                        tint = if (selected) scheme.onAccentContainer else scheme.onSurfaceVariant,
                     )
                 }
             },
-        )
-    }
-    if (useCompact) {
-        Box(
-            modifier = Modifier.heightIn(min = 48.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            chip()
-        }
-    } else {
-        chip()
-    }
+    )
 }
 
 @Composable
@@ -578,6 +579,7 @@ fun TsuyomiActionChip(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
+    fillWidth: Boolean = false,
 ) {
     if (LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK) {
         EInkSelectionChip(
@@ -599,7 +601,7 @@ fun TsuyomiActionChip(
         label = {
             Text(
                 text = text,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = if (fillWidth) Modifier.fillMaxWidth() else Modifier,
                 textAlign = TextAlign.Center,
                 maxLines = 1,
             )

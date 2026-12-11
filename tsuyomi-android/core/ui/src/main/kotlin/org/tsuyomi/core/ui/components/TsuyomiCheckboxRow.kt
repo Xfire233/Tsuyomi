@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.triStateToggleable
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
@@ -46,6 +47,72 @@ import androidx.compose.material3.CheckboxDefaults
 import org.tsuyomi.core.display.DisplayProfile
 import org.tsuyomi.core.display.LocalDisplayEnvironment
 import org.tsuyomi.core.ui.theme.activeAccent
+
+
+/** A single wrapped option; selection and the complete label share one keyboard/touch target. */
+@Composable
+fun TsuyomiRadioRow(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val focused by interactionSource.collectIsFocusedAsState()
+    val eInk = LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK
+    val shape = RoundedCornerShape(4.dp)
+    val maxHeight = if (eInk) LocalTsuyomiPagerMaxContentHeight.current else null
+    val foreground = when {
+        !enabled -> MaterialTheme.colorScheme.onSurfaceVariant
+        eInk && selected -> TsuyomiEInkPalette.Paper
+        else -> MaterialTheme.colorScheme.onSurface
+    }
+    Row(
+        modifier = modifier.fillMaxWidth().heightIn(min = 48.dp)
+            .then(if (maxHeight == null) Modifier else Modifier.heightIn(max = maxHeight))
+            .background(if (eInk && selected) TsuyomiEInkPalette.Ink else MaterialTheme.colorScheme.surface, shape)
+            .tsuyomiFocusRing(shape, focused,
+                if (eInk && selected) TsuyomiEInkPalette.Paper else MaterialTheme.colorScheme.primary,
+                inset = if (eInk && selected) 3.dp else 0.dp)
+            .selectable(selected = selected, interactionSource = interactionSource,
+                indication = if (eInk) null else LocalIndication.current,
+                enabled = enabled, role = Role.RadioButton, onClick = onClick)
+            .semantics(mergeDescendants = true) { if (eInk) contentDescription = label }
+            .padding(horizontal = TsuyomiSpacing.Sm, vertical = TsuyomiSpacing.Sm),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (eInk) {
+            Box(Modifier.size(20.dp).border(1.5.dp, foreground, androidx.compose.foundation.shape.CircleShape)
+                .clearAndSetSemantics {}, contentAlignment = Alignment.Center) {
+                if (selected) Box(Modifier.size(10.dp).background(foreground, androidx.compose.foundation.shape.CircleShape))
+            }
+        } else {
+            androidx.compose.material3.RadioButton(
+                selected = selected,
+                onClick = null,
+                enabled = enabled,
+                modifier = Modifier.clearAndSetSemantics {},
+                colors = androidx.compose.material3.RadioButtonDefaults.colors(
+                    selectedColor = MaterialTheme.colorScheme.activeAccent,
+                    unselectedColor = foreground,
+                ),
+            )
+        }
+        if (eInk && LocalTsuyomiPagerMaxContentHeight.current != null) {
+            TsuyomiMeasuredTextPager(
+                text = label,
+                modifier = Modifier.padding(start = TsuyomiSpacing.Sm).weight(1f),
+                style = MaterialTheme.typography.bodyMedium,
+                color = foreground,
+                fillViewport = false,
+                alwaysShowPageControls = false,
+            )
+        } else {
+            Text(label, Modifier.padding(start = TsuyomiSpacing.Sm).weight(1f), color = foreground)
+        }
+    }
+}
 
 /**
  * A labelled checkbox with one merged checkbox action for the complete row.

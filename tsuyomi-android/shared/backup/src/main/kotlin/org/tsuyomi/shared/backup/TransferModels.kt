@@ -9,6 +9,7 @@ import org.tsuyomi.shared.locator.ReaderLocator
 import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.librarydomain.LocalPublicationFormat
 import org.tsuyomi.shared.librarydomain.LocalTextParseOptions
+import org.tsuyomi.shared.sourcecontract.MediaPurpose
 
 const val MAX_TRANSFER_BYTES: Int = 32 * 1024 * 1024
 
@@ -83,6 +84,7 @@ data class TransferBook(
     val completedChapterIds: Set<String> = emptySet(),
     val bookmarks: List<ReaderLocator> = emptyList(),
     val localPublication: TransferLocalPublicationMetadata? = null,
+    val coverPurpose: MediaPurpose = MediaPurpose.SOURCE_AUTHENTICATED,
 ) {
     init {
         require((identity is BookIdentity.Local) == (localPublication != null)) {

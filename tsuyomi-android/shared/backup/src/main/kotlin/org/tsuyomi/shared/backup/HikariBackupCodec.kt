@@ -21,6 +21,7 @@ import org.tsuyomi.shared.smartshelf.HikariSmartRuleTranslation
 import org.tsuyomi.shared.smartshelf.HikariSmartRuleTranslator
 import org.tsuyomi.shared.smartshelf.SmartRuleCodec
 import org.tsuyomi.shared.model.BookIdentity
+import org.tsuyomi.shared.sourcecontract.MediaPurpose
 
 internal object HikariBackupCodec {
     fun parse(root: JsonObject): ImportParseResult = try {
@@ -110,6 +111,7 @@ internal object HikariBackupCodec {
                 authors = item.stringListLenient("authors", warnings, "bookshelf.items[$index].authors", 32, 1024).toSet(),
                 canonicalUrl = canonicalUrl,
                 coverUrl = coverUrl,
+                coverPurpose = MediaPurpose.SOURCE_AUTHENTICATED,
                 status = normalizeStatus(item.string("status")),
                 remoteTags = remoteTags.toSet(),
                 localTags = localTags.toSet(),
@@ -274,7 +276,7 @@ internal object HikariBackupCodec {
         }
         val fontScale = settings.primitive("fontScale")?.doubleOrNull?.takeIf { it in 0.5..3.0 }
         val lineHeight = settings.primitive("lineHeight")?.doubleOrNull?.takeIf { it in 0.8..3.0 }
-        val theme = settings.string("theme")?.takeIf { it in setOf("paper", "warmGray", "nightInk", "black", "inkGreen") }
+        val theme = settings.string("theme")?.takeIf { it in setOf("paper", "sepia", "warmGray", "inkGreen", "mistBlue", "blushPaper", "warmNight", "midnightBlue", "nightInk", "black", "custom") }
         return PortableReaderPreferences(flow, fontScale, lineHeight, theme)
     }
 

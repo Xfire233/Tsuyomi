@@ -36,6 +36,7 @@ import org.tsuyomi.shared.locator.bookmarkPositionKey
 import org.tsuyomi.shared.librarydomain.LocalPublicationFormat
 import org.tsuyomi.shared.librarydomain.LocalTextHeading
 import org.tsuyomi.shared.librarydomain.LocalTextParseOptions
+import org.tsuyomi.shared.sourcecontract.MediaPurpose
 
 object TransferCodec {
     private val json = Json { explicitNulls = false }
@@ -269,6 +270,10 @@ object TransferCodec {
         val rating = value.primitive("rating")?.doubleOrNull; require(rating == null || rating in 0.0..5.0)
         val canonicalUrl = value.string("canonicalUrl")?.also(::requireUri)
         val coverUrl = value.string("coverUrl")?.also(::requireUri)
+        val coverPurpose = if ("coverPurpose" in value) {
+            require(version == 6 && identity is BookIdentity.Remote && coverUrl != null)
+            MediaPurpose.fromWire(requireNotNull(value.strictString("coverPurpose")))
+        } else MediaPurpose.SOURCE_AUTHENTICATED
         require(identity !is BookIdentity.Local || ("canonicalUrl" !in value && "coverUrl" !in value))
         TransferBook(
             identity = identity,
@@ -293,6 +298,7 @@ object TransferCodec {
             completedChapterIds = completedChapterIds,
             bookmarks = bookmarks,
             localPublication = localPublication,
+            coverPurpose = coverPurpose,
         )
     }.getOrNull()
 
@@ -359,7 +365,7 @@ object TransferCodec {
             flow = string("flow", if (version >= 4) READER_FLOWS_V4 else READER_FLOWS_LEGACY),
             fontScale = number("fontScale", 0.5..3.0),
             lineHeight = number("lineHeight", 0.8..3.0),
-            theme = string("theme", THEMES),
+            theme = string("theme", if (version >= 6) THEMES_V6 else THEMES_LEGACY),
             horizontalMargin = number("horizontalMargin", 12.0..40.0),
             paragraphSpacing = number("paragraphSpacing", 0.0..32.0),
             lockPortrait = boolean("lockPortrait"),
@@ -402,7 +408,10 @@ object TransferCodec {
             put("title", book.title)
             putStringSet("authors", book.authors)
             book.canonicalUrl?.let { put("canonicalUrl", it) }
-            book.coverUrl?.let { put("coverUrl", it) }
+            book.coverUrl?.let {
+                put("coverUrl", it)
+                put("coverPurpose", book.coverPurpose.wireValue)
+            }
             if (book.status != "unknown") put("status", book.status)
             putStringSet("remoteTags", book.remoteTags)
             putStringSet("localTags", book.localTags)
@@ -535,13 +544,14 @@ object TransferCodec {
     private val BOOK_FIELDS_V3 = BOOK_FIELDS_V2 + "localPin"
     private val BOOK_FIELDS_V4 = BOOK_FIELDS_V3 + "bookmarkedChapterIds"
     private val BOOK_FIELDS_V5 = BOOK_FIELDS_V3 + "bookmarks"
-    private val BOOK_FIELDS_V6 = BOOK_FIELDS_V5 + "localPublication"
+    private val BOOK_FIELDS_V6 = BOOK_FIELDS_V5 + setOf("localPublication", "coverPurpose")
     private val READER_FIELDS_V1 = setOf("flow", "fontScale", "lineHeight", "theme")
     private val READER_FIELDS_V2 = READER_FIELDS_V1 + setOf("horizontalMargin", "paragraphSpacing", "lockPortrait", "progressVisible", "immersive", "keepAwake", "volumePaging")
     private val READER_FIELDS_V4 = READER_FIELDS_V2 + setOf("fontFamily", "fontWeight", "letterSpacing", "firstLineIndent", "verticalMargin", "textAlignment", "foregroundColor", "backgroundColor")
     private val READER_FLOWS_LEGACY = setOf("scroll", "paged")
     private val READER_FLOWS_V4 = READER_FLOWS_LEGACY + "dual"
-    private val THEMES = setOf("paper", "warmGray", "nightInk", "black", "inkGreen")
+    private val THEMES_LEGACY = setOf("paper", "warmGray", "nightInk", "black", "inkGreen")
+    private val THEMES_V6 = THEMES_LEGACY + setOf("sepia", "mistBlue", "blushPaper", "warmNight", "midnightBlue", "custom")
     private val FONT_FAMILIES = setOf("system", "sans", "serif", "monospace")
     private val TEXT_ALIGNMENTS = setOf("start", "justify", "center", "end")
     private val HEX_COLOR = Regex("^#[0-9A-F]{6}$")
@@ -585,13 +595,18 @@ internal fun JsonObject.obj(name: String): JsonObject? = this[name] as? JsonObje
 internal fun JsonObject.array(name: String): JsonArray? = this[name] as? JsonArray
 internal fun JsonObject.primitive(name: String): JsonPrimitive? = this[name] as? JsonPrimitive
 internal fun JsonObject.stringSet(name: String, maxItems: Int, maxCodePoints: Int): Set<String> {
-    val values = array(name) ?: return emptySet()
-    require(values.size <= maxItems)
-    return values.map {
-        requireNotNull((it as? JsonPrimitive)?.contentOrNull).also { value ->
-            require(value.codePointCount(0, value.length) <= maxCodePoints)
-        }
-    }.toSortedSet()
+    val raw = this[name] ?: return emptySet()
+    require(raw is JsonArray)
+    require(raw.size <= maxItems)
+    val result = sortedSetOf<String>()
+    for (element in raw) {
+        require(element is JsonPrimitive && element.isString)
+        val value = element.content
+        require(value.isNotEmpty())
+        require(value.codePointCount(0, value.length) <= maxCodePoints)
+        require(result.add(value))
+    }
+    return result
 }
 internal fun JsonObject.completedChapterIdSet(name: String): Set<String> {
     val raw = this[name] ?: return emptySet()

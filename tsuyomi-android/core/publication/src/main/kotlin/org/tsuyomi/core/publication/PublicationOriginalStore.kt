@@ -112,6 +112,8 @@ class PublicationOriginalStore(roots: StorageRoots) {
     private val deletionsDirectory: File
     private val archiveJobsDirectory: File
     private var accountedBytes: Long
+    private val activeAdmissionJobs = mutableSetOf<String>()
+    private val activeArchiveJobs = mutableSetOf<String>()
 
     init {
         val noBackup = roots.noBackupDirectory.canonicalFile
@@ -132,6 +134,7 @@ class PublicationOriginalStore(roots: StorageRoots) {
         synchronized(lock) {
             if (!jobDirectory.mkdir()) throw PublicationStorageException("Cannot create admission staging directory")
             refreshBytes()
+            activeAdmissionJobs += jobId
         }
         val originalPart = childFile(jobDirectory, "original.part")
         val digest = MessageDigest.getInstance("SHA-256")
@@ -168,7 +171,8 @@ class PublicationOriginalStore(roots: StorageRoots) {
             writeJournal(jobDirectory, AdmissionJournal(jobId, AdmissionState.READY, sha256 = sha256, sizeBytes = total))
             return StagedOriginal(this, jobId, jobDirectory, sha256, total)
         } catch (error: Throwable) {
-            deleteOwnedTree(jobDirectory)
+            try { deleteOwnedTree(jobDirectory) }
+            finally { synchronized(lock) { activeAdmissionJobs.remove(jobId) } }
             throw error
         }
     }
@@ -537,6 +541,7 @@ class PublicationOriginalStore(roots: StorageRoots) {
         val results = ArrayList<PublicationRecoveryResult>()
         jobsDirectory.listFiles()?.forEach { job ->
             val id = canonicalUuidOrNull(job.name) ?: return@forEach
+            if (id in activeAdmissionJobs) return@forEach
             if (!job.isDirectory) {
                 results += PublicationRecoveryResult(id, PublicationJobKind.ADMISSION, emptyList(), PublicationJobStatus.CORRUPT)
                 return@forEach
@@ -610,22 +615,26 @@ class PublicationOriginalStore(roots: StorageRoots) {
                 results += PublicationRecoveryResult(jobId, PublicationJobKind.ADMISSION, listOfNotNull(journal?.publicationId), PublicationJobStatus.CORRUPT)
                 return@forEach
             }
-            val catalogClaimsOriginal = catalog[journal.publicationId]?.originalAvailable == true
-            if (catalogClaimsOriginal) {
-                results += PublicationRecoveryResult(
-                    journal.jobId,
-                    PublicationJobKind.ADMISSION,
-                    listOf(journal.publicationId),
-                    PublicationJobStatus.CONFLICT,
-                )
-                return@forEach
-            }
             val publicationId = journal.publicationId
             val expected = OriginalMetadata(journal.format ?: return@forEach, journal.sha256 ?: return@forEach, journal.sizeBytes)
             val admissionVerified = readOriginalMetadata(pending) == expected && verifiedOriginalFile(pending, expected)
             val state = catalog[publicationId]
             val stateMatches = state != null && state.format == expected.format && state.sha256 == expected.sha256 &&
                 state.sizeBytes == expected.sizeBytes
+            if (state?.originalAvailable == true) {
+                val finalDirectory = childDirectory(booksDirectory, publicationId)
+                val status = if (stateMatches && admissionVerified && !hasPendingDeletion(publicationId)) {
+                    if (!finalDirectory.exists()) {
+                        moveAtomically(pending, finalDirectory)
+                        if (childFile(finalDirectory, "job.bin").delete()) PublicationJobStatus.COMMITTED else PublicationJobStatus.PRESERVED
+                    } else if (readOriginalMetadata(finalDirectory) == expected && verifiedOriginalFile(finalDirectory, expected)) {
+                        deleteOwnedTree(pending)
+                        PublicationJobStatus.RECLAIMED
+                    } else PublicationJobStatus.CONFLICT
+                } else PublicationJobStatus.CONFLICT
+                results += PublicationRecoveryResult(jobId, PublicationJobKind.ADMISSION, listOf(publicationId), status)
+                return@forEach
+            }
             if (publicationId in preservedPublicationIds && admissionVerified && (state == null || stateMatches)) {
                 results += PublicationRecoveryResult(
                     journal.jobId,
@@ -716,6 +725,7 @@ class PublicationOriginalStore(roots: StorageRoots) {
         }
         archiveJobsDirectory.listFiles()?.forEach { job ->
             val id = canonicalUuidOrNull(job.name) ?: return@forEach
+            if (id in activeArchiveJobs) return@forEach
             deleteOwnedTree(job)
             results += PublicationRecoveryResult(id, PublicationJobKind.ARCHIVE_STAGING, emptyList(), PublicationJobStatus.RECLAIMED)
         }
@@ -728,6 +738,7 @@ class PublicationOriginalStore(roots: StorageRoots) {
         val directory = childDirectory(archiveJobsDirectory, jobId)
         if (!directory.mkdir()) throw PublicationStorageException("Cannot create archive staging directory")
         refreshBytes()
+        activeArchiveJobs += jobId
         directory
     }
 
@@ -771,7 +782,10 @@ class PublicationOriginalStore(roots: StorageRoots) {
         }
     }
 
-    internal fun deleteArchiveStagingDirectory(directory: File) = deleteOwnedTree(directory)
+    internal fun deleteArchiveStagingDirectory(directory: File) = synchronized(lock) {
+        try { deleteOwnedTree(directory) }
+        finally { activeArchiveJobs.remove(directory.name) }
+    }
 
     internal fun originalForArchive(publicationId: String): CommittedOriginal? = synchronized(lock) {
         BookIdentity.Local(publicationId)
@@ -785,7 +799,8 @@ class PublicationOriginalStore(roots: StorageRoots) {
 
     internal fun originalSlotOccupied(publicationId: String): Boolean = synchronized(lock) {
         BookIdentity.Local(publicationId)
-        childDirectory(booksDirectory, publicationId).exists() || hasPendingDeletion(publicationId)
+        childDirectory(booksDirectory, publicationId).exists() || hasPendingDeletion(publicationId) ||
+            booksDirectory.listFiles()?.any { it.name.startsWith(".pending-") && readJournal(it)?.publicationId == publicationId } == true
     }
 
     internal fun commitArchiveOriginal(
@@ -793,6 +808,38 @@ class PublicationOriginalStore(roots: StorageRoots) {
         descriptor: PublicationArchiveOriginal,
         expectedCatalog: OriginalCatalogState?,
     ): PublicationCommit = commit(staged, descriptor.publicationId, descriptor.format, expectedCatalog)
+
+    /** Reuses only this exact still-uncommitted promotion when a transfer journal is replayed. */
+    internal fun recoverArchiveCommit(descriptor: PublicationArchiveOriginal, expected: OriginalCatalogState?): PublicationCommit? = synchronized(lock) {
+        if (expected == null || expected.format != descriptor.format || expected.sha256 != descriptor.sha256 ||
+            expected.sizeBytes != descriptor.sizeBytes || hasPendingDeletion(descriptor.publicationId)) return@synchronized null
+        val directory = childDirectory(booksDirectory, descriptor.publicationId)
+        if (!directory.exists()) {
+            val metadata = OriginalMetadata(descriptor.format, descriptor.sha256, descriptor.sizeBytes)
+            for (candidate in booksDirectory.listFiles().orEmpty()) {
+                if (!candidate.isDirectory || !candidate.name.startsWith(".pending-")) continue
+                val journal = readJournal(candidate) ?: continue
+                if (canonicalUuidOrNull(journal.jobId) == null || candidate.name != ".pending-${journal.jobId}" ||
+                    journal.state != AdmissionState.COMMITTING || journal.publicationId != descriptor.publicationId ||
+                    journal.format != descriptor.format || journal.sha256 != descriptor.sha256 || journal.sizeBytes != descriptor.sizeBytes) continue
+                if (readOriginalMetadata(candidate) == metadata && verifiedOriginalFile(candidate, metadata)) {
+                    moveAtomically(candidate, directory)
+                    break
+                }
+                // Before metadata publication the exact journal still owns this uncommitted payload.
+                // Reclaim only its verified original; archive replay can then stage it afresh.
+                if (!childFile(candidate, "original.meta").exists() &&
+                    (verifiedOriginalFile(candidate, metadata) || verifiedOriginalFile(candidate, metadata, "original.part"))) {
+                    deleteOwnedTree(candidate)
+                }
+            }
+            if (!directory.exists()) return@synchronized null
+        }
+        if (!verifyOriginalForTransferRecovery(descriptor.publicationId, expected)) return@synchronized null
+        val journal = readJournal(directory) ?: return@synchronized null
+        val original = CommittedOriginal(this, descriptor.publicationId, directory, descriptor.format, descriptor.sha256, descriptor.sizeBytes)
+        PublicationCommit(this, journal.jobId, original)
+    }
 
     internal suspend fun stageArchiveOriginal(
         input: InputStream,
@@ -1144,8 +1191,8 @@ class PublicationOriginalStore(roots: StorageRoots) {
         return digest.toHex() to total
     }
 
-    private fun verifiedOriginalFile(directory: File, metadata: OriginalMetadata): Boolean {
-        val file = childFile(directory, "original.bin")
+    private fun verifiedOriginalFile(directory: File, metadata: OriginalMetadata, name: String = "original.bin"): Boolean {
+        val file = childFile(directory, name)
         if (!file.isFile || file.length() != metadata.sizeBytes) return false
         return try {
             FileInputStream(file).use { digestAndCount(it) == (metadata.sha256 to metadata.sizeBytes) }
@@ -1413,10 +1460,11 @@ class PublicationOriginalStore(roots: StorageRoots) {
             store.stageAdmissionRecord(this, record, cancelled)
         }
 
-        override fun close() {
-            if (isClosed) return
+        override fun close() = synchronized(store.lock) {
+            if (isClosed) return@synchronized
             isClosed = true
-            if (jobDirectory.exists()) store.deleteOwnedTree(jobDirectory)
+            try { if (jobDirectory.exists()) store.deleteOwnedTree(jobDirectory) }
+            finally { store.activeAdmissionJobs.remove(jobId) }
         }
     }
 

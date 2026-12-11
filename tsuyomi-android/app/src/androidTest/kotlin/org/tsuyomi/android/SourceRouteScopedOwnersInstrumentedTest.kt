@@ -5,17 +5,47 @@
 package org.tsuyomi.android
 
 import android.graphics.Bitmap
+import android.os.SystemClock
+import android.util.Log
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.remember
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.UriHandler
+import androidx.compose.ui.test.ComposeTimeoutException
+import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.isDisplayed
+import androidx.compose.ui.test.isEnabled
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.lifecycle.SavedStateHandle
+import androidx.lifecycle.ViewModelStore
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.navigation.NavHostController
 import androidx.navigation.createGraph
 import androidx.navigation.compose.ComposeNavigator
+import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
+import androidx.navigation.compose.currentBackStackEntryAsState
+import androidx.navigation.compose.rememberNavController
+import java.io.ByteArrayOutputStream
 import java.time.Instant
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.CancellationException
@@ -25,21 +55,55 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.yield
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.collect
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertNotNull
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.tsuyomi.core.display.DisplayDecisionReason
+import org.tsuyomi.core.display.DisplayEnvironment
+import org.tsuyomi.core.display.DisplayEnvironmentProvider
+import org.tsuyomi.core.display.DisplayProfile
+import org.tsuyomi.core.display.MotionPolicy
+import org.tsuyomi.core.preferences.DisplayPreference
+import org.tsuyomi.core.preferences.DisplayPreferences
+import org.tsuyomi.core.ui.layout.TsuyomiWindowSize
+import org.tsuyomi.core.ui.theme.TsuyomiTheme
+import org.tsuyomi.core.files.QuotaFileStore
+import org.tsuyomi.core.files.StorageQuota
+import org.tsuyomi.core.files.StorageRoot
+import org.tsuyomi.core.files.StorageRoots
+import org.tsuyomi.core.media.api.CoverMediaFetcher
+import org.tsuyomi.core.media.api.CoverMediaPayload
 import org.tsuyomi.core.media.api.CoverFailureReason
 import org.tsuyomi.core.media.api.CoverRepository
+import org.tsuyomi.core.media.api.CoverRepositoryFactory
 import org.tsuyomi.core.media.api.CoverRequest
 import org.tsuyomi.core.media.api.CoverUiState
 import org.tsuyomi.core.media.api.MediaKind
+import org.tsuyomi.core.database.RoomUpdateStore
+import org.tsuyomi.core.security.SourceCredentialPartition
+import org.tsuyomi.core.security.VerifiedBrowserSessionStore
+import org.tsuyomi.shared.librarydomain.UpdateCandidate
+import org.tsuyomi.shared.librarydomain.UpdatePublicationLease
+import org.tsuyomi.shared.sourcecontract.HttpsOrigin
+import org.tsuyomi.shared.sourcecontract.SourceUpdateChapter
+import org.tsuyomi.shared.sourcecontract.SourceUpdateOutcome
+import org.tsuyomi.shared.sourcecontract.SourceUpdateProbeResult
 import org.tsuyomi.shared.librarydomain.LibraryBook
 import org.tsuyomi.shared.librarydomain.ReadingProgress
+import org.tsuyomi.shared.librarydomain.RemoteReconciliationState
 import org.tsuyomi.shared.sourcecontract.RemoteLibraryPage
+import org.tsuyomi.shared.sourcecontract.RemoteLibraryRemoveOutcome
+import org.tsuyomi.shared.sourcecontract.RemoteLibraryRemoveResult
 import org.tsuyomi.shared.sourcecontract.RemoteLibraryTargetsResult
 import org.tsuyomi.shared.sourcecontract.RemoteTarget
 import org.tsuyomi.shared.sourcecontract.SourceDiagnostic
@@ -49,14 +113,15 @@ import org.tsuyomi.shared.sourcecontract.SourceException
 import org.tsuyomi.feature.book.SourceBookState
 import org.tsuyomi.feature.book.DetailMutationOperation
 import org.tsuyomi.feature.book.DetailMutationPhase
-import org.tsuyomi.feature.search.SearchResultState
 import org.tsuyomi.feature.book.DetailCacheAction
 import org.tsuyomi.feature.book.DetailChapterCachePhase
 import org.tsuyomi.feature.search.SearchLayout
 import org.tsuyomi.feature.library.remoteLibrarySelectionId
+import org.tsuyomi.shared.backup.PortableReaderPreferences
 import org.tsuyomi.shared.locator.DocumentIdentity
 import org.tsuyomi.shared.locator.LocatorPrecision
 import org.tsuyomi.shared.locator.ReaderLocator
+import org.tsuyomi.shared.locator.bookmarkPositionKey
 import org.tsuyomi.shared.locator.namesSameBookmarkPositionAs
 import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.sourcecontract.SourceBookDetail
@@ -66,433 +131,572 @@ import org.tsuyomi.shared.sourcecontract.ReaderLinkTarget
 import org.tsuyomi.shared.sourcecontract.ReaderResourceRef
 import org.tsuyomi.shared.sourcecontract.SourceChapter
 import org.tsuyomi.shared.sourcecontract.SourceDirectory
+import org.tsuyomi.shared.sourcecontract.SourceDirectoryUnit
 
 @RunWith(AndroidJUnit4::class)
 internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedTestFixture() {
+    @OptIn(ExperimentalTestApi::class)
     @Test
-    fun search_draft_is_route_scoped_and_never_queries_before_explicit_submit() = runBlocking {
-        val packageInfo = installFixture()
-        var requests = 0
+    fun cached_exact_reader_body_renders_while_directory_is_held_then_next_works() {
+        val pkg = runBlocking { installFixture().also { fixtureInstaller.restoreInstalled() } }
+        val book = summary(pkg.manifest.sourceId.value, "held-reader-directory", "Held Reader directory")
+        val target = SourceChapter("target", "Cached target chapter", "https://www.wenku8.net/novel/2/200/target.htm")
+        val next = SourceChapter("next", "Next chapter from directory", "https://www.wenku8.net/novel/2/200/next.htm")
+        val directory = SourceDirectory(book.identity, listOf(target, next))
+        val targetDocument = readerDocument(book.identity.remoteBookId, target)
+        val nextDocument = readerDocument(book.identity.remoteBookId, next)
+        val directoryEntered = CompletableDeferred<Long>()
+        val releaseDirectory = CompletableDeferred<Unit>()
+        val nextEntered = CompletableDeferred<Unit>()
+        val releaseNext = CompletableDeferred<Unit>()
+        val nextReads = AtomicInteger()
+        val targetReads = AtomicInteger()
+        val covers = SourceCoverCache(context, library = library)
+        val models = ViewModelStore()
+        val application = context.applicationContext as TsuyomiApplication
+        val libraryFlow = LibraryFlowController(library, application.libraryPreferencesRepository)
+        val environment = DisplayEnvironment(
+            preferences = DisplayPreferences(displayPreference = DisplayPreference.STANDARD),
+            effectiveProfile = DisplayProfile.STANDARD, decisionReason = DisplayDecisionReason.MANUAL_STANDARD,
+            detectedDeviceLabel = null, dynamicColorEligible = false, dynamicColorEffective = false,
+            effectiveDarkTheme = false, motionPolicy = MotionPolicy.STANDARD, redrawEpoch = 0L,
+        )
         controller {
             FakeSession(
-                searchResult = { query, offlineOnly ->
-                    requests++
-                    assertEquals("Wenku8", query)
-                    assertTrue(offlineOnly)
-                    listOf(summary(SOURCE_FLOW_TEST_SOURCE_ID, "100", "结果"))
+                directoryResult = { remoteBookId ->
+                    assertEquals(book.identity.remoteBookId, remoteBookId)
+                    directoryEntered.complete(SystemClock.elapsedRealtime())
+                    releaseDirectory.await()
+                    directory
+                },
+                chapterResult = { chapter, remoteBookId ->
+                    assertEquals(book.identity.remoteBookId, remoteBookId)
+                    if (chapter == target) targetReads.incrementAndGet()
+                    if (chapter == next) {
+                        nextReads.incrementAndGet()
+                        nextEntered.complete(Unit)
+                        releaseNext.await()
+                    }
+                    readerDocument(remoteBookId, chapter)
                 },
             )
         }.use { flow ->
-            flow.open(packageInfo)
-            val savedState = SavedStateHandle()
-            val owner = SourceSearchRouteOwner(flow, savedState)
-
-            owner.updateQuery("Wenku8")
-
-            assertEquals(0, requests)
-            assertEquals(SearchResultState.Idle, owner.state)
-            owner.submit(offlineOnly = true)
-
-            assertEquals(1, requests)
-            assertEquals(1, (owner.state as SearchResultState.Results).items.size)
-            assertEquals("Wenku8", SourceSearchRouteOwner(flow, savedState).query)
-            assertEquals(SearchLayout.LIST, owner.layout.value)
-            owner.cycleLayout()
-            assertEquals(SearchLayout.COMPACT, SourceSearchRouteOwner(flow, savedState).layout.value)
-        }
-    }
-    @Test
-    fun repeated_submit_while_search_is_running_issues_one_source_request() = runBlocking {
-        val packageInfo = installFixture()
-        val entered = CompletableDeferred<Unit>()
-        val release = CompletableDeferred<Unit>()
-        var requests = 0
-        controller {
-            FakeSession(searchResult = { _, _ ->
-                requests++
-                entered.complete(Unit)
-                release.await()
-                listOf(summary(SOURCE_FLOW_TEST_SOURCE_ID, "one", "唯一结果"))
-            })
-        }.use { flow ->
-            flow.open(packageInfo)
-            val owner = SourceSearchRouteOwner(flow, SavedStateHandle())
-            owner.updateQuery("同一次搜索")
-
-            val first = async { owner.submit() }
-            entered.await()
-            val repeated = async { owner.submit() }
-            repeated.await()
-
-            assertEquals(1, requests)
-            assertEquals(SearchResultState.Loading, owner.state)
-            release.complete(Unit)
-            first.await()
-            assertEquals("one", (owner.state as SearchResultState.Results).items.single().identity.remoteBookId)
-        }
-    }
-
-    @Test
-    fun cancelled_route_search_settles_failure_without_replaying_on_restore() = runBlocking {
-        val packageInfo = installFixture()
-        val entered = CompletableDeferred<Unit>()
-        var requests = 0
-        controller {
-            FakeSession(searchResult = { _, _ ->
-                requests++
-                if (requests == 1) {
-                    entered.complete(Unit)
-                    CompletableDeferred<Unit>().await()
+            try {
+                runBlocking {
+                    withContext(Dispatchers.IO) {
+                        NormalizedSourceStore(context).writeDocument(book.identity, targetDocument,
+                            SourceGatewayFactory.durableOwner(context, pkg))
+                    }
+                    withContext(Dispatchers.Main.immediate) {
+                        flow.open(pkg)
+                        flow.prepareBook(book)
+                        flow.prepareChapter(target)
+                    }
                 }
-                listOf(summary(SOURCE_FLOW_TEST_SOURCE_ID, "retry", "显式重试结果"))
-            })
-        }.use { flow ->
-            flow.open(packageInfo)
-            val owner = SourceSearchRouteOwner(flow, SavedStateHandle())
-            owner.updateQuery("query")
-            val pending = async { owner.submit() }
-            entered.await()
-            pending.cancel()
-            pending.join()
-            assertTrue(owner.state is SearchResultState.Failure)
-            owner.restore(packageInfo)
-            assertEquals(1, requests)
-            assertTrue(owner.state is SearchResultState.Failure)
-            owner.submit()
-            assertEquals(2, requests)
-            assertEquals("retry", (owner.state as SearchResultState.Results).items.single().identity.remoteBookId)
+                runComposeUiTest {
+                    val localBook = runOnUiThread { LocalBookFlow(application, SavedStateHandle()).also { models.put("local", it) } }
+                    val imports = runOnUiThread { PublicationImportCoordinator(application, SavedStateHandle()).also { models.put("imports", it) } }
+                    lateinit var routes: SourceRouteOwner
+                    lateinit var nav: NavHostController
+                    var reader: SourceReaderRouteOwner? = null
+                    setContent {
+                        DisplayEnvironmentProvider(environment) { TsuyomiTheme(environment) {
+                            nav = rememberNavController()
+                            routes = remember(nav) { SourceRouteOwner(fixtureInstaller, flow, covers, nav, {}, library, {}) }
+                            CompositionLocalProvider(LocalDestinationScaffold provides DestinationScaffold(
+                                TsuyomiWindowSize(412, 892), true, { _, _ -> }, { _, _, _ -> })) {
+                                NavHost(nav, startDestination = Routes.Library) {
+                                    composable(Routes.Library) {}
+                                    sourceRoutes(nav, routes, libraryFlow, PortableReaderPreferences(flow = "scroll"), {},
+                                        { _, _, _, _, _ -> }, { _, _, _ -> }, {}, localBook, imports, sourceHomeList = false)
+                                }
+                                val readerEntry = nav.currentBackStackEntryAsState().value
+                                if (readerEntry?.destination?.route == Routes.Reader) {
+                                    reader = rememberSourceReaderRouteOwner(readerEntry, flow)
+                                }
+                            }
+                        } }
+                    }
+
+                    val startedAt = runOnIdle {
+                        assertFalse("Reader must not inherit an already loaded directory", flow.directoryState is SourceBookState.Content)
+                        SystemClock.elapsedRealtime().also { assertTrue(routes.openReader(pkg, book, target, offlineOnly = false)) }
+                    }
+                    val body = onNodeWithText("${target.title}正文")
+                    val nextTag = "reader-bottom-action-下一章"
+                    var firstBodyAt: Long? = null
+                    fun observeBody(): Boolean = body.isDisplayed().also { displayed ->
+                        if (displayed && firstBodyAt == null) firstBodyAt = SystemClock.elapsedRealtime()
+                    }
+                    var releasedAt: Long
+                    val displayedWhileHeld = try {
+                        waitUntil(timeoutMillis = 10_000) { observeBody(); directoryEntered.isCompleted }
+                        try {
+                            waitUntil(timeoutMillis = 5_000) { observeBody() }
+                            runOnIdle {
+                                assertFalse(releaseDirectory.isCompleted)
+                                assertFalse(flow.directoryState is SourceBookState.Content)
+                                assertEquals(target, flow.selectedChapter)
+                            }
+                            onNodeWithTag(nextTag).assertIsNotEnabled()
+                            true
+                        } catch (_: ComposeTimeoutException) {
+                            false // Baseline: release the directory and still prove body and navigation afterwards.
+                        }
+                    } finally {
+                        releasedAt = SystemClock.elapsedRealtime()
+                        releaseDirectory.complete(Unit)
+                    }
+                    waitUntil(timeoutMillis = 10_000) { observeBody() }
+                    val bodyMs = requireNotNull(firstBodyAt) - startedAt
+                    val evidence = "startToBodyObservedMs=$bodyMs " +
+                        "startToDirectoryEnteredMs=${directoryEntered.await() - startedAt} " +
+                        "startToDirectoryReleaseMs=${releasedAt - startedAt} bodyDisplayedWhileDirectoryHeld=$displayedWhileHeld"
+                    Log.i("N1bReaderFixture", evidence)
+                    val enabledNext = onNode(hasTestTag(nextTag) and isEnabled())
+                    val nextBody = onNodeWithText("${next.title}正文")
+                    waitUntil(timeoutMillis = 10_000) {
+                        (flow.directoryState as? SourceBookState.Content)?.value == directory &&
+                            nextEntered.isCompleted && enabledNext.isDisplayed()
+                    }
+                    body.assertIsDisplayed()
+                    assertEquals(1, nextReads.get())
+                    waitUntil(timeoutMillis = 10_000) {
+                        runBlocking { library.progress(book.identity)?.locator?.document } == targetDocument.identity
+                    }
+                    enabledNext.performClick()
+                    // The real route has begun loading the selected target, not merely dispatched the click.
+                    waitUntil(timeoutMillis = 10_000) {
+                        runOnUiThread { reader?.let { it.loading && it.pendingChapter == next } == true }
+                    }
+                    body.assertIsDisplayed()
+                    assertFalse(nextBody.isDisplayed())
+                    runOnIdle { assertEquals(targetDocument.identity, reader?.document?.identity) }
+                    assertEquals(targetDocument.identity, runBlocking { library.progress(book.identity)?.locator?.document })
+                    releaseNext.complete(Unit)
+                    waitUntil(timeoutMillis = 10_000) {
+                        nextBody.isDisplayed() &&
+                            runBlocking { library.progress(book.identity)?.locator?.document } == nextDocument.identity
+                    }
+                    val locator = requireNotNull(runBlocking { library.progress(book.identity)?.locator })
+                    assertEquals(nextDocument.identity, locator.document)
+                    assertEquals(nextDocument.blocks.single().blockId, locator.blockId)
+                    assertEquals(0, locator.characterOffset)
+                    runOnIdle {
+                        assertEquals(Routes.Reader, nav.currentDestination?.route)
+                        assertEquals(next, flow.selectedChapter)
+                        assertEquals(nextDocument.blocks, reader?.document?.blocks)
+                        assertEquals("Next must inherit the already-started acquisition", 1, nextReads.get())
+                        assertEquals("The exact target must use its normalized cached body", 0, targetReads.get())
+                    }
+                    assertTrue(evidence, displayedWhileHeld)
+                }
+            } finally {
+                releaseDirectory.complete(Unit)
+                releaseNext.complete(Unit)
+                runBlocking(Dispatchers.Main.immediate) { covers.clear(); models.clear() }
+            }
         }
     }
+
+    @OptIn(ExperimentalTestApi::class)
     @Test
-    fun credential_reopen_restores_auth_blocked_search_for_explicit_retry_without_replaying() = runBlocking {
-        val packageInfo = installFixture()
-        val query = "败北女角太多了"
-        val author = "作者 原样"
-        var requests = 0
-        var authorRequests = 0
+    fun detail_announces_explicit_unavailable_ranges_once_and_keeps_real_chapter_navigation() {
+        val pkg = runBlocking { installFixture().also { fixtureInstaller.restoreInstalled() } }
+        val sourceId = pkg.manifest.sourceId.value
+        val mixed = summary(sourceId, "mixed-directory", "部分章节可读")
+        val numberingGap = summary(sourceId, "numbering-gap", "仅章号跳跃")
+        val unavailable = summary(sourceId, "unavailable-directory", "章节均无链接")
+        val books = listOf(mixed, numberingGap, unavailable).associateBy { it.identity.remoteBookId }
+        val first = SourceChapter("239", "第239章 正文入口", "https://www.wenku8.net/book/chapter-239.htm")
+        val last = SourceChapter("242", "第242章 正文入口", "https://www.wenku8.net/book/chapter-242.htm")
+        val directoryStarted = CompletableDeferred<Unit>()
+        val releaseDirectory = CompletableDeferred<Unit>()
+        val application = context.applicationContext as TsuyomiApplication
+        val covers = SourceCoverCache(context, library = library)
+        val models = ViewModelStore()
+        val libraryFlow = LibraryFlowController(library, application.libraryPreferencesRepository)
+        val environment = DisplayEnvironment(
+            preferences = DisplayPreferences(displayPreference = DisplayPreference.STANDARD),
+            effectiveProfile = DisplayProfile.STANDARD, decisionReason = DisplayDecisionReason.MANUAL_STANDARD,
+            detectedDeviceLabel = null, dynamicColorEligible = false, dynamicColorEffective = false,
+            effectiveDarkTheme = false, motionPolicy = MotionPolicy.STANDARD, redrawEpoch = 0L,
+        )
+        runBlocking {
+            books.values.forEach { book ->
+                library.addToLibrary(LibraryBook(book.identity, book.title, Instant.EPOCH, Instant.EPOCH,
+                    author = book.author, canonicalUrl = book.canonicalUrl))
+            }
+            library.saveProgress(ReadingProgress(unavailable.identity,
+                ReaderLocator(DocumentIdentity(unavailable.identity, first.chapterId), blockId = "old-position",
+                    characterOffset = 0, chapterProgress = 0.2, capturedAt = Instant.EPOCH)))
+        }
         controller {
             FakeSession(
-                searchResult = { requestedQuery, _ ->
-                    requests++
-                    assertEquals(query.takeIf { requests <= 2 } ?: "timeout", requestedQuery)
-                    when (requests) {
-                        1 -> throw SourceException(
-                            SourceErrorCode.SESSION_REQUIRED,
-                            SourceDiagnostic("search-auth", "search-classify", "session-required"),
-                        )
-                        3 -> throw SourceException(
-                            SourceErrorCode.NETWORK_TIMEOUT,
-                            SourceDiagnostic("search-timeout", "search", "network-timeout"),
-                        )
-                        else -> listOf(summary(SOURCE_FLOW_TEST_SOURCE_ID, "retry-result", "恢复后的显式搜索结果"))
+                detail = { source -> SourceBookDetail(books.getValue(source.identity.remoteBookId), null, emptyList(), null) },
+                directoryResult = { id ->
+                    val identity = books.getValue(id).identity
+                    when (id) {
+                        mixed.identity.remoteBookId -> {
+                            directoryStarted.complete(Unit)
+                            releaseDirectory.await()
+                            SourceDirectory(identity, listOf(first, last), unavailableChapterRanges = listOf(1..238, 241..241))
+                        }
+                        unavailable.identity.remoteBookId ->
+                            SourceDirectory(identity, emptyList(), unavailableChapterRanges = listOf(1..238))
+                        else -> SourceDirectory(identity, listOf(first, last))
                     }
                 },
-                authorSearchResult = { requestedAuthor, _ ->
-                    authorRequests++
-                    assertEquals(author, requestedAuthor)
-                    if (authorRequests == 1) {
-                        throw SourceException(
-                            SourceErrorCode.VERIFICATION_REQUIRED,
-                            SourceDiagnostic("author-auth", "search-classify", "verification-required"),
-                        )
-                    }
-                    listOf(summary(SOURCE_FLOW_TEST_SOURCE_ID, "author-retry", "作者搜索结果"))
-                },
+                chapterResult = { chapter, id -> readerDocument(id, chapter) },
             )
         }.use { flow ->
-            flow.open(packageInfo)
-            val savedState = SavedStateHandle()
-            val owner = SourceSearchRouteOwner(flow, savedState)
-            owner.updateQuery(query)
+            try {
+                runComposeUiTest {
+                    val localBook = runOnUiThread { LocalBookFlow(application, SavedStateHandle()).also { models.put("local", it) } }
+                    val imports = runOnUiThread { PublicationImportCoordinator(application, SavedStateHandle()).also { models.put("imports", it) } }
+                    lateinit var nav: NavHostController
+                    lateinit var routes: SourceRouteOwner
+                    val uriHandler = object : UriHandler {
+                        override fun openUri(uri: String) = error("A chapter availability notice must not open a website")
+                    }
+                    setContent {
+                        DisplayEnvironmentProvider(environment) { TsuyomiTheme(environment) {
+                            nav = rememberNavController()
+                            routes = remember(nav) { SourceRouteOwner(fixtureInstaller, flow, covers, nav, {}, library, {}) }
+                            CompositionLocalProvider(
+                                LocalUriHandler provides uriHandler,
+                                LocalDestinationScaffold provides DestinationScaffold(
+                                    TsuyomiWindowSize(412, 892), true, { _, _ -> }, { _, _, _ -> }),
+                            ) {
+                                NavHost(nav, startDestination = Routes.Library) {
+                                    composable(Routes.Library) {}
+                                    sourceRoutes(nav, routes, libraryFlow, PortableReaderPreferences(flow = "scroll"), {},
+                                        { _, _, _, _, _ -> }, { _, _, _ -> }, {}, localBook, imports, sourceHomeList = false)
+                                }
+                            }
+                        } }
+                    }
 
-            owner.submit()
-            assertEquals(SourceErrorCode.SESSION_REQUIRED, (owner.state as SearchResultState.Failure).code)
-            assertEquals(1, requests)
+                    fun open(identity: BookIdentity.Remote) {
+                        waitForIdle()
+                        runBlocking(Dispatchers.Main.immediate) {
+                            assertTrue(routes.openLibraryDetail(requireNotNull(library.libraryEntry(identity))))
+                        }
+                    }
+                    val noticeText = "第 1–238 章等 2 段章节无可读内容，请检查原页面。"
+                    val notice = onNodeWithText(noticeText)
+                    val exactAction = "查看无可读内容的章节"
+                    val orderAscending = "当前顺序：正序，点按切换"
+                    val orderDescending = "当前顺序：倒序，点按切换"
+                    val directory = onNodeWithTag("book-detail-scroll")
 
-            owner.acceptCredentialsReopened()
+                    open(mixed.identity)
+                    waitUntil(timeoutMillis = 10_000) { directoryStarted.isCompleted }
+                    notice.assertDoesNotExist()
+                    onNodeWithText(exactAction).assertDoesNotExist()
+                    releaseDirectory.complete(Unit)
+                    waitUntil(timeoutMillis = 10_000) { notice.isDisplayed() }
+                    directory.performScrollToNode(hasText(exactAction))
+                    onNodeWithText(exactAction).performClick()
+                    onNodeWithText("第 1–238 章\n第 241 章\n\n请检查原页面。").assertIsDisplayed()
+                    onNodeWithText("关闭").performClick()
+                    mainClock.advanceTimeBy(6_000)
+                    waitUntil(timeoutMillis = 10_000) { !notice.isDisplayed() }
 
-            assertEquals(SearchResultState.Idle, owner.state)
-            assertEquals(query, owner.query)
-            assertEquals(query, SourceSearchRouteOwner(flow, savedState).query)
-            assertEquals(1, requests)
+                    directory.performScrollToNode(hasContentDescription(orderAscending))
+                    onNodeWithContentDescription(orderAscending).performClick()
+                    onNodeWithContentDescription(orderDescending).assertIsDisplayed()
+                    notice.assertDoesNotExist()
+                    directory.performScrollToNode(hasTestTag("detail-chapter-${first.chapterId}"))
+                    onNodeWithTag("detail-chapter-${first.chapterId}").performClick()
+                    waitUntil(timeoutMillis = 10_000) { onNodeWithText("${first.title}正文").isDisplayed() }
+                    runOnIdle { assertTrue(nav.popBackStack()) }
+                    waitUntil(timeoutMillis = 10_000) { directory.isDisplayed() }
+                    notice.assertDoesNotExist()
+                    runOnIdle { assertTrue(nav.popBackStack()) }
 
-            owner.submit()
+                    open(numberingGap.identity)
+                    waitUntil(timeoutMillis = 10_000) { onAllNodes(hasText("2章")).fetchSemanticsNodes().isNotEmpty() }
+                    notice.assertDoesNotExist()
+                    onNodeWithText(exactAction).assertDoesNotExist()
+                    runOnIdle { assertTrue(nav.popBackStack()) }
 
-            val titleResults = owner.state as SearchResultState.Results
-            assertEquals(2, requests)
-            assertEquals("retry-result", titleResults.items.single().identity.remoteBookId)
-            owner.acceptCredentialsReopened()
-            assertEquals(titleResults, owner.state)
+                    open(unavailable.identity)
+                    val allUnavailableNotice = onNodeWithText("第 1–238 章无可读内容，请检查原页面。")
+                    waitUntil(timeoutMillis = 10_000) { allUnavailableNotice.isDisplayed() }
+                    directory.performScrollToNode(hasText("0章"))
+                    onNodeWithTag("detail-reading-fab").assertDoesNotExist()
+                    onNodeWithTag("detail-chapter-${first.chapterId}").assertDoesNotExist()
+                    onNodeWithContentDescription(orderAscending).assertIsNotEnabled()
+                    notice.assertDoesNotExist()
+                    runOnIdle { assertEquals(Routes.Detail, nav.currentDestination?.route) }
+                }
+            } finally {
+                releaseDirectory.complete(Unit)
+                runBlocking(Dispatchers.Main.immediate) { covers.clear(); models.clear() }
+            }
+        }
+    }
 
-            owner.submitAuthor(author)
-            assertEquals(SourceErrorCode.VERIFICATION_REQUIRED, (owner.state as SearchResultState.Failure).code)
-            assertEquals(1, authorRequests)
-            owner.acceptCredentialsReopened()
-            assertEquals(SearchResultState.Idle, owner.state)
-            assertEquals(author, owner.query)
-            assertTrue(owner.authorSearch)
-            assertEquals(author, SourceSearchRouteOwner(flow, savedState).query)
-            assertTrue(SourceSearchRouteOwner(flow, savedState).authorSearch)
-            assertEquals(1, authorRequests)
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun detail_chapter_tap_shows_unavailable_dialog_and_recovers_after_reload() {
+        val pkg = runBlocking { installFixture().also { fixtureInstaller.restoreInstalled() } }
+        val sourceId = pkg.manifest.sourceId.value
+        val book = summary(sourceId, "retired-detail-entry", "会话失效详情")
+        val chapter = SourceChapter("239", "第239章 正文入口", "https://www.wenku8.net/book/chapter-239.htm")
+        val application = context.applicationContext as TsuyomiApplication
+        val covers = SourceCoverCache(context, library = library)
+        val models = ViewModelStore()
+        val libraryFlow = LibraryFlowController(library, application.libraryPreferencesRepository)
+        val environment = DisplayEnvironment(
+            preferences = DisplayPreferences(displayPreference = DisplayPreference.STANDARD),
+            effectiveProfile = DisplayProfile.STANDARD, decisionReason = DisplayDecisionReason.MANUAL_STANDARD,
+            detectedDeviceLabel = null, dynamicColorEligible = false, dynamicColorEffective = false,
+            effectiveDarkTheme = false, motionPolicy = MotionPolicy.STANDARD, redrawEpoch = 0L,
+        )
+        runBlocking {
+            library.addToLibrary(LibraryBook(book.identity, book.title, Instant.EPOCH, Instant.EPOCH,
+                author = book.author, canonicalUrl = book.canonicalUrl))
+        }
+        controller {
+            FakeSession(
+                detail = { SourceBookDetail(book, null, emptyList(), null) },
+                directoryResult = { SourceDirectory(book.identity, listOf(chapter)) },
+                chapterResult = { target, id -> readerDocument(id, target) },
+            )
+        }.use { flow ->
+            try {
+                runComposeUiTest {
+                    val localBook = runOnUiThread { LocalBookFlow(application, SavedStateHandle()).also { models.put("local", it) } }
+                    val imports = runOnUiThread { PublicationImportCoordinator(application, SavedStateHandle()).also { models.put("imports", it) } }
+                    lateinit var nav: NavHostController
+                    lateinit var routes: SourceRouteOwner
+                    setContent {
+                        DisplayEnvironmentProvider(environment) { TsuyomiTheme(environment) {
+                            nav = rememberNavController()
+                            routes = remember(nav) { SourceRouteOwner(fixtureInstaller, flow, covers, nav, {}, library, {}) }
+                            CompositionLocalProvider(
+                                LocalDestinationScaffold provides DestinationScaffold(
+                                    TsuyomiWindowSize(412, 892), true, { _, _ -> }, { _, _, _ -> }),
+                            ) {
+                                NavHost(nav, startDestination = Routes.Library) {
+                                    composable(Routes.Library) {}
+                                    sourceRoutes(nav, routes, libraryFlow, PortableReaderPreferences(flow = "scroll"), {},
+                                        { _, _, _, _, _ -> }, { _, _, _ -> }, {}, localBook, imports, sourceHomeList = false)
+                                }
+                            }
+                        } }
+                    }
+                    waitForIdle()
+                    runBlocking(Dispatchers.Main.immediate) {
+                        assertTrue(routes.openLibraryDetail(requireNotNull(library.libraryEntry(book.identity))))
+                    }
+                    val directory = onNodeWithTag("book-detail-scroll")
+                    val rowTag = "detail-chapter-${chapter.chapterId}"
+                    val detailEntry = requireNotNull(runOnUiThread { nav.currentBackStackEntry })
+                    val detailOwner = runOnUiThread { sourceDetailRouteOwner(detailEntry, flow) {} }
+                    waitUntil(timeoutMillis = 10_000) {
+                        onAllNodes(hasText("1章")).fetchSemanticsNodes().isNotEmpty()
+                    }
+                    directory.performScrollToNode(hasTestTag(rowTag))
+                    runOnUiThread { flow.modern.retire() }
+                    onNodeWithTag(rowTag).performClick()
+                    onNodeWithText(application.getString(R.string.forum_entry_unavailable)).assertIsDisplayed()
+                    runOnIdle {
+                        assertEquals(Routes.Detail, nav.currentDestination?.route)
+                        assertEquals(null, flow.selectedChapter)
+                    }
+                    onNodeWithText(application.getString(R.string.detail_reload)).performClick()
+                    waitUntil(timeoutMillis = 10_000) {
+                        runOnUiThread { detailOwner.hasCurrentSession && flow.selectedBook?.identity == book.identity } &&
+                            onAllNodes(hasTestTag(rowTag)).fetchSemanticsNodes().isNotEmpty()
+                    }
+                    onNodeWithTag(rowTag).performClick()
+                    waitUntil(timeoutMillis = 10_000) { onNodeWithText("${chapter.title}正文").isDisplayed() }
+                }
+            } finally {
+                runBlocking(Dispatchers.Main.immediate) { covers.clear(); models.clear() }
+            }
+        }
+    }
 
-            owner.submit()
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun detail_chapter_row_reopens_after_returning_from_reader() {
+        val pkg = runBlocking { installFixture().also { fixtureInstaller.restoreInstalled() } }
+        val sourceId = pkg.manifest.sourceId.value
+        val book = summary(sourceId, "detail-return-reopen", "返回详情重进章节")
+        val chapter1 = SourceChapter("239", "第239章 首章", "https://www.wenku8.net/book/chapter-239.htm")
+        val chapter2 = SourceChapter("240", "第240章 次章", "https://www.wenku8.net/book/chapter-240.htm")
+        val application = context.applicationContext as TsuyomiApplication
+        val covers = SourceCoverCache(context, library = library)
+        val models = ViewModelStore()
+        val libraryFlow = LibraryFlowController(library, application.libraryPreferencesRepository)
+        val environment = DisplayEnvironment(
+            preferences = DisplayPreferences(displayPreference = DisplayPreference.STANDARD),
+            effectiveProfile = DisplayProfile.STANDARD, decisionReason = DisplayDecisionReason.MANUAL_STANDARD,
+            detectedDeviceLabel = null, dynamicColorEligible = false, dynamicColorEffective = false,
+            effectiveDarkTheme = false, motionPolicy = MotionPolicy.STANDARD, redrawEpoch = 0L,
+        )
+        runBlocking {
+            library.addToLibrary(LibraryBook(book.identity, book.title, Instant.EPOCH, Instant.EPOCH,
+                author = book.author, canonicalUrl = book.canonicalUrl))
+        }
+        controller {
+            FakeSession(
+                detail = { SourceBookDetail(book, null, emptyList(), null) },
+                directoryResult = { SourceDirectory(book.identity, listOf(chapter1, chapter2)) },
+                chapterResult = { target, id -> readerDocument(id, target) },
+            )
+        }.use { flow ->
+            try {
+                runComposeUiTest {
+                    val localBook = runOnUiThread { LocalBookFlow(application, SavedStateHandle()).also { models.put("local", it) } }
+                    val imports = runOnUiThread { PublicationImportCoordinator(application, SavedStateHandle()).also { models.put("imports", it) } }
+                    lateinit var nav: NavHostController
+                    lateinit var routes: SourceRouteOwner
+                    var detailPackage: org.tsuyomi.source.extensionmanager.VerifiedHxpPackage? = null
+                    var returning = false
+                    var sawNullPackageOnReturn = false
+                    setContent {
+                        DisplayEnvironmentProvider(environment) { TsuyomiTheme(environment) {
+                            nav = rememberNavController()
+                            routes = remember(nav) { SourceRouteOwner(fixtureInstaller, flow, covers, nav, {}, library, {}) }
+                            CompositionLocalProvider(
+                                LocalDestinationScaffold provides DestinationScaffold(
+                                    TsuyomiWindowSize(412, 892), true, { _, _ -> }, { _, _, _ -> }),
+                            ) {
+                                NavHost(nav, startDestination = Routes.Library) {
+                                    composable(Routes.Library) {}
+                                    sourceRoutes(nav, routes, libraryFlow, PortableReaderPreferences(flow = "scroll"), {},
+                                        { _, resolved, _, _, _ ->
+                                            detailPackage = resolved
+                                            if (returning && resolved == null) sawNullPackageOnReturn = true
+                                        },
+                                        { _, _, _ -> }, {}, localBook, imports, sourceHomeList = false)
+                                }
+                            }
+                        } }
+                    }
+                    waitForIdle()
+                    runBlocking(Dispatchers.Main.immediate) {
+                        assertTrue(routes.openLibraryDetail(requireNotNull(library.libraryEntry(book.identity))))
+                    }
+                    val row1Tag = "detail-chapter-${chapter1.chapterId}"
+                    val row2Tag = "detail-chapter-${chapter2.chapterId}"
+                    waitUntil(timeoutMillis = 10_000) {
+                        runOnUiThread { detailPackage != null } &&
+                            onAllNodes(hasText("2章")).fetchSemanticsNodes().isNotEmpty()
+                    }
+                    onNodeWithTag("book-detail-scroll").performScrollToNode(hasTestTag(row1Tag))
+                    onNodeWithTag(row1Tag).performClick()
+                    waitUntil(timeoutMillis = 10_000) { onNodeWithText("${chapter1.title}正文").isDisplayed() }
 
-            assertEquals(2, authorRequests)
-            assertEquals("author-retry", (owner.state as SearchResultState.Results).items.single().identity.remoteBookId)
+                    runOnUiThread {
+                        returning = true
+                        detailPackage = null
+                        assertTrue(nav.navigateUp())
+                    }
+                    waitUntil(timeoutMillis = 10_000) {
+                        runOnUiThread { nav.currentDestination?.route == Routes.Detail && detailPackage != null }
+                    }
+                    waitForIdle()
+                    assertTrue(sawNullPackageOnReturn)
+                    onNodeWithTag("book-detail-scroll").performScrollToNode(hasTestTag(row2Tag))
+                    onNodeWithTag(row2Tag).performClick()
+                    waitUntil(timeoutMillis = 10_000) { onNodeWithText("${chapter2.title}正文").isDisplayed() }
 
-            owner.updateQuery("timeout")
-            owner.submit()
-            val timeoutFailure = owner.state as SearchResultState.Failure
-            assertEquals(SourceErrorCode.NETWORK_TIMEOUT, timeoutFailure.code)
-            owner.acceptCredentialsReopened()
-            assertEquals(timeoutFailure, owner.state)
-            assertEquals(3, requests)
+                    runOnUiThread {
+                        detailPackage = null
+                        assertTrue(nav.navigateUp())
+                    }
+                    waitUntil(timeoutMillis = 10_000) {
+                        runOnUiThread { nav.currentDestination?.route == Routes.Detail && detailPackage != null }
+                    }
+                    waitForIdle()
+                    onNodeWithTag("book-detail-scroll").performScrollToNode(hasTestTag(row1Tag))
+                    onNodeWithTag(row1Tag).performClick()
+                    waitUntil(timeoutMillis = 10_000) { onNodeWithText("${chapter1.title}正文").isDisplayed() }
+                }
+            } finally {
+                runBlocking(Dispatchers.Main.immediate) { covers.clear(); models.clear() }
+            }
         }
     }
 
     @Test
-    fun manual_completion_signals_pending_search_for_explicit_retry_on_backstack() = runBlocking(Dispatchers.Main) {
-        val packageInfo = installFixture()
-        val installer = SourceInstallController(context, library)
-        installer.restoreInstalled()
-        val query = "败北女角太多了"
-        var requests = 0
-        val viewModelStore = androidx.lifecycle.ViewModelStore()
-        try {
-        controller {
-            FakeSession(searchResult = { requestedQuery, _ ->
-                requests++
-                assertEquals(query, requestedQuery)
-                if (requests == 1) {
-                    throw SourceException(
-                        SourceErrorCode.VERIFICATION_REQUIRED,
-                        SourceDiagnostic("search-verification", "search-classify", "verification-required"),
-                    )
-                }
-                listOf(summary(SOURCE_FLOW_TEST_SOURCE_ID, "resumed-search", "重试结果"))
-            })
-        }.use { flow ->
-            flow.open(packageInfo)
-            val navController = NavHostController(context).apply {
-                setViewModelStore(viewModelStore)
-                navigatorProvider.addNavigator(ComposeNavigator())
-                graph = createGraph(startDestination = Routes.Search) {
-                    composable(Routes.Search) {}
-                    composable(Routes.VerifiedPage) {}
+    fun in_reader_toc_and_cross_chapter_locator_keep_mounted_document_until_atomic_swap() = runBlocking {
+        withContext(Dispatchers.Main.immediate) {
+            val packageInfo = installFixture()
+            for (useLocator in listOf(false, true)) {
+                val book = summary(SOURCE_FLOW_TEST_SOURCE_ID, "mounted-transition-$useLocator", "连续阅读")
+                val first = SourceChapter("first", "第一章", "https://www.wenku8.net/book/mounted-transition/first")
+                val second = SourceChapter("second", "第二章", "https://www.wenku8.net/book/mounted-transition/second")
+                val entered = CompletableDeferred<Unit>()
+                val release = CompletableDeferred<Unit>()
+                val requests = mutableListOf<String>()
+                controller { FakeSession(
+                    directoryResult = { SourceDirectory(book.identity, listOf(first, second)) },
+                    chapterResult = { chapter, remoteBookId ->
+                        requests += chapter.chapterId
+                        if (chapter == second) { entered.complete(Unit); release.await() }
+                        readerDocument(remoteBookId, chapter)
+                    },
+                ) }.use { flow ->
+                    flow.open(packageInfo)
+                    flow.prepareBook(book)
+                    flow.prepareChapter(first)
+                    val owner = SourceReaderRouteOwner(flow, SavedStateHandle())
+                    owner.load()
+                    val mounted = requireNotNull(owner.document)
+                    val observed = mutableListOf<ReaderDocument?>()
+                    val observation = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.currentCoroutineContext()).launch(start = CoroutineStart.UNDISPATCHED) {
+                        androidx.compose.runtime.snapshotFlow { owner.document }.collect { observed += it }
+                    }
+                    val target = ReaderLocator(DocumentIdentity(book.identity, second.chapterId),
+                        blockId = "p-${second.chapterId}", characterOffset = 1, capturedAt = Instant.EPOCH)
+                    val transition = async(start = CoroutineStart.UNDISPATCHED) {
+                        if (useLocator) owner.selectLocator(target)
+                        else { owner.selectChapter(second); assertEquals(mounted, owner.document); owner.load() }
+                    }
+                    try {
+                        withTimeout(5_000) { entered.await() }
+                        androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+                        yield()
+                        assertEquals(mounted, owner.document)
+                        assertEquals(first, owner.currentChapter)
+                        assertEquals(second, owner.pendingChapter)
+                        assertTrue(owner.loading)
+                        release.complete(Unit)
+                        withTimeout(5_000) { transition.await() }
+                        androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+                        yield()
+                        assertEquals(second.chapterId, owner.document?.identity?.contentId)
+                        assertEquals(second, owner.currentChapter)
+                        assertNull(owner.pendingChapter)
+                        assertFalse(owner.loading)
+                        if (useLocator) assertEquals(target, owner.restoredLocator)
+                        val secondDocument = owner.document
+                        owner.selectChapter(first)
+                        assertEquals(secondDocument, owner.document)
+                        owner.load()
+                        androidx.compose.runtime.snapshots.Snapshot.sendApplyNotifications()
+                        yield()
+                        assertEquals(mounted, owner.document)
+                        assertEquals(listOf(first.chapterId, second.chapterId), requests)
+                        assertTrue("Mounted observations must never include a null frame", observed.isNotEmpty() && observed.none { it == null })
+                    } finally {
+                        release.complete(Unit)
+                        transition.cancelAndJoin()
+                        observation.cancelAndJoin()
+                        owner.dispose()
+                    }
                 }
             }
-            val searchEntry = requireNotNull(navController.currentBackStackEntry)
-            val search = SourceSearchRouteOwner(flow, searchEntry.savedStateHandle)
-            search.updateQuery(query)
-            search.submit()
-            assertEquals(SourceErrorCode.VERIFICATION_REQUIRED, (search.state as SearchResultState.Failure).code)
-            assertEquals(1, requests)
-
-            navController.navigate(Routes.VerifiedPage)
-            val routeOwner = SourceRouteOwner(
-                installer = installer,
-                flow = flow,
-                coverCache = SourceCoverCache(context),
-                navController = navController,
-                requestImportAction = {},
-                library = library,
-                onLibraryChanged = {},
-            )
-            routeOwner.completeVerification()
-
-            assertEquals(Routes.Search, navController.currentDestination?.route)
-            assertEquals(1L, searchEntry.savedStateHandle[SearchCredentialsReopenedSequenceKey])
-            search.acceptCredentialsReopened()
-            assertEquals(SearchResultState.Idle, search.state)
-            assertEquals(query, search.query)
-            assertEquals(1, requests)
-
-            search.submit()
-
-            assertEquals(2, requests)
-            assertEquals("resumed-search", (search.state as SearchResultState.Results).items.single().identity.remoteBookId)
-        }
-        } finally {
-            viewModelStore.clear()
         }
     }
 
-    @Test
-    fun author_submit_uses_the_exact_author_and_matching_verified_page_mode_without_restore_replay() = runBlocking {
-        val packageInfo = installFixture()
-        val author = "作者 原样"
-        val requestUrl = "https://www.wenku8.net/modules/article/search.php?searchtype=author&searchkey=author&page=1"
-        var authorRequests = 0
-        var verifiedAuthor: String? = null
-        val snapshot = CapturedVerifiedPage(requestUrl, requestUrl, "<html></html>")
-        controller {
-            FakeSession(
-                authorSearchResult = { requestedAuthor, offlineOnly ->
-                    authorRequests++
-                    assertEquals(author, requestedAuthor)
-                    assertTrue(!offlineOnly)
-                    listOf(summary(SOURCE_FLOW_TEST_SOURCE_ID, "101", "作者结果"))
-                },
-                authorSearchRequestUrl = { requestedAuthor ->
-                    assertEquals(author, requestedAuthor)
-                    requestUrl
-                },
-                authorSearchVerifiedPage = { requestedAuthor, receivedSnapshot ->
-                    verifiedAuthor = requestedAuthor
-                    assertEquals(snapshot, receivedSnapshot)
-                    listOf(summary(SOURCE_FLOW_TEST_SOURCE_ID, "102", "验证作者结果"))
-                },
-            )
-        }.use { flow ->
-            flow.open(packageInfo)
-            val savedState = SavedStateHandle()
-            val owner = SourceSearchRouteOwner(flow, savedState)
-
-            owner.submitAuthor(author)
-
-            assertEquals(1, authorRequests)
-            assertEquals(author, owner.query)
-            assertTrue(owner.authorSearch)
-            assertEquals("作者结果", (owner.state as SearchResultState.Results).items.single().title)
-            val restoredOwner = SourceSearchRouteOwner(flow, savedState)
-            assertEquals(author, restoredOwner.query)
-            assertTrue(restoredOwner.authorSearch)
-            restoredOwner.restore(packageInfo)
-            assertEquals(1, authorRequests)
-            assertTrue(owner.authorSearch)
-            assertEquals(requestUrl, flow.searchVerifiedPageRequestUrl())
-            assertTrue(flow.searchVerifiedPage(snapshot))
-            owner.acceptVerifiedPageResult()
-            assertEquals(author, verifiedAuthor)
-            assertEquals("验证作者结果", (owner.state as SearchResultState.Results).items.single().title)
-        }
-    }
-
-    @Test
-    fun author_retry_and_explicit_offline_cache_retain_author_mode_until_query_edit() = runBlocking {
-        val packageInfo = installFixture()
-        val requests = mutableListOf<Boolean>()
-        controller {
-            FakeSession(
-                searchResult = { query, offlineOnly ->
-                    assertEquals("标题", query)
-                    assertTrue(!offlineOnly)
-                    listOf(summary(SOURCE_FLOW_TEST_SOURCE_ID, "103", "标题结果"))
-                },
-                authorSearchResult = { author, offlineOnly ->
-                    assertEquals("作者", author)
-                    requests += offlineOnly
-                    listOf(summary(SOURCE_FLOW_TEST_SOURCE_ID, "104", "作者结果"))
-                },
-            )
-        }.use { flow ->
-            flow.open(packageInfo)
-            val owner = SourceSearchRouteOwner(flow, SavedStateHandle())
-
-            owner.submitAuthor("作者")
-            owner.submit(offlineOnly = true)
-
-            assertEquals(listOf(false, true), requests)
-            assertTrue(owner.authorSearch)
-            owner.updateQuery("标题")
-            assertTrue(!owner.authorSearch)
-            owner.submit()
-            assertEquals("标题结果", (owner.state as SearchResultState.Results).items.single().title)
-        }
-    }
-
-    @Test
-    fun latest_author_invocation_owns_the_retained_working_state_and_results() = runBlocking {
-        val packageInfo = installFixture()
-        val firstStarted = CompletableDeferred<Unit>()
-        val releaseFirst = CompletableDeferred<Unit>()
-        controller {
-            FakeSession(
-                authorSearchResult = { author, _ ->
-                    if (author == "先前作者") {
-                        firstStarted.complete(Unit)
-                        releaseFirst.await()
-                        listOf(summary(SOURCE_FLOW_TEST_SOURCE_ID, "105", "过期结果"))
-                    } else {
-                        assertEquals("当前作者", author)
-                        listOf(summary(SOURCE_FLOW_TEST_SOURCE_ID, "106", "当前结果"))
-                    }
-                },
-            )
-        }.use { flow ->
-            flow.open(packageInfo)
-            val owner = SourceSearchRouteOwner(flow, SavedStateHandle())
-
-            val first = async { owner.submitAuthor("先前作者") }
-            firstStarted.await()
-            assertEquals(SearchResultState.Loading, owner.state)
-            owner.submitAuthor("当前作者")
-            releaseFirst.complete(Unit)
-            first.await()
-
-            assertEquals("当前作者", owner.query)
-            assertEquals("当前结果", (owner.state as SearchResultState.Results).items.single().title)
-        }
-    }
-
-    @Test
-    fun author_over_the_search_bound_fails_without_truncation_or_network_request() = runBlocking {
-        val packageInfo = installFixture()
-        var authorRequests = 0
-        val author = "a".repeat(101)
-        controller {
-            FakeSession(
-                authorSearchResult = { _, _ ->
-                    authorRequests++
-                    emptyList()
-                },
-                authorSearchRequestUrl = {
-                    authorRequests++
-                    "https://www.wenku8.net/unreachable"
-                },
-            )
-        }.use { flow ->
-            flow.open(packageInfo)
-            val owner = SourceSearchRouteOwner(flow, SavedStateHandle())
-
-            owner.submitAuthor(author)
-
-            assertEquals(0, authorRequests)
-            assertNull(flow.searchVerifiedPageRequestUrl())
-            assertEquals(0, authorRequests)
-            assertEquals(author, owner.query)
-            assertTrue(owner.authorSearch)
-            assertEquals(
-                "author-query-too-long",
-                (owner.state as SearchResultState.Failure).diagnostic.safeCode,
-            )
-        }
-    }
-
-    @Test
-    fun unavailable_author_search_is_observable_without_title_search_fallback() = runBlocking {
-        val packageInfo = installFixture()
-        var titleSearches = 0
-        controller {
-            FakeSession(
-                searchResult = { _, _ ->
-                    titleSearches++
-                    emptyList()
-                },
-            )
-        }.use { flow ->
-            flow.open(packageInfo)
-            val owner = SourceSearchRouteOwner(flow, SavedStateHandle())
-
-            owner.submitAuthor("未支持作者")
-
-            assertEquals(0, titleSearches)
-            assertEquals(
-                "author-search-unavailable",
-                (owner.state as SearchResultState.Failure).diagnostic.safeCode,
-            )
-        }
-    }
     @Test
     fun detail_state_and_local_metadata_belong_to_the_route_entry() = runBlocking {
         val packageInfo = installFixture()
@@ -753,6 +957,473 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
     }
 
     @Test
+    fun detail_download_reconciles_real_eviction_without_decoding_current_images_again() = runBlocking {
+        val pkg = installFixture()
+        val book = summary(SOURCE_FLOW_TEST_SOURCE_ID, "cache-readbacks", "Readback verification")
+        val chapters = (1..2).map { index ->
+            SourceChapter("readback-$index", "Chapter $index", "https://www.wenku8.net/novel/2/200/$index.htm")
+        }
+        val documents = chapters.associateWith { chapter ->
+            val body = readerDocument(book.identity.remoteBookId, chapter)
+            body.copy(blocks = body.blocks + ReaderBlock.Image("image-${chapter.chapterId}",
+                ReaderResourceRef.RemoteHttps("https://www.wenku8.net/media/${chapter.chapterId}.png"), "Illustration"))
+        }
+        val encoded = ByteArrayOutputStream().use { output ->
+            val bitmap = Bitmap.createBitmap(4, 6, Bitmap.Config.ARGB_8888)
+            try { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)) } finally { bitmap.recycle() }
+            output.toByteArray()
+        }
+        val mediaOwner = "detail-download-readbacks-${System.nanoTime()}"
+        val credentialRevision = "fixture-credential"
+        val namespace = "offline-cover-${SourceSearchStore.digest("${book.identity.sourceId}\u0000owner:$mediaOwner").take(24)}"
+        val disk = QuotaFileStore(StorageRoots.from(context), StorageRoot.NO_BACKUP, namespace, StorageQuota(1_048_576, 4))
+        val fetched = mutableListOf<String>()
+        val chapterReads = mutableListOf<String>()
+        val requests = chapters.map { chapter ->
+            val document = documents.getValue(chapter)
+            sourceReaderImageRequest(document.blocks.last() as ReaderBlock.Image, document, chapter, pkg.packageSha256, credentialRevision)
+        }
+        val repository = CoverRepositoryFactory.create(context, setOf(HttpsOrigin("https://www.wenku8.net")),
+            1_048_576, book.identity.sourceId, pkg.packageSha256, credentialRevision, CoverMediaFetcher { url, _ ->
+                fetched += url
+                if (url == requests.last().transportUrl) withContext(Dispatchers.IO) {
+                    val firstEntry = disk.entries().single().relativePath
+                    // Remove chapter 1's durable offline illustration before final download reconciliation.
+                    check(disk.delete(firstEntry))
+                    check(disk.entries().isEmpty())
+                }
+                CoverMediaPayload(encoded, "image/png")
+            }, durableOwner = mediaOwner)
+        try {
+            controller {
+                FakeSession(
+                    detail = { SourceBookDetail(it, "Readback verification", emptyList(), "ongoing") },
+                    directoryResult = { SourceDirectory(book.identity, chapters) },
+                    chapterResult = { chapter, _ ->
+                        chapterReads += chapter.chapterId
+                        documents.getValue(chapter)
+                    },
+                )
+            }.use { flow ->
+                flow.open(pkg)
+                flow.configureCoverRepository(SourceCoverCacheState(repository, book.identity.sourceId, pkg.packageSha256, credentialRevision))
+                flow.prepareBook(book)
+                val owner = SourceDetailRouteOwner(flow, SavedStateHandle()) {}
+                owner.loadAll()
+                val first = chapters.first()
+                assertEquals(documents.getValue(first), flow.requestChapter(book, first).document)
+                assertEquals(listOf(first.chapterId), chapterReads)
+                assertTrue(fetched.isEmpty())
+                owner.execute(SourceDetailRouteOwner.Command.CACHE_DETAIL.name)
+                owner.handleCacheAction(DetailCacheAction.ToggleAll(chapters.mapTo(linkedSetOf()) { it.chapterId }))
+                owner.handleCacheAction(DetailCacheAction.Start)
+
+                // Download only the missing illustration for the chapter already read in this revision.
+                assertEquals(chapters.map { it.chapterId }, chapterReads)
+                assertEquals(requests.map { it.transportUrl }, fetched)
+                assertFalse(owner.cacheState.chapters[chapters.first().chapterId] == DetailChapterCachePhase.CACHED)
+                assertEquals(DetailChapterCachePhase.CACHED, owner.cacheState.chapters[chapters.last().chapterId])
+                assertNull("Final Detail verification must not warm the Reader bitmap LRU", repository.cached(requests.last()))
+                assertNull(repository.readOffline(requests.first()) {})
+                assertNotNull("An actual offline read can still decode and cache the surviving image", repository.readOffline(requests.last()) {})
+                assertNotNull(repository.cached(requests.last()))
+
+                owner.handleCacheAction(DetailCacheAction.Toggle(first.chapterId))
+                owner.handleCacheAction(DetailCacheAction.Start)
+                assertEquals(chapters.map { it.chapterId }, chapterReads)
+                assertEquals(requests.map { it.transportUrl } + requests.first().transportUrl, fetched)
+                assertEquals(DetailChapterCachePhase.CACHED, owner.cacheState.chapters[first.chapterId])
+            }
+        } finally {
+            repository.close()
+            withContext(Dispatchers.IO) { disk.clear(); disk.directory().delete() }
+        }
+    }
+
+    @Test
+    fun explicit_download_reacquires_unproven_or_nonmatching_normalized_body() = runBlocking {
+        val pkg = installFixture()
+        val book = summary(pkg.manifest.sourceId.value, "download-provenance", "Body provenance")
+        val chapters = listOf("unproven", "old-package", "changed-url", "replaced").map { id ->
+            SourceChapter(id, id, "https://www.wenku8.net/novel/2/200/$id.htm")
+        }
+        val owner = SourceGatewayFactory.durableOwner(context, pkg)
+        fun current(chapter: SourceChapter) = readerDocument(book.identity.remoteBookId, chapter)
+        fun old(chapter: SourceChapter) = current(chapter).copy(title = "Old ${chapter.chapterId}")
+        withContext(Dispatchers.IO) {
+            val store = NormalizedSourceStore(context)
+            chapters.forEachIndexed { index, chapter ->
+                val acquisition = when (index) {
+                    0 -> null
+                    1 -> NormalizedSourceStore.ChapterAcquisition("0".repeat(64), chapter)
+                    2 -> NormalizedSourceStore.ChapterAcquisition(pkg.packageSha256, chapter.copy(url = chapter.url + "?old=1"))
+                    else -> NormalizedSourceStore.ChapterAcquisition(pkg.packageSha256, chapter)
+                }
+                store.writeDocument(book.identity, old(chapter), owner, acquisition)
+            }
+            // Keep the original same-package evidence, but replace the exact document bytes.
+            val replaced = chapters.last()
+            store.writeDocument(book.identity, old(replaced).copy(title = "Overwritten"), owner)
+        }
+        val chapterReads = mutableListOf<SourceChapter>()
+        var unavailable = true
+        controller {
+            FakeSession(chapterResult = { chapter, _ ->
+                chapterReads += chapter
+                check(!unavailable) { "Fixture chapter is unavailable" }
+                current(chapter)
+            })
+        }.use { flow ->
+            flow.open(pkg)
+            flow.prepareBook(book)
+            val first = chapters.first()
+            val chapterIds = chapters.map { it.chapterId }
+            assertEquals(chapterIds.toSet(), flow.cachedChapterIds(book.identity, chapterIds))
+            assertTrue(chapterReads.isEmpty())
+            for (chapter in chapters.dropLast(1)) {
+                assertEquals(old(chapter), flow.requestChapter(book, chapter, offlineOnly = true).document)
+            }
+            assertEquals(ChapterCacheResult.FAILED, flow.cacheChapter(book, first))
+            assertEquals(old(first), flow.requestChapter(book, first, offlineOnly = true).document)
+            unavailable = false
+            for (chapter in chapters) {
+                assertEquals(ChapterCacheResult.CACHED, flow.cacheChapter(book, chapter))
+                assertEquals(current(chapter), flow.requestChapter(book, chapter, offlineOnly = true).document)
+            }
+            assertEquals(ChapterCacheResult.CACHED, flow.cacheChapter(book, first))
+            assertEquals(listOf(first) + chapters, chapterReads)
+        }
+    }
+
+
+    @Test
+    fun distinct_directory_resource_loads_without_waiting_for_missing_metadata() = runBlocking {
+        val packageInfo = installFixture()
+        val book = summary(SOURCE_FLOW_TEST_SOURCE_ID, "independent-resources", "Independent resources")
+        val chapter = SourceChapter("one", "One", "https://www.wenku8.net/book/independent-resources/one.htm")
+        val metadataEntered = CompletableDeferred<Unit>()
+        val releaseMetadata = CompletableDeferred<Unit>()
+        val directoryEntered = CompletableDeferred<Unit>()
+        var metadataRequests = 0
+        var directoryRequests = 0
+        controller {
+            object : SourceFlowSession by FakeSession(
+                detail = { metadataRequests++; metadataEntered.complete(Unit); releaseMetadata.await(); SourceBookDetail(book, "Metadata ready", emptyList(), null) },
+                directoryResult = { directoryRequests++; directoryEntered.complete(Unit); SourceDirectory(book.identity, listOf(chapter)) },
+            ) {
+                override suspend fun searchDescriptor() = org.tsuyomi.shared.sourcecontract.SourceSearchDescriptor(
+                    sourceId = book.identity.sourceId, queryKinds = listOf(org.tsuyomi.shared.sourcecontract.SourceSearchKind.KEYWORD),
+                    filters = emptyList(), authorRequiresId = false, directoryAvailable = true)
+                override suspend fun detailRequestUrl(remoteBookId: String) = book.canonicalUrl
+                override suspend fun directoryRequestUrl(remoteBookId: String) = "https://www.wenku8.net/book/independent-resources/index.htm"
+            }
+        }.use { flow ->
+            flow.open(packageInfo)
+            flow.prepareBook(book)
+            val owner = SourceDetailRouteOwner(flow, SavedStateHandle()) {}
+            val loading = async { owner.loadAll() }
+            try {
+                withTimeout(10_000) {
+                    metadataEntered.await()
+                    directoryEntered.await()
+                    while (owner.directoryState !is SourceBookState.Content) yield()
+                }
+                assertTrue("Metadata is still independently pending", owner.state is SourceBookState.Loading)
+                assertEquals(listOf(chapter), (owner.directoryState as SourceBookState.Content).value.chapters)
+                releaseMetadata.complete(Unit)
+                loading.await()
+                assertEquals("Metadata ready", (owner.state as SourceBookState.Content).value.description)
+                assertEquals(1, metadataRequests)
+                assertEquals(1, directoryRequests)
+            } finally { releaseMetadata.complete(Unit); loading.cancelAndJoin() }
+        }
+    }
+
+    @Test
+    fun matching_resource_waits_for_metadata_and_absent_directory_capability_never_fetches_it() = runBlocking {
+        val packageInfo = installFixture()
+        for (directoryAvailable in listOf(true, false)) {
+            val book = summary(SOURCE_FLOW_TEST_SOURCE_ID, "matching-resource-$directoryAvailable", "Matching resource")
+            val chapter = SourceChapter("one", "One", "https://www.wenku8.net/book/matching-resource-$directoryAvailable/one.htm")
+            val metadataEntered = CompletableDeferred<Unit>()
+            val releaseMetadata = CompletableDeferred<Unit>()
+            var directoryRequests = 0
+            var inspections = 0
+            controller {
+                object : SourceFlowSession by FakeSession(
+                    detail = { metadataEntered.complete(Unit); releaseMetadata.await(); SourceBookDetail(book, "Metadata", emptyList(), null) },
+                    directoryResult = { directoryRequests++; SourceDirectory(book.identity, listOf(chapter)) },
+                ) {
+                    override suspend fun searchDescriptor() = org.tsuyomi.shared.sourcecontract.SourceSearchDescriptor(
+                        sourceId = book.identity.sourceId, queryKinds = listOf(org.tsuyomi.shared.sourcecontract.SourceSearchKind.KEYWORD),
+                        filters = emptyList(), authorRequiresId = false, directoryAvailable = directoryAvailable)
+                    override suspend fun detailRequestUrl(remoteBookId: String): String { inspections++; return book.canonicalUrl }
+                    override suspend fun directoryRequestUrl(remoteBookId: String): String { inspections++; return book.canonicalUrl }
+                }
+            }.use { flow ->
+                flow.open(packageInfo)
+                flow.prepareBook(book)
+                val owner = SourceDetailRouteOwner(flow, SavedStateHandle()) {}
+                val loading = async { owner.loadAll() }
+                try {
+                    withTimeout(10_000) { metadataEntered.await() }
+                    assertEquals("Matching resources must remain eligible for sequential admitted response reuse", 0, directoryRequests)
+                    releaseMetadata.complete(Unit)
+                    loading.await()
+                    assertEquals(if (directoryAvailable) 1 else 0, directoryRequests)
+                    assertEquals(if (directoryAvailable) 2 else 0, inspections)
+                    if (directoryAvailable) assertEquals(listOf(chapter), (owner.directoryState as SourceBookState.Content).value.chapters)
+                } finally { releaseMetadata.complete(Unit); loading.cancelAndJoin() }
+            }
+        }
+    }
+
+    @Test
+    fun metadata_only_cache_mounts_before_missing_directory_without_metadata_request() = runBlocking {
+        val packageInfo = installFixture()
+        val book = summary(SOURCE_FLOW_TEST_SOURCE_ID, "metadata-only", "Cached metadata")
+        val cached = SourceBookDetail(book, "Already admitted", emptyList(), "ongoing")
+        val chapter = SourceChapter("one", "One", "https://www.wenku8.net/book/metadata-only/one.htm")
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        var metadataRequests = 0
+        var directoryRequests = 0
+        controller { FakeSession(
+            detail = { metadataRequests++; error("Valid metadata must not be fetched on entry") },
+            directoryResult = {
+                directoryRequests++
+                entered.complete(Unit)
+                release.await()
+                SourceDirectory(book.identity, listOf(chapter))
+            },
+        ) }.use { flow ->
+            flow.open(packageInfo)
+            flow.prepareBook(book)
+            withContext(Dispatchers.IO) { NormalizedSourceStore(context).writeDetail(cached, SourceGatewayFactory.durableOwner(context, packageInfo)) }
+            val owner = SourceDetailRouteOwner(flow, SavedStateHandle()) {}
+            val loading = async { owner.loadAll() }
+            try {
+                withTimeout(10_000) { entered.await() }
+                assertEquals(cached, (owner.state as SourceBookState.Content).value)
+                assertTrue(owner.directoryState is SourceBookState.Loading)
+                assertEquals(0, metadataRequests)
+                release.complete(Unit)
+                loading.await()
+                assertEquals(listOf(chapter), (owner.directoryState as SourceBookState.Content).value.chapters)
+                owner.loadAll(offlineOnly = true)
+                assertEquals(0, metadataRequests)
+                assertEquals("Offline entry cannot start directory freshness", 1, directoryRequests)
+            } finally { release.complete(Unit); loading.cancelAndJoin() }
+        }
+    }
+
+    @Test
+    fun directory_only_cache_is_visible_while_missing_metadata_is_fetched() = runBlocking {
+        val packageInfo = installFixture()
+        val book = summary(SOURCE_FLOW_TEST_SOURCE_ID, "directory-only", "Directory only")
+        val chapter = SourceChapter("one", "One", "https://www.wenku8.net/book/directory-only/one.htm")
+        val cached = SourceDirectory(book.identity, listOf(chapter))
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        var metadataRequests = 0
+        var directoryRequests = 0
+        controller { FakeSession(
+            detail = { metadataRequests++; entered.complete(Unit); release.await(); SourceBookDetail(book, "Fresh metadata", emptyList(), null) },
+            directoryResult = { directoryRequests++; cached },
+        ) }.use { flow ->
+            flow.open(packageInfo)
+            flow.prepareBook(book)
+            withContext(Dispatchers.IO) { NormalizedSourceStore(context).writeDirectory(cached, SourceGatewayFactory.durableOwner(context, packageInfo)) }
+            val owner = SourceDetailRouteOwner(flow, SavedStateHandle()) {}
+            val loading = async { owner.loadAll() }
+            try {
+                withTimeout(10_000) { entered.await() }
+                assertTrue(owner.state is SourceBookState.Loading)
+                assertEquals(cached, (owner.directoryState as SourceBookState.Content).value)
+                release.complete(Unit)
+                loading.await()
+                assertEquals("Fresh metadata", (owner.state as SourceBookState.Content).value.description)
+                assertEquals(1, metadataRequests)
+                assertEquals(0, directoryRequests)
+            } finally { release.complete(Unit); loading.cancelAndJoin() }
+        }
+    }
+
+    @Test
+    fun directory_freshness_retains_mounted_selection_and_semantic_progress() = runBlocking {
+        val packageInfo = installFixture()
+        val book = summary(SOURCE_FLOW_TEST_SOURCE_ID, "directory-freshness", "Freshness")
+        val selected = SourceChapter("selected", "Selected", "https://www.wenku8.net/book/directory-freshness/selected.htm")
+        val added = SourceChapter("added", "Added", "https://www.wenku8.net/book/directory-freshness/added.htm")
+        val cached = SourceDirectory(book.identity, listOf(selected))
+        val refreshed = SourceDirectory(book.identity, listOf(selected, added))
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        var metadataRequests = 0
+        var directoryRequests = 0
+        controller { FakeSession(
+            detail = { metadataRequests++; error("Entry must retain admitted metadata") },
+            directoryResult = { directoryRequests++; entered.complete(Unit); release.await(); refreshed },
+        ) }.use { flow ->
+            flow.open(packageInfo)
+            flow.prepareBook(book)
+            withContext(Dispatchers.IO) { NormalizedSourceStore(context).apply {
+                val authority = SourceGatewayFactory.durableOwner(context, packageInfo)
+                writeDetail(SourceBookDetail(book, "Retained metadata", emptyList(), null), authority)
+                writeDirectory(cached, authority, fetchedAtEpochMillis = 0L)
+            } }
+            flow.prepareDetail(book.identity)
+            flow.prepareChapter(selected)
+            val locator = ReaderLocator(DocumentIdentity(book.identity, selected.chapterId), blockId = "p-selected",
+                characterOffset = 7, chapterProgress = 0.4, capturedAt = SOURCE_FLOW_TEST_TIME)
+            flow.saveProgress(locator, LocatorPrecision.EXACT)
+            val persisted = library.progress(book.identity)
+            val owner = SourceDetailRouteOwner(flow, SavedStateHandle()) {}
+            val entryToken = Any()
+            val loading = async { owner.loadOnEntry(packageInfo, entryToken) }
+            try {
+                withTimeout(10_000) { entered.await() }
+                assertEquals(cached, (owner.directoryState as SourceBookState.Content).value)
+                assertEquals(selected, owner.selectedChapter)
+                assertEquals(persisted, library.progress(book.identity))
+                release.complete(Unit)
+                loading.await()
+                assertEquals(refreshed, (owner.directoryState as SourceBookState.Content).value)
+                assertEquals(selected, owner.selectedChapter)
+                assertEquals(persisted, library.progress(book.identity))
+                assertEquals("selected", owner.localState.progressChapterId)
+                assertEquals(0, metadataRequests)
+                owner.loadOnEntry(packageInfo, entryToken)
+                assertEquals("The same entry must not refresh again on effect re-keying", 1, directoryRequests)
+                owner.loadOnEntry(packageInfo, Any(), offlineOnly = true)
+                assertEquals("Offline entry must never issue a directory request", 1, directoryRequests)
+                owner.loadOnEntry(packageInfo, Any())
+                assertEquals("Fresh directory within 15m window must not refetch on new online entry", 1, directoryRequests)
+                withContext(Dispatchers.IO) {
+                    NormalizedSourceStore(context).writeDirectory(refreshed, SourceGatewayFactory.durableOwner(context, packageInfo), fetchedAtEpochMillis = 0L)
+                }
+                flow.prepareDetail(book.identity)
+                owner.loadOnEntry(packageInfo, Any())
+                assertEquals("A new online entry refreshes once directory expires past 15m", 2, directoryRequests)
+                assertEquals(0, metadataRequests)
+            } finally { release.complete(Unit); loading.cancelAndJoin() }
+        }
+    }
+
+    @Test
+    fun cached_directory_refresh_failure_retains_typed_error_and_targeted_retry() = runBlocking {
+        val packageInfo = installFixture()
+        val book = summary(SOURCE_FLOW_TEST_SOURCE_ID, "directory-recovery", "Directory recovery")
+        val selected = SourceChapter("selected", "Selected", "https://www.wenku8.net/book/directory-recovery/selected.htm")
+        val added = SourceChapter("added", "Added", "https://www.wenku8.net/book/directory-recovery/added.htm")
+        val cached = SourceDirectory(book.identity, listOf(selected))
+        val refreshed = SourceDirectory(book.identity, listOf(selected, added))
+        var metadataRequests = 0
+        var directoryRequests = 0
+        controller { FakeSession(
+            detail = { metadataRequests++; error("Directory retry must not refetch metadata") },
+            directoryResult = {
+                if (++directoryRequests == 1) throw SourceException(SourceErrorCode.NETWORK_OFFLINE,
+                    SourceDiagnostic("directory-refresh", "directory", "offline"))
+                refreshed
+            },
+        ) }.use { flow ->
+            flow.open(packageInfo)
+            flow.prepareBook(book)
+            withContext(Dispatchers.IO) { NormalizedSourceStore(context).apply {
+                val authority = SourceGatewayFactory.durableOwner(context, packageInfo)
+                writeDetail(SourceBookDetail(book, "Retained metadata", emptyList(), null), authority)
+                writeDirectory(cached, authority, fetchedAtEpochMillis = 0L)
+            } }
+            flow.prepareDetail(book.identity)
+            flow.prepareChapter(selected)
+            val locator = ReaderLocator(DocumentIdentity(book.identity, selected.chapterId), blockId = "p-selected",
+                characterOffset = 7, chapterProgress = 0.4, capturedAt = SOURCE_FLOW_TEST_TIME)
+            flow.saveProgress(locator, LocatorPrecision.EXACT)
+            val progress = library.progress(book.identity)
+            val owner = SourceDetailRouteOwner(flow, SavedStateHandle()) {}
+            owner.loadOnEntry(packageInfo, Any())
+            assertEquals(cached, (owner.directoryState as SourceBookState.Content).value)
+            assertEquals(SourceErrorCode.NETWORK_OFFLINE, owner.directoryRefreshFailure?.code)
+            assertEquals("directory-refresh", owner.directoryRefreshFailure?.diagnostic?.correlationId)
+            assertEquals(selected, owner.selectedChapter)
+            assertEquals(progress, library.progress(book.identity))
+            owner.loadDirectory()
+            assertEquals(refreshed, (owner.directoryState as SourceBookState.Content).value)
+            assertNull(owner.directoryRefreshFailure)
+            assertEquals(2, directoryRequests)
+            assertEquals(0, metadataRequests)
+            assertEquals(selected, owner.selectedChapter)
+            assertEquals(progress, library.progress(book.identity))
+        }
+    }
+
+    @Test
+    fun directory_retry_during_pending_metadata_does_not_retire_metadata_or_restore_old_failure() = runBlocking {
+        val packageInfo = installFixture()
+        val book = summary(SOURCE_FLOW_TEST_SOURCE_ID, "pending-metadata-recovery", "Pending metadata recovery")
+        val first = SourceChapter("first", "First", "https://www.wenku8.net/book/pending-metadata-recovery/first.htm")
+        val added = SourceChapter("added", "Added", "https://www.wenku8.net/book/pending-metadata-recovery/added.htm")
+        val cached = SourceDirectory(book.identity, listOf(first))
+        val refreshed = SourceDirectory(book.identity, listOf(first, added))
+        val metadataEntered = CompletableDeferred<Unit>()
+        val releaseMetadata = CompletableDeferred<Unit>()
+        var metadataRequests = 0
+        var directoryRequests = 0
+        controller {
+            object : SourceFlowSession by FakeSession(
+                detail = {
+                    metadataRequests++
+                    metadataEntered.complete(Unit)
+                    releaseMetadata.await()
+                    SourceBookDetail(book, "Resolved metadata", emptyList(), null)
+                },
+                directoryResult = {
+                    if (++directoryRequests == 1) throw SourceException(SourceErrorCode.NETWORK_OFFLINE,
+                        SourceDiagnostic("directory-refresh", "directory", "offline"))
+                    refreshed
+                },
+            ) {
+                override suspend fun searchDescriptor() = org.tsuyomi.shared.sourcecontract.SourceSearchDescriptor(
+                    sourceId = book.identity.sourceId, queryKinds = listOf(org.tsuyomi.shared.sourcecontract.SourceSearchKind.KEYWORD),
+                    filters = emptyList(), authorRequiresId = false, directoryAvailable = true)
+                override suspend fun detailRequestUrl(remoteBookId: String) = book.canonicalUrl
+                override suspend fun directoryRequestUrl(remoteBookId: String) = "https://www.wenku8.net/book/pending-metadata-recovery/index.htm"
+            }
+        }.use { flow ->
+            flow.open(packageInfo)
+            flow.prepareBook(book)
+            withContext(Dispatchers.IO) { NormalizedSourceStore(context).writeDirectory(cached, SourceGatewayFactory.durableOwner(context, packageInfo), fetchedAtEpochMillis = 0L) }
+            flow.prepareDetail(book.identity)
+            val owner = SourceDetailRouteOwner(flow, SavedStateHandle()) {}
+            val entryToken = Any()
+            val loading = async { owner.loadOnEntry(packageInfo, entryToken) }
+            try {
+                withTimeout(10_000) {
+                    metadataEntered.await()
+                    while (owner.directoryRefreshFailure == null) yield()
+                }
+                assertTrue(owner.state is SourceBookState.Loading)
+                assertEquals(cached, (owner.directoryState as SourceBookState.Content).value)
+                assertEquals(SourceErrorCode.NETWORK_OFFLINE, owner.directoryRefreshFailure?.code)
+                withTimeout(10_000) { owner.loadDirectory() }
+                assertEquals("Directory retry must run before metadata is released", 2, directoryRequests)
+                assertTrue("Targeted directory recovery must not replace pending metadata", owner.state is SourceBookState.Loading)
+                assertEquals(refreshed, (owner.directoryState as SourceBookState.Content).value)
+                assertNull(owner.directoryRefreshFailure)
+                releaseMetadata.complete(Unit)
+                loading.await()
+                assertEquals("Resolved metadata", (owner.state as SourceBookState.Content).value.description)
+                assertEquals(refreshed, (owner.directoryState as SourceBookState.Content).value)
+                assertNull("The older directory failure must not be republished", owner.directoryRefreshFailure)
+                owner.loadOnEntry(packageInfo, entryToken)
+                assertEquals(1, metadataRequests)
+                assertEquals(2, directoryRequests)
+            } finally { releaseMetadata.complete(Unit); loading.cancelAndJoin() }
+        }
+    }
+
+    @Test
     fun refresh_detail_fetches_metadata_and_retains_last_good_content_after_failure() = runBlocking {
         val packageInfo = installFixture()
         val book = summary(SOURCE_FLOW_TEST_SOURCE_ID, "refresh-detail", "刷新详情")
@@ -781,7 +1452,7 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
             )
         }.use { flow ->
             flow.open(packageInfo)
-            flow.prepareLocalDetail(book)
+            flow.prepareBook(book)
             val owner = SourceDetailRouteOwner(flow, SavedStateHandle()) {}
 
             owner.execute(SourceDetailRouteOwner.Command.CACHE_DETAIL.name)
@@ -804,7 +1475,8 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
             assertEquals(2, directoryRequests)
             assertEquals("缓存简介", (owner.state as SourceBookState.Content).value.description)
             assertEquals(chapter, (owner.directoryState as SourceBookState.Content).value.chapters.single())
-            assertEquals("source-read-failed", owner.mutation?.safeCode)
+            assertEquals(DetailMutationPhase.ERROR, owner.mutation?.phase)
+            assertEquals("verification-required", owner.mutation?.safeCode)
         }
     }
 
@@ -947,7 +1619,8 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
 
             restored.refresh()
             assertEquals(detailCover, restored.books.single().coverUrl)
-            assertEquals(detailCover, library.remoteMirrorSnapshot(sourceId)?.books?.single()?.book?.coverUrl)
+            assertEquals(detailCover, library.remoteMirrorSnapshot(sourceId,
+                SourceGatewayFactory.durableOwner(context, packageInfo))?.books?.single()?.book?.coverUrl)
         }
     }
 
@@ -980,7 +1653,7 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
             owner.acceptVerifiedDirectoryResult()
 
             assertTrue(owner.directoryState is SourceBookState.Loading)
-            owner.resumeDirectoryAfterVerifiedDetail()
+            owner.loadDirectory()
             val directory = (owner.directoryState as SourceBookState.Content).value
             assertEquals(secondBook.identity, directory.bookIdentity)
             assertEquals(listOf(secondChapter), directory.chapters)
@@ -995,7 +1668,8 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
         val entered = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
         val session = object : SourceFlowSession by FakeSession() {
-            override suspend fun detailVerifiedPage(remoteBookId: String, snapshot: CapturedVerifiedPage): SourceBookDetail {
+            override suspend fun detailVerifiedPage(remoteBookId: String, snapshot: CapturedVerifiedPage,
+                admission: (suspend () -> Unit)?): SourceBookDetail {
                 entered.complete(Unit)
                 release.await()
                 return SourceBookDetail(oldBook, "旧简介", emptyList(), "连载")
@@ -1030,7 +1704,8 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
         val entered = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
         val session = object : SourceFlowSession by FakeSession() {
-            override suspend fun directoryVerifiedPage(remoteBookId: String, snapshot: CapturedVerifiedPage): SourceDirectory {
+            override suspend fun directoryVerifiedPage(remoteBookId: String, snapshot: CapturedVerifiedPage,
+                admission: (suspend () -> Unit)?): SourceDirectory {
                 entered.complete(Unit)
                 release.await()
                 return SourceDirectory(book.identity, listOf(chapter))
@@ -1098,10 +1773,155 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
             flow.prepareBook(secondBook)
             owner.loadAll()
             releaseFirst.complete(Unit)
-            stale.await()
+            withTimeout(5_000) { stale.join() }
+            assertTrue("A retired read must cancel before publishing Detail", stale.isCancelled)
 
             assertEquals("新详情", (owner.state as SourceBookState.Content).value.summary.title)
             assertEquals(secondBook.identity, owner.selectedBook?.identity)
+        }
+    }
+
+    @Test
+    fun cancelled_postwrite_selection_refresh_preserves_unresolved_outcome_without_replay() = runBlocking {
+        val packageInfo = installFixture()
+        val sourceId = packageInfo.manifest.sourceId.value
+        val book = summary(sourceId, "postwrite-refresh-cancel", "移除后刷新取消")
+        putCredential(sourceId)
+
+        val writes = AtomicInteger()
+        val remoteReads = AtomicInteger()
+        controller {
+            FakeSession(
+                removeRemote = { remoteBookId, token ->
+                    writes.incrementAndGet()
+                    directActionTokens.accept(sourceId, remoteBookId, token)
+                    RemoteLibraryRemoveResult(book.identity, RemoteLibraryRemoveOutcome.APPLIED)
+                },
+                listRemote = { remoteReads.incrementAndGet(); error("Unexpected post-write favorites read") },
+                targetsResult = { remoteReads.incrementAndGet(); error("Unexpected post-write favorites target read") },
+            )
+        }.use { flow ->
+            flow.open(packageInfo)
+            flow.prepareBook(book)
+            val owner = SourceDetailRouteOwner(flow, SavedStateHandle()) {}
+            owner.execute(SourceDetailRouteOwner.Command.ADD_TO_LIBRARY.name)
+            assertTrue(owner.localState.inLibrary)
+            val refreshCancelled = AtomicBoolean()
+            val unresolvedBeforeRefresh = AtomicBoolean()
+            val removal = async(start = CoroutineStart.LAZY) { owner.removeSelectedBookFromWebsite() }
+            queryObserver = { sql ->
+                // The legacy REMOVE does not read the local entry; Detail's selection reload does.
+                if (sql.startsWith("SELECT * FROM library_entries WHERE identity_key", ignoreCase = true) &&
+                    refreshCancelled.compareAndSet(false, true)
+                ) {
+                    val mutation = owner.mutation
+                    unresolvedBeforeRefresh.set(mutation?.operation == DetailMutationOperation.REMOVE_FROM_REMOTE &&
+                        mutation.phase == DetailMutationPhase.ERROR && mutation.safeCode == "remote-result-unresolved")
+                    removal.cancel()
+                }
+            }
+            try {
+                removal.start()
+                withTimeout(5_000) { removal.join() }
+                queryObserver = null
+                assertTrue("Cancellation must occur in the post-write selection refresh", refreshCancelled.get())
+                assertTrue("Unresolved feedback must be visible before the cancellable local refresh", unresolvedBeforeRefresh.get())
+                assertTrue(removal.isCancelled)
+                assertEquals(DetailMutationOperation.REMOVE_FROM_REMOTE, owner.mutation?.operation)
+                assertEquals(DetailMutationPhase.ERROR, owner.mutation?.phase)
+                assertEquals(RemoteReconciliationState.UNRESOLVED, library.bookReconciliation(sourceId, book.identity.remoteBookId, SourceGatewayFactory.durableOwner(context, packageInfo))?.state)
+                assertTrue(library.libraryEntry(book.identity)?.localMembership == true)
+                owner.toggleReadLater()
+                assertTrue("A settled cancelled refresh must not leave the Detail action guard working", owner.localState.readLater)
+                assertEquals("The explicitly requested REMOVE must not be replayed", 1, writes.get())
+                assertEquals("Selection reload must not fetch remote favorites", 0, remoteReads.get())
+            } finally {
+                queryObserver = null
+                removal.cancel()
+                removal.join()
+            }
+        }
+    }
+
+    @Test
+    fun retired_remote_cancellation_cannot_clear_replacement_same_operation() = runBlocking {
+        val packageInfo = installFixture()
+        val sourceId = packageInfo.manifest.sourceId.value
+        val firstBook = summary(sourceId, "retired-remove", "旧移除")
+        val replacementBook = summary(sourceId, "replacement-remove", "当前移除")
+        putCredential(sourceId)
+        val durableOwner = SourceGatewayFactory.durableOwner(context, packageInfo)
+
+        val oldEntered = CompletableDeferred<Unit>()
+        val oldUnwinding = CompletableDeferred<Unit>()
+        val releaseOld = CompletableDeferred<Unit>()
+        val replacementEntered = CompletableDeferred<Unit>()
+        val releaseReplacement = CompletableDeferred<Unit>()
+        val calls = AtomicInteger()
+        val acceptedWrites = AtomicInteger()
+        controller {
+            FakeSession(removeRemote = { remoteBookId, token ->
+                calls.incrementAndGet()
+                if (remoteBookId == firstBook.identity.remoteBookId) {
+                    oldEntered.complete(Unit)
+                    try {
+                        CompletableDeferred<RemoteLibraryRemoveResult>().await()
+                    } finally {
+                        withContext(NonCancellable) {
+                            oldUnwinding.complete(Unit)
+                            releaseOld.await()
+                        }
+                    }
+                } else {
+                    assertEquals(replacementBook.identity.remoteBookId, remoteBookId)
+                    replacementEntered.complete(Unit)
+                    releaseReplacement.await()
+                    directActionTokens.accept(sourceId, remoteBookId, token)
+                    acceptedWrites.incrementAndGet()
+                    RemoteLibraryRemoveResult(replacementBook.identity, RemoteLibraryRemoveOutcome.APPLIED)
+                }
+            })
+        }.use { flow ->
+            flow.open(packageInfo)
+            flow.prepareBook(firstBook)
+            val owner = SourceDetailRouteOwner(flow, SavedStateHandle()) {}
+            val retired = async(start = CoroutineStart.LAZY) { owner.removeSelectedBookFromWebsite() }
+            var replacement: Deferred<Unit>? = null
+            try {
+                retired.start()
+                withTimeout(5_000) { oldEntered.await() }
+                flow.prepareBook(replacementBook)
+                assertNull(owner.mutation)
+                retired.cancel()
+                withTimeout(5_000) { oldUnwinding.await() }
+                val replacementOwner = flow.controlledBrowserOwner(packageInfo)
+                val activeReplacement = async(start = CoroutineStart.UNDISPATCHED) { owner.removeSelectedBookFromWebsite() }
+                replacement = activeReplacement
+                assertEquals(DetailMutationOperation.REMOVE_FROM_REMOTE, owner.mutation?.operation)
+                assertEquals(DetailMutationPhase.WORKING, owner.mutation?.phase)
+                releaseOld.complete(Unit)
+                withTimeout(5_000) { retired.join(); replacementEntered.await() }
+                assertTrue("Retired settlement must leave the replacement source owner current", replacementOwner())
+                assertEquals(replacementBook.identity, owner.selectedBook?.identity)
+                assertEquals("Retired cleanup must not clear the replacement's working status", DetailMutationPhase.WORKING, owner.mutation?.phase)
+                releaseReplacement.complete(Unit)
+                withTimeout(5_000) { activeReplacement.await() }
+                assertEquals(DetailMutationOperation.REMOVE_FROM_REMOTE, owner.mutation?.operation)
+                assertEquals(DetailMutationPhase.ERROR, owner.mutation?.phase)
+                assertEquals(2, calls.get())
+                assertEquals(1, acceptedWrites.get())
+                assertEquals(RemoteReconciliationState.CANCELLED,
+                    library.bookReconciliation(sourceId, firstBook.identity.remoteBookId, durableOwner)?.state)
+                assertEquals(RemoteReconciliationState.UNRESOLVED,
+                    library.bookReconciliation(sourceId, replacementBook.identity.remoteBookId, durableOwner)?.state)
+            } finally {
+                releaseOld.complete(Unit)
+                releaseReplacement.complete(Unit)
+                retired.cancel()
+                replacement?.cancel()
+                retired.join()
+                replacement?.join()
+            }
         }
     }
 
@@ -1134,23 +1954,32 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
             flow.prepareBook(book)
             val owner = SourceDetailRouteOwner(flow, SavedStateHandle()) {}
             val stale = async { owner.loadAll(operation = DetailMutationOperation.REFRESH_DETAIL) }
-            firstDetailEntered.await()
+            try {
+                withTimeout(5_000) { firstDetailEntered.await() }
+                assertEquals(DetailMutationPhase.WORKING, owner.mutation?.phase)
 
-            owner.loadAll()
-            assertNull(owner.mutation)
-            owner.execute(SourceDetailRouteOwner.Command.ADD_TO_LIBRARY.name)
-            assertEquals(DetailMutationOperation.ADD_TO_LIBRARY, owner.mutation?.operation)
-            assertEquals(DetailMutationPhase.SUCCESS, owner.mutation?.phase)
+                withTimeout(5_000) { owner.loadAll() }
+                assertEquals("Same-book hydration must not coalesce with freshness", 2, detailRequests)
+                assertNull(owner.mutation)
+                owner.execute(SourceDetailRouteOwner.Command.ADD_TO_LIBRARY.name)
+                assertEquals(DetailMutationOperation.ADD_TO_LIBRARY, owner.mutation?.operation)
+                assertEquals(DetailMutationPhase.SUCCESS, owner.mutation?.phase)
 
-            releaseFirstDetail.complete(Unit)
-            stale.await()
-            assertTrue(owner.localState.inLibrary)
-            assertEquals(DetailMutationOperation.ADD_TO_LIBRARY, owner.mutation?.operation)
+                releaseFirstDetail.complete(Unit)
+                withTimeout(5_000) { stale.join() }
+                assertTrue(stale.isCancelled)
+                assertTrue(owner.localState.inLibrary)
+                assertEquals(DetailMutationOperation.ADD_TO_LIBRARY, owner.mutation?.operation)
+                assertEquals(DetailMutationPhase.SUCCESS, owner.mutation?.phase)
+            } finally {
+                releaseFirstDetail.complete(Unit)
+                stale.cancelAndJoin()
+            }
         }
     }
 
     @Test
-    fun first_search_result_keeps_independent_failures_and_can_explicitly_reload() = runBlocking {
+    fun first_search_result_keeps_independent_failures_and_can_explicitly_reload() = runBlocking(Dispatchers.Main) {
         val packageInfo = installFixture()
         val book = summary(SOURCE_FLOW_TEST_SOURCE_ID, "first-result", "首次结果")
         val chapter = SourceChapter("first-1", "第一章", "https://www.wenku8.net/novel/first-result/1.htm")
@@ -1159,7 +1988,6 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
         var directoryRequests = 0
         controller {
             FakeSession(
-                searchResult = { _, _ -> listOf(book) },
                 detail = { requested ->
                     detailRequests++
                     if (!recovered) throw SourceException(
@@ -1178,11 +2006,15 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
                 },
             )
         }.use { flow ->
-            val search = SourceSearchRouteOwner(flow, SavedStateHandle())
-            search.restore(packageInfo)
-            search.updateQuery(book.title)
-            search.submit()
-            search.select((search.state as SearchResultState.Results).items.single())
+            val provider = AggregateSearchTestProvider(listOf(packageInfo)) { request ->
+                org.tsuyomi.shared.sourcecontract.SourceSearchPage(request.sourceId, request.requestId, listOf(book))
+            }
+            SourceSearchRouteOwner(provider, SavedStateHandle(), SourceSearchStore(context), flow.modern.tagUsage).use { search ->
+                search.handle(org.tsuyomi.feature.search.SearchAction.EditQuery(book.title))
+                search.submit()
+                flow.open(requireNotNull(search.packageFor(search.uiState.items.single())))
+                flow.prepareBook(search.uiState.items.single())
+            }
             val detail = SourceDetailRouteOwner(flow, SavedStateHandle()) {}
             detail.restore(packageInfo)
 
@@ -1441,22 +2273,59 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
         val second = SourceChapter("30102", "第二章", "https://www.wenku8.net/novel/3/301/30102.htm")
         controller {
             FakeSession(
-                directoryResult = { SourceDirectory(book.identity, listOf(first, second)) },
+                directoryResult = { SourceDirectory(book.identity, listOf(first, second), SourceDirectoryUnit.PAGE) },
                 chapterResult = { chapter, remoteBookId -> readerDocument(remoteBookId, chapter) },
             )
         }.use { flow ->
             flow.open(packageInfo)
             flow.prepareBook(book)
             flow.prepareChapter(first)
-            val owner = SourceReaderRouteOwner(flow, SavedStateHandle())
+            val savedState = SavedStateHandle(mapOf(
+                ReaderSourceIdKey to book.identity.sourceId,
+                ReaderPackageShaKey to packageInfo.packageSha256,
+                ReaderGrantKey to packageInfo.effectiveGrantFingerprint.orEmpty(),
+                ReaderSummaryKey to SourceValueCodec.encodeSummary(book).toString(),
+                ReaderChapterKey to SourceValueCodec.encodeDirectory(SourceDirectory(book.identity, listOf(first))),
+                ReaderOfflineKey to false,
+            ))
+            val owner = SourceReaderRouteOwner(flow, savedState)
 
+            owner.restore(packageInfo)
             owner.load()
 
             assertEquals(listOf(first, second), owner.chapters)
+            assertEquals(SourceDirectoryUnit.PAGE, owner.directoryUnit)
             assertEquals(first, owner.currentChapter)
             assertEquals(first.chapterId, owner.document?.identity?.contentId)
             assertEquals(false, owner.loading)
             assertNull(owner.failure)
+
+            val restored = SourceReaderRouteOwner(flow, savedState)
+            assertEquals(listOf(first, second), restored.chapters)
+            assertEquals(SourceDirectoryUnit.PAGE, restored.directoryUnit)
+            restored.restore(packageInfo)
+            assertEquals(listOf(first, second), restored.chapters)
+            assertEquals(SourceDirectoryUnit.PAGE, restored.directoryUnit)
+
+            // Retargeting the flow clears its directory; restoring this Reader still keeps same-book provenance.
+            val otherBook = summary(SOURCE_FLOW_TEST_SOURCE_ID, "301-other", "另一作品")
+            flow.prepareBook(otherBook)
+            restored.restore(packageInfo)
+            assertEquals(listOf(first), restored.chapters)
+            assertEquals(SourceDirectoryUnit.PAGE, restored.directoryUnit)
+
+            val otherChapter = SourceChapter("301-other-1", "第一章", "https://www.wenku8.net/novel/3/301-other/1.htm")
+            savedState[ReaderSummaryKey] = SourceValueCodec.encodeSummary(otherBook).toString()
+            savedState[ReaderChapterKey] = SourceValueCodec.encodeDirectory(SourceDirectory(otherBook.identity, listOf(otherChapter)))
+            flow.prepareBook(otherBook)
+            restored.restore(packageInfo)
+            assertEquals(listOf(otherChapter), restored.chapters)
+            assertEquals(SourceDirectoryUnit.CHAPTER, restored.directoryUnit)
+            restored.sourceUnavailable()
+            assertTrue(restored.chapters.isEmpty())
+            assertEquals(SourceDirectoryUnit.CHAPTER, restored.directoryUnit)
+            owner.dispose()
+            restored.dispose()
         }
     }
 
@@ -1576,6 +2445,27 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
     }
 
     @Test
+    fun failedMountedProgressDoesNotCommitBookMetadata() = runBlocking {
+        val pkg = installFixture()
+        val book = summary(SOURCE_FLOW_TEST_SOURCE_ID, "rollback", "Mounted progress rollback")
+        controller { FakeSession() }.use { flow ->
+            flow.open(pkg)
+            flow.prepareBook(book)
+            val before = library.book(book.identity)
+            val locator = ReaderLocator(DocumentIdentity(book.identity, "chapter"), blockId = "p-1",
+                characterOffset = 1, capturedAt = SOURCE_FLOW_TEST_TIME)
+            val sql = database.openHelper.writableDatabase
+            sql.execSQL("CREATE TRIGGER reject_capture BEFORE INSERT ON reading_progress BEGIN SELECT RAISE(ABORT, 'rejected-capture'); END")
+            try {
+                val failure = runCatching { flow.saveProgress(locator, locator.precision) }.exceptionOrNull()
+                assertTrue(generateSequence(failure) { it.cause }.any { it.message.orEmpty().contains("rejected-capture") })
+                assertNull(library.progress(book.identity))
+                assertEquals(before, library.book(book.identity))
+            } finally { sql.execSQL("DROP TRIGGER reject_capture") }
+        }
+    }
+
+    @Test
     fun sameChapterBookmarkRestorationRejectsStaleProgressCallbackUntilTheNewGenerationCommits() = runBlocking {
         val packageInfo = installFixture()
         val book = summary(SOURCE_FLOW_TEST_SOURCE_ID, "306", "书签回调围栏")
@@ -1624,9 +2514,15 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
         assertPendingIllustrationSettlesAfterLocatorSelection(useBookmark = false, failImage = true)
     }
 
+    @Test
+    fun visible_reader_adopts_inflight_preload_failure_without_restart_or_progress() = runBlocking {
+        assertPendingIllustrationSettlesAfterLocatorSelection(useBookmark = false, failImage = true, beginSilentPreload = true)
+    }
+
     private suspend fun assertPendingIllustrationSettlesAfterLocatorSelection(
         useBookmark: Boolean,
         failImage: Boolean,
+        beginSilentPreload: Boolean = false,
     ) = coroutineScope {
         val packageInfo = installFixture()
         val book = summary(SOURCE_FLOW_TEST_SOURCE_ID, "image-lifetime", "插图定位寿命")
@@ -1654,6 +2550,10 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
         var imageRequests = 0
         var chapterRequests = 0
         val repository = object : CoverRepository {
+            override suspend fun cacheForOffline(request: CoverRequest, commit: suspend (suspend () -> Unit) -> Unit) =
+                throw AssertionError("Legacy Reader must not call forum resource download")
+            override suspend fun readOffline(request: CoverRequest, admission: () -> Unit): CoverUiState.Ready? =
+                throw AssertionError("Legacy Reader must not call forum resource offline admission")
             override fun cached(request: CoverRequest): CoverUiState.Ready? = null
             override fun observe(request: CoverRequest): Flow<CoverUiState> = flow {
                 imageRequests++
@@ -1683,9 +2583,15 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
                 try {
                     owner.load()
                     val originalGeneration = owner.documentGeneration
-                    owner.loadImage(image, repository, "package-revision", "credential-revision", this)
+                    if (beginSilentPreload) owner.preloadAdjacent(this, true, repository,
+                        "package-revision", "credential-revision", settleDelayMillis = 0L)
+                    else owner.loadImage(image, repository, "package-revision", "credential-revision", this)
                     withTimeout(5_000) { entered.await() }
                     assertTrue(owner.imageStates[image.blockId] is CoverUiState.Loading)
+                    if (beginSilentPreload) {
+                        owner.loadImage(image, repository, "package-revision", "credential-revision", this)
+                        assertEquals(1, imageRequests)
+                    }
 
                     if (useBookmark) owner.selectBookmark(locator) else owner.selectLocator(locator)
 
@@ -1706,6 +2612,12 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
                     assertEquals(1, imageRequests)
                     assertEquals(1, chapterRequests)
                     assertNull(owner.failure)
+                    if (beginSilentPreload) {
+                        assertNull(library.progress(book.identity))
+                        owner.loadImage(image, repository, "package-revision", "credential-revision", this, retry = true)
+                        withTimeout(5_000) { while (imageRequests < 2) yield() }
+                        assertEquals(2, imageRequests)
+                    }
                 } finally {
                     release.complete(Unit)
                     owner.dispose()
@@ -1762,6 +2674,7 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
             context = context,
             library = library,
             snapshotStore = SourceFlowSnapshotStore(snapshotDataStore),
+            remoteCapabilitySetFingerprint = fixtureInstaller::remoteCapabilitySetFingerprint,
             directActionTokens = directActionTokens,
             openSession = {
                 FakeSession(
@@ -1875,6 +2788,10 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
         )
         val requests = mutableListOf<CoverRequest>()
         val repository = object : CoverRepository {
+            override suspend fun cacheForOffline(request: CoverRequest, commit: suspend (suspend () -> Unit) -> Unit) =
+                throw AssertionError("Legacy Reader must not call forum resource download")
+            override suspend fun readOffline(request: CoverRequest, admission: () -> Unit): CoverUiState.Ready? =
+                throw AssertionError("Legacy Reader must not call forum resource offline admission")
             override fun cached(request: CoverRequest): CoverUiState.Ready? = null
             override fun observe(request: CoverRequest): Flow<CoverUiState> = flow {
                 requests += request
@@ -1933,6 +2850,10 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
         val requestedChapters = mutableListOf<String>()
         val mediaRequests = mutableListOf<CoverRequest>()
         val repository = object : CoverRepository {
+            override suspend fun cacheForOffline(request: CoverRequest, commit: suspend (suspend () -> Unit) -> Unit) =
+                throw AssertionError("Legacy Reader must not call forum resource download")
+            override suspend fun readOffline(request: CoverRequest, admission: () -> Unit): CoverUiState.Ready? =
+                throw AssertionError("Legacy Reader must not call forum resource offline admission")
             override fun cached(request: CoverRequest): CoverUiState.Ready? = null
             override fun observe(request: CoverRequest): Flow<CoverUiState> = flow {
                 mediaRequests += request
@@ -1957,16 +2878,18 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
 
             owner.load()
             assertEquals(listOf(first.chapterId), requestedChapters)
-            owner.preloadAdjacent(
-                scope = this,
-                enabled = true,
-                repository = repository,
-                packageRevision = packageInfo.packageSha256,
-                credentialRevision = "credential-revision",
-                settleDelayMillis = 0L,
-            )
-            withTimeout(1_000) {
-                while (requestedChapters.count { it == second.chapterId } < 1 || mediaRequests.size < 2) yield()
+            withTimeout(5_000) {
+                // Join the existing preload/image jobs, including post-read admission and cache publication.
+                coroutineScope {
+                    owner.preloadAdjacent(
+                        scope = this,
+                        enabled = true,
+                        repository = repository,
+                        packageRevision = packageInfo.packageSha256,
+                        credentialRevision = "credential-revision",
+                        settleDelayMillis = 0L,
+                    )
+                }
             }
 
             assertEquals(first.chapterId, owner.document?.identity?.contentId)
@@ -1983,6 +2906,104 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
             assertEquals(1, requestedChapters.count { it == second.chapterId })
             assertNull(library.progress(book.identity))
             owner.dispose()
+        }
+    }
+
+    @Test
+    fun retired_completed_reader_prefetch_is_evicted_before_the_next_explicit_retry() = runBlocking(Dispatchers.Main) {
+        assertRetiredCompletedReaderPrefetchRetry(consumeWhileDisabled = false)
+    }
+
+    @Test
+    fun disabled_reader_prefetch_admission_evicts_retired_entry_before_first_post_enable_retry() = runBlocking(Dispatchers.Main) {
+        assertRetiredCompletedReaderPrefetchRetry(consumeWhileDisabled = true)
+    }
+
+    private suspend fun assertRetiredCompletedReaderPrefetchRetry(consumeWhileDisabled: Boolean) {
+        val pkg = installFixture()
+        val book = summary(pkg.manifest.sourceId.value, "1234", "Retired completed prefetch")
+        val chapterReads = AtomicInteger()
+        val openSession = SourceSessionOwner.extensionClientFactory(context, directActionTokens)
+        controller { installed ->
+            val delegate = openSession(installed)
+            object : SourceFlowSession by delegate {
+                override suspend fun chapter(chapter: SourceChapter, remoteBookId: String, offlineOnly: Boolean,
+                    admission: (suspend () -> Unit)?): ReaderDocument {
+                    chapterReads.incrementAndGet()
+                    return delegate.chapter(chapter, remoteBookId, offlineOnly, admission)
+                }
+            }
+        }.use { flow ->
+            flow.open(pkg)
+            flow.prepareBook(book)
+            val directory = (flow.requestDirectory(book) as SourceBookState.Content).value
+            val first = directory.chapters.first()
+            val second = directory.chapters.last()
+            assertEquals(listOf("10001", "10002"), directory.chapters.map { it.chapterId })
+            flow.prepareChapter(first)
+            // ReaderChapterKey predates directory count provenance; restore the exact old target envelope.
+            val savedChapter = org.json.JSONObject(SourceValueCodec.encodeDirectory(
+                SourceDirectory(book.identity, listOf(first))).toString(Charsets.UTF_8))
+                .apply { remove("unit") }.toString().toByteArray(Charsets.UTF_8)
+            val savedState = SavedStateHandle(mapOf(
+                ReaderSourceIdKey to book.identity.sourceId,
+                ReaderPackageShaKey to pkg.packageSha256,
+                ReaderGrantKey to pkg.effectiveGrantFingerprint.orEmpty(),
+                ReaderSummaryKey to SourceValueCodec.encodeSummary(book).toString(),
+                ReaderChapterKey to savedChapter,
+                ReaderOfflineKey to false,
+            ))
+            val owner = SourceReaderRouteOwner(flow, savedState)
+            try {
+                owner.restore(pkg)
+                assertTrue("A saved target does not require directory count metadata", owner.sourceReady)
+                assertEquals(first, owner.currentChapter)
+                assertNull(owner.failure)
+                owner.load(offlineOnly = false)
+                assertEquals(first.chapterId, owner.document?.identity?.contentId)
+                withTimeout(10_000) {
+                    coroutineScope { owner.preloadAdjacent(this, true, null, null, null, settleDelayMillis = 0L) }
+                }
+                assertEquals("Preload must finish through the real SDK before retirement", 2, chapterReads.get())
+                val initialPolicy = requireNotNull(library.sourceRemotePolicy(book.identity.sourceId))
+                library.setSourceEnabled(book.identity.sourceId, false)
+                flow.sourceOptionsChanged(book.identity.sourceId, sourceEnabledChanged = true, favoritesPullChanged = false)
+                if (!consumeWhileDisabled) {
+                    library.setSourceEnabled(book.identity.sourceId, true)
+                    flow.sourceOptionsChanged(book.identity.sourceId, sourceEnabledChanged = true, favoritesPullChanged = false)
+                }
+
+                val retired = runCatching { owner.selectAdjacentChapter(second, end = false) }
+                if (consumeWhileDisabled) {
+                    assertTrue("Disabled admission must return its typed failure without transport", retired.isSuccess)
+                    assertEquals(SourceErrorCode.EXTENSION_CANCELLED, owner.failure?.code)
+                } else {
+                    assertTrue("The first foreground use must reject its old prefetch authority", retired.isFailure)
+                }
+                assertEquals(first.chapterId, owner.document?.identity?.contentId)
+                assertFalse(owner.loading)
+                assertEquals("Retirement must not automatically replay a source read", 2, chapterReads.get())
+                if (consumeWhileDisabled) {
+                    library.setSourceEnabled(book.identity.sourceId, true)
+                    flow.sourceOptionsChanged(book.identity.sourceId, sourceEnabledChanged = true, favoritesPullChanged = false)
+                }
+                assertEquals(initialPolicy.sourceEnabledRevision + 2,
+                    requireNotNull(library.sourceRemotePolicy(book.identity.sourceId)).sourceEnabledRevision)
+
+                // These are the exact existing Reader onRetry consumer calls. Adjacent failure
+                // retains the mounted first chapter and pending target through route restoration.
+                owner.restore(pkg)
+                val retry = runCatching { owner.load(offlineOnly = false) }
+                assertEquals("One explicit Retry must fetch once with fresh authority, not reuse the retired entry", 3,
+                    chapterReads.get())
+                assertTrue("The explicit retry must settle successfully", retry.isSuccess)
+                assertEquals(second.chapterId, owner.document?.identity?.contentId)
+                assertEquals(second, owner.currentChapter)
+                assertNull(owner.failure)
+                assertFalse(owner.loading)
+                assertNull(library.progress(book.identity))
+                assertTrue(library.readerHistoryEntries().isEmpty())
+            } finally { owner.dispose() }
         }
     }
 
@@ -2014,10 +3035,11 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
             val owner = SourceReaderRouteOwner(flow, SavedStateHandle())
 
             owner.load()
-            owner.preloadAdjacent(this, true, null, null, null, settleDelayMillis = 0L)
-            withTimeout(1_000) {
-                while (requestedChapters.count { it == second.chapterId } < 1) yield()
+            withTimeout(5_000) {
+                // A completed speculative failure is silent; the later explicit selection reads afresh.
+                coroutineScope { owner.preloadAdjacent(this, true, null, null, null, settleDelayMillis = 0L) }
             }
+            assertEquals(1, requestedChapters.count { it == second.chapterId })
 
             assertEquals(first.chapterId, owner.document?.identity?.contentId)
             assertNull(owner.failure)
@@ -2026,10 +3048,88 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
             owner.selectChapter(second)
             owner.load()
 
-            assertNull(owner.document)
+            assertEquals(first.chapterId, owner.document?.identity?.contentId)
             assertEquals(SourceErrorCode.VERIFICATION_REQUIRED, owner.failure?.code)
             assertEquals(2, requestedChapters.count { it == second.chapterId })
             owner.dispose()
+        }
+    }
+
+    @Test
+    fun claimed_reader_prefetch_failure_uses_original_error_without_replay() = runBlocking(Dispatchers.Main) {
+        assertClaimedPrefetchFailure(retryBeforeOldReadReturns = false)
+    }
+
+    @Test
+    fun explicit_reader_retry_rejects_late_claimed_prefetch_failure() = runBlocking(Dispatchers.Main) {
+        assertClaimedPrefetchFailure(retryBeforeOldReadReturns = true)
+    }
+
+    private suspend fun assertClaimedPrefetchFailure(retryBeforeOldReadReturns: Boolean) {
+        val pkg = installFixture()
+        val book = summary(pkg.manifest.sourceId.value, "claimed-failure", "Claimed failure")
+        val first = SourceChapter("first", "Mounted first", "https://example.test/claimed-first")
+        val second = SourceChapter("second", "Exact next", "https://example.test/claimed-second")
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val originalFailure = SourceException(SourceErrorCode.VERIFICATION_REQUIRED,
+            SourceDiagnostic("claimed-prefetch-verification", "reader-preload", "verification-required"))
+        var nextReads = 0
+        controller {
+            FakeSession(directoryResult = { SourceDirectory(book.identity, listOf(first, second)) },
+                chapterResult = { chapter, remoteBookId ->
+                    if (chapter == second && ++nextReads == 1) {
+                        entered.complete(Unit)
+                        withContext(NonCancellable) { release.await() }
+                        throw originalFailure
+                    }
+                    readerDocument(remoteBookId, chapter)
+                })
+        }.use { flow ->
+            flow.open(pkg)
+            flow.prepareBook(book)
+            flow.prepareChapter(first)
+            val owner = SourceReaderRouteOwner(flow, SavedStateHandle())
+            try {
+                owner.load()
+                val mounted = owner.document
+                withTimeout(10_000) {
+                    coroutineScope {
+                        try {
+                            owner.preloadAdjacent(this, true, null, null, null, settleDelayMillis = 0L)
+                            entered.await()
+                            val claimed = async(start = CoroutineStart.UNDISPATCHED) {
+                                runCatching { owner.selectAdjacentChapter(second, end = false) }
+                            }
+                            assertEquals(second, owner.pendingChapter)
+                            assertTrue(owner.loading)
+                            assertEquals(mounted, owner.document)
+                            if (retryBeforeOldReadReturns) owner.load(refresh = true)
+                            release.complete(Unit)
+                            val claimedResult = claimed.await()
+                            if (!retryBeforeOldReadReturns) {
+                                assertTrue(claimedResult.isSuccess)
+                                assertEquals("Claimed failure must not make another acquisition", 1, nextReads)
+                                assertTrue("The exact typed failure belongs to this selection", owner.failure === originalFailure)
+                                assertEquals(mounted, owner.document)
+                                assertEquals(first, owner.currentChapter)
+                                assertEquals(second, owner.pendingChapter)
+                                assertFalse(owner.loading)
+                                owner.load(refresh = true)
+                            }
+                        } finally {
+                            release.complete(Unit)
+                        }
+                    }
+                }
+                assertEquals("Only the explicit retry may acquire the chapter again", 2, nextReads)
+                assertEquals(second, owner.currentChapter)
+                assertEquals(DocumentIdentity(book.identity, second.chapterId), owner.document?.identity)
+                assertNull(owner.failure)
+                assertNull(owner.pendingChapter)
+                assertFalse(owner.loading)
+                assertNull(library.progress(book.identity))
+            } finally { owner.dispose() }
         }
     }
 
@@ -2047,12 +3147,13 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
             FakeSession(
                 directoryResult = { SourceDirectory(book.identity, listOf(first, second, third)) },
                 chapterResult = { requested, remoteBookId ->
+                    val document = readerDocument(remoteBookId, requested)
                     requestedChapters += requested.chapterId
                     if (requested == second && requestedChapters.count { it == second.chapterId } == 1) {
                         adjacentEntered.complete(Unit)
                         withContext(NonCancellable) { releaseAdjacent.await() }
                     }
-                    readerDocument(remoteBookId, requested)
+                    document
                 },
             )
         }.use { flow ->
@@ -2061,21 +3162,34 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
             flow.prepareChapter(first)
             val owner = SourceReaderRouteOwner(flow, SavedStateHandle())
 
-            owner.load()
-            owner.preloadAdjacent(this, true, null, null, null, settleDelayMillis = 0L)
-            adjacentEntered.await()
-            owner.selectChapter(third)
-            releaseAdjacent.complete(Unit)
-            yield()
-            owner.load()
+            try {
+                owner.load()
+                val mounted = withTimeout(10_000) {
+                    // Join the held job after releasing it; a yield does not prove its late result settled.
+                    coroutineScope {
+                        try {
+                            owner.preloadAdjacent(this, true, null, null, null, settleDelayMillis = 0L)
+                            adjacentEntered.await()
+                            owner.selectChapter(third)
+                            owner.load()
+                            assertEquals(readerDocument(book.identity.remoteBookId, third).blocks, owner.document?.blocks)
+                            owner.documentGeneration
+                        } finally {
+                            releaseAdjacent.complete(Unit)
+                        }
+                    }
+                }
+                assertEquals(mounted, owner.documentGeneration)
+                assertEquals(third, owner.currentChapter)
+                assertEquals(DocumentIdentity(book.identity, third.chapterId), owner.document?.identity)
 
-            assertEquals(third.chapterId, owner.document?.identity?.contentId)
-            owner.selectChapter(second)
-            owner.load()
-
-            assertEquals(second.chapterId, owner.document?.identity?.contentId)
-            assertEquals(2, requestedChapters.count { it == second.chapterId })
-            owner.dispose()
+                owner.selectChapter(second)
+                owner.load()
+                assertEquals(DocumentIdentity(book.identity, second.chapterId), owner.document?.identity)
+                assertEquals(2, requestedChapters.count { it == second.chapterId })
+            } finally {
+                owner.dispose()
+            }
         }
     }
 
@@ -2114,6 +3228,7 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
             assertEquals(second, owner.currentChapter)
             assertEquals(second.chapterId, owner.document?.identity?.contentId)
             assertEquals(false, owner.loading)
+            assertNull("A superseded read cannot publish a recovery failure into the replacement", owner.failure)
         }
     }
 
@@ -2146,6 +3261,43 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
             inFlight.await()
 
             assertNull(owner.document)
+            assertNull("A disposed Reader cannot publish a stale recovery failure", owner.failure)
+        }
+    }
+
+    @Test
+    fun cancelled_current_reader_load_does_not_publish_recovery_failure() = runBlocking {
+        val pkg = installFixture()
+        val book = summary(pkg.manifest.sourceId.value, "cancelled-reader", "Cancelled current Reader")
+        val chapter = SourceChapter("cancelled-1", "Cancelled chapter", "https://www.wenku8.net/novel/cancelled-reader/1.htm")
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        controller { FakeSession(
+            directoryResult = { SourceDirectory(book.identity, listOf(chapter)) },
+            chapterResult = { requested, remote ->
+                entered.complete(Unit)
+                withContext(NonCancellable) { release.await() }
+                readerDocument(remote, requested)
+            },
+        ) }.use { flow ->
+            flow.open(pkg); flow.prepareBook(book); flow.prepareChapter(chapter)
+            val owner = SourceReaderRouteOwner(flow, SavedStateHandle())
+            val pending = async { owner.load() }
+            try {
+                withTimeout(10_000) { entered.await() }
+                pending.cancel()
+                release.complete(Unit)
+                withTimeout(10_000) { pending.join() }
+                assertTrue(pending.isCancelled)
+                assertNull(owner.document)
+                assertNull("Real coroutine cancellation must not create an actionable authority failure", owner.failure)
+                assertFalse(owner.loading)
+                assertNull(library.progress(book.identity))
+            } finally {
+                release.complete(Unit)
+                pending.cancelAndJoin()
+                owner.dispose()
+            }
         }
     }
 
@@ -2154,15 +3306,29 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
         val packageInfo = installFixture()
         val sourceId = packageInfo.manifest.sourceId.value
         putCredential(sourceId)
+        val credentials = org.tsuyomi.core.security.SourceCredentialStore(context)
+        val binding = SourceGatewayFactory.handoverBinding(packageInfo)
+        val values = binding.origins.associateWith { origin -> credentials.get(
+            org.tsuyomi.core.security.SourceCredentialPartition(sourceId, org.tsuyomi.shared.sourcecontract.HttpsOrigin(origin))) }
+        suspend fun selectAccount(uid: String) {
+            val generation = requireNotNull(credentials.beginHandover(binding, credentials.handoverState(sourceId).generation))
+            assertTrue(credentials.completeHandover(binding, generation, values, requiresStableUid = true))
+            assertTrue(credentials.commitVerifiedUid(binding, credentials.handoverState(sourceId).generation, uid))
+        }
+        selectAccount("fixture-favorites-account-1")
+        val ownerA = SourceGatewayFactory.durableOwner(context, packageInfo)
+        val alignmentA = SourceGatewayFactory.mirrorAlignment(context, packageInfo)
         var reads = 0
         var writes = 0
         val first = summary(sourceId, "401", "网站收藏一").copy(canonicalUrl = "", remoteTargetId = "first")
         val second = summary(sourceId, "402", "网站收藏二").copy(canonicalUrl = "", remoteTargetId = "second")
+        val third = summary(sourceId, "403", "另一个账号的收藏").copy(remoteTargetId = "second")
+        var pages: (String?) -> RemoteLibraryPage = { RemoteLibraryPage(listOf(first, second), null, true) }
         controller {
             FakeSession(
-                listRemote = {
+                listRemote = { cursor ->
                     reads++
-                    RemoteLibraryPage(listOf(first, second), null, true)
+                    pages(cursor)
                 },
                 targetsResult = {
                     RemoteLibraryTargetsResult(
@@ -2183,6 +3349,7 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
             val savedState = SavedStateHandle()
             val owner = SourceRemoteLibraryRouteOwner(flow, { packageInfo }, savedState)
 
+            owner.restore(sourceId)
             assertEquals(RemoteLibraryRouteStatus.Idle, owner.status)
             assertEquals(0, reads)
             assertTrue(library.libraryEntries().isEmpty())
@@ -2202,21 +3369,72 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
             assertTrue(restored.books.isEmpty())
             assertEquals(1, reads)
 
-            assertNull(owner.requestCopy())
-            assertTrue(owner.copyConfirmationVisible)
-            assertEquals(RemoteLibraryCopyResult(total = 1, added = 1), owner.confirmCopy())
-            assertTrue(requireNotNull(library.sourceRemotePolicy(sourceId)).firstImportPromptDismissed)
+            assertEquals(RemoteLibraryCopyResult(total = 1, added = 1), owner.requestCopy())
             assertEquals(0, writes)
             assertEquals(setOf(first.identity), library.libraryEntries().map { it.book.identity }.toSet())
 
             val restoredAfterConfirmation = SourceRemoteLibraryRouteOwner(flow, { packageInfo }, SavedStateHandle())
             restoredAfterConfirmation.restore(sourceId)
             restoredAfterConfirmation.selectTarget("first")
+            assertEquals(listOf(first), restoredAfterConfirmation.visibleBooks)
+            assertEquals("Restoring a grouped mirror is local", 1, reads)
+            assertEquals(true, flow.remoteLibrary.knownFavoriteMembership(packageInfo, first.identity))
+            library.setFavoritesPullEnabled(sourceId, false)
+            restoredAfterConfirmation.refresh()
+            assertEquals(RemoteLibraryRouteStatus.Failure("favorites-pull-disabled"), restoredAfterConfirmation.status)
+            assertEquals(listOf(first), restoredAfterConfirmation.visibleBooks)
+            // Re-enter this exact folder after a different route was mounted; no pull or inherited error.
+            restoredAfterConfirmation.restore(sourceId)
+            assertEquals(RemoteLibraryRouteStatus.Content, restoredAfterConfirmation.status)
+            assertEquals("first", restoredAfterConfirmation.selectedTargetId)
+            assertEquals(listOf(first), restoredAfterConfirmation.visibleBooks)
+            assertEquals(1, reads)
             assertEquals(RemoteLibraryCopyResult(total = 1, added = 0), restoredAfterConfirmation.requestCopy())
+            library.setFavoritesPullEnabled(sourceId, true)
+            assertEquals("Re-enabling never dispatches a pull", 1, reads)
+            restoredAfterConfirmation.refresh()
+            assertEquals(2, reads)
+            assertEquals(listOf(first), restoredAfterConfirmation.visibleBooks)
             restoredAfterConfirmation.selectTarget(null)
             assertEquals(RemoteLibraryCopyResult(total = 2, added = 1), restoredAfterConfirmation.requestCopy())
-            assertEquals(false, restoredAfterConfirmation.copyConfirmationVisible)
             assertEquals(0, writes)
+            assertEquals(setOf(first.identity, second.identity), library.libraryEntries().map { it.book.identity }.toSet())
+
+            // A new interactive login selects a different UID, never the previous actor's persisted shelf.
+            selectAccount("fixture-favorites-account-2")
+            val ownerB = SourceGatewayFactory.durableOwner(context, packageInfo)
+            val alignmentB = SourceGatewayFactory.mirrorAlignment(context, packageInfo)
+            val switched = SourceRemoteLibraryRouteOwner(flow, { packageInfo }, SavedStateHandle())
+            switched.restore(sourceId)
+            assertTrue(switched.books.isEmpty())
+            assertNull(flow.remoteLibrary.knownFavoriteMembership(packageInfo, first.identity))
+            assertEquals("Account switch and restore cannot pull the list", 2, reads)
+            flow.open(packageInfo)
+            pages = { cursor ->
+                if (cursor == null) RemoteLibraryPage(emptyList(), "page-two", false)
+                else RemoteLibraryPage(listOf(third), null, true)
+            }
+            switched.refresh()
+            assertEquals(listOf(third), switched.books)
+            assertEquals(listOf(first.identity, second.identity),
+                requireNotNull(library.remoteMirrorSnapshot(sourceId, ownerA, alignmentA)).books.map { it.book.identity })
+
+            // Returning to A selects the same durable owner, but does not inherit its previous alignment.
+            selectAccount("fixture-favorites-account-1")
+            assertEquals(ownerA, SourceGatewayFactory.durableOwner(context, packageInfo))
+            flow.open(packageInfo)
+            switched.restore(sourceId)
+            assertTrue(switched.books.isEmpty())
+            pages = { RemoteLibraryPage(listOf(first), null, true, membershipComplete = false) }
+            switched.refresh()
+            assertEquals(listOf(first), switched.books)
+            assertNull(switched.requestCopy())
+            assertNull(flow.remoteMirrorSnapshot(packageInfo))
+            pages = { RemoteLibraryPage(emptyList(), null, true) }
+            switched.refresh()
+            assertEquals(RemoteLibraryRouteStatus.Empty, switched.status)
+            assertEquals(listOf(third.identity),
+                requireNotNull(library.remoteMirrorSnapshot(sourceId, ownerB, alignmentB)).books.map { it.book.identity })
             assertEquals(setOf(first.identity, second.identity), library.libraryEntries().map { it.book.identity }.toSet())
         }
     }
@@ -2249,19 +3467,19 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
             val owner = SourceRemoteLibraryRouteOwner(flow, { packageInfo }, SavedStateHandle())
             owner.refresh()
             assertEquals(retained, owner.books)
-            assertEquals(5, requireNotNull(flow.remoteMirrorSnapshot(sourceId)).books.size)
+            assertEquals(5, requireNotNull(flow.remoteMirrorSnapshot(packageInfo)).books.size)
 
             owner.refresh()
             assertEquals(RemoteLibraryRouteStatus.Failure("offline"), owner.status)
             assertEquals(retained, owner.books)
-            assertEquals(5, requireNotNull(flow.remoteMirrorSnapshot(sourceId)).books.size)
+            assertEquals(5, requireNotNull(flow.remoteMirrorSnapshot(packageInfo)).books.size)
             assertEquals(2, reads)
             assertEquals(0, writes)
 
             owner.refresh()
             assertEquals(RemoteLibraryRouteStatus.Empty, owner.status)
             assertTrue(owner.books.isEmpty())
-            assertTrue(requireNotNull(flow.remoteMirrorSnapshot(sourceId)).books.isEmpty())
+            assertTrue(requireNotNull(flow.remoteMirrorSnapshot(packageInfo)).books.isEmpty())
             assertEquals(3, reads)
             assertEquals(0, writes)
         }
@@ -2311,6 +3529,868 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
     }
 
     @Test
+    fun disabled_cold_library_detail_restores_cached_metadata_without_transport() = runBlocking(Dispatchers.Main) {
+        assertDisabledColdLocalEntry(restoreReader = false)
+    }
+
+    @Test
+    fun disabled_cold_library_reader_restores_download_and_exact_progress_without_transport() = runBlocking(Dispatchers.Main) {
+        assertDisabledColdLocalEntry(restoreReader = true)
+    }
+
+    private suspend fun assertDisabledColdLocalEntry(restoreReader: Boolean) {
+        val pkg = installFixture()
+        val identity = BookIdentity.Remote(pkg.manifest.sourceId.value, "disabled-retained")
+        val book = summary(identity.sourceId, identity.remoteBookId, "Retained local book")
+        val chapter = SourceChapter("retained-1", "Retained downloaded chapter", "https://www.wenku8.net/novel/2/300/retained-1.htm")
+        val detail = SourceBookDetail(book, "Retained cached description", listOf("retained-source-tag"), "连载")
+        val directory = SourceDirectory(identity, listOf(chapter))
+        val document = readerDocument(identity.remoteBookId, chapter)
+        val authority = SourceGatewayFactory.durableOwner(context, pkg)
+        NormalizedSourceStore(context).apply {
+            if (!restoreReader) {
+                writeDetail(detail, authority)
+                writeDirectory(directory, authority)
+            }
+            writeDocument(identity, document, authority)
+        }
+        val capturedAt = Instant.parse("2026-10-29T12:00:00Z")
+        library.addToLibrary(LibraryBook(identity, book.title, capturedAt, capturedAt,
+            author = book.author, coverUrl = book.coverUrl, canonicalUrl = book.canonicalUrl))
+        val locator = ReaderLocator(DocumentIdentity(identity, chapter.chapterId), blockId = "p-${chapter.chapterId}",
+            characterOffset = 7, chapterProgress = 0.4, capturedAt = capturedAt)
+        library.saveProgress(ReadingProgress(identity, locator))
+        library.recordReaderVisit(identity, capturedAt)
+        library.setRating(identity, 4)
+        library.setLocalTags(identity, listOf("retained-local-tag"))
+        val entry = requireNotNull(library.libraryEntry(identity))
+        library.setSourceEnabled(identity.sourceId, false)
+        val installer = SourceInstallController(context, library).also { it.restoreInstalled() }
+        val viewModels = androidx.lifecycle.ViewModelStore()
+        val navigation = NavHostController(context).apply {
+            setViewModelStore(viewModels)
+            navigatorProvider.addNavigator(ComposeNavigator())
+            graph = createGraph(startDestination = Routes.Library) {
+                composable(Routes.Library) {}; composable(Routes.Detail) {}; composable(Routes.Reader) {}
+            }
+        }
+        val covers = SourceCoverCache(context)
+        Phase2SourceGateway.resetOperationCounts()
+        controller { FakeSession() }.use { flow ->
+            try {
+                val owner = SourceRouteOwner(installer, flow, covers, navigation, {}, library, {})
+                if (restoreReader) {
+                    assertTrue("Disabled source must not prevent a local downloaded-book resume", owner.resumeReading(entry))
+                    assertEquals(Routes.Reader, navigation.currentDestination?.route)
+                    val state = requireNotNull(navigation.currentBackStackEntry).savedStateHandle
+                    assertEquals(true, state.get<Boolean>(ReaderOfflineKey))
+                    val reader = SourceReaderRouteOwner(flow, state)
+                    try {
+                        reader.restore(pkg)
+                        reader.hydratePreparedDirectory()
+                        assertNull(reader.failure)
+                        assertEquals(document, reader.document)
+                        assertEquals(locator, reader.restoredLocator)
+                    } finally { reader.dispose() }
+                } else {
+                    assertTrue("Disabled source must not prevent the real Library-to-cached-Detail action", owner.openLibraryDetail(entry))
+                    assertEquals(Routes.Detail, navigation.currentDestination?.route)
+                    assertEquals(detail, (flow.detailState as SourceBookState.Content).value)
+                    assertEquals(directory, (flow.directoryState as SourceBookState.Content).value)
+                }
+                assertEquals(0, Phase2SourceGateway.sourceRequestCount())
+                val retained = requireNotNull(library.libraryEntry(identity))
+                assertTrue(retained.localMembership)
+                assertEquals(4, retained.rating)
+                assertEquals(setOf("retained-local-tag"), retained.localTags)
+                assertEquals(locator, library.progress(identity)?.locator)
+            } finally { covers.clear(); viewModels.clear() }
+        }
+    }
+
+    @Test
+    fun disabled_ordinary_chapter_download_and_prefetch_never_reach_transport() = runBlocking(Dispatchers.Main) {
+        val pkg = installFixture()
+        val book = summary(pkg.manifest.sourceId.value, "disabled-download", "Disabled download")
+        val chapter = SourceChapter("disabled-1", "Disabled chapter", "https://www.wenku8.net/novel/2/300/disabled-1.htm")
+        var chapterReads = 0
+        controller { FakeSession(chapterResult = { requested, remote ->
+            chapterReads++; readerDocument(remote, requested)
+        }) }.use { flow ->
+            flow.open(pkg); flow.prepareBook(book); flow.prepareChapter(chapter)
+            library.setSourceEnabled(book.identity.sourceId, false)
+            flow.sourceOptionsChanged(book.identity.sourceId, sourceEnabledChanged = true, favoritesPullChanged = false)
+            assertTrue(flow.cacheChapter(book, chapter) != ChapterCacheResult.CACHED)
+            assertNull(flow.prefetchChapter(book, chapter) { true })
+            assertEquals("Neither ordinary consumer can fetch a disabled source", 0, chapterReads)
+            assertNull(withContext(Dispatchers.IO) { NormalizedSourceStore(context).readDocument(book.identity, chapter.chapterId) })
+        }
+    }
+
+    @Test
+    fun ordinary_chapter_download_and_prefetch_reject_source_aba_before_publication() = runBlocking(Dispatchers.Main) {
+        val pkg = installFixture()
+        val book = summary(pkg.manifest.sourceId.value, "aba-download", "Retired download")
+        val chapter = SourceChapter("aba-1", "Retired chapter", "https://www.wenku8.net/novel/2/300/aba-1.htm")
+        var chapterReads = 0
+        controller { FakeSession(chapterResult = { requested, remote ->
+            chapterReads++
+            library.setSourceEnabled(book.identity.sourceId, false)
+            library.setSourceEnabled(book.identity.sourceId, true)
+            readerDocument(remote, requested)
+        }) }.use { flow ->
+            flow.open(pkg); flow.prepareBook(book); flow.prepareChapter(chapter)
+            val durableOwner = SourceGatewayFactory.durableOwner(context, pkg)
+            assertTrue(flow.cacheChapter(book, chapter) != ChapterCacheResult.CACHED)
+            var prefetchAdmitted = false
+            val retired = runCatching {
+                flow.prefetchChapter(book, chapter, selectionOwner = null, onAdmitted = { prefetchAdmitted = true }) { true }
+            }.exceptionOrNull()
+            assertTrue("The prefetch must acquire authority before the enable ABA", prefetchAdmitted)
+            assertTrue("The admitted prefetch must cancel rather than publish: $retired", retired is CancellationException)
+            assertEquals(2, chapterReads)
+            assertNull(withContext(Dispatchers.IO) { NormalizedSourceStore(context).readDocument(book.identity, chapter.chapterId, durableOwner) })
+        }
+    }
+
+    @Test
+    fun ordinary_reader_bookmark_publication_rejects_source_enable_aba_after_online_chapter_admission() = runBlocking {
+        val pkg = withContext(Dispatchers.Main.immediate) { installFixture() }
+        val book = summary(pkg.manifest.sourceId.value, "1234", "Pending online Reader publication")
+        val flow = withContext(Dispatchers.Main.immediate) {
+            controller().also { it.open(pkg); it.prepareBook(book) }
+        }
+        val mainHeld = java.util.concurrent.CountDownLatch(1)
+        val releaseMain = java.util.concurrent.CountDownLatch(1)
+        val bookmarkEntered = CompletableDeferred<Unit>()
+        val paused = AtomicBoolean()
+        var owner: SourceReaderRouteOwner? = null
+        var mountedOrigin: ReaderDocument? = null
+        var mountedGeneration = -1L
+        val readerState = SavedStateHandle()
+        try {
+            Phase2SourceGateway.resetOperationCounts()
+            val bookmark = withContext(Dispatchers.Main.immediate) {
+                val directory = flow.requestDirectory(book) as SourceBookState.Content
+                val chapters = directory.value.chapters
+                assertEquals(listOf("10001", "10002"), chapters.map { it.chapterId })
+                flow.prepareChapter(chapters.first())
+                val reader = SourceReaderRouteOwner(flow, readerState).also { owner = it }
+                reader.load()
+                mountedOrigin = requireNotNull(reader.document)
+                mountedGeneration = reader.documentGeneration
+                assertEquals(chapters.first().chapterId, mountedOrigin?.identity?.contentId)
+                ReaderLocator(DocumentIdentity(book.identity, chapters.last().chapterId), chapterProgress = 0.0,
+                    capturedAt = SOURCE_FLOW_TEST_TIME).also { assertTrue(flow.toggleBookmark(it)) }
+            }
+            val initialPolicy = requireNotNull(library.sourceRemotePolicy(book.identity.sourceId))
+            assertTrue(initialPolicy.sourceEnabled)
+            queryObserver = { sql ->
+                if (sql.startsWith("SELECT", ignoreCase = true) &&
+                    sql.contains("FROM reader_bookmarks", ignoreCase = true) && paused.compareAndSet(false, true)) {
+                    // This real Room lookup is reached only after requestChapter has returned its
+                    // admitted online result. Let Room finish, but hold its Main continuation so
+                    // the option setter can complete before the route's final document mount.
+                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        mainHeld.countDown()
+                        check(releaseMain.await(30, java.util.concurrent.TimeUnit.SECONDS))
+                    }
+                    check(mainHeld.await(30, java.util.concurrent.TimeUnit.SECONDS))
+                    bookmarkEntered.complete(Unit)
+                }
+            }
+            coroutineScope {
+                val selecting = async(Dispatchers.Main.immediate) {
+                    runCatching { requireNotNull(owner).selectBookmark(bookmark) }
+                }
+                try {
+                    withTimeout(30_000) { bookmarkEntered.await() }
+                    assertEquals("Both exact chapters must have passed through the installed SDK transport", 2,
+                        Phase2SourceGateway.chapterRequestCount())
+                    withContext(Dispatchers.IO) {
+                        library.setSourceEnabled(book.identity.sourceId, false)
+                        library.setSourceEnabled(book.identity.sourceId, true)
+                        val current = requireNotNull(library.sourceRemotePolicy(book.identity.sourceId))
+                        assertTrue(current.sourceEnabled)
+                        assertEquals(initialPolicy.sourceEnabledRevision + 2, current.sourceEnabledRevision)
+                    }
+                    releaseMain.countDown()
+                    withTimeout(30_000) { selecting.await() }
+                    withContext(Dispatchers.Main.immediate) {
+                        val reader = requireNotNull(owner)
+                        assertEquals("The source session stays installed; only its captured online read retired", pkg,
+                            flow.operationPackage)
+                        assertSame("A source-enable ABA after bookmark suspension must leave the admitted origin mounted",
+                            mountedOrigin, reader.document)
+                        assertEquals("The retired target must not replace the mounted document", mountedGeneration, reader.documentGeneration)
+                        assertEquals(bookmark.document.contentId, reader.pendingChapter?.chapterId)
+                        assertNull(reader.restoredLocator)
+                        assertFalse(reader.loading)
+                        assertEquals("Retired publication must preserve the user's pending bookmark", bookmark.bookmarkPositionKey(),
+                            readerState.get<String>("reader-pending-bookmark-position"))
+                        assertEquals("A still-current rejected Reader read must expose Retry/cache recovery",
+                            SourceErrorCode.EXTENSION_CANCELLED, reader.failure?.code)
+                    }
+                    assertEquals("Re-enabling cannot silently replay the rejected read", 2, Phase2SourceGateway.chapterRequestCount())
+                    assertNull(library.progress(book.identity))
+                    assertTrue(library.readerHistoryEntries().isEmpty())
+                    assertEquals(listOf(bookmark), library.bookmarks(book.identity))
+                } finally {
+                    releaseMain.countDown()
+                    selecting.cancelAndJoin()
+                }
+            }
+        } finally {
+            releaseMain.countDown()
+            queryObserver = null
+            withContext(NonCancellable + Dispatchers.Main.immediate) { owner?.dispose(); flow.close() }
+        }
+    }
+
+    @Test
+    fun staged_verified_chapter_rejects_source_enable_aba_before_browser_completion() = runBlocking {
+        val pkg = withContext(Dispatchers.Main.immediate) { installFixture() }
+        val book = summary(pkg.manifest.sourceId.value, "1234", "Staged verified chapter")
+        val flow = withContext(Dispatchers.Main.immediate) {
+            controller().also { it.open(pkg); it.prepareBook(book) }
+        }
+        val viewModels = androidx.lifecycle.ViewModelStore()
+        val covers = SourceCoverCache(context)
+        val navigation = withContext(Dispatchers.Main.immediate) {
+            NavHostController(context).apply {
+                setViewModelStore(viewModels)
+                navigatorProvider.addNavigator(ComposeNavigator())
+                graph = createGraph(startDestination = Routes.Library) {
+                    composable(Routes.Library) {}; composable(Routes.Detail) {}; composable(Routes.Reader) {}
+                    composable(Routes.VerifiedChapterPage) {}
+                }
+            }
+        }
+        val routes = SourceRouteOwner(fixtureInstaller, flow, covers, navigation, {}, library, {})
+        var reader: SourceReaderRouteOwner? = null
+        try {
+            Phase2SourceGateway.resetOperationCounts()
+            val html = withContext(Dispatchers.IO) {
+                context.assets.open("chapter.html").bufferedReader().use { it.readText() }
+            }
+            withContext(Dispatchers.Main.immediate) {
+                val directory = (flow.requestDirectory(book) as SourceBookState.Content).value
+                val chapter = directory.chapters.first()
+                flow.prepareChapter(chapter)
+                assertTrue(routes.openReader(pkg, book, chapter, offlineOnly = false))
+                val state = requireNotNull(navigation.currentBackStackEntry).savedStateHandle
+                val owner = SourceReaderRouteOwner(flow, state).also { reader = it }
+                owner.restore(pkg)
+                navigation.navigate(Routes.VerifiedChapterPage)
+                val generation = flow.mediaOwnerGeneration
+                assertTrue(routes.useChapterVerifiedPage(CapturedVerifiedPage(chapter.url, chapter.url, html), chapter).accepted)
+                assertNull(state.get<Long>(VerifiedChapterResultSequenceKey))
+                assertNull(flow.consumeVerifiedChapterLoad())
+                library.setSourceEnabled(book.identity.sourceId, false)
+                library.setSourceEnabled(book.identity.sourceId, true)
+                routes.completeVerifiedPage()
+                assertEquals("A retired receipt cannot force a new session", generation, flow.mediaOwnerGeneration)
+                assertEquals(Routes.Reader, navigation.currentDestination?.route)
+                assertNull(state.get<Long>(VerifiedChapterResultSequenceKey))
+                assertEquals(pkg.packageSha256, state.get<String>(NativeReadSessionOnlyKey))
+                // Follow the explicit-return branch used by the actual Reader route, not load().
+                owner.requireExplicitRead()
+                assertTrue(owner.sourceReady)
+                assertFalse(owner.loading)
+                assertNull(owner.document)
+                assertNull(owner.restoredLocator)
+                assertEquals(SourceErrorCode.EXTENSION_CANCELLED, owner.failure?.code)
+                assertEquals(directory.chapters, owner.chapters)
+                assertEquals(directory, (flow.directoryState as SourceBookState.Content).value)
+                assertNull(flow.consumeVerifiedChapterLoad())
+                assertTrue(flow.cachedChapterIds(book.identity, listOf(chapter.chapterId)).isEmpty())
+            }
+            assertEquals("Rejected settlement cannot initiate a native chapter read", 0, Phase2SourceGateway.chapterRequestCount())
+            assertNull(library.progress(book.identity))
+            assertTrue(library.readerHistoryEntries().isEmpty())
+        } finally {
+            withContext(NonCancellable + Dispatchers.Main.immediate) {
+                reader?.dispose(); covers.clear(); viewModels.clear(); flow.close()
+            }
+        }
+    }
+
+    @Test
+    fun verified_chapter_completion_returns_to_reader_after_source_enable_aba_during_reopened_admission() = runBlocking {
+        val pkg = withContext(Dispatchers.Main.immediate) { installFixture() }
+        val book = summary(pkg.manifest.sourceId.value, "1234", "Verified completion admission")
+        val flow = withContext(Dispatchers.Main.immediate) {
+            controller().also { it.open(pkg); it.prepareBook(book) }
+        }
+        val viewModels = androidx.lifecycle.ViewModelStore()
+        val covers = SourceCoverCache(context)
+        val navigation = withContext(Dispatchers.Main.immediate) {
+            NavHostController(context).apply {
+                setViewModelStore(viewModels)
+                navigatorProvider.addNavigator(ComposeNavigator())
+                graph = createGraph(startDestination = Routes.Library) {
+                    composable(Routes.Library) {}; composable(Routes.Detail) {}; composable(Routes.Reader) {}
+                    composable(Routes.VerifiedChapterPage) {}
+                }
+            }
+        }
+        val routes = SourceRouteOwner(fixtureInstaller, flow, covers, navigation, {}, library, {})
+        val mainHeld = java.util.concurrent.CountDownLatch(1)
+        val releaseMain = java.util.concurrent.CountDownLatch(1)
+        val admissionEntered = CompletableDeferred<Unit>()
+        val policyReads = AtomicInteger()
+        var reader: SourceReaderRouteOwner? = null
+        try {
+            Phase2SourceGateway.resetOperationCounts()
+            val html = withContext(Dispatchers.IO) {
+                context.assets.open("chapter.html").bufferedReader().use { it.readText() }
+            }
+            val (state, directory, generation) = withContext(Dispatchers.Main.immediate) {
+                val directory = (flow.requestDirectory(book) as SourceBookState.Content).value
+                val chapter = directory.chapters.first()
+                flow.prepareChapter(chapter)
+                assertTrue(routes.openReader(pkg, book, chapter, offlineOnly = false))
+                val state = requireNotNull(navigation.currentBackStackEntry).savedStateHandle
+                SourceReaderRouteOwner(flow, state).also { reader = it; it.restore(pkg) }
+                navigation.navigate(Routes.VerifiedChapterPage)
+                assertTrue(routes.useChapterVerifiedPage(CapturedVerifiedPage(chapter.url, chapter.url, html), chapter).accepted)
+                assertNull(state.get<Long>(VerifiedChapterResultSequenceKey))
+                assertNull(flow.consumeVerifiedChapterLoad())
+                Triple(state, directory, flow.mediaOwnerGeneration)
+            }
+            val initialPolicy = requireNotNull(library.sourceRemotePolicy(book.identity.sourceId))
+            queryObserver = { sql ->
+                if (sql.startsWith("SELECT", ignoreCase = true) &&
+                    sql.contains("FROM source_remote_policy", ignoreCase = true) &&
+                    flow.mediaOwnerGeneration == generation + 1 && flow.sourceMediaSession(pkg) != null &&
+                    policyReads.incrementAndGet() == 2) {
+                    // The first ready-session lookup captured the replacement lease's old revision.
+                    // Pause Main at its subsequent real admission lookup, before any document commit.
+                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        mainHeld.countDown()
+                        check(releaseMain.await(30, java.util.concurrent.TimeUnit.SECONDS))
+                    }
+                    check(mainHeld.await(30, java.util.concurrent.TimeUnit.SECONDS))
+                    admissionEntered.complete(Unit)
+                }
+            }
+            coroutineScope {
+                val completing = async(Dispatchers.Main.immediate) { runCatching { routes.completeVerifiedPage() } }
+                try {
+                    withTimeout(30_000) { admissionEntered.await() }
+                    withContext(Dispatchers.IO) {
+                        library.setSourceEnabled(book.identity.sourceId, false)
+                        library.setSourceEnabled(book.identity.sourceId, true)
+                        val policy = requireNotNull(library.sourceRemotePolicy(book.identity.sourceId))
+                        assertTrue(policy.sourceEnabled)
+                        assertEquals(initialPolicy.sourceEnabledRevision + 2, policy.sourceEnabledRevision)
+                    }
+                    releaseMain.countDown()
+                    val completed = withTimeout(30_000) { completing.await() }
+                    assertTrue("Retired read authority must finish the browser return, not strand its leaving state: ${completed.exceptionOrNull()}",
+                        completed.isSuccess)
+                    withContext(Dispatchers.Main.immediate) {
+                        assertEquals(generation + 1, flow.mediaOwnerGeneration)
+                        assertEquals(Routes.Reader, navigation.currentDestination?.route)
+                        assertNull(state.get<Long>(VerifiedChapterResultSequenceKey))
+                        assertEquals(pkg.packageSha256, state.get<String>(NativeReadSessionOnlyKey))
+                        val owner = requireNotNull(reader)
+                        owner.requireExplicitRead()
+                        assertFalse(owner.loading)
+                        assertNull(owner.document)
+                        assertNull(owner.restoredLocator)
+                        assertEquals(SourceErrorCode.EXTENSION_CANCELLED, owner.failure?.code)
+                        assertEquals(directory.chapters, owner.chapters)
+                        assertEquals(directory, (flow.directoryState as SourceBookState.Content).value)
+                        assertNull(flow.consumeVerifiedChapterLoad())
+                        assertTrue(flow.cachedChapterIds(book.identity, directory.chapters.map { it.chapterId }).isEmpty())
+                    }
+                    assertEquals("Rejected completion cannot issue a native chapter request", 0, Phase2SourceGateway.chapterRequestCount())
+                    assertNull(library.progress(book.identity))
+                    assertTrue(library.readerHistoryEntries().isEmpty())
+                } finally {
+                    releaseMain.countDown()
+                    queryObserver = null
+                    completing.cancelAndJoin()
+                }
+            }
+        } finally {
+            releaseMain.countDown()
+            queryObserver = null
+            withContext(NonCancellable + Dispatchers.Main.immediate) {
+                reader?.dispose(); covers.clear(); viewModels.clear(); flow.close()
+            }
+        }
+    }
+
+    @Test
+    fun verified_reader_bookmark_publication_rejects_source_enable_aba_with_actionable_recovery() = runBlocking {
+        val pkg = withContext(Dispatchers.Main.immediate) { installFixture() }
+        val book = summary(pkg.manifest.sourceId.value, "1234", "Pending verified Reader publication")
+        val flow = withContext(Dispatchers.Main.immediate) {
+            controller().also { it.open(pkg); it.prepareBook(book) }
+        }
+        val viewModels = androidx.lifecycle.ViewModelStore()
+        val covers = SourceCoverCache(context)
+        val navigation = withContext(Dispatchers.Main.immediate) {
+            NavHostController(context).apply {
+                setViewModelStore(viewModels)
+                navigatorProvider.addNavigator(ComposeNavigator())
+                graph = createGraph(startDestination = Routes.Library) {
+                    composable(Routes.Library) {}; composable(Routes.Detail) {}; composable(Routes.Reader) {}
+                    composable(Routes.VerifiedChapterPage) {}
+                }
+            }
+        }
+        val routes = SourceRouteOwner(fixtureInstaller, flow, covers, navigation, {}, library, {})
+        val mainHeld = java.util.concurrent.CountDownLatch(1)
+        val releaseMain = java.util.concurrent.CountDownLatch(1)
+        val bookmarkEntered = CompletableDeferred<Unit>()
+        val paused = AtomicBoolean()
+        var owner: SourceReaderRouteOwner? = null
+        try {
+            Phase2SourceGateway.resetOperationCounts()
+            val readerState = withContext(Dispatchers.Main.immediate) {
+                val chapters = (flow.requestDirectory(book) as SourceBookState.Content).value.chapters
+                assertEquals(listOf("10001", "10002"), chapters.map { it.chapterId })
+                flow.prepareChapter(chapters.first())
+                assertTrue(routes.openReader(pkg, book, chapters.first(), offlineOnly = false))
+                requireNotNull(navigation.currentBackStackEntry).savedStateHandle
+            }
+            val bookmark = withContext(Dispatchers.Main.immediate) {
+                val reader = SourceReaderRouteOwner(flow, readerState).also { owner = it }
+                reader.restore(pkg); reader.load()
+                assertEquals("10001", reader.document?.identity?.contentId)
+                val target = ReaderLocator(DocumentIdentity(book.identity, "10002"), chapterProgress = 0.0,
+                    capturedAt = SOURCE_FLOW_TEST_TIME).also { assertTrue(flow.toggleBookmark(it)) }
+                library.setSourceEnabled(book.identity.sourceId, false)
+                flow.sourceOptionsChanged(book.identity.sourceId, sourceEnabledChanged = true, favoritesPullChanged = false)
+                reader.selectBookmark(target)
+                assertEquals(SourceErrorCode.EXTENSION_CANCELLED, reader.failure?.code)
+                assertEquals("10001", reader.document?.identity?.contentId)
+                assertEquals(target.bookmarkPositionKey(), readerState.get<String>("reader-pending-bookmark-position"))
+                library.setSourceEnabled(book.identity.sourceId, true)
+                flow.sourceOptionsChanged(book.identity.sourceId, sourceEnabledChanged = true, favoritesPullChanged = false)
+                // Dismissing the earlier failure must not discard the requested bookmark or supply
+                // a stale error that masks a later rejected verified-result publication.
+                reader.dismissFailure()
+                navigation.navigate(Routes.VerifiedChapterPage)
+                target
+            }
+            val html = withContext(Dispatchers.IO) {
+                context.assets.open("chapter-2.html").bufferedReader().use { it.readText() }
+            }
+            withContext(Dispatchers.Main.immediate) {
+                val chapter = requireNotNull(flow.selectedChapter)
+                val accepted = routes.useChapterVerifiedPage(CapturedVerifiedPage(chapter.url, chapter.url, html), chapter)
+                assertTrue("The actual installed SDK must accept the exact verified chapter", accepted.accepted)
+                assertNull("Parsing alone cannot publish a Reader result", readerState.get<Long>(VerifiedChapterResultSequenceKey))
+                assertNull(flow.consumeVerifiedChapterLoad())
+                routes.completeVerifiedPage()
+                assertEquals(Routes.Reader, navigation.currentDestination?.route)
+                assertEquals(1L, readerState.get<Long>(VerifiedChapterResultSequenceKey))
+                requireNotNull(owner).restore(pkg)
+                assertTrue(requireNotNull(owner).sourceReady)
+                assertNull(requireNotNull(owner).failure)
+            }
+            val initialPolicy = requireNotNull(library.sourceRemotePolicy(book.identity.sourceId))
+            queryObserver = { sql ->
+                if (sql.startsWith("SELECT", ignoreCase = true) &&
+                    sql.contains("FROM reader_bookmarks", ignoreCase = true) && paused.compareAndSet(false, true)) {
+                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        mainHeld.countDown()
+                        check(releaseMain.await(30, java.util.concurrent.TimeUnit.SECONDS))
+                    }
+                    check(mainHeld.await(30, java.util.concurrent.TimeUnit.SECONDS))
+                    bookmarkEntered.complete(Unit)
+                }
+            }
+            coroutineScope {
+                val accepting = async(Dispatchers.Main.immediate) {
+                    runCatching { requireNotNull(owner).acceptVerifiedChapterResult() }
+                }
+                try {
+                    withTimeout(30_000) { bookmarkEntered.await() }
+                    withContext(Dispatchers.IO) {
+                        library.setSourceEnabled(book.identity.sourceId, false)
+                        library.setSourceEnabled(book.identity.sourceId, true)
+                        val current = requireNotNull(library.sourceRemotePolicy(book.identity.sourceId))
+                        assertTrue(current.sourceEnabled)
+                        assertEquals(initialPolicy.sourceEnabledRevision + 2, current.sourceEnabledRevision)
+                    }
+                    releaseMain.countDown()
+                    assertTrue("The verified result must retain and reject its original online authority",
+                        withTimeout(30_000) { accepting.await() }.exceptionOrNull() is CancellationException)
+                    withContext(Dispatchers.Main.immediate) {
+                        val reader = requireNotNull(owner)
+                        assertEquals(pkg, flow.operationPackage)
+                        assertTrue(reader.sourceReady)
+                        assertNull("Retired verified content cannot mount after bookmark IO", reader.document)
+                        assertNull(reader.restoredLocator)
+                        assertFalse(reader.loading)
+                        assertNull("The rejected verified result was consumed exactly once", flow.consumeVerifiedChapterLoad())
+                        assertEquals(bookmark.bookmarkPositionKey(), readerState.get<String>("reader-pending-bookmark-position"))
+                    }
+                    assertEquals("Verified acceptance and rejection must not replay an ordinary chapter request", 1,
+                        Phase2SourceGateway.chapterRequestCount())
+                    assertNull(library.progress(book.identity))
+                    assertTrue(library.readerHistoryEntries().isEmpty())
+                    assertEquals(listOf(bookmark), library.bookmarks(book.identity))
+                    withContext(Dispatchers.Main.immediate) {
+                        assertNotNull("A still-current rejected verified Reader read must expose Retry/cache recovery",
+                            requireNotNull(owner).failure)
+                    }
+                } finally {
+                    releaseMain.countDown()
+                    accepting.cancelAndJoin()
+                }
+            }
+        } finally {
+            releaseMain.countDown()
+            queryObserver = null
+            withContext(NonCancellable + Dispatchers.Main.immediate) {
+                owner?.dispose(); covers.clear(); viewModels.clear(); flow.close()
+            }
+        }
+    }
+
+    @Test
+    fun ordinary_download_serializes_source_opt_out_through_queued_actual_file_commit() = runBlocking {
+        val pkg = withContext(Dispatchers.Main.immediate) { installFixture() }
+        val book = summary(pkg.manifest.sourceId.value, "queued-commit", "Queued durable chapter")
+        val chapter = SourceChapter("queued-1", "Queued chapter", "https://www.wenku8.net/novel/2/300/queued-1.htm")
+        val document = readerDocument(book.identity.remoteBookId, chapter)
+        val entered = CompletableDeferred<Unit>()
+        val mainHeld = java.util.concurrent.CountDownLatch(1)
+        val releaseMain = java.util.concurrent.CountDownLatch(1)
+        val paused = AtomicBoolean()
+        val chapterReturned = AtomicBoolean()
+        val chapterReads = AtomicInteger()
+        val atDisable = java.util.concurrent.atomic.AtomicReference<ReaderDocument?>()
+        val authority = SourceGatewayFactory.durableOwner(context, pkg)
+        val store = NormalizedSourceStore(context)
+        val flow = withContext(Dispatchers.Main.immediate) {
+            controller { FakeSession(chapterResult = { _, _ ->
+                chapterReads.incrementAndGet(); chapterReturned.set(true); document
+            }) }.also { it.open(pkg); it.prepareBook(book); it.prepareChapter(chapter) }
+        }
+        try {
+            queryObserver = { sql ->
+                if (chapterReturned.get() && sql.startsWith("SELECT", ignoreCase = true) &&
+                    sql.contains("source_remote_policy", ignoreCase = true) && database.inTransaction() &&
+                    paused.compareAndSet(false, true)) {
+                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                        mainHeld.countDown()
+                        check(releaseMain.await(30, java.util.concurrent.TimeUnit.SECONDS))
+                    }
+                    check(mainHeld.await(30, java.util.concurrent.TimeUnit.SECONDS))
+                    entered.complete(Unit)
+                }
+                if (sql.startsWith("UPDATE source_remote_policy SET source_enabled", ignoreCase = true)) {
+                    atDisable.set(store.readDocument(book.identity, chapter.chapterId, authority))
+                }
+            }
+            coroutineScope {
+                val download = async(Dispatchers.Main.immediate) { runCatching { flow.cacheChapter(book, chapter) } }
+                withTimeout(30_000) { entered.await() }
+                val setterEntered = CompletableDeferred<Unit>()
+                val disabling = async(Dispatchers.IO) {
+                    setterEntered.complete(Unit)
+                    library.setSourceEnabled(book.identity.sourceId, false)
+                }
+                withTimeout(30_000) { setterEntered.await() }
+                assertFalse("Option setter cannot cross the held actual-commit transaction", disabling.isCompleted)
+                releaseMain.countDown()
+                withTimeout(30_000) { disabling.await(); download.await() }
+                assertEquals("Source opt-out must not linearize ahead of an already admitted queued file move", document, atDisable.get())
+                assertEquals(document, withContext(Dispatchers.IO) { store.readDocument(book.identity, chapter.chapterId, authority) })
+                withContext(Dispatchers.Main.immediate) {
+                    flow.sourceOptionsChanged(book.identity.sourceId, sourceEnabledChanged = true, favoritesPullChanged = false)
+                    library.setSourceEnabled(book.identity.sourceId, true)
+                    flow.sourceOptionsChanged(book.identity.sourceId, sourceEnabledChanged = true, favoritesPullChanged = false)
+                }
+                assertEquals("Re-enable does not replay the completed download", 1, chapterReads.get())
+            }
+        } finally {
+            releaseMain.countDown(); queryObserver = null
+            withContext(Dispatchers.Main.immediate) { flow.close() }
+        }
+    }
+
+    @Test
+    fun main_favorite_intent_capture_does_not_wait_for_pending_room_cache_publication() = runBlocking {
+        withContext(Dispatchers.IO) {
+            database.openHelper.writableDatabase.query("PRAGMA journal_mode").use { cursor ->
+                check(cursor.moveToFirst())
+                assertEquals("memory", cursor.getString(0))
+            }
+        }
+        val pkg = withContext(Dispatchers.Main.immediate) { installFixture() }
+        val sourceId = pkg.manifest.sourceId.value
+        val policy = requireNotNull(fixtureInstaller.sourcePolicies[sourceId])
+        assertTrue(policy.sourceEnabled)
+        assertTrue(policy.favoritesPullEnabled)
+        assertEquals(0L, policy.sourceEnabledRevision)
+        assertEquals(0L, policy.favoritesPullRevision)
+        val book = summary(sourceId, "favorite-capture-main", "Favorite capture while chapter commit is pending")
+        val store = NormalizedSourceStore(context)
+        val flow = withContext(Dispatchers.Main.immediate) {
+            controller { FakeSession() }.also { it.open(pkg) }
+        }
+        try {
+            for (prepare in listOf(false, true)) {
+                val chapter = SourceChapter("favorite-capture-$prepare", "Unpublished chapter",
+                    "https://www.wenku8.net/novel/2/300/favorite-capture-$prepare.htm")
+                val document = readerDocument(book.identity.remoteBookId, chapter)
+                val beforeMain = CompletableDeferred<Unit>()
+                val release = CompletableDeferred<Unit>()
+                val captureStarted = CompletableDeferred<Unit>()
+                val optionReads = AtomicInteger()
+                val publisher = async(Dispatchers.IO) {
+                    store.writeAndVerifyDocument(book.identity, chapter.chapterId, document, null) { move ->
+                        SourceGatewayFactory.withSourcePublication(context) {
+                            library.withSourceEnabledRevision(sourceId, policy.sourceEnabledRevision) {
+                                beforeMain.complete(Unit)
+                                release.await()
+                                withContext(Dispatchers.Main.immediate) {
+                                    SourceGatewayFactory.withSourceCredentialPublication(context, move)
+                                }
+                            }
+                        }
+                    }
+                }
+                var capture: Deferred<Unit>? = null
+                try {
+                    withTimeout(30_000) { beforeMain.await() }
+                    queryObserver = { sql ->
+                        if (sql.startsWith("SELECT", ignoreCase = true) &&
+                            sql.contains("FROM source_remote_policy", ignoreCase = true)) optionReads.incrementAndGet()
+                    }
+                    capture = async(Dispatchers.Main.immediate) {
+                        captureStarted.complete(Unit)
+                        // Exercise the actual entrypoint before native write-readiness checks. This
+                        // fixture must never authorize or dispatch a native website mutation.
+                        if (prepare) flow.modern.prepareFavoriteAction(pkg, book, true, policy)
+                        else flow.modern.captureFavoriteAction(pkg, book, false, policy)
+                        Unit
+                    }
+                    withTimeout(30_000) { captureStarted.await() }
+                    val completedBeforePublisherRelease = withTimeoutOrNull(2_000) { requireNotNull(capture).await() }
+                    // Keep the publisher at its IO barrier until cancellation has released Room.
+                    // Posting its Main move first would strand Main on the broken implementation.
+                    publisher.cancelAndJoin()
+                    release.complete(Unit)
+                    withTimeout(30_000) { requireNotNull(capture).await() }
+                    assertTrue("Main ${if (prepare) "prepare" else "capture"} waited for Room; " +
+                        "source-policy SELECTs observed after out-of-band release=${optionReads.get()}",
+                        completedBeforePublisherRelease != null)
+                    assertEquals("Synchronous intent capture must use its captured policy without a Room read", 0, optionReads.get())
+                    assertNull(withContext(Dispatchers.IO) { store.readDocument(book.identity, chapter.chapterId) })
+                } finally {
+                    withContext(NonCancellable) {
+                        publisher.cancelAndJoin()
+                        release.complete(Unit)
+                        queryObserver = null
+                        capture?.cancelAndJoin()
+                    }
+                }
+            }
+        } finally { withContext(NonCancellable + Dispatchers.Main.immediate) { flow.close() } }
+    }
+
+    @Test
+    fun unrelated_main_credential_read_does_not_wait_for_pending_cache_main_publication() = runBlocking {
+        val pkg = withContext(Dispatchers.Main.immediate) { installFixture() }
+        putCredential(pkg.manifest.sourceId.value)
+        val expected = withContext(Dispatchers.IO) { SourceGatewayFactory.mediaCredentialRevision(context, pkg) }
+        val book = summary(pkg.manifest.sourceId.value, "pending-main-credential", "Pending publication")
+        val detail = SourceBookDetail(book, "Unpublished", emptyList(), "连载")
+        val store = NormalizedSourceStore(context)
+        val beforeMain = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val readerStarted = CompletableDeferred<Unit>()
+        val publisher = async(Dispatchers.IO) {
+            store.writeDetail(detail) { move ->
+                SourceGatewayFactory.withSourcePublication(context) {
+                    beforeMain.complete(Unit)
+                    release.await()
+                    withContext(Dispatchers.Main.immediate) {
+                        SourceGatewayFactory.withSourceCredentialPublication(context, move)
+                    }
+                }
+            }
+        }
+        var unrelated: Deferred<String>? = null
+        try {
+            withTimeout(30_000) { beforeMain.await() }
+            unrelated = async(Dispatchers.Main.immediate) {
+                readerStarted.complete(Unit)
+                SourceGatewayFactory.mediaCredentialRevision(context, pkg)
+            }
+            withTimeout(30_000) { readerStarted.await() }
+            val completedBeforePublisherRelease = withTimeoutOrNull(2_000) { requireNotNull(unrelated).await() }
+            // Cancel the IO-held barrier before awaiting Main: even the old broken implementation
+            // releases its permit out of band, so a red result cannot strand the device's Main thread.
+            publisher.cancelAndJoin()
+            release.complete(Unit)
+            assertEquals(expected, withTimeout(30_000) { requireNotNull(unrelated).await() })
+            assertTrue("An unrelated Main credential read must finish while cache publication is pending",
+                completedBeforePublisherRelease != null)
+            assertNull(withContext(Dispatchers.IO) { store.readDetail(book.identity) })
+        } finally {
+            release.complete(Unit)
+            publisher.cancelAndJoin()
+            unrelated?.cancelAndJoin()
+        }
+    }
+
+    @Test
+    fun ordinary_detail_refresh_and_download_complete_together_with_single_connection_publication() = runBlocking {
+        // This fixture is an in-memory, non-WAL database; this is not an all-device journal-mode claim.
+        withContext(Dispatchers.IO) {
+            database.openHelper.writableDatabase.query("PRAGMA journal_mode").use { cursor ->
+                check(cursor.moveToFirst())
+                assertEquals("memory", cursor.getString(0))
+            }
+        }
+        val pkg = withContext(Dispatchers.Main.immediate) { installFixture() }
+        val book = summary(pkg.manifest.sourceId.value, "mixed-publication", "Original metadata")
+        val chapter = SourceChapter("mixed-1", "Downloaded chapter", "https://www.wenku8.net/novel/2/300/mixed-1.htm")
+        val document = readerDocument(book.identity.remoteBookId, chapter)
+        val mounted = org.tsuyomi.reader.engine.ReaderDocumentSession(
+            document, initialLocator = null, initialPresentation = org.tsuyomi.reader.engine.ReaderPresentation.SCROLL,
+        ).navigateToBlock(blockIndex = 0, characterOffset = 3).locator
+        assertEquals(LocatorPrecision.EXACT, mounted.precision)
+        val refreshed = SourceBookDetail(book.copy(title = "Refreshed metadata"), "Refreshed description", listOf("refreshed"), "连载")
+        val detailReads = AtomicInteger()
+        val chapterReads = AtomicInteger()
+        val refreshEntered = CompletableDeferred<Unit>()
+        val releaseRefresh = CompletableDeferred<Unit>()
+        val refreshReturned = CompletableDeferred<Unit>()
+        val chapterEntered = CompletableDeferred<Unit>()
+        val releaseChapter = CompletableDeferred<Unit>()
+        val chapterReturned = AtomicBoolean()
+        val publicationEntered = CompletableDeferred<Unit>()
+        val releasePublication = java.util.concurrent.CountDownLatch(1)
+        val paused = AtomicBoolean()
+        val flow = withContext(Dispatchers.Main.immediate) {
+            controller { FakeSession(
+                detail = {
+                    if (detailReads.incrementAndGet() == 1) SourceBookDetail(book, "Original", emptyList(), "连载")
+                    else {
+                        refreshEntered.complete(Unit); releaseRefresh.await(); refreshReturned.complete(Unit)
+                        refreshed
+                    }
+                },
+                directoryResult = { SourceDirectory(book.identity, listOf(chapter)) },
+                chapterResult = { _, _ ->
+                    chapterReads.incrementAndGet(); chapterEntered.complete(Unit); releaseChapter.await()
+                    chapterReturned.set(true); document
+                },
+            ) }.also { it.open(pkg); it.prepareBook(book) }
+        }
+        val sourceId = book.identity.sourceId
+        putCredential(sourceId)
+        val browser = VerifiedBrowserSessionStore(context)
+        val durableOwner = SourceGatewayFactory.durableOwner(context, pkg)
+        val partition = SourceCredentialPartition(sourceId, HttpsOrigin("https://www.wenku8.net"))
+        val credentialRevision = requireNotNull(browser.getSnapshot(partition)).storageRevision
+        val runtime = UpdateSourceRuntime(context, library)
+        val updateAuthority = requireNotNull(runtime.current(sourceId).read)
+        val candidate = UpdateCandidate(book.identity, book.title, readAuthority = updateAuthority)
+        val updates = RoomUpdateStore(database, runtime)
+        val now = System.currentTimeMillis()
+        val availability = requireNotNull(library.sourceAvailability(sourceId))
+        val policy = requireNotNull(library.sourceRemotePolicy(sourceId))
+        val version = requireNotNull(availability.verifiedVersion)
+        library.addToLibrary(LibraryBook(book.identity, book.title, Instant.EPOCH, Instant.EPOCH))
+        val updateSession = requireNotNull(updates.startSession("mixed-cache-update", "manual", listOf(candidate), now, now + 60_000))
+        val updatePublication = UpdatePublicationLease(book.identity, version, pkg.packageSha256, availability.generation,
+            policy.capabilitySetFingerprint, updateAuthority, runtime::publish) {
+            browser.getSnapshot(partition)?.storageRevision == credentialRevision
+        }
+        val updateResult = SourceUpdateProbeResult(book.identity, version, pkg.packageSha256, now,
+            SourceUpdateOutcome.UNCHANGED, previousAnchor = null, anchor = "update-check-v2.1." + "b".repeat(64),
+            chapters = listOf(SourceUpdateChapter(chapter.chapterId, chapter.title)), newChapterIds = emptyList(),
+            lastUpdatedDate = null, reason = null)
+        val owner = withContext(Dispatchers.Main.immediate) {
+            SourceDetailRouteOwner(flow, SavedStateHandle()) {}.also {
+                it.loadAll(); flow.prepareChapter(chapter)
+                it.execute(SourceDetailRouteOwner.Command.CACHE_DETAIL.name)
+                it.handleCacheAction(DetailCacheAction.Toggle(chapter.chapterId))
+            }
+        }
+        try {
+            queryObserver = { sql ->
+                if (chapterReturned.get() && sql.startsWith("SELECT", ignoreCase = true) &&
+                    sql.contains("source_remote_policy", ignoreCase = true) && database.inTransaction() &&
+                    paused.compareAndSet(false, true)) {
+                    publicationEntered.complete(Unit)
+                    check(releasePublication.await(30, java.util.concurrent.TimeUnit.SECONDS))
+                }
+            }
+            coroutineScope {
+                val download = async(Dispatchers.Main.immediate) { owner.handleCacheAction(DetailCacheAction.Start) }
+                withTimeout(30_000) { chapterEntered.await() }
+                val refresh = async(Dispatchers.Main.immediate) { owner.execute(SourceDetailRouteOwner.Command.REFRESH_DETAIL.name) }
+                withTimeout(30_000) { refreshEntered.await() }
+                releaseChapter.complete(Unit)
+                withTimeout(30_000) { publicationEntered.await() }
+                val progressEntered = CompletableDeferred<Unit>()
+                val progressMainAdmissions = AtomicInteger()
+                val progress = async(Dispatchers.IO) {
+                    val generation = flow.selectionGeneration
+                    progressEntered.complete(Unit)
+                    flow.saveForumObservation(mounted, firstVisit = true, beforeSave = {
+                        // The real route checks Main-owned engine/authority once before Room.
+                        withContext(Dispatchers.Main.immediate) {
+                            if (flow.selectedBook?.identity != book.identity || flow.selectedChapter != chapter ||
+                                browser.getSnapshot(partition)?.storageRevision != credentialRevision)
+                                throw CancellationException("Mounted source observation retired")
+                            progressMainAdmissions.incrementAndGet()
+                        }
+                    }) {
+                        assertFalse("Room admission must never hop to Main", android.os.Looper.myLooper() == android.os.Looper.getMainLooper())
+                        if (flow.selectionGeneration != generation) throw CancellationException("Mounted source observation retired")
+                    }
+                }
+                withTimeout(30_000) { progressEntered.await() }
+                val updateStarted = CompletableDeferred<Unit>()
+                val update = async(Dispatchers.IO) {
+                    updateStarted.complete(Unit)
+                    updates.recordProbe(updateSession, candidate, updateResult, now, updatePublication)
+                }
+                withTimeout(30_000) { updateStarted.await() }
+                releaseRefresh.complete(Unit)
+                withTimeout(30_000) { refreshReturned.await() }
+                withContext(Dispatchers.Main.immediate) { assertTrue(owner.cacheState.working) }
+                releasePublication.countDown()
+                withTimeout(30_000) { download.await(); refresh.await(); assertTrue(update.await()); assertTrue(progress.await()) }
+                assertEquals("Progress authority must be checked on Main exactly once", 1, progressMainAdmissions.get())
+                withContext(Dispatchers.Main.immediate) {
+                    assertEquals(refreshed, (owner.state as SourceBookState.Content).value)
+                    assertEquals(DetailChapterCachePhase.CACHED, owner.cacheState.chapters[chapter.chapterId])
+                    assertEquals(book.identity, flow.selectedBook?.identity)
+                    assertEquals(chapter, flow.selectedChapter)
+                    assertEquals(mounted, flow.selectedReadingProgress?.locator)
+                }
+                withContext(Dispatchers.IO) {
+                    val retained = NormalizedSourceStore(context)
+                    assertEquals(refreshed, retained.readDetail(book.identity, durableOwner))
+                    assertEquals(document, retained.readDocument(book.identity, chapter.chapterId, durableOwner))
+                }
+                assertEquals(2, detailReads.get()); assertEquals(1, chapterReads.get())
+                assertEquals(updateResult.anchor, updates.previousAnchor(candidate))
+                assertEquals(credentialRevision, browser.getSnapshot(partition)?.storageRevision)
+                assertEquals(mounted, library.progress(book.identity)?.locator)
+            }
+        } finally {
+            releasePublication.countDown(); releaseChapter.complete(Unit); releaseRefresh.complete(Unit); queryObserver = null
+            withContext(Dispatchers.Main.immediate) { owner.dispose(); flow.close() }
+        }
+    }
+
+    @Test
     fun persisted_locator_rehydrates_exact_book_chapter_and_directory() = runBlocking {
         val packageInfo = installFixture()
         val book = summary(SOURCE_FLOW_TEST_SOURCE_ID, "resume-book", "恢复测试")
@@ -2318,10 +4398,11 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
         val second = SourceChapter("resume-2", "第二章", "https://www.wenku8.net/novel/2/300/resume-2.htm")
         val detail = SourceBookDetail(book, "简介", emptyList(), "连载")
         val directory = SourceDirectory(book.identity, listOf(first, second))
+        val authority = SourceGatewayFactory.durableOwner(context, packageInfo)
         NormalizedSourceStore(context).apply {
-            writeDetail(detail)
-            writeDirectory(directory)
-            writeDocument(book.identity, readerDocument(book.identity.remoteBookId, second))
+            writeDetail(detail, authority)
+            writeDirectory(directory, authority)
+            writeDocument(book.identity, readerDocument(book.identity.remoteBookId, second), authority)
         }
         val capturedAt = Instant.parse("2026-08-31T12:00:00Z")
         library.addToLibrary(
@@ -2361,6 +4442,141 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
         }
     }
 
+    @Test
+    fun cached_continue_can_recover_media_and_prefetch_unlike_explicit_offline() = runBlocking(Dispatchers.Main) {
+        val pkg = installFixture().also { fixtureInstaller.restoreInstalled() }
+        val book = summary(pkg.manifest.sourceId.value, "cached-continue-mode", "Cached Continue")
+        val target = SourceChapter("cached", "Cached chapter", "https://www.wenku8.net/novel/2/200/cached.htm")
+        val next = SourceChapter("uncached", "Uncached next chapter", "https://www.wenku8.net/novel/2/200/uncached.htm")
+        val image = ReaderBlock.Image("missing-image", ReaderResourceRef.RemoteHttps("https://www.wenku8.net/image/continue.jpg"),
+            altText = "Missing cached image", width = 100, height = 100)
+        val baseDocument = readerDocument(book.identity.remoteBookId, target)
+        val document = baseDocument.copy(blocks = baseDocument.blocks + image)
+        val locator = ReaderLocator(document.identity, "p-${target.chapterId}", characterOffset = 2, capturedAt = Instant.EPOCH)
+        withContext(Dispatchers.IO) {
+            val authority = SourceGatewayFactory.durableOwner(context, pkg)
+            NormalizedSourceStore(context).writeDocument(book.identity, document, authority)
+        }
+        library.addToLibrary(LibraryBook(book.identity, book.title, Instant.EPOCH, Instant.EPOCH,
+            author = book.author, canonicalUrl = book.canonicalUrl))
+        library.saveProgress(ReadingProgress(book.identity, locator))
+        library.recordReaderVisit(book.identity, Instant.EPOCH)
+        val entry = requireNotNull(library.readerHistoryEntry(book.identity))
+
+        // Check the explicit disk-only path first, before any online media or adjacent request.
+        for (explicitOffline in listOf(true, false)) {
+            val chapterRequests = mutableListOf<SourceChapter>()
+            val directoryEntered = CompletableDeferred<Unit>()
+            val releaseDirectory = CompletableDeferred<Unit>()
+            var observedImages = 0
+            var offlineImageReads = 0
+            val repository = object : CoverRepository {
+                override suspend fun cacheForOffline(request: CoverRequest, commit: suspend (suspend () -> Unit) -> Unit) =
+                    error("A Reader open must not start a download")
+                override suspend fun readOffline(request: CoverRequest, admission: () -> Unit): CoverUiState.Ready? {
+                    admission()
+                    offlineImageReads++
+                    return null
+                }
+                override fun cached(request: CoverRequest): CoverUiState.Ready? = null
+                override fun observe(request: CoverRequest): Flow<CoverUiState> = flow {
+                    assertEquals(target.url, request.referrerUrl)
+                    observedImages++
+                    emit(CoverUiState.Ready(Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)))
+                }
+            }
+            val covers = SourceCoverCache(context, library = library)
+            val models = ViewModelStore()
+            val nav = NavHostController(context).apply {
+                setViewModelStore(models)
+                navigatorProvider.addNavigator(ComposeNavigator())
+                graph = createGraph(startDestination = Routes.Library) {
+                    composable(Routes.Library) {}; composable(Routes.Reader) {}
+                }
+            }
+            controller {
+                FakeSession(directoryResult = {
+                    directoryEntered.complete(Unit)
+                    releaseDirectory.await()
+                    SourceDirectory(book.identity, listOf(target, next))
+                }, chapterResult = { chapter, remoteBookId ->
+                    chapterRequests += chapter
+                    readerDocument(remoteBookId, chapter)
+                })
+            }.use { flow ->
+                try {
+                    val routes = SourceRouteOwner(fixtureInstaller, flow, covers, nav, {}, library, {})
+                    var enteredReader: SourceReaderRouteOwner? = null
+                    nav.addOnDestinationChangedListener { controller, destination, _ ->
+                        if (destination.route == Routes.Reader) {
+                            val saved = requireNotNull(controller.currentBackStackEntry).savedStateHandle
+                            assertEquals(book.identity.sourceId, saved.get<String>(ReaderSourceIdKey))
+                            enteredReader = SourceReaderRouteOwner(flow, saved)
+                        }
+                    }
+                    if (explicitOffline) {
+                        flow.open(pkg)
+                        flow.prepareBook(book)
+                        flow.prepareChapter(target)
+                        assertTrue(routes.openReader(pkg, book, target, offlineOnly = true))
+                    } else assertTrue(routes.resumeReading(entry))
+                    assertEquals(Routes.Reader, nav.currentDestination?.route)
+                    val state = requireNotNull(nav.currentBackStackEntry).savedStateHandle
+                    val reader = requireNotNull(enteredReader)
+                    try {
+                        if (!explicitOffline) {
+                            assertEquals("Prepared body must be available as soon as the Reader is entered", document, reader.document)
+                            assertEquals(locator, reader.restoredLocator)
+                        }
+                        withTimeout(10_000) {
+                            reader.restore(pkg)
+                            if (reader.document == null) reader.load()
+                            assertEquals(document, reader.document)
+                            assertEquals(locator, reader.restoredLocator)
+                            assertTrue("Opening the cached target must not ask for its body", chapterRequests.isEmpty())
+                            if (explicitOffline) {
+                                assertFalse("Explicit offline must not hydrate on the network", directoryEntered.isCompleted)
+                            } else coroutineScope {
+                                val hydration = async { reader.hydratePreparedDirectory() }
+                                try {
+                                    directoryEntered.await()
+                                    assertEquals(document, reader.document)
+                                    assertEquals(locator, reader.restoredLocator)
+                                    assertFalse(reader.loading)
+                                    assertEquals(listOf(target.chapterId), reader.chapters.map { it.chapterId })
+                                } finally { releaseDirectory.complete(Unit) }
+                                hydration.await()
+                                assertEquals(listOf(target, next), reader.chapters)
+                                assertEquals(locator, reader.restoredLocator)
+                            }
+                            coroutineScope {
+                                reader.loadImage(image, repository, pkg.packageSha256, "fixture-credential", this)
+                                reader.preloadAdjacent(this, true, repository, pkg.packageSha256, "fixture-credential", settleDelayMillis = 0L)
+                            }
+                        }
+                        val evidence = "explicitOffline=$explicitOffline savedOffline=${state.get<Boolean>(ReaderOfflineKey)} " +
+                            "onlineImageObservations=$observedImages offlineImageReads=$offlineImageReads " +
+                            "chapterReads=${chapterRequests.map { it.chapterId }}"
+                        Log.i("N1bReaderFixture", evidence)
+                        assertEquals(evidence, explicitOffline, state.get<Boolean>(ReaderOfflineKey))
+                        assertEquals(evidence, if (explicitOffline) 0 else 1, observedImages)
+                        assertEquals(evidence, if (explicitOffline) 1 else 0, offlineImageReads)
+                        assertEquals(evidence, if (explicitOffline) emptyList<SourceChapter>() else listOf(next), chapterRequests)
+                        val imageState = reader.imageStates[image.blockId]
+                        assertTrue(evidence, if (explicitOffline) imageState is CoverUiState.Failed else imageState is CoverUiState.Ready)
+                        assertEquals("Prefetch must not navigate away from the cached chapter", target.chapterId, reader.currentChapter?.chapterId)
+                    } finally {
+                        reader.dispose()
+                    }
+                } finally {
+                    releaseDirectory.complete(Unit)
+                    covers.clear()
+                    models.clear()
+                }
+            }
+        }
+    }
+
     private fun readerDocument(remoteBookId: String, chapter: SourceChapter) = ReaderDocument(
         identity = DocumentIdentity(BookIdentity.Remote(SOURCE_FLOW_TEST_SOURCE_ID, remoteBookId), chapter.chapterId),
         title = chapter.title,
@@ -2396,7 +4612,7 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
             val owner = SourceRemoteLibraryRouteOwner(flow, { packageInfo }, SavedStateHandle())
             owner.refresh()
             owner.toggleSelection(oldBook)
-            val validatedMirror = requireNotNull(flow.remoteMirrorSnapshot(sourceId))
+            val validatedMirror = requireNotNull(flow.remoteMirrorSnapshot(packageInfo))
 
             failTargets = true
             currentBook = newBook
@@ -2407,7 +4623,7 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
             assertEquals(listOf(oldBook), owner.books)
             assertEquals(listOf(oldTarget), owner.targets)
             assertEquals(setOf(remoteLibrarySelectionId(oldBook)), owner.selectedIds)
-            assertEquals(validatedMirror, flow.remoteMirrorSnapshot(sourceId))
+            assertEquals(validatedMirror, flow.remoteMirrorSnapshot(packageInfo))
 
             failTargets = false
             owner.refresh()
@@ -2416,7 +4632,7 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
             assertEquals(listOf(newBook), owner.books)
             assertEquals(listOf(newTarget), owner.targets)
             assertTrue(owner.selectedIds.isEmpty())
-            assertEquals(newBook.identity, flow.remoteMirrorSnapshot(sourceId)?.books?.single()?.book?.identity)
+            assertEquals(newBook.identity, flow.remoteMirrorSnapshot(packageInfo)?.books?.single()?.book?.identity)
         }
     }
 
@@ -2455,7 +4671,7 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
             val owner = SourceRemoteLibraryRouteOwner(controller, { packageInfo }, SavedStateHandle())
             owner.refresh()
             owner.toggleSelection(retained)
-            val validatedMirror = requireNotNull(controller.remoteMirrorSnapshot(sourceId))
+            val validatedMirror = requireNotNull(controller.remoteMirrorSnapshot(packageInfo))
 
             val refresh = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { owner.refresh() }
             withTimeout(5_000) { targetReadStarted.await() }
@@ -2468,7 +4684,7 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
             assertEquals(listOf(retained), owner.books)
             assertEquals(listOf(target), owner.targets)
             assertEquals(setOf(remoteLibrarySelectionId(retained)), owner.selectedIds)
-            assertEquals(validatedMirror, controller.remoteMirrorSnapshot(sourceId))
+            assertEquals(validatedMirror, controller.remoteMirrorSnapshot(packageInfo))
             assertEquals(0, reopenedTargetReads)
         } finally {
             releaseTargetRead.complete(Unit)
@@ -2508,10 +4724,15 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
             older.await()
             newer.await()
 
+            assertEquals(1, reads)
+            assertEquals(RemoteLibraryRouteStatus.Content, owner.status)
+            assertEquals(listOf(first), owner.books)
+            assertEquals(first.identity, flow.remoteMirrorSnapshot(packageInfo)?.books?.single()?.book?.identity)
+            owner.refresh()
             assertEquals(2, reads)
             assertEquals(RemoteLibraryRouteStatus.Content, owner.status)
             assertEquals(listOf(second), owner.books)
-            assertEquals(second.identity, flow.remoteMirrorSnapshot(sourceId)?.books?.single()?.book?.identity)
+            assertEquals(second.identity, flow.remoteMirrorSnapshot(packageInfo)?.books?.single()?.book?.identity)
         }
     }
 }

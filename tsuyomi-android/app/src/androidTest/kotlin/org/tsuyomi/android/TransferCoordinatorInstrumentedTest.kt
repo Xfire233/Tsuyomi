@@ -22,6 +22,14 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.flow.first
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -39,6 +47,7 @@ import org.tsuyomi.core.database.TsuyomiDatabase
 import org.tsuyomi.shared.librarydomain.LibraryBook
 import org.tsuyomi.core.database.RoomLibraryRepository
 import org.tsuyomi.core.preferences.PortableReaderPreferencesRepository
+import org.tsuyomi.feature.backup.TransferFailureKind
 import org.tsuyomi.feature.backup.TransferUiState
 import org.tsuyomi.shared.backup.ImportKind
 import org.tsuyomi.shared.backup.ImportPlan
@@ -52,6 +61,197 @@ import org.tsuyomi.shared.model.BookIdentity
 @RunWith(AndroidJUnit4::class)
 class TransferCoordinatorInstrumentedTest {
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
+    @Test
+    fun prepared_archive_resumes_with_retained_input_after_owner_recreation_and_original_promotion() = runBlocking {
+        for (promotedBeforeRecovery in listOf(false, true)) {
+            val fixture = fixture("archive-journal-$promotedBeforeRecovery")
+            val root = File(context.noBackupFilesDir, "archive-journal-${UUID.randomUUID()}")
+            val sourceStore = PublicationOriginalStore(StorageRoots(File(root, "source"), File(root, "source-cache")))
+            val destinationStore = PublicationOriginalStore(StorageRoots(File(root, "destination"), File(root, "destination-cache")))
+            val identity = BookIdentity.Local(UUID.randomUUID().toString())
+            val originalBytes = "durable validated archive original".toByteArray()
+            val sha = TransferCodec.digest(originalBytes)
+            val descriptor = org.tsuyomi.core.publication.PublicationArchiveOriginal(identity.publicationId, LocalPublicationFormat.EPUB, sha, originalBytes.size.toLong())
+            val metadata = TransferLocalPublicationMetadata(LocalPublicationFormat.EPUB, sha, originalBytes.size.toLong())
+            val incoming = TransferBook(identity, "Archive recovered", updatedAt = Instant.EPOCH, localPublication = metadata)
+            val payload = TransferCodec.encode(TransferSnapshot(Instant.EPOCH, listOf(incoming), emptyList(), PortableReaderPreferences(flow = "paged")))
+            try {
+                sourceStore.stage(originalBytes.inputStream()).use { assertTrue(sourceStore.commit(it, identity.publicationId, LocalPublicationFormat.EPUB).confirmCatalogCommit()) }
+                val sourceArchive = org.tsuyomi.core.publication.PublicationOriginalArchive(sourceStore)
+                val archiveBytes = java.io.ByteArrayOutputStream().apply { sourceArchive.export(payload, listOf(descriptor), this) }.toByteArray()
+                val destinationArchive = org.tsuyomi.core.publication.PublicationOriginalArchive(destinationStore)
+                val inspection = destinationArchive.inspect(archiveBytes.inputStream())
+                val first = TransferImportSessionOwner(context, fixture.repository, fixture.preferenceRepository::applyImport,
+                    TransferPresentationState(), originals = { destinationStore }, preferences = fixture.preferenceRepository)
+                try {
+                    inspection.openTransferPayload().use { first.readForReview(it) }
+                    assertTrue(first.prepareConfirmation(inspection) { publish -> publish() })
+                } finally { inspection.close() }
+                val pending = checkNotNull(fixture.repository.pending())
+                val retainedArchive = File(File(pending.normalizedPlanPath).parentFile, pending.id + ".zip")
+                assertTrue(retainedArchive.isFile)
+                if (promotedBeforeRecovery) {
+                    destinationStore.stage(originalBytes.inputStream()).use { destinationStore.commit(it, identity.publicationId, LocalPublicationFormat.EPUB) }
+                }
+                val protectedOriginals = checkNotNull(first.pendingPreparedPublicationIds())
+                assertEquals(setOf(identity.publicationId), protectedOriginals)
+                destinationStore.recover(emptyMap(), protectedOriginals)
+
+                val recoveredPresentation = TransferPresentationState()
+                val recovered = TransferImportSessionOwner(context, fixture.repository, fixture.preferenceRepository::applyImport,
+                    recoveredPresentation, originals = { destinationStore }, preferences = fixture.preferenceRepository,
+                    restoreArchive = { file, plan, apply ->
+                        val restoredInspection = file.inputStream().use { destinationArchive.inspect(it) }
+                        try {
+                            val catalog = plan.books.associate { book ->
+                                val local = book.identity as BookIdentity.Local
+                                val original = checkNotNull(book.localPublication)
+                                local.publicationId to OriginalCatalogState(original.format, original.originalSha256, original.originalSizeBytes, false)
+                            }
+                            val result = destinationArchive.restore(restoredInspection, catalog) { _, originals ->
+                                apply(originals.filter { it.status == org.tsuyomi.core.publication.PublicationArchiveOriginalStatus.RESTORED ||
+                                    it.status == org.tsuyomi.core.publication.PublicationArchiveOriginalStatus.ALREADY_PRESENT }
+                                    .mapTo(linkedSetOf()) { BookIdentity.Local(it.original.publicationId) })
+                            }
+                            assertTrue(result.metadataApplied)
+                        } finally { restoredInspection.close() }
+                    })
+                recovered.recoverPendingImport()
+                assertTrue(recoveredPresentation.state is TransferUiState.Completed)
+                assertTrue(recoveredPresentation.recoveryReady)
+                assertNull(fixture.repository.pending())
+                val book = checkNotNull(RoomLibraryRepository(fixture.database).book(identity))
+                assertTrue(checkNotNull(book.localPublication).originalAvailable)
+                assertTrue(destinationStore.verifyOriginalForTransferRecovery(identity.publicationId,
+                    OriginalCatalogState(LocalPublicationFormat.EPUB, sha, originalBytes.size.toLong(), true)))
+                assertTrue(destinationStore.original(identity.publicationId) != null)
+                assertFalse(File(pending.normalizedPlanPath).exists())
+                assertFalse(retainedArchive.exists())
+            } finally { fixture.close(); root.deleteRecursively() }
+        }
+    }
+
+    @Test
+    fun legacy_digest_recovery_preserves_settings_until_disclosed_explicit_retry() = runBlocking {
+        val fixture = fixture("legacy-receipt")
+        try {
+            fixture.repository.prepare(fixture.sessionId, fixture.plan, fixture.digest, fixture.planFile.absolutePath, "{}", Instant.EPOCH)
+            fixture.repository.applyRoomPlan(fixture.sessionId, fixture.digest, fixture.plan)
+            fixture.preferenceRepository.update(PortableReaderPreferences(flow = "dual"))
+            fixture.dataStore.edit { it[stringPreferencesKey("last_applied_import_digest")] = fixture.digest }
+            fixture.coordinator.recoverPendingImport()
+            val failure = fixture.coordinator.state as TransferUiState.RecoveryFailure
+            assertFalse(failure.canAbort)
+            assertEquals(context.getString(R.string.transfer_recovery_legacy_preferences), failure.safeMessage)
+            assertEquals("dual", fixture.preferenceRepository.preferences.first().flow)
+            assertEquals(ImportSessionStatus.ROOM_APPLIED, fixture.repository.pending()?.status)
+            fixture.coordinator.abortRecovery()
+            assertEquals("dual", fixture.preferenceRepository.preferences.first().flow)
+            assertEquals(1, fixture.repository.exportSnapshot(Instant.EPOCH, null).library.size)
+            fixture.coordinator.retryRecovery()
+            assertTrue(fixture.coordinator.state is TransferUiState.Completed)
+            assertEquals("paged", fixture.preferenceRepository.preferences.first().flow)
+            fixture.preferenceRepository.update(PortableReaderPreferences(flow = "scroll"))
+            fixture.preferenceRepository.applyImport(fixture.plan.readerPreferences, false, fixture.sessionId, fixture.digest)
+            assertEquals("scroll", fixture.preferenceRepository.preferences.first().flow)
+        } finally { fixture.close() }
+    }
+
+    @Test
+    fun startup_recovery_job_survives_the_route_that_requested_it() = runBlocking {
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val fixture = fixture("application-owner", beforePreferenceImport = { entered.complete(Unit); release.await() })
+        val applicationJob = SupervisorJob()
+        val applicationScope = CoroutineScope(applicationJob + Dispatchers.Default)
+        try {
+            fixture.repository.prepare(fixture.sessionId, fixture.plan, fixture.digest, fixture.planFile.absolutePath, "{}", Instant.EPOCH)
+            val ownedJob = CompletableDeferred<Job>()
+            val route = launch {
+                ownedJob.complete(checkNotNull(fixture.coordinator.startRecovery(applicationScope)))
+                awaitCancellation()
+            }
+            val recovery = ownedJob.await()
+            withTimeout(5_000) { entered.await() }
+            assertTrue(fixture.coordinator.isolationReady)
+            assertFalse(fixture.coordinator.recoveryReady)
+            route.cancelAndJoin()
+            assertTrue(recovery.isActive)
+            release.complete(Unit)
+            withTimeout(5_000) { recovery.join() }
+            assertTrue(fixture.coordinator.recoveryReady)
+            assertTrue(fixture.coordinator.state is TransferUiState.Completed)
+        } finally { release.complete(Unit); applicationJob.cancelAndJoin(); fixture.close() }
+    }
+
+    @Test
+    fun room_applied_replay_keeps_later_settings_but_new_same_digest_import_applies() = runBlocking {
+        val fixture = fixture("session-receipt")
+        val input = File(context.cacheDir, "same-digest-${fixture.sessionId}.json")
+        try {
+            fixture.repository.prepare(fixture.sessionId, fixture.plan, fixture.digest, fixture.planFile.absolutePath, "{}", Instant.EPOCH)
+            fixture.repository.applyRoomPlan(fixture.sessionId, fixture.digest, fixture.plan)
+            fixture.preferenceRepository.applyImport(fixture.plan.readerPreferences, false, fixture.sessionId, fixture.digest)
+            fixture.preferenceRepository.update(PortableReaderPreferences(flow = "dual"))
+            fixture.coordinator.recoverPendingImport()
+            assertTrue(fixture.coordinator.state is TransferUiState.Completed)
+            assertEquals("dual", fixture.preferenceRepository.preferences.first().flow)
+            input.writeBytes(TransferCodec.encode(TransferSnapshot(Instant.EPOCH, fixture.plan.books, emptyList(), fixture.plan.readerPreferences)))
+            fixture.coordinator.readForReview(Uri.fromFile(input), context.contentResolver)
+            fixture.coordinator.confirmImport()
+            assertTrue(fixture.coordinator.state is TransferUiState.Completed)
+            assertTrue(fixture.repository.latest()?.id != fixture.sessionId)
+            assertEquals(fixture.digest, fixture.repository.latest()?.planDigest)
+            assertEquals("paged", fixture.preferenceRepository.preferences.first().flow)
+        } finally { input.delete(); fixture.close() }
+    }
+
+    @Test
+    fun recovery_cancellation_is_not_readiness_or_success() = runBlocking {
+        val fixture = fixture("cancelled-recovery", beforePreferenceImport = { throw CancellationException("injected-cancellation") })
+        try {
+            fixture.repository.prepare(fixture.sessionId, fixture.plan, fixture.digest, fixture.planFile.absolutePath, "{}", Instant.EPOCH)
+            val error = runCatching { fixture.coordinator.recoverPendingImport() }.exceptionOrNull()
+            assertTrue(error is CancellationException)
+            assertFalse(fixture.coordinator.recoveryReady)
+            assertTrue(fixture.coordinator.isolationReady)
+            assertEquals(ImportSessionStatus.ROOM_APPLIED, fixture.repository.pending()?.status)
+            assertTrue(fixture.coordinator.state is TransferUiState.Recovery)
+        } finally { fixture.close() }
+    }
+
+    @Test
+    fun live_confirmation_serializes_startup_recovery_and_unrelated_edits_remain_usable() = runBlocking {
+        val enteredPreferences = CompletableDeferred<Unit>()
+        val releasePreferences = CompletableDeferred<Unit>()
+        val preferenceCalls = java.util.concurrent.atomic.AtomicInteger()
+        val fixture = fixture("serialized-confirmation", beforePreferenceImport = {
+            preferenceCalls.incrementAndGet()
+            enteredPreferences.complete(Unit)
+            releasePreferences.await()
+        })
+        val input = File(context.cacheDir, "serialized-${fixture.sessionId}.json")
+        try {
+            input.writeBytes(TransferCodec.encode(TransferSnapshot(Instant.EPOCH, fixture.plan.books, emptyList(), fixture.plan.readerPreferences)))
+            fixture.coordinator.readForReview(Uri.fromFile(input), context.contentResolver)
+            val confirming = async(Dispatchers.Default) { fixture.coordinator.confirmImport() }
+            withTimeout(5_000) { enteredPreferences.await() }
+            val recovering = async(Dispatchers.Default) { fixture.coordinator.recoverPendingImport() }
+            val library = RoomLibraryRepository(fixture.database)
+            val unrelated = BookIdentity.Remote("fixture.source", "unrelated")
+            library.addToLibrary(LibraryBook(unrelated, "Readable unrelated book", Instant.EPOCH, Instant.EPOCH))
+            library.setRating(unrelated, 5)
+            assertEquals("Readable unrelated book", library.book(unrelated)?.title)
+            assertEquals(5, library.libraryEntry(unrelated)?.rating)
+            library.setRating(fixture.plan.books.single().identity, 3)
+            assertTrue(runCatching { fixture.preferenceRepository.update(PortableReaderPreferences(flow = "dual")) }.isFailure)
+            releasePreferences.complete(Unit)
+            withTimeout(5_000) { confirming.await(); recovering.await() }
+            assertEquals(1, preferenceCalls.get())
+            assertNull(fixture.repository.pending())
+        } finally { releasePreferences.complete(Unit); input.delete(); fixture.close() }
+    }
+
 
     @Test
     fun cancellingAStalledImportProviderReturnsBeforeEof() = runBlocking {
@@ -159,7 +359,7 @@ class TransferCoordinatorInstrumentedTest {
             writeBytes(planBytes)
         }
         val presentation = TransferPresentationState()
-        val owner = TransferImportSessionOwner(context, repository, { _, _, _ -> }, presentation) { originals }
+        val owner = TransferImportSessionOwner(context, repository, { _, _, _, _ -> }, presentation, originals = { originals })
         try {
             val staged = originals.stage(originalBytes.inputStream())
             try {
@@ -219,10 +419,17 @@ class TransferCoordinatorInstrumentedTest {
 
             fixture.coordinator.recoverPendingImport()
 
-            assertTrue(fixture.coordinator.recoveryReady)
+            assertFalse(fixture.coordinator.recoveryReady)
+            assertTrue(fixture.coordinator.isolationReady)
             assertTrue(fixture.coordinator.state is TransferUiState.RecoveryFailure)
             assertTrue((fixture.coordinator.state as TransferUiState.RecoveryFailure).canAbort)
             assertEquals(ImportSessionStatus.PREPARED, fixture.repository.pending()?.status)
+            val retainedPlan = fixture.planFile.readBytes()
+            val pending = fixture.repository.pending()
+            fixture.coordinator.readForReview(Uri.parse("content://org.tsuyomi.android.missing/reselection"), context.contentResolver)
+            assertTrue(fixture.coordinator.state is TransferUiState.RecoveryFailure)
+            assertEquals(pending, fixture.repository.pending())
+            assertTrue(retainedPlan.contentEquals(fixture.planFile.readBytes()))
 
             fixture.planFile.writeBytes(ImportPlanCodec.encode(fixture.plan))
             fixture.coordinator.retryRecovery()
@@ -255,6 +462,72 @@ class TransferCoordinatorInstrumentedTest {
     }
 
     @Test
+    fun abort_intent_releases_scope_before_interrupted_journal_cleanup_for_recovery_and_confirmation() = runBlocking {
+        for (path in listOf("abort-before", "abort-during", "confirmation-before", "confirmation-during")) {
+            val fixture = fixture(path)
+            val library = RoomLibraryRepository(fixture.database)
+            val identity = fixture.plan.books.single().identity
+            library.saveBook(LibraryBook(identity, "Retained before abort", Instant.EPOCH, Instant.EPOCH))
+            var interruptedSession: org.tsuyomi.core.database.ImportSession? = null
+            var cleanupReached = false
+            val owner = TransferImportSessionOwner(context, fixture.repository, fixture.preferenceRepository::applyImport,
+                TransferPresentationState(), originals = { (context.applicationContext as TsuyomiApplication).localPublications.originals },
+                preferences = fixture.preferenceRepository, journalCleanup = { file ->
+                    runBlocking {
+                        cleanupReached = true
+                        val session = checkNotNull(fixture.repository.pending())
+                        interruptedSession = session
+                        assertEquals(ImportSessionStatus.ABORTED_CLEANUP_PENDING, session.status)
+                        assertFalse(fixture.repository.isBookIsolated(identity))
+                        library.saveBook(checkNotNull(library.book(identity)).copy(title = "Editable during cleanup"))
+                        fixture.preferenceRepository.update(PortableReaderPreferences(flow = "dual"))
+                        assertTrue(file.isFile)
+                        val archive = File(file.parentFile, file.name.removeSuffix(".json") + ".zip")
+                        assertTrue(archive.isFile)
+                        if (path.endsWith("during")) assertTrue(archive.delete())
+                        throw CancellationException("interrupted abort cleanup")
+                    }
+                })
+            try {
+                val failure = runCatching {
+                    if (path.startsWith("abort")) {
+                        fixture.repository.prepare(fixture.sessionId, fixture.plan, fixture.digest, fixture.planFile.absolutePath, "{}", Instant.EPOCH)
+                        fixture.preferenceRepository.beginImport(fixture.sessionId, fixture.digest, fixture.plan.readerPreferences, false)
+                        File(fixture.planFile.parentFile, fixture.sessionId + ".zip").writeText("retained archive")
+                        owner.abortRecovery()
+                    } else {
+                        val payload = TransferCodec.encode(TransferSnapshot(Instant.EPOCH, fixture.plan.books, emptyList(), fixture.plan.readerPreferences))
+                        owner.readForReview(payload.inputStream())
+                        owner.prepareConfirmation { publish ->
+                            publish()
+                            val session = checkNotNull(fixture.repository.pending())
+                            File(File(session.normalizedPlanPath).parentFile, session.id + ".zip").writeText("retained archive")
+                            error("confirmation interrupted after PREPARED")
+                        }
+                    }
+                }.exceptionOrNull()
+                assertTrue(failure is CancellationException)
+                assertTrue(cleanupReached)
+                val session = checkNotNull(interruptedSession)
+                assertEquals(ImportSessionStatus.ABORTED_CLEANUP_PENDING, fixture.repository.pending()?.status)
+                assertTrue(File(session.normalizedPlanPath).isFile)
+                val presentation = TransferPresentationState()
+                val recreated = TransferImportSessionOwner(context, fixture.repository, fixture.preferenceRepository::applyImport,
+                    presentation, originals = { (context.applicationContext as TsuyomiApplication).localPublications.originals }, preferences = fixture.preferenceRepository)
+                recreated.recoverPendingImport()
+                assertNull(fixture.repository.pending())
+                assertEquals(ImportSessionStatus.ABORTED, fixture.repository.latest()?.status)
+                assertTrue(presentation.recoveryReady)
+                assertTrue(presentation.isolationReady)
+                assertFalse(File(session.normalizedPlanPath).exists())
+                assertFalse(File(File(session.normalizedPlanPath).parentFile, session.id + ".zip").exists())
+                assertEquals("Editable during cleanup", library.book(identity)?.title)
+                assertEquals("dual", fixture.preferenceRepository.preferences.first().flow)
+            } finally { fixture.close() }
+        }
+    }
+
+    @Test
     fun recoveryDoesNotOfferAbortAfterRoomWasApplied() = runBlocking {
         val fixture = fixture("abort-guard")
         try {
@@ -282,7 +555,8 @@ class TransferCoordinatorInstrumentedTest {
 
             fixture.coordinator.recoverPendingImport()
 
-            assertTrue(fixture.coordinator.recoveryReady)
+            assertFalse(fixture.coordinator.recoveryReady)
+            assertTrue(fixture.coordinator.isolationReady)
             assertTrue(fixture.coordinator.state is TransferUiState.RecoveryFailure)
             assertEquals(ImportSessionStatus.PREPARED, fixture.repository.pending()?.status)
         } finally {
@@ -302,7 +576,8 @@ class TransferCoordinatorInstrumentedTest {
 
             fixture.coordinator.recoverPendingImport()
 
-            assertTrue(fixture.coordinator.recoveryReady)
+            assertFalse(fixture.coordinator.recoveryReady)
+            assertTrue(fixture.coordinator.isolationReady)
             assertEquals(ImportSessionStatus.ABORTED_CLEANUP_PENDING, fixture.repository.pending()?.status)
             assertTrue(fixture.coordinator.state is TransferUiState.RecoveryFailure)
             assertTrue((fixture.coordinator.state as TransferUiState.RecoveryFailure).canRetryCleanup)
@@ -437,7 +712,11 @@ class TransferCoordinatorInstrumentedTest {
 
             fixture.coordinator.readForReview(Uri.fromFile(input), context.contentResolver)
 
-            assertTrue(fixture.coordinator.state is TransferUiState.Failure)
+            assertEquals(TransferFailureKind.IMPORT_READ, (fixture.coordinator.state as TransferUiState.Failure).kind)
+            assertNull(fixture.repository.pending())
+            input.writeBytes(TransferCodec.encode(TransferSnapshot(Instant.EPOCH, fixture.plan.books, emptyList(), fixture.plan.readerPreferences)))
+            fixture.coordinator.readForReview(Uri.fromFile(input), context.contentResolver)
+            assertTrue(fixture.coordinator.state is TransferUiState.Review)
             assertNull(fixture.repository.pending())
         } finally {
             input.delete()
@@ -559,7 +838,7 @@ class TransferCoordinatorInstrumentedTest {
             )
 
             assertFalse(preparedFile.exists())
-            assertTrue(fixture.coordinator.state is TransferUiState.Failure)
+            assertEquals(TransferFailureKind.EXPORT, (fixture.coordinator.state as TransferUiState.Failure).kind)
 
             val orphanBytes = TransferCodec.encodeBounded(fixture.repository.exportSnapshot(Instant.EPOCH, fixture.plan.readerPreferences))
                 ?: error("missing orphan bytes")
@@ -576,7 +855,7 @@ class TransferCoordinatorInstrumentedTest {
         }
     }
 
-    private fun fixture(label: String, failPreferenceImports: () -> Boolean = { false }): Fixture {
+    private fun fixture(label: String, beforePreferenceImport: suspend () -> Unit = {}, failPreferenceImports: () -> Boolean = { false }): Fixture {
         val sessionId = "$label-${UUID.randomUUID()}"
         val database = Room.inMemoryDatabaseBuilder(context, TsuyomiDatabase::class.java).allowMainThreadQueries().build()
         val repository = RoomTransferRepository(database)
@@ -594,11 +873,12 @@ class TransferCoordinatorInstrumentedTest {
         val preferenceFile = context.preferencesDataStoreFile("transfer-$sessionId")
         val dataStore = PreferenceDataStoreFactory.create { preferenceFile }
         val preferenceRepository = PortableReaderPreferencesRepository(dataStore)
-        val coordinator = TransferCoordinator(context, repository, preferenceRepository) { reader, forceEInk, importDigest ->
+        val coordinator = TransferCoordinator(context, repository, preferenceRepository) { reader, forceEInk, importSessionId, importDigest ->
+            beforePreferenceImport()
             if (failPreferenceImports()) error("injected-preference-failure")
-            preferenceRepository.applyImport(reader, forceEInk, importDigest)
+            preferenceRepository.applyImport(reader, forceEInk, importSessionId, importDigest)
         }
-        return Fixture(sessionId, database, repository, plan, digest, planFile, preferenceFile, preferenceRepository, coordinator)
+        return Fixture(sessionId, database, repository, plan, digest, planFile, preferenceFile, preferenceRepository, dataStore, coordinator)
     }
 
     private fun preflightFile(prepared: PreparedExport): File = File(
@@ -615,6 +895,7 @@ class TransferCoordinatorInstrumentedTest {
         val planFile: File,
         val preferenceFile: File,
         val preferenceRepository: PortableReaderPreferencesRepository,
+        val dataStore: androidx.datastore.core.DataStore<androidx.datastore.preferences.core.Preferences>,
         val coordinator: TransferCoordinator,
     ) {
         fun close() {

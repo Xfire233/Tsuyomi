@@ -5,6 +5,7 @@ package org.tsuyomi.reader.engine
 import java.security.MessageDigest
 import java.time.Instant
 import java.util.LinkedHashMap
+import kotlin.math.roundToLong
 import org.tsuyomi.shared.locator.DocumentIdentity
 import org.tsuyomi.shared.locator.LocatorPrecision
 import org.tsuyomi.shared.locator.ReaderLocator
@@ -15,6 +16,15 @@ import org.tsuyomi.shared.sourcecontract.canonicalAnchorText
 import org.tsuyomi.shared.sourcecontract.inlineSpans
 
 enum class ReaderPresentation { SCROLL, PAGED, DUAL_PAGE }
+
+/** Host-owned distinct-unit direction commands, independent of selectable directory aliases. */
+data class ReaderAdjacentNavigation(
+    val previousAvailable: Boolean,
+    val nextAvailable: Boolean,
+    /** Opts a mounted bounded fragment into the host's existing adjacent scroll continuation. */
+    val scrollContinuationEnabled: Boolean = false,
+    val onNavigate: (forward: Boolean, landAtEnd: Boolean) -> Unit,
+)
 
 /**
  * Resolves the presentation that can be rendered in the current window without
@@ -94,28 +104,23 @@ class ReaderDocumentSession(
         val blockIndex = candidate.blockId?.let { id ->
             document.blocks.indexOfFirst { it.semanticBlockId() == id || it.blockId == id }
         } ?: -1
-        if (blockIndex >= 0) {
-            val block = document.blocks[blockIndex]
-            val offset = candidate.characterOffset ?: 0
-            if (candidate.textAnchorDigest == block.anchorDigest()) {
-                if (candidate.characterOffset != null && offset <= blockCodePointLengths[blockIndex]) {
-                    return exactPosition(blockIndex, offset)
-                }
-                return degradedAt(blockIndex, offset)
-            }
-            if (candidate.textAnchorDigest == null) return degradedAt(blockIndex, offset)
+        val digest = candidate.textAnchorDigest
+        val offset = candidate.characterOffset
+        if (blockIndex >= 0 && digest != null && digest == document.blocks[blockIndex].anchorDigest()) {
+            if (offset != null && offset <= blockCodePointLengths[blockIndex]) return exactPosition(blockIndex, offset)
+            return degradedInBlock(blockIndex, candidate)
         }
-        candidate.textAnchorDigest?.let { digest ->
+        if (digest != null) {
             val anchorIndex = document.blocks.indexOfFirst { it.anchorDigest() == digest }
-            if (anchorIndex >= 0) return degradedAt(anchorIndex, candidate.characterOffset ?: 0)
+            if (anchorIndex >= 0) return degradedInBlock(anchorIndex, candidate)
         }
-        if (blockIndex >= 0) return degradedAt(blockIndex, 0)
+        if (blockIndex >= 0) return degradedInBlock(blockIndex, candidate)
         val progress = candidate.chapterProgress ?: return degradedAt(0, 0)
         if (totalCodePoints == 0L) {
             val fallbackIndex = (progress * (document.blocks.size - 1)).toInt().coerceIn(document.blocks.indices)
             return degradedAt(fallbackIndex, 0)
         }
-        val target = (progress.coerceIn(0.0, 1.0) * totalCodePoints).toLong().coerceAtMost(totalCodePoints)
+        val target = codePointAtProgress(progress)
         val search = cumulativeCodePoints.binarySearch(target)
         val fallbackIndex = if (search >= 0) {
             search.coerceAtMost(document.blocks.lastIndex)
@@ -127,6 +132,17 @@ class ReaderDocumentSession(
             .toInt()
         return degradedAt(fallbackIndex, fallbackOffset)
     }
+
+    private fun degradedInBlock(index: Int, candidate: ReaderLocator): ResolvedReaderPosition {
+        val offset = candidate.characterOffset ?: candidate.chapterProgress?.let { progress ->
+            (codePointAtProgress(progress) - cumulativeCodePoints[index])
+                .coerceIn(0L, blockCodePointLengths[index].toLong()).toInt()
+        } ?: 0
+        return degradedAt(index, offset)
+    }
+
+    // Recover a captured code-point boundary despite floating-point division/multiplication.
+    private fun codePointAtProgress(progress: Double): Long = (progress * totalCodePoints).roundToLong()
 
     private fun exactPosition(index: Int, offset: Int): ResolvedReaderPosition = positionAt(
         index = index,
@@ -149,7 +165,7 @@ class ReaderDocumentSession(
         includeExactAnchor: Boolean,
     ): ResolvedReaderPosition {
         val block = document.blocks[index]
-        val boundedOffset = offset.coerceIn(0, block.textLengthCodePoints())
+        val boundedOffset = offset.coerceIn(0, blockCodePointLengths[index])
         val progress = if (totalCodePoints == 0L) {
             if (document.blocks.size == 1) 0.0 else index.toDouble() / (document.blocks.size - 1)
         } else {
@@ -158,7 +174,7 @@ class ReaderDocumentSession(
         val locator = ReaderLocator(
             document = identity,
             blockId = block.semanticBlockId(),
-            textAnchorDigest = block.anchorDigest().takeIf { includeExactAnchor },
+            textAnchorDigest = if (includeExactAnchor) block.anchorDigest() else null,
             characterOffset = boundedOffset.takeIf { includeExactAnchor },
             chapterProgress = progress,
             capturedAt = Instant.now(),
@@ -199,7 +215,7 @@ class ReaderDocumentCache(private val capacity: Int = 5) {
 fun defaultReaderPresentation(isEInk: Boolean): ReaderPresentation =
     if (isEInk) ReaderPresentation.PAGED else ReaderPresentation.SCROLL
 
-private fun readerContentDigest(document: ReaderDocument): String {
+fun readerContentDigest(document: ReaderDocument): String {
     val digest = MessageDigest.getInstance("SHA-256")
     digest.updateField(document.identity.book.storageKey)
     digest.updateField(document.identity.contentId)
@@ -211,6 +227,14 @@ private fun readerContentDigest(document: ReaderDocument): String {
         digest.updateField(target.blockId)
         digest.updateField(target.codePointOffset.toString())
     }
+    return digest.digest().joinToString("") { "%02x".format(it) }
+}
+
+/** Canonical typed-body digest for separately admitted forum decorations, without constructing a document/session. */
+fun readerBodyDigest(blocks: List<ReaderBlock>): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+    digest.updateField(blocks.size.toString())
+    blocks.forEach { it.updateDigest(digest) }
     return digest.digest().joinToString("") { "%02x".format(it) }
 }
 
@@ -240,7 +264,7 @@ private fun ReaderBlock.updateDigest(digest: MessageDigest) {
         is ReaderBlock.Heading -> digest.updateField(level.toString())
         is ReaderBlock.Image -> {
             when (val ref = resource) {
-                is ReaderResourceRef.RemoteHttps -> { digest.updateField("https"); digest.updateField(ref.url) }
+                is ReaderResourceRef.RemoteHttps -> { digest.updateField("https"); digest.updateField(ref.url); digest.updateField(ref.purpose.name) }
                 is ReaderResourceRef.Local -> {
                     digest.updateField("local"); digest.updateField(ref.publicationId); digest.updateField(ref.resourceId)
                     digest.updateField(ref.mimeType); digest.updateField(ref.sha256)
@@ -283,7 +307,7 @@ private fun MessageDigest.updateField(value: String?) {
     update(bytes)
 }
 
-private fun ReaderBlock.semanticBlockId(): String = (this as? ReaderBlock.Post)?.postId ?: blockId
+internal fun ReaderBlock.semanticBlockId(): String = (this as? ReaderBlock.Post)?.postId ?: blockId
 
 private fun ReaderBlock.anchorDigest(): String = MessageDigest.getInstance("SHA-256")
     .digest(canonicalAnchorText().encodeToByteArray())

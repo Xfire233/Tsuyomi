@@ -334,6 +334,24 @@ test('hxp manifest v1 permits only the signed read-only update check grammar', a
   assert.equal(validate(manifest), false);
 });
 
+test('both manifest versions admit only the closed native update opt-in', async () => {
+  for (const version of [1, 2]) {
+    const ajv = createAjv();
+    const validate = ajv.compile(await loadJson(`../schemas/hxp-manifest-v${version}.schema.json`));
+    const manifest = await loadJson(`../fixtures/hxp/${version === 1 ? 'valid-minimal-manifest' : 'valid-local-unsigned-v2-manifest'}.json`);
+    manifest.capabilities.updateCheck = { version: 2, nativeRouting: { version: 1 } };
+    assert.equal(validate(manifest), true, ajv.errorsText(validate.errors));
+    for (const nativeRouting of [null, {}, { version: 2 }, { version: 1, path: '/detail' }]) {
+      manifest.capabilities.updateCheck = { version: 2, nativeRouting };
+      assert.equal(validate(manifest), false);
+    }
+    for (const field of ['origin', 'method', 'path', 'parameters', 'referrerPath']) {
+      manifest.capabilities.updateCheck = { version: 2, nativeRouting: { version: 1 }, [field]: field === 'parameters' ? {} : '/detail' };
+      assert.equal(validate(manifest), false);
+    }
+  }
+});
+
 test('hxp manifest v1 requires signed policies for remote read, targets, and writes', async () => {
   const ajv = createAjv();
   const validate = ajv.compile(await loadJson('../schemas/hxp-manifest-v1.schema.json'));
@@ -416,3 +434,37 @@ test('hxp manifest v1 validates remove and move remote operation policies', asyn
   };
   assert.equal(validate(manifest), true, ajv.errorsText(validate.errors));
 });
+
+
+test('unreleased transfer-v6 preserves explicit cover purpose and legacy-private absence', async () => {
+  const validate = createAjv().compile(await loadJson('../schemas/tsuyomi-transfer-v6.schema.json'));
+  const value = await loadJson('../fixtures/transfer/valid-v6-cover-purpose.json');
+  assert.equal(validate(value), true);
+  assert.equal(validate(await loadJson('../fixtures/transfer/invalid-v6-cover-purpose.json')), false);
+  const legacy = structuredClone(value); delete legacy.library[0].coverPurpose;
+  assert.equal(validate(legacy), true); // Runtime default remains source-authenticated, never public.
+  const missingCover = structuredClone(value); delete missingCover.library[0].coverUrl;
+  assert.equal(validate(missingCover), false);
+  const explicitNull = structuredClone(value); explicitNull.library[0].coverPurpose = null;
+  assert.equal(validate(explicitNull), false);
+});
+
+for (const [label, schemaPath, fixturePath] of [
+  ['v1', '../schemas/hxp-manifest-v1.schema.json', '../fixtures/hxp/valid-minimal-manifest.json'],
+  ['v2', '../schemas/hxp-manifest-v2.schema.json', '../fixtures/hxp/valid-local-unsigned-v2-manifest.json'],
+]) {
+  test(`hxp manifest ${label} accepts a safe relative display.icon svg path and rejects unsafe values`, async () => {
+    const ajv = createAjv();
+    const validate = ajv.compile(await loadJson(schemaPath));
+    const valid = await loadJson(fixturePath);
+    valid.display.icon = 'assets/icon.svg';
+    assert.equal(validate(valid), true, ajv.errorsText(validate.errors));
+
+    for (const bad of ['', '/icon.svg', '../icon.svg', 'assets/../icon.svg', 'assets/icon.png', 'assets/icon.svgz', null, `${'a'.repeat(509)}.svg`]) {
+      const candidate = await loadJson(fixturePath);
+      candidate.display.icon = bad;
+      assert.equal(validate(candidate), false, `expected ${label} to reject display.icon=${JSON.stringify(bad)}`);
+    }
+  });
+}
+

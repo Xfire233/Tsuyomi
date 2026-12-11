@@ -111,6 +111,43 @@ class VerifiedPageRedirectInstrumentedTest {
     }
 
     @Test
+    fun legacyVerifiedPageStripsEphemeralCloudflareChallengeQueryParameters() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val fixture = File(context.cacheDir, "wenku8-cf-query-${System.nanoTime()}.hxp")
+        try {
+            context.assets.open("wenku8-fixture.hxp").use { input ->
+                fixture.outputStream().use { it.write(input.readBytes()) }
+            }
+            val packageInfo = HxpArchiveVerifier(
+                InMemoryPublisherKeyStore(listOf(Phase2TestPublisher.key)),
+            ).verify(fixture)
+            val requestUrl = "https://www.wenku8.net/modules/article/search.php?searchtype=author&searchkey=author&page=1"
+            val tokenPageUrl = "$requestUrl&__cf_chl_tk=tok123&__cf_chl_rt_tk=tok456"
+            val searchHtml = context.assets.open("search.html").bufferedReader().use { it.readText() }
+
+            val results = SourceExtensionClient.open(
+                packageInfo,
+                Phase2SourceGateway.createVerifiedPage(
+                    context = context,
+                    packageInfo = packageInfo,
+                    snapshot = CapturedVerifiedPage(
+                        requestUrl = requestUrl,
+                        pageUrl = tokenPageUrl,
+                        html = searchHtml,
+                    ),
+                    directActionTokens = DirectActionTokenRegistry(),
+                ),
+            ).use { client ->
+                client.authorSearch("author")
+            }
+
+            assertEquals(2, results.size)
+        } finally {
+            fixture.delete()
+        }
+    }
+
+    @Test
     fun verifiedDetailUsesTheExactPausedGetAndSignedParser() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val fixture = File(context.cacheDir, "wenku8-detail-${System.nanoTime()}.hxp")

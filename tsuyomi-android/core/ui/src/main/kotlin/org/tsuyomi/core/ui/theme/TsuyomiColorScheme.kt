@@ -10,6 +10,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import org.tsuyomi.core.display.DisplayProfile
 import org.tsuyomi.core.display.LocalDisplayEnvironment
@@ -35,12 +36,88 @@ val ColorScheme.link: Color
 val ColorScheme.activeAccent: Color
     @Composable get() {
         val environment = LocalDisplayEnvironment.current
+        val dark = environment.effectiveDarkTheme || surface.luminance() < 0.5f
         return when {
             environment.effectiveProfile == DisplayProfile.EINK || environment.dynamicColorEffective -> primary
-            environment.effectiveDarkTheme -> Color(0xFFFF6B7A)
+            dark -> Color(0xFFFF6B7A)
             else -> Color(0xFFCC2B46)
         }
     }
+
+/** High-contrast foreground paired with a solid [activeAccent] surface. */
+val ColorScheme.onActiveAccent: Color
+    @Composable get() {
+        val environment = LocalDisplayEnvironment.current
+        val dark = environment.effectiveDarkTheme || surface.luminance() < 0.5f
+        return when {
+            environment.effectiveProfile == DisplayProfile.EINK || environment.dynamicColorEffective -> onPrimary
+            dark -> Color(0xFF1A1A1A)
+            else -> Color(0xFFFFFFFF)
+        }
+    }
+
+/** Surface-adaptive low-saturation coral container for core active controls in static Standard mode. */
+val ColorScheme.accentContainer: Color
+    @Composable get() {
+        val environment = LocalDisplayEnvironment.current
+        if (environment.effectiveProfile == DisplayProfile.EINK || environment.dynamicColorEffective) {
+            return primaryContainer
+        }
+        val dark = environment.effectiveDarkTheme || surface.luminance() < 0.5f
+        return lerp(surface, activeAccent, if (dark) 0.16f else 0.08f)
+    }
+
+/** Accessible foreground paired with [accentContainer]. */
+val ColorScheme.onAccentContainer: Color
+    @Composable get() {
+        val environment = LocalDisplayEnvironment.current
+        return if (environment.effectiveProfile == DisplayProfile.EINK || environment.dynamicColorEffective) {
+            onPrimaryContainer
+        } else {
+            activeAccent
+        }
+    }
+
+/** Border tint paired with selected [accentContainer] chips. */
+val ColorScheme.accentContainerBorder: Color
+    @Composable get() {
+        val environment = LocalDisplayEnvironment.current
+        if (environment.effectiveProfile == DisplayProfile.EINK || environment.dynamicColorEffective) {
+            return primary
+        }
+        val dark = environment.effectiveDarkTheme || surface.luminance() < 0.5f
+        return lerp(surface, activeAccent, if (dark) 0.52f else 0.36f)
+    }
+
+/** Soft full-width row highlight for current chapter items. */
+val ColorScheme.accentRowHighlight: Color
+    @Composable get() {
+        val environment = LocalDisplayEnvironment.current
+        if (environment.effectiveProfile == DisplayProfile.EINK || environment.dynamicColorEffective) {
+            return primaryContainer.copy(alpha = 0.55f)
+        }
+        val dark = environment.effectiveDarkTheme || surface.luminance() < 0.5f
+        return lerp(surface, activeAccent, if (dark) 0.11f else 0.055f)
+    }
+
+/** Neutral foreground text paired with [accentRowHighlight] so directory rows avoid red body copy. */
+val ColorScheme.onAccentRowHighlight: Color
+    @Composable get() {
+        val environment = LocalDisplayEnvironment.current
+        return if (environment.effectiveProfile == DisplayProfile.EINK || environment.dynamicColorEffective) {
+            onPrimaryContainer
+        } else {
+            onSurface
+        }
+    }
+
+/** Checked switch track/stroke/thumb triple matching the adaptive coral container palette. */
+@Composable
+internal fun ColorScheme.checkedSwitchColors(): Triple<Color, Color, Color> {
+    val environment = LocalDisplayEnvironment.current
+    val dark = environment.effectiveDarkTheme || surface.luminance() < 0.5f
+    return Triple(lerp(surface, activeAccent, if (dark) 0.26f else 0.15f), activeAccent, activeAccent)
+}
 
 /** Standard light scheme: neutral chrome and grayscale ordinary actions. */
 val TsuyomiLightColorScheme: ColorScheme = lightColorScheme(

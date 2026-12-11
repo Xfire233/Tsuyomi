@@ -10,5 +10,6 @@ dependencies {
     implementation(project(":shared:model"))
     implementation(project(":shared:smart-shelf"))
     implementation(project(":shared:library-domain"))
+    implementation(project(":shared:source-contract"))
     implementation(libs.kotlinx.serialization.json)
 }

@@ -13,6 +13,11 @@ import java.io.PushbackInputStream
 import java.time.Instant
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.first
+import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -25,6 +30,7 @@ import org.tsuyomi.core.publication.PublicationArchiveInspection
 import org.tsuyomi.core.publication.PublicationArchiveOriginal
 import org.tsuyomi.core.publication.PublicationArchiveOriginalStatus
 import org.tsuyomi.core.publication.PublicationOriginalArchive
+import org.tsuyomi.feature.backup.TransferFailureKind
 import org.tsuyomi.feature.backup.TransferUiState
 import org.tsuyomi.shared.backup.PortableReaderPreferences
 import org.tsuyomi.shared.backup.TransferCodec
@@ -40,8 +46,8 @@ data class PreparedExport(
 class TransferCoordinator(
     context: Context,
     private val repository: RoomTransferRepository,
-    preferences: PortableReaderPreferencesRepository,
-    applyPreferenceImport: suspend (PortableReaderPreferences?, Boolean, String) -> Unit = preferences::applyImport,
+    private val preferences: PortableReaderPreferencesRepository,
+    applyPreferenceImport: suspend (PortableReaderPreferences?, Boolean, String, String) -> Unit = preferences::applyImport,
 ) {
     private val appContext = context.applicationContext
     private val application get() = appContext as TsuyomiApplication
@@ -53,12 +59,31 @@ class TransferCoordinator(
         repository,
         applyPreferenceImport,
         presentation,
-    ) { application.localPublications.originals }
+        originals = { application.localPublications.originals },
+        preferences = preferences,
+        restoreArchive = ::restoreJournalArchive,
+    )
     private var pendingArchive: PublicationArchiveInspection? = null
     private val archives by lazy { PublicationOriginalArchive(application.localPublications.originals) }
 
     val state: TransferUiState get() = presentation.state
     val recoveryReady: Boolean get() = presentation.recoveryReady
+    val isolationReady: Boolean get() = presentation.isolationReady
+    private var recoveryJob: Job? = null
+
+    /** The application owns this job; leaving a route only stops observing its presentation. */
+    @Synchronized
+    fun startRecovery(scope: CoroutineScope): Job? {
+        if (recoveryJob?.isActive == true || recoveryReady) return recoveryJob
+        return scope.launch { recoverPendingImport() }.also { recoveryJob = it }
+    }
+
+    suspend fun awaitIsolation(): Set<String>? {
+        snapshotFlow { presentation.isolationReady }.first { it }
+        return importOwner.pendingPreparedPublicationIds()
+    }
+
+    suspend fun pendingPreparedPublicationIds(): Set<String>? = importOwner.pendingPreparedPublicationIds()
 
     suspend fun recoverPendingImport(): Set<String>? = recoveryMutex.withLock {
         if (!presentation.recoveryReady) {
@@ -70,8 +95,11 @@ class TransferCoordinator(
 
     suspend fun retryRecovery() = recoveryMutex.withLock { importOwner.retryRecovery() }
     suspend fun abortRecovery() = recoveryMutex.withLock { importOwner.abortRecovery() }
+    fun retryRecoveryFromUi() { application.importRecoveryScope.launch { retryRecovery() } }
+    fun abortRecoveryFromUi() { application.importRecoveryScope.launch { abortRecovery() } }
 
-    suspend fun readForReview(uri: Uri, resolver: ContentResolver) {
+    suspend fun readForReview(uri: Uri, resolver: ContentResolver) = recoveryMutex.withLock {
+        if (importOwner.showPendingRecovery()) return@withLock
         pendingArchive?.close()
         pendingArchive = null
         var inspection: PublicationArchiveInspection? = null
@@ -110,42 +138,68 @@ class TransferCoordinator(
             throw cancelled
         } catch (_: Exception) {
             importOwner.cancelReview()
-            presentation.state = TransferUiState.Failure(appContext.getString(R.string.transfer_import_failed_code, "invalid-transfer"))
+            presentation.state = TransferUiState.Failure(
+                transferFailureMessage(appContext, "invalid-transfer"), TransferFailureKind.IMPORT_READ,
+            )
         } finally {
             withContext(NonCancellable + Dispatchers.IO) { inspection?.close() }
         }
     }
 
-    suspend fun confirmImport() {
+    suspend fun confirmImport() = recoveryMutex.withLock {
         val inspection = pendingArchive
-        if (inspection == null) { importOwner.confirmImport(); return }
         try {
-            withContext(Dispatchers.IO) {
-                val catalog = application.libraryRepository.localPublications().catalogOriginals()
-                val result = archives.restore(inspection, catalog) { _, originals ->
-                    val restored = originals.filter { it.status == PublicationArchiveOriginalStatus.RESTORED ||
-                        it.status == PublicationArchiveOriginalStatus.ALREADY_PRESENT }
-                        .mapTo(linkedSetOf()) { BookIdentity.Local(it.original.publicationId) }
-                    // The existing private import journal carries these validated IDs. Availability and
-                    // metadata commit in one Room transaction, including process-death replay.
-                    withContext(NonCancellable) { importOwner.confirmImport(restored) }
-                }
-                if (result.metadataApplied && presentation.state is TransferUiState.Completed) {
-                    val completed = presentation.state as TransferUiState.Completed
-                    val conflicts = result.originals.count { it.status == PublicationArchiveOriginalStatus.CONFLICT }
-                    presentation.state = completed.copy(value = completed.value.copy(originalConflicts = conflicts))
-                }
+            val prepared = importOwner.prepareConfirmation(inspection) { publish ->
+                application.localPublications.withTransferPreparation(publish)
             }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            presentation.state = TransferUiState.Failure(appContext.getString(R.string.transfer_apply_failed))
+            if (prepared) importOwner.applyConfirmation()
         } finally {
+            importOwner.cancelConfirmation()
             if (presentation.state !is TransferUiState.Review) {
                 pendingArchive = null
-                withContext(NonCancellable + Dispatchers.IO) { inspection.close() }
+                withContext(NonCancellable + Dispatchers.IO) { inspection?.close() }
             }
         }
+    }
+
+    private suspend fun restoreJournalArchive(
+        file: File,
+        plan: org.tsuyomi.shared.backup.ImportPlan,
+        applyMetadata: suspend (Set<BookIdentity.Local>) -> Boolean,
+    ) = withContext(Dispatchers.IO) {
+        val inspection = file.inputStream().use { archives.inspect(it) }
+        try {
+            val catalog = application.libraryRepository.localPublications().catalogOriginals().toMutableMap()
+            // A prior attempt may have promoted these exact bytes before its Room transaction.
+            // Supply the already-reviewed descriptor only for absent metadata; never replace one.
+            plan.books.forEach { book ->
+                val identity = book.identity as? BookIdentity.Local ?: return@forEach
+                val original = book.localPublication ?: return@forEach
+                catalog.putIfAbsent(identity.publicationId, org.tsuyomi.core.publication.OriginalCatalogState(
+                    original.format, original.originalSha256, original.originalSizeBytes, false))
+            }
+            var applyFailure: Exception? = null
+            val result = archives.restore(inspection, catalog) { _, originals ->
+                val restored = originals.filter { it.status == PublicationArchiveOriginalStatus.RESTORED ||
+                    it.status == PublicationArchiveOriginalStatus.ALREADY_PRESENT }
+                    .mapTo(linkedSetOf()) { BookIdentity.Local(it.original.publicationId) }
+                try { applyMetadata(restored) }
+                catch (error: Exception) {
+                    applyFailure = error
+                    // Roll back promoted files only if the Room transaction did not commit.
+                    withContext(NonCancellable) {
+                        repository.pending()?.status != org.tsuyomi.core.database.ImportSessionStatus.PREPARED
+                    }
+                }
+            }
+            applyFailure?.let { throw it }
+            check(result.metadataApplied) { "Archive metadata was not applied" }
+            if (result.metadataApplied && presentation.state is TransferUiState.Completed) {
+                val completed = presentation.state as TransferUiState.Completed
+                presentation.state = completed.copy(value = completed.value.copy(
+                    originalConflicts = result.originals.count { it.status == PublicationArchiveOriginalStatus.CONFLICT }))
+            }
+        } finally { withContext(NonCancellable) { inspection.close() } }
     }
 
     fun cancelReview() {
@@ -166,7 +220,7 @@ class TransferCoordinator(
             val prepared = withContext(Dispatchers.IO) {
                 val snapshot = repository.exportSnapshot(Instant.now(), readerPreferences)
                 val bytes = TransferCodec.encodeBounded(snapshot) ?: run {
-                    presentation.state = TransferUiState.Failure(appContext.getString(R.string.transfer_export_too_large))
+                    presentation.state = TransferUiState.Failure(appContext.getString(R.string.transfer_export_too_large), TransferFailureKind.EXPORT)
                     return@withContext null
                 }
                 if (!includesOriginals) return@withContext exportPreflightStore.prepare(bytes)
@@ -189,7 +243,7 @@ class TransferCoordinator(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            presentation.state = TransferUiState.Failure(appContext.getString(R.string.transfer_export_failed))
+            presentation.state = TransferUiState.Failure(appContext.getString(R.string.transfer_export_failed), TransferFailureKind.EXPORT)
             return null
         }
     }
@@ -233,6 +287,27 @@ class TransferCoordinator(
             }
         }
         if (success != null) presentation.state = if (success) TransferUiState.Exported
-            else TransferUiState.Failure(appContext.getString(R.string.transfer_export_failed))
+            else TransferUiState.Failure(appContext.getString(R.string.transfer_export_failed), TransferFailureKind.EXPORT)
     }
+}
+
+/** A scoped rejection is visible, not a successful no-op or an unhandled UI coroutine failure. */
+internal suspend fun Context.withImportMutationFeedback(write: suspend () -> Unit): Boolean = try {
+    write()
+    true
+} catch (error: Exception) {
+    if (!reportImportIsolation(error)) throw error
+    false
+}
+
+internal suspend fun Context.reportImportIsolation(error: Exception): Boolean {
+    val message = when {
+        error is org.tsuyomi.core.preferences.ImportPreferenceIsolationException -> R.string.transfer_settings_isolated
+        error is android.database.sqlite.SQLiteConstraintException && error.message.orEmpty().contains("pending-import-object") -> R.string.transfer_objects_isolated
+        else -> return false
+    }
+    withContext(Dispatchers.Main.immediate) {
+        android.widget.Toast.makeText(applicationContext, message, android.widget.Toast.LENGTH_LONG).show()
+    }
+    return true
 }

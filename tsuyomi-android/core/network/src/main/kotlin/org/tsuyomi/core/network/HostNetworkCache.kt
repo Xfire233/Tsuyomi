@@ -6,11 +6,16 @@ package org.tsuyomi.core.network
 
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.DataInput
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.io.EOFException
+import java.io.IOException
+import java.nio.charset.CharacterCodingException
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import org.tsuyomi.core.files.QuotaFileStore
+import org.tsuyomi.core.files.StorageException
 import org.tsuyomi.shared.sourcecontract.DecodeMode
 import org.tsuyomi.shared.sourcecontract.NetworkCacheState
 import org.tsuyomi.shared.sourcecontract.SourceNetworkResponse
@@ -40,58 +45,128 @@ class InMemoryHostNetworkCache : HostNetworkCache {
     override fun remove(key: HostNetworkCacheKey) {
         responses.remove(lookup(key))
     }
-
-    private data class Lookup(val sourceId: String, val identity: String, val decode: DecodeMode)
-
-    private fun lookup(key: HostNetworkCacheKey) = Lookup(key.sourceId, key.identity, key.decode)
 }
 
+private data class Lookup(val sourceId: String, val identity: String, val decode: DecodeMode, val version: String?)
+
+// The historical record stores a bare semantic alias or METHOD:absolute-HTTPS-URL. Only the
+// latter contains '/', which is forbidden in a semantic alias by the Host API.
+private val HostNetworkCacheKey.isSemanticAlias: Boolean get() = '/' !in identity
+
+private fun lookup(key: HostNetworkCacheKey) =
+    Lookup(key.sourceId, key.identity, key.decode, key.extensionVersion.takeIf { key.isSemanticAlias })
+
 /**
- * Private, bounded process-persistent cache. [partition] is an opaque host-owned revision that
- * prevents anonymous or superseded credential responses from satisfying the current session.
- * Extension version is stored as metadata only; lookup is source, partition, identity and decode.
+ * Private, bounded raw-cache backing. Keep one backing per storage namespace in the app process
+ * so that opening a new credential partition or gateway does not rescan on-disk legacy headers.
  */
-class FileHostNetworkCache(
-    private val files: QuotaFileStore,
-    private val partition: String = DEFAULT_PARTITION,
-) : HostNetworkCache {
-    init {
+class FileHostNetworkCache(private val files: QuotaFileStore) {
+    /** Bind only an opaque credential revision, not a session, grant or transport. */
+    fun forPartition(partition: String = DEFAULT_PARTITION): HostNetworkCache {
         require(partition.isNotBlank() && partition.length <= MAX_PARTITION_BYTES && '\u0000' !in partition)
+        return Partition(partition)
     }
-    override fun get(key: HostNetworkCacheKey): SourceNetworkResponse? {
-        val canonical = path(key)
-        readDecoded(canonical, key, deleteIfCorrupt = true)?.response?.let { return it }
-        for (entry in files.entries()) {
-            if (entry.relativePath == canonical) continue
-            if (!entry.relativePath.startsWith("responses/") || !entry.relativePath.endsWith(".bin")) continue
-            val decoded = readDecoded(entry.relativePath, key, deleteIfCorrupt = true) ?: continue
-            if (entry.relativePath != legacyVersionedPath(decoded.stored)) continue
-            runCatching { files.write(canonical, encode(key, decoded.response)) }
-            runCatching { files.delete(entry.relativePath) }
-            return decoded.response
+
+    // Only older builds write legacy paths. Snapshot candidate names once per backing, then
+    // retry only headers that could not be inspected because of I/O errors.
+    private val pendingLegacyPaths by lazy {
+        files.entries().mapNotNullTo(ArrayDeque()) { entry ->
+            entry.relativePath.takeIf { it.matches(RESPONSE_PATH) && entry.byteCount in 1L..MAX_ENTRY_BYTES.toLong() }
         }
-        return null
+    }
+    private val legacyPaths = mutableMapOf<Lookup, MutableList<LegacyEntry>>()
+
+    private inner class Partition(private val partition: String) : HostNetworkCache {
+        override fun get(key: HostNetworkCacheKey): SourceNetworkResponse? {
+            val canonical = path(key, partition)
+            return synchronized(lockFor(canonical)) {
+                readDecoded(canonical, key, partition)?.let { return@synchronized it }
+                for (legacy in legacyPathsFor(key, partition)) {
+                    val response = readDecoded(legacy, key, partition, legacy = true) ?: continue
+                    // Atomic relocation preserves the readable old file if publication fails.
+                    runCatching { files.relocate(legacy, canonical) }
+                    return@synchronized response
+                }
+                null
+            }
+        }
+
+        override fun put(key: HostNetworkCacheKey, response: SourceNetworkResponse) {
+            if (response.text == null || response.bytes != null) return
+            val canonical = path(key, partition)
+            synchronized(lockFor(canonical)) {
+                runCatching { files.write(canonical, encode(key, response)) }
+            }
+        }
+
+        override fun remove(key: HostNetworkCacheKey) {
+            val canonical = path(key, partition)
+            synchronized(lockFor(canonical)) {
+                runCatching { files.delete(canonical) }
+                for (legacy in legacyPathsFor(key, partition)) deleteLegacy(legacy, key, partition)
+            }
+        }
     }
 
-    override fun put(key: HostNetworkCacheKey, response: SourceNetworkResponse) {
-        if (response.text == null || response.bytes != null) return
-        runCatching { files.write(path(key), encode(key, response)) }
+    private fun deleteLegacy(path: String, key: HostNetworkCacheKey, partition: String) {
+        val stored = runCatching { inspectKey(path) }.getOrNull() ?: return
+        if (stored.matches(key) && path == legacyVersionedPath(stored, partition)) {
+            runCatching { files.delete(path) }
+        }
     }
 
-    override fun remove(key: HostNetworkCacheKey) {
-        runCatching { files.delete(path(key)) }
+    private fun legacyPathsFor(key: HostNetworkCacheKey, partition: String): List<String> =
+        if (key.isSemanticAlias) {
+            // Never read the unversioned alias layout. Cached hits could be re-admitted as
+            // last-good by another version, so a matching body header cannot prove provenance.
+            listOf(legacyVersionedPath(key, partition))
+        } else {
+            legacyUrlPathsFor(key, partition)
+        }
+
+    @Synchronized
+    private fun legacyUrlPathsFor(key: HostNetworkCacheKey, partition: String): List<String> {
+        repeat(pendingLegacyPaths.size) {
+            val candidate = pendingLegacyPaths.removeFirst()
+            val stored = try {
+                inspectKey(candidate)
+            } catch (_: StorageException) {
+                pendingLegacyPaths.addLast(candidate)
+                return@repeat
+            } ?: return@repeat
+            if (!stored.isSemanticAlias) {
+                legacyPaths.getOrPut(lookup(stored)) { mutableListOf() }.add(LegacyEntry(candidate, stored))
+            }
+        }
+        // Partition is absent from the header. Require its exact historical hash before opening a body.
+        return legacyPaths[lookup(key)].orEmpty().mapNotNull { entry ->
+            entry.path.takeIf { it == legacyVersionedPath(entry.key, partition) }
+        }
+    }
+
+    private data class LegacyEntry(val path: String, val key: HostNetworkCacheKey)
+
+    private fun inspectKey(path: String): HostNetworkCacheKey? = try {
+        files.inspect(path) { it.readKey() }
+    } catch (error: StorageException) {
+        val cause = error.cause
+        if (cause is IOException && cause !is EOFException && cause !is CharacterCodingException) throw error
+        null
+    } catch (_: IllegalArgumentException) {
+        null
     }
 
     private fun readDecoded(
         path: String,
         key: HostNetworkCacheKey,
-        deleteIfCorrupt: Boolean,
-    ): DecodedEntry? {
+        partition: String,
+        legacy: Boolean = false,
+    ): SourceNetworkResponse? {
         val bytes = runCatching { files.read(path) }.getOrNull() ?: return null
         return try {
-            decode(bytes, key)
-        } catch (_: Throwable) {
-            if (deleteIfCorrupt) files.delete(path)
+            decode(bytes, path, key, partition, legacy)
+        } catch (_: Exception) {
+            runCatching { files.delete(path) }
             null
         }
     }
@@ -119,66 +194,74 @@ class FileHostNetworkCache(
         return output.toByteArray()
     }
 
-    private fun decode(bytes: ByteArray, expected: HostNetworkCacheKey): DecodedEntry? {
+    private fun decode(
+        bytes: ByteArray,
+        path: String,
+        expected: HostNetworkCacheKey,
+        partition: String,
+        legacy: Boolean,
+    ): SourceNetworkResponse? {
         require(bytes.size in 1..MAX_ENTRY_BYTES)
         DataInputStream(ByteArrayInputStream(bytes)).use { data ->
-            require(data.readInt() == MAGIC && data.readInt() == FORMAT_VERSION)
-            val stored = HostNetworkCacheKey(
-                sourceId = data.readString(MAX_METADATA_BYTES),
-                extensionVersion = data.readString(MAX_METADATA_BYTES),
-                identity = data.readString(MAX_IDENTITY_BYTES),
-                decode = DecodeMode.valueOf(data.readString(MAX_METADATA_BYTES)),
-            )
-            if (
-                stored.sourceId != expected.sourceId ||
-                stored.identity != expected.identity ||
-                stored.decode != expected.decode
-            ) {
-                return null
-            }
+            val stored = data.readKey()
+            if (!stored.matches(expected) || (legacy && path != legacyVersionedPath(stored, partition))) return null
             val status = data.readInt()
-            val finalUrl = data.readString(MAX_URL_BYTES)
+            val finalUrl = data.readResponseString(MAX_URL_BYTES)
             val headerCount = data.readInt()
             require(headerCount in 0..32)
             val headers = buildMap {
                 repeat(headerCount) {
-                    put(data.readString(MAX_METADATA_BYTES), data.readString(MAX_HEADER_BYTES))
+                    put(data.readResponseString(MAX_METADATA_BYTES), data.readResponseString(MAX_HEADER_BYTES))
                 }
             }
-            val text = data.readString(MAX_TEXT_BYTES)
-            val decodeUsed = DecodeMode.valueOf(data.readString(MAX_METADATA_BYTES))
-            val diagnosticId = data.readString(MAX_METADATA_BYTES)
+            val text = data.readResponseString(MAX_TEXT_BYTES)
+            val decodeUsed = DecodeMode.valueOf(data.readResponseString(MAX_METADATA_BYTES))
+            val diagnosticId = data.readResponseString(MAX_METADATA_BYTES)
             require(data.available() == 0)
-            return DecodedEntry(
-                stored = stored,
-                response = SourceNetworkResponse(
-                    status = status,
-                    finalUrl = finalUrl,
-                    headers = headers,
-                    text = text,
-                    bytes = null,
-                    decodeUsed = decodeUsed,
-                    cacheState = NetworkCacheState.FRESH,
-                    diagnosticId = diagnosticId,
-                ),
+            return SourceNetworkResponse(
+                status = status,
+                finalUrl = finalUrl,
+                headers = headers,
+                text = text,
+                bytes = null,
+                decodeUsed = decodeUsed,
+                cacheState = NetworkCacheState.FRESH,
+                diagnosticId = diagnosticId,
             )
         }
     }
 
-    private fun path(key: HostNetworkCacheKey): String = hashedPath(
-        "${key.sourceId}\u0000$partition\u0000${key.identity}\u0000${key.decode.name}",
-    )
-
-    private fun legacyVersionedPath(key: HostNetworkCacheKey): String = hashedPath(
-        "${key.sourceId}\u0000${key.extensionVersion}\u0000$partition\u0000${key.identity}\u0000${key.decode.name}",
-    )
-
-    private fun hashedPath(material: String): String {
-        val digest = MessageDigest.getInstance("SHA-256").digest(material.encodeToByteArray())
-        return "responses/${digest.joinToString("") { "%02x".format(it) }}.bin"
+    private fun DataInput.readKey(): HostNetworkCacheKey {
+        require(readInt() == MAGIC && readInt() == FORMAT_VERSION)
+        return HostNetworkCacheKey(
+            sourceId = readString(MAX_METADATA_BYTES),
+            extensionVersion = readString(MAX_METADATA_BYTES),
+            identity = readString(MAX_IDENTITY_BYTES),
+            decode = DecodeMode.valueOf(readString(MAX_METADATA_BYTES)),
+        )
     }
 
-    private data class DecodedEntry(val stored: HostNetworkCacheKey, val response: SourceNetworkResponse)
+    private fun HostNetworkCacheKey.matches(other: HostNetworkCacheKey): Boolean =
+        sourceId == other.sourceId && identity == other.identity && decode == other.decode &&
+            (!isSemanticAlias || extensionVersion == other.extensionVersion)
+
+    private fun path(key: HostNetworkCacheKey, partition: String): String = if (key.isSemanticAlias) {
+        // Separate filenames keep new writes out of the intermediate build's versioned-path fallback.
+        "responses/alias-${hash(versionedMaterial(key, partition))}.bin"
+    } else {
+        "responses/${hash("${key.sourceId}\u0000$partition\u0000${key.identity}\u0000${key.decode.name}")}.bin"
+    }
+
+    private fun legacyVersionedPath(key: HostNetworkCacheKey, partition: String): String =
+        "responses/${hash(versionedMaterial(key, partition))}.bin"
+
+    private fun versionedMaterial(key: HostNetworkCacheKey, partition: String): String =
+        "${key.sourceId}\u0000${key.extensionVersion}\u0000$partition\u0000${key.identity}\u0000${key.decode.name}"
+
+    private fun hash(material: String): String =
+        MessageDigest.getInstance("SHA-256").digest(material.encodeToByteArray()).toHexString()
+
+    private fun lockFor(canonical: String): Any = ENTRY_LOCKS[canonical.hashCode() and (ENTRY_LOCKS.size - 1)]
 
     private fun DataOutputStream.writeString(value: String) {
         val bytes = value.encodeToByteArray()
@@ -186,9 +269,12 @@ class FileHostNetworkCache(
         write(bytes)
     }
 
-    private fun DataInputStream.readString(maxBytes: Int): String {
+    private fun DataInputStream.readResponseString(maxBytes: Int): String =
+        readString(minOf(maxBytes, available() - Int.SIZE_BYTES))
+
+    private fun DataInput.readString(maxBytes: Int): String {
         val size = readInt()
-        require(size in 0..maxBytes && size <= available())
+        require(size in 0..maxBytes)
         return ByteArray(size).also(::readFully).decodeToString(throwOnInvalidSequence = true)
     }
 
@@ -203,5 +289,8 @@ class FileHostNetworkCache(
         const val MAX_PARTITION_BYTES = 1024
         const val DEFAULT_PARTITION = "anonymous"
         const val MAX_METADATA_BYTES = 1024
+        val RESPONSE_PATH = Regex("responses/[0-9a-f]{64}\\.bin")
+        // Same key across cache/store instances must not race migration, replacement or removal.
+        val ENTRY_LOCKS = Array(32) { Any() }
     }
 }

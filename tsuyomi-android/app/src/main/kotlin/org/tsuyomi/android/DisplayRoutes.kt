@@ -154,7 +154,7 @@ internal fun DisplaySettingsRoute(
                 submit("cover:${presentation.name}") { controller.setCoverCardPresentation(presentation) }
             },
             onRefreshNow = controller::requestRedraw,
-            onRetryWrite = ::retry,
+            onRetryWrite = { retry() },
             onAcknowledgeWriteFailure = arbiter::acknowledge,
         ),
     )

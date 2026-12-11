@@ -27,6 +27,9 @@ import org.tsuyomi.shared.sourcecontract.ReaderBlock
 import org.tsuyomi.shared.sourcecontract.ReaderInlineKind
 import org.tsuyomi.shared.sourcecontract.ReaderSpan
 import org.tsuyomi.shared.sourcecontract.canonicalAnchorText
+import org.tsuyomi.shared.sourcecontract.ForumPostPresentation
+import org.tsuyomi.shared.sourcecontract.ReaderResourceRef
+import org.tsuyomi.shared.sourcecontract.forumDecorationImageId
 
 internal class ReaderRichText private constructor(
     val displayText: AnnotatedString,
@@ -211,7 +214,7 @@ internal class ReaderRichText private constructor(
 }
 
 /** Native caret rounding may point just past a glyph; keep the hit inside its actual bounds. */
-private fun readerTextHitOffset(layout: TextLayoutResult, position: Offset): Int? {
+internal fun readerTextHitOffset(layout: TextLayoutResult, position: Offset): Int? {
     val text = layout.layoutInput.text.text
     if (text.isEmpty() || position.x < 0f || position.y < 0f ||
         position.x >= layout.size.width || position.y >= layout.size.height) return null
@@ -324,29 +327,34 @@ private fun rubyAnnotationStyle(style: TextStyle): TextStyle = style.copy(
     textIndent = androidx.compose.ui.text.style.TextIndent.None,
 )
 
-private fun rubyNativeLineLimit(style: TextStyle, measurer: TextMeasurer, widthPx: Int, heightPx: Int): Int {
-    val line = measurer.measure("漢", style = style, maxLines = 1,
-        constraints = Constraints(maxWidth = widthPx.coerceAtLeast(1)))
-    return (heightPx / line.size.height.coerceAtLeast(1)).coerceAtLeast(1)
+// Keep identical native probes across ruby runs and split fragments within this width pass.
+private class ReaderRubyLineProbe(private val measurer: TextMeasurer, val constraints: Constraints) {
+    private val lines = HashMap<TextStyle, TextLayoutResult>(3)
+
+    fun measure(style: TextStyle): TextLayoutResult = lines.getOrPut(style) {
+        measurer.measure("漢", style = style, maxLines = 1, constraints = constraints)
+    }
+
+    fun limit(style: TextStyle, heightPx: Int): Int =
+        (heightPx / measure(style).size.height.coerceAtLeast(1)).coerceAtLeast(1)
 }
 
 private fun measureReaderRuby(ruby: ReaderRuby, style: TextStyle, measurer: TextMeasurer,
-    widthPx: Int, heightPx: Int): MeasuredReaderRuby {
+    lineProbe: ReaderRubyLineProbe, heightPx: Int): MeasuredReaderRuby {
     val baseStyle = style.copy(textIndent = androidx.compose.ui.text.style.TextIndent.None)
     val base = measurer.measure(ruby.base, style = baseStyle,
-        maxLines = rubyNativeLineLimit(baseStyle, measurer, widthPx, heightPx),
-        constraints = Constraints(maxWidth = widthPx.coerceAtLeast(1)))
+        maxLines = lineProbe.limit(baseStyle, heightPx), constraints = lineProbe.constraints)
     if (base.multiParagraph.didExceedMaxLines || base.size.height > heightPx) {
         return MeasuredReaderRuby(base, emptyList(), base.size.width, base.size.height, 0, fits = false)
     }
     val annotationStyle = rubyAnnotationStyle(style)
-    val lineLimit = rubyNativeLineLimit(annotationStyle, measurer, widthPx, heightPx)
+    val lineLimit = lineProbe.limit(annotationStyle, heightPx)
     val annotations = ArrayList<MeasuredReaderRubyAnnotation>()
     var annotationHeight = 0
     var width = base.size.width
     for (annotation in ruby.annotations) {
         val layout = measurer.measure(annotation.text, style = annotationStyle, maxLines = lineLimit,
-            constraints = Constraints(maxWidth = widthPx.coerceAtLeast(1)))
+            constraints = lineProbe.constraints)
         if (layout.multiParagraph.didExceedMaxLines || layout.size.height.toLong() + annotationHeight + base.size.height > heightPx) {
             return MeasuredReaderRuby(base, annotations, width, annotationHeight + base.size.height, annotationHeight, fits = false)
         }
@@ -371,8 +379,8 @@ private fun measureReaderRuby(ruby: ReaderRuby, style: TextStyle, measurer: Text
 
 /** A shaping window, not an admission cap: every unconsumed character enters a later native fragment. */
 private inline fun forEachRubyNativeFragment(text: AnnotatedString, style: TextStyle, measurer: TextMeasurer,
-    widthPx: Int, heightPx: Int, consume: (Int, Int, TextLayoutResult) -> Unit) {
-    val lineLimit = rubyNativeLineLimit(style, measurer, widthPx, heightPx)
+    lineProbe: ReaderRubyLineProbe, heightPx: Int, consume: (Int, Int, TextLayoutResult) -> Unit) {
+    val lineLimit = lineProbe.limit(style, heightPx)
     val boundaries = if (text.length > 2048) java.text.BreakIterator.getCharacterInstance(java.util.Locale.ROOT)
         .apply { setText(text.text) } else null
     var start = 0
@@ -383,14 +391,13 @@ private inline fun forEachRubyNativeFragment(text: AnnotatedString, style: TextS
             if (windowEnd <= start) windowEnd = boundaries.following(start)
         }
         val window = text.subSequence(start, windowEnd)
-        val layout = measurer.measure(window, style = style, maxLines = lineLimit,
-            constraints = Constraints(maxWidth = widthPx.coerceAtLeast(1)))
+        val layout = measurer.measure(window, style = style, maxLines = lineLimit, constraints = lineProbe.constraints)
         var lastLine = layout.lineCount - 1
         while (lastLine > 0 && layout.getLineBottom(lastLine) > heightPx) lastLine--
         val consumed = layout.getLineEnd(lastLine, visibleEnd = false)
             .coerceAtLeast(Character.charCount(window.text.codePointAt(0))).coerceAtMost(window.length)
         val fitted = if (consumed == window.length) layout else measurer.measure(window.subSequence(0, consumed),
-            style = style, maxLines = lineLimit, constraints = Constraints(maxWidth = widthPx.coerceAtLeast(1)))
+            style = style, maxLines = lineLimit, constraints = lineProbe.constraints)
         consume(start, start + consumed, fitted)
         start += consumed
     }
@@ -399,11 +406,11 @@ private inline fun forEachRubyNativeFragment(text: AnnotatedString, style: TextS
 internal fun readerRubyFragments(richText: ReaderRichText, style: TextStyle, measurer: TextMeasurer,
     widthPx: Int, heightPx: Int): List<ReaderRichText> {
     if (richText.rubies.isEmpty()) return listOf(richText)
-    val nativeLine = measurer.measure("漢", style = style, maxLines = 1,
-        constraints = Constraints(maxWidth = widthPx.coerceAtLeast(1)))
+    val lineProbe = ReaderRubyLineProbe(measurer, Constraints(maxWidth = widthPx.coerceAtLeast(1)))
+    val nativeLine = lineProbe.measure(style)
     val descent = kotlin.math.ceil((nativeLine.size.height - nativeLine.firstBaseline).coerceAtLeast(0f)).toInt()
     val fragmentHeight = (heightPx - descent).coerceAtLeast(1)
-    val measurements = richText.rubies.map { measureReaderRuby(it, style, measurer, widthPx, fragmentHeight) }
+    val measurements = richText.rubies.map { measureReaderRuby(it, style, measurer, lineProbe, fragmentHeight) }
     if (measurements.all { it.fits }) {
         return listOf(richText.withRubyMeasurements(measurements))
     }
@@ -416,7 +423,7 @@ internal fun readerRubyFragments(richText: ReaderRichText, style: TextStyle, mea
             fragments += richText.displayFragment(ruby.displayOffset, ruby.displayOffset + 1, measured, ruby)
         } else {
             for (annotation in ruby.annotations) {
-                forEachRubyNativeFragment(AnnotatedString(annotation.text), rubyAnnotationStyle(style), measurer, widthPx, fragmentHeight) { first, end, layout ->
+                forEachRubyNativeFragment(AnnotatedString(annotation.text), rubyAnnotationStyle(style), measurer, lineProbe, fragmentHeight) { first, end, layout ->
                     val layer = MeasuredReaderRubyAnnotation(layout, 0f, 0f, annotation.sourceIndex, first, end)
                     fragments += richText.rubyFragment(ruby, MeasuredReaderRuby(null, listOf(layer), layout.size.width, layout.size.height, 0),
                         ruby.startCodePoint, ruby.startCodePoint, annotation.startCodePoint, annotation.endCodePoint, annotationOnly = true)
@@ -424,7 +431,7 @@ internal fun readerRubyFragments(richText: ReaderRichText, style: TextStyle, mea
             }
             var sourceCursor = ruby.startCodePoint
             forEachRubyNativeFragment(ruby.base, style.copy(textIndent = androidx.compose.ui.text.style.TextIndent.None),
-                measurer, widthPx, fragmentHeight) { _, _, layout ->
+                measurer, lineProbe, fragmentHeight) { _, _, layout ->
                 val sourceEnd = sourceCursor + layout.layoutInput.text.text.codePointCount(0, layout.layoutInput.text.length)
                 fragments += richText.rubyFragment(ruby, MeasuredReaderRuby(layout, emptyList(), layout.size.width, layout.size.height, 0),
                     sourceCursor, sourceEnd, sourceCursor, sourceEnd, annotationOnly = false)
@@ -473,7 +480,14 @@ internal fun measureReaderText(
         }
     } else end
     val rubies = richText.rubies.filter { it.displayOffset in start until end }
-    val measuredRubies = rubies.map { ruby -> ruby.measured ?: measureReaderRuby(ruby, style, measurer, widthPx, Int.MAX_VALUE) }
+    val constraints = Constraints(maxWidth = widthPx.coerceAtLeast(1))
+    var lineProbe: ReaderRubyLineProbe? = null
+    val measuredRubies = rubies.map { ruby ->
+        ruby.measured ?: run {
+            val probe = lineProbe ?: ReaderRubyLineProbe(measurer, constraints).also { lineProbe = it }
+            measureReaderRuby(ruby, style, measurer, probe, Int.MAX_VALUE)
+        }
+    }
     val placeholders = rubies.mapIndexed { index, ruby ->
         val measured = measuredRubies[index]
         AnnotatedString.Range(Placeholder(
@@ -483,7 +497,6 @@ internal fun measureReaderText(
         ), ruby.displayOffset - start, ruby.displayOffset - start + 1)
     }
     val text = richText.displayText.subSequence(start, textEnd)
-    val constraints = Constraints(maxWidth = widthPx.coerceAtLeast(1))
     var body = measurer.measure(text, style = style, placeholders = placeholders, constraints = constraints)
     if (!readerRubyBoundsFitLines(body, rubies, start)) {
         // Android caches explicit line-height metrics from the first line, before a later tall ruby.
@@ -531,6 +544,11 @@ internal data class ReaderLayoutItem(
     val tableColumnCount: Int = 0,
     val tableCells: List<ReaderRichText>? = null,
     val continuation: Boolean = false,
+    val canonical: Boolean = true,
+    val avatar: Boolean = false,
+    val postGroup: ReaderBlock.Post? = null,
+    val postGroupEnd: Boolean = false,
+    val signature: Boolean = false,
 )
 
 internal fun readerListMarkerWidthPx(item: ReaderLayoutItem, style: TextStyle, measurer: TextMeasurer, density: Density): Int {
@@ -558,8 +576,10 @@ internal fun prepareReaderRubyItems(items: List<ReaderLayoutItem>, bodyStyle: Te
                 readerRubyFragments(cell, bodyStyle.copy(fontWeight = if (row.cells[index].header) FontWeight.SemiBold else bodyStyle.fontWeight),
                     measurer, width, (heightPx - padding * 2).coerceAtLeast(1))
             }
-            repeat(cells.maxOf { it.size }) { part ->
+            val fragmentCount = cells.maxOf { it.size }
+            repeat(fragmentCount) { part ->
                 add(item.copy(key = if (part == 0) item.key else "${item.key}:ruby:$part", continuation = part > 0,
+                    postGroupEnd = item.postGroupEnd && part == fragmentCount - 1,
                     tableCells = cells.mapIndexed { index, fragments -> fragments.getOrNull(part)
                         ?: item.tableCells!![index].let { it.displayFragment(it.displayText.length, it.displayText.length) } }))
             }
@@ -571,18 +591,30 @@ internal fun prepareReaderRubyItems(items: List<ReaderLayoutItem>, bodyStyle: Te
             }
             val quotePadding = if (item.block is ReaderBlock.Quote) with(density) { 16.dp.roundToPx() } else 0
             val width = (widthPx - quotePadding - readerListMarkerWidthPx(item, style, measurer, density)).coerceAtLeast(1)
-            readerRubyFragments(item.richText, style, measurer, width, (heightPx - quotePadding).coerceAtLeast(1)).forEachIndexed { part, richText ->
+            val fragments = readerRubyFragments(item.richText, style, measurer, width, (heightPx - quotePadding).coerceAtLeast(1))
+            fragments.forEachIndexed { part, richText ->
                 add(item.copy(key = if (part == 0) item.key else "${item.key}:ruby:$part", richText = richText,
-                    continuation = part > 0))
+                    continuation = part > 0, postGroupEnd = item.postGroupEnd && part == fragments.lastIndex))
             }
         } else add(item)
     }
 }
 
-internal fun readerLayoutItems(blocks: List<ReaderBlock>): List<ReaderLayoutItem> =
-    ReaderLayoutItemBuilder().build(blocks)
+internal fun readerLayoutItems(
+    blocks: List<ReaderBlock>,
+    showPostHeaders: Boolean = true,
+    postPresentation: List<ForumPostPresentation> = emptyList(),
+    avatarLabel: String = "",
+    signatureLabel: String = "",
+): List<ReaderLayoutItem> = ReaderLayoutItemBuilder(showPostHeaders, postPresentation, avatarLabel, signatureLabel).build(blocks)
 
-private class ReaderLayoutItemBuilder {
+private class ReaderLayoutItemBuilder(
+    private val showPostHeaders: Boolean,
+    postPresentation: List<ForumPostPresentation>,
+    private val avatarLabel: String,
+    private val signatureLabel: String,
+) {
+    private val presentation = postPresentation.associateBy { it.postId }
     private val items = ArrayList<ReaderLayoutItem>()
 
     fun build(blocks: List<ReaderBlock>): List<ReaderLayoutItem> {
@@ -630,26 +662,59 @@ private class ReaderLayoutItemBuilder {
                     rootCodePointStart = rootCodePointStart,
                     kind = ReaderLayoutItemKind.NOTE_HEADER,
                     richText = ReaderRichText.create(header, emptyList()),
+                    canonical = false,
                 )
                 addNestedBlocks(block.blocks, rootBlockIndex, rootCodePointStart, listDepth)
             }
             is ReaderBlock.Post -> {
-                val metadata = buildList {
-                    add("#${block.postId}")
-                    block.floor?.let { add("$it 楼") }
-                    (block.authorName ?: block.authorId)?.let(::add)
-                    block.createdAt?.let(::add)
-                    block.replyToPostId?.let { add("回复 $it") }
-                }.joinToString(" · ")
-                items += ReaderLayoutItem(
-                    key = "${block.blockId}:post-header",
-                    rootBlockIndex = rootBlockIndex,
-                    block = block,
-                    rootCodePointStart = rootCodePointStart,
-                    kind = ReaderLayoutItemKind.POST_HEADER,
-                    richText = ReaderRichText.create(metadata, emptyList()),
-                )
+                val groupStart = items.size
+                if (showPostHeaders) {
+                    val metadata = buildList {
+                        add(block.authorName ?: block.authorId ?: "#${block.postId}")
+                        block.floor?.let { add("$it 楼") }
+                        block.createdAt?.let { add(formatReaderPostTimestamp(it)) }
+                        block.replyToPostId?.let { add("回复 $it") }
+                    }.joinToString(" · ")
+                    items += ReaderLayoutItem(
+                        key = "${block.blockId}:post-header",
+                        rootBlockIndex = rootBlockIndex,
+                        block = block,
+                        rootCodePointStart = rootCodePointStart,
+                        kind = ReaderLayoutItemKind.POST_HEADER,
+                        richText = ReaderRichText.create(metadata, emptyList()),
+                        canonical = false,
+                    )
+                }
+                val decoration = presentation[block.postId]
+                val avatarUrl = decoration?.avatarUrl
+                if (showPostHeaders && avatarUrl != null) {
+                    val image = ReaderBlock.Image(forumDecorationImageId(block.postId),
+                        ReaderResourceRef.RemoteHttps(avatarUrl, decoration.avatarPurpose),
+                        altText = "$avatarLabel · ${block.authorName ?: block.authorId ?: block.postId}")
+                    items += ReaderLayoutItem("${block.blockId}:avatar", rootBlockIndex, image, rootCodePointStart,
+                        ReaderLayoutItemKind.CONTENT, null, canonical = false, avatar = true)
+                }
                 addNestedBlocks(block.blocks, rootBlockIndex, rootCodePointStart, listDepth)
+                if (showPostHeaders && !decoration?.signature.isNullOrEmpty()) {
+                    val text = block.canonicalAnchorText()
+                    val end = rootCodePointStart + text.codePointCount(0, text.length)
+                    items += ReaderLayoutItem("${block.blockId}:signature-header", rootBlockIndex, block, end,
+                        ReaderLayoutItemKind.POST_HEADER, ReaderRichText.create(signatureLabel, emptyList()), canonical = false, signature = true)
+                    val first = items.size
+                    addNestedBlocks(requireNotNull(decoration?.signature), rootBlockIndex, end, listDepth)
+                    for (index in first until items.size) {
+                        val item = items[index]
+                        val image = item.block as? ReaderBlock.Image
+                        items[index] = item.copy(key = "${block.blockId}:signature:${item.key}",
+                            block = image?.copy(blockId = forumDecorationImageId(block.postId, image.blockId)) ?: item.block,
+                            rootCodePointStart = end, canonical = false, signature = true)
+                    }
+                }
+                if (showPostHeaders) {
+                    for (index in groupStart until items.size) {
+                        items[index] = items[index].copy(postGroup = block, postGroupEnd = index == items.lastIndex)
+                    }
+                }
             }
             is ReaderBlock.Table -> {
                 val columnCount = block.rows.maxOf { it.cells.size }
@@ -704,4 +769,15 @@ private fun ReaderBlock.readerRichText(): ReaderRichText? = when (this) {
     is ReaderBlock.Quote -> ReaderRichText.create(canonicalAnchorText(), spans)
     is ReaderBlock.Unsupported -> ReaderRichText.create(visibleText, emptyList())
     else -> null
+}
+
+private val READER_POST_TIMESTAMP_FORMATTER =
+    java.time.format.DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm", java.util.Locale.CHINA)
+
+private fun formatReaderPostTimestamp(raw: String): String = try {
+    java.time.OffsetDateTime.parse(raw)
+        .atZoneSameInstant(java.time.ZoneId.systemDefault())
+        .format(READER_POST_TIMESTAMP_FORMATTER)
+} catch (_: Exception) {
+    raw
 }
