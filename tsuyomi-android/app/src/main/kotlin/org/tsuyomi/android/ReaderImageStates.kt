@@ -21,7 +21,7 @@ internal class ReaderImageStates {
         return key in values
     }
 
-    fun put(key: String, state: CoverUiState) {
+    fun put(key: String, state: CoverUiState, onEvicted: (String) -> Unit = {}) {
         sizes.remove(key)?.let { bytes -= it }
         val bitmap = when (state) {
             is CoverUiState.Ready -> state.bitmap
@@ -39,6 +39,7 @@ internal class ReaderImageStates {
                 bytes -= oldest.value
                 next = next - oldest.key
                 iterator.remove()
+                onEvicted(oldest.key)
             }
         }
         values = next

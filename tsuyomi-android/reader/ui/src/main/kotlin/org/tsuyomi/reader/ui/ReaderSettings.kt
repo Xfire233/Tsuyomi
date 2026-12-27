@@ -7,7 +7,6 @@ package org.tsuyomi.reader.ui
 import androidx.activity.compose.BackHandler
 import org.tsuyomi.core.display.displayGrayscaleLayer
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.border
@@ -20,6 +19,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -43,7 +43,9 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -58,16 +60,21 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.input.TextFieldValue
+import org.tsuyomi.core.ui.theme.accentContainer
+import org.tsuyomi.core.ui.theme.accentContainerBorder
+import org.tsuyomi.core.ui.theme.onAccentContainer
 import org.tsuyomi.core.ui.components.tsuyomiAnimateContentSize
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.toggleableState
 import androidx.compose.ui.state.ToggleableState
@@ -86,13 +93,13 @@ import org.tsuyomi.core.ui.components.parseReaderHexColor
 import org.tsuyomi.core.ui.components.TsuyomiActionChip
 import org.tsuyomi.core.ui.components.TsuyomiButton
 import org.tsuyomi.core.ui.components.TsuyomiButtonStyle
+import org.tsuyomi.core.ui.components.TsuyomiInWindowBottomSheet
+import org.tsuyomi.core.ui.components.TsuyomiInWindowSheetController
 import org.tsuyomi.core.ui.components.TsuyomiSwitchVisual
-import org.tsuyomi.core.ui.components.TsuyomiModalSheet
 import org.tsuyomi.core.ui.components.TsuyomiSlider
 import org.tsuyomi.core.ui.components.TsuyomiTextField
 import org.tsuyomi.core.ui.components.TsuyomiVisibility
 import org.tsuyomi.core.ui.components.TsuyomiVisibilityEdge
-import org.tsuyomi.core.ui.components.rememberTsuyomiModalSheetController
 import org.tsuyomi.core.ui.components.TsuyomiToggleChip
 import org.tsuyomi.core.ui.components.TsuyomiMeasuredPager
 import org.tsuyomi.core.ui.components.TsuyomiMeasuredPagerState
@@ -121,29 +128,18 @@ private enum class ReaderSettingsProject(
 private class ReaderSettingsPagerStates(
     val projects: TsuyomiMeasuredPagerState,
     private val controls: Map<ReaderSettingsProject, TsuyomiMeasuredPagerState>,
-    val foregroundDraft: MutableState<TextFieldValue>,
-    val backgroundDraft: MutableState<TextFieldValue>,
 ) {
     fun controls(project: ReaderSettingsProject): TsuyomiMeasuredPagerState = controls.getValue(project)
 }
 
 @Composable
-private fun rememberReaderSettingsPagerStates(
-    foregroundColor: String?,
-    backgroundColor: String?,
-): ReaderSettingsPagerStates {
+private fun rememberReaderSettingsPagerStates(): ReaderSettingsPagerStates {
     val projects = rememberTsuyomiMeasuredPagerState(ReaderSettingsProject.TYPOGRAPHY.key)
     val typography = rememberTsuyomiMeasuredPagerState()
     val page = rememberTsuyomiMeasuredPagerState()
     val navigation = rememberTsuyomiMeasuredPagerState()
     val device = rememberTsuyomiMeasuredPagerState()
-    val foregroundDraft = rememberSaveable(foregroundColor, stateSaver = TextFieldValue.Saver) {
-        mutableStateOf(TextFieldValue(foregroundColor.orEmpty()))
-    }
-    val backgroundDraft = rememberSaveable(backgroundColor, stateSaver = TextFieldValue.Saver) {
-        mutableStateOf(TextFieldValue(backgroundColor.orEmpty()))
-    }
-    return remember(projects, typography, page, navigation, device, foregroundDraft, backgroundDraft) {
+    return remember(projects, typography, page, navigation, device) {
         ReaderSettingsPagerStates(
             projects,
             mapOf(
@@ -152,8 +148,6 @@ private fun rememberReaderSettingsPagerStates(
                 ReaderSettingsProject.NAVIGATION to navigation,
                 ReaderSettingsProject.DEVICE to device,
             ),
-            foregroundDraft,
-            backgroundDraft,
         )
     }
 }
@@ -183,14 +177,15 @@ internal fun ReaderSettingsSheet(
     onAction: (ReaderSettingsAction) -> Unit,
     onFollowGlobalFlow: () -> Unit,
     onDismiss: () -> Unit,
+    replySetting: (@Composable () -> Unit)? = null,
 ) {
-    val selectedProject = key(settingsIdentity) {
-        rememberSaveable { mutableStateOf(ReaderSettingsProject.TYPOGRAPHY) }
-    }
-    val pagerStates = key(settingsIdentity) {
-        rememberReaderSettingsPagerStates(state.foregroundColor, state.backgroundColor)
-    }
+    val foregroundDraft = key(settingsIdentity) { rememberColorDraft(state.foregroundColor) }
+    val backgroundDraft = key(settingsIdentity) { rememberColorDraft(state.backgroundColor) }
     if (LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK) {
+        val selectedProject = key(settingsIdentity) {
+            rememberSaveable { mutableStateOf(ReaderSettingsProject.TYPOGRAPHY) }
+        }
+        val pagerStates = key(settingsIdentity) { rememberReaderSettingsPagerStates() }
         Dialog(onDismissRequest = onDismiss, properties = DialogProperties(
             usePlatformDefaultWidth = false,
             decorFitsSystemWindows = false,
@@ -198,15 +193,15 @@ internal fun ReaderSettingsSheet(
             Surface(Modifier.fillMaxSize().testTag("reader-settings-page").displayGrayscaleLayer()) {
                 Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
                     TsuyomiTopBar(title = stringResource(R.string.reader_all_settings), onNavigateUp = onDismiss)
-                    ReaderSettingsContent(
+                    ReaderEInkSettingsContent(
                         state = state,
                         effectiveFlow = effectiveFlow,
-                        dualPageEligible = dualPageEligible,
                         hasFlowOverride = hasFlowOverride,
+                        replySetting = replySetting,
                         onAction = onAction,
                         onFollowGlobalFlow = onFollowGlobalFlow,
-                        expanded = true,
-                        onOpenExpanded = {},
+                        foregroundDraft = foregroundDraft,
+                        backgroundDraft = backgroundDraft,
                         selectedProject = selectedProject.value,
                         onSelectProject = { selectedProject.value = it },
                         pagerStates = pagerStates,
@@ -217,31 +212,18 @@ internal fun ReaderSettingsSheet(
         }
         return
     }
-    val scope = rememberCoroutineScope()
-    val controller = rememberTsuyomiModalSheetController(
-        allowPartiallyExpanded = true,
-        onExpandedSwipeDismiss = onDismiss,
-    )
-    val latestOnDismiss by rememberUpdatedState(onDismiss)
-
-    fun dismissSheet() {
-        scope.launch {
-            controller.hide()
-            latestOnDismiss()
-        }
+    var expanded by rememberSaveable(settingsIdentity) { mutableStateOf(false) }
+    var expandedVisited by rememberSaveable(settingsIdentity) { mutableStateOf(expanded) }
+    if (expanded && !expandedVisited) expandedVisited = true
+    val sheetController = remember { TsuyomiInWindowSheetController() }
+    BackHandler {
+        if (expanded) expanded = false else sheetController.dismiss()
     }
-
-    fun showExpandedSettings() {
-        scope.launch { controller.expand() }
-    }
-
-    fun showQuickSettings() {
-        scope.launch { controller.partialExpand() }
-    }
-
-    TsuyomiModalSheet(
-        onDismissRequest = { dismissSheet() },
-        controller = controller,
+    TsuyomiInWindowBottomSheet(
+        expanded = expanded,
+        onExpandedChange = { expanded = it },
+        onDismissRequest = onDismiss,
+        controller = sheetController,
         modifier = Modifier.testTag("reader-settings-sheet"),
     ) {
         ReaderSettingsContent(
@@ -249,17 +231,101 @@ internal fun ReaderSettingsSheet(
             effectiveFlow = effectiveFlow,
             dualPageEligible = dualPageEligible,
             hasFlowOverride = hasFlowOverride,
+            replySetting = replySetting,
             onAction = onAction,
             onFollowGlobalFlow = onFollowGlobalFlow,
-            expanded = controller.targetExpanded,
-            onOpenExpanded = { showExpandedSettings() },
-            selectedProject = selectedProject.value,
-            onSelectProject = { selectedProject.value = it },
-            pagerStates = pagerStates,
-            modifier = Modifier.fillMaxWidth().fillMaxHeight().testTag("reader-settings-content"),
+            expanded = expanded,
+            expandedVisited = expandedVisited,
+            onOpenExpanded = { expanded = true },
+            foregroundDraft = foregroundDraft,
+            backgroundDraft = backgroundDraft,
+            modifier = Modifier.fillMaxWidth().weight(1f, fill = expanded).testTag("reader-settings-content"),
         )
-        BackHandler {
-            if (controller.targetExpanded) showQuickSettings() else dismissSheet()
+    }
+}
+
+@Composable
+private fun rememberColorDraft(color: String?) = rememberSaveable(color, stateSaver = TextFieldValue.Saver) {
+    mutableStateOf(TextFieldValue(color.orEmpty()))
+}
+
+@Composable
+private fun ReaderEInkSettingsContent(
+    state: ReaderSettingsUiState,
+    effectiveFlow: ReaderFlow,
+    hasFlowOverride: Boolean,
+    replySetting: (@Composable () -> Unit)?,
+    onAction: (ReaderSettingsAction) -> Unit,
+    onFollowGlobalFlow: () -> Unit,
+    foregroundDraft: MutableState<TextFieldValue>,
+    backgroundDraft: MutableState<TextFieldValue>,
+    selectedProject: ReaderSettingsProject,
+    onSelectProject: (ReaderSettingsProject) -> Unit,
+    pagerStates: ReaderSettingsPagerStates,
+    modifier: Modifier,
+) {
+    val navigationWidth = readerNavigationWidth(ReaderSettingsProject.entries.map { stringResource(it.labelResource) })
+    val controlKeys = remember(selectedProject, hasFlowOverride, replySetting != null) {
+        if (selectedProject != ReaderSettingsProject.PAGE) selectedProject.controlKeys else buildList {
+            addAll(selectedProject.controlKeys)
+            if (hasFlowOverride) add("follow-global")
+            if (replySetting != null) add("forum-replies")
+        }
+    }
+    Row(
+        modifier.fillMaxSize().padding(horizontal = TsuyomiSpacing.Md, vertical = TsuyomiSpacing.Sm)
+            .testTag("reader-eink-settings-content"),
+        horizontalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Md),
+    ) {
+        TsuyomiMeasuredPager(
+            itemCount = ReaderSettingsProject.entries.size,
+            itemKey = { ReaderSettingsProject.entries[it].key },
+            itemContent = { index ->
+                val project = ReaderSettingsProject.entries[index]
+                val selected = selectedProject == project
+                TsuyomiButton(
+                    text = stringResource(project.labelResource),
+                    onClick = { onSelectProject(project) },
+                    modifier = Modifier.fillMaxWidth()
+                        .semantics {
+                            this.selected = selected
+                            stateDescription = if (selected) "当前设置项目" else "打开设置项目"
+                        }
+                        .testTag("reader-eink-project-${project.name.lowercase(Locale.ROOT)}"),
+                    style = if (selected) TsuyomiButtonStyle.PRIMARY else TsuyomiButtonStyle.SECONDARY,
+                    contentPadding = PaddingValues(horizontal = TsuyomiSpacing.Sm, vertical = TsuyomiSpacing.Sm),
+                )
+            },
+            state = pagerStates.projects,
+            verticalSpacing = TsuyomiSpacing.Sm,
+            modifier = Modifier.width(navigationWidth).fillMaxHeight()
+                .testTag("reader-eink-settings-navigation"),
+        )
+        Column(
+            Modifier.weight(1f).fillMaxHeight().testTag("reader-eink-project-content"),
+            verticalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Xs),
+        ) {
+            Text(stringResource(selectedProject.labelResource), style = MaterialTheme.typography.titleMedium)
+            HorizontalDivider()
+            TsuyomiMeasuredPager(
+                itemCount = controlKeys.size,
+                itemKey = { controlKeys[it] },
+                itemContent = { index ->
+                    if (controlKeys[index] == "forum-replies") replySetting?.invoke()
+                    else ReaderEInkSettingsControl(
+                        key = controlKeys[index],
+                        state = state,
+                        effectiveFlow = effectiveFlow,
+                        onAction = onAction,
+                        onFollowGlobalFlow = onFollowGlobalFlow,
+                        foregroundDraft = foregroundDraft,
+                        backgroundDraft = backgroundDraft,
+                    )
+                },
+                modifier = Modifier.fillMaxWidth().weight(1f).testTag("reader-eink-setting-controls"),
+                state = pagerStates.controls(selectedProject),
+                verticalSpacing = TsuyomiSpacing.Md,
+            )
         }
     }
 }
@@ -270,118 +336,55 @@ private fun ReaderSettingsContent(
     effectiveFlow: ReaderFlow,
     dualPageEligible: Boolean,
     hasFlowOverride: Boolean,
+    replySetting: (@Composable () -> Unit)?,
     onAction: (ReaderSettingsAction) -> Unit,
     onFollowGlobalFlow: () -> Unit,
     expanded: Boolean,
+    expandedVisited: Boolean,
     onOpenExpanded: () -> Unit,
-    selectedProject: ReaderSettingsProject,
-    onSelectProject: (ReaderSettingsProject) -> Unit,
-    pagerStates: ReaderSettingsPagerStates,
+    foregroundDraft: MutableState<TextFieldValue>,
+    backgroundDraft: MutableState<TextFieldValue>,
     modifier: Modifier,
 ) {
-    if (LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK) {
-        val navigationWidth = readerNavigationWidth(ReaderSettingsProject.entries.map { stringResource(it.labelResource) })
-        val controlKeys = remember(selectedProject, hasFlowOverride) {
-            if (selectedProject == ReaderSettingsProject.PAGE && hasFlowOverride) {
-                selectedProject.controlKeys + "follow-global"
-            } else {
-                selectedProject.controlKeys
-            }
-        }
-        Row(
-            modifier.fillMaxSize().padding(horizontal = TsuyomiSpacing.Md, vertical = TsuyomiSpacing.Sm)
-                .testTag("reader-eink-settings-content"),
-            horizontalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Md),
-        ) {
-            TsuyomiMeasuredPager(
-                itemCount = ReaderSettingsProject.entries.size,
-                itemKey = { ReaderSettingsProject.entries[it].key },
-                itemContent = { index ->
-                    val project = ReaderSettingsProject.entries[index]
-                    val selected = selectedProject == project
-                    TsuyomiButton(
-                        text = stringResource(project.labelResource),
-                        onClick = { onSelectProject(project) },
-                        modifier = Modifier.fillMaxWidth()
-                            .semantics {
-                                this.selected = selected
-                                stateDescription = if (selected) "当前设置项目" else "打开设置项目"
-                            }
-                            .testTag("reader-eink-project-${project.name.lowercase(Locale.ROOT)}"),
-                        style = if (selected) TsuyomiButtonStyle.PRIMARY else TsuyomiButtonStyle.SECONDARY,
-                        contentPadding = PaddingValues(horizontal = TsuyomiSpacing.Sm, vertical = TsuyomiSpacing.Sm),
-                    )
-                },
-                state = pagerStates.projects,
-                verticalSpacing = TsuyomiSpacing.Sm,
-                modifier = Modifier.width(navigationWidth).fillMaxHeight()
-                    .testTag("reader-eink-settings-navigation"),
-            )
-            Column(
-                Modifier.weight(1f).fillMaxHeight().testTag("reader-eink-project-content"),
-                verticalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Xs),
-            ) {
-                Text(stringResource(selectedProject.labelResource), style = MaterialTheme.typography.titleMedium)
-                HorizontalDivider()
-                TsuyomiMeasuredPager(
-                    itemCount = controlKeys.size,
-                    itemKey = { controlKeys[it] },
-                    itemContent = { index ->
-                        ReaderEInkSettingsControl(
-                            key = controlKeys[index],
-                            state = state,
-                            effectiveFlow = effectiveFlow,
-                            onAction = onAction,
-                            onFollowGlobalFlow = onFollowGlobalFlow,
-                            foregroundDraft = pagerStates.foregroundDraft,
-                            backgroundDraft = pagerStates.backgroundDraft,
-                        )
-                    },
-                    modifier = Modifier.fillMaxWidth().weight(1f).testTag("reader-eink-setting-controls"),
-                    state = pagerStates.controls(selectedProject),
-                    verticalSpacing = TsuyomiSpacing.Md,
-                )
-            }
-        }
-        return
-    }
-    BoxWithConstraints(modifier) {
-        val quickScrollState = rememberScrollState()
-        val fullScrollState = rememberScrollState()
-        val scrollState = if (expanded) fullScrollState else quickScrollState
+    val quickScrollState = rememberScrollState()
+    val fullScrollState = if (expanded || expandedVisited) rememberScrollState() else null
+    val scrollState = if (expanded) requireNotNull(fullScrollState) else quickScrollState
+    Box(modifier) {
         Column(
             Modifier
                 .fillMaxWidth()
-                .height(if (expanded) maxHeight else maxHeight / 2)
+                .then(if (expanded) Modifier.fillMaxHeight() else Modifier.wrapContentHeight())
                 .padding(horizontal = TsuyomiSpacing.Lg)
                 .padding(bottom = TsuyomiSpacing.Md),
         ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(1f)
+                    .weight(1f, fill = expanded)
                     .verticalScroll(scrollState)
                     .testTag(if (expanded) "reader-full-settings-scroll" else "reader-quick-settings-scroll"),
                 verticalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Xs),
             ) {
-                TsuyomiVisibility(
-                    visible = expanded,
-                    enterFrom = TsuyomiVisibilityEdge.TOP,
-                    exitTo = TsuyomiVisibilityEdge.TOP,
-                ) {
-                    Column(
-                        modifier = Modifier.testTag("reader-full-settings-typography"),
-                        verticalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Sm),
+                if (expandedVisited) {
+                    TsuyomiVisibility(
+                        visible = expanded,
+                        enterFrom = TsuyomiVisibilityEdge.TOP,
+                        exitTo = TsuyomiVisibilityEdge.TOP,
                     ) {
-                        Text(stringResource(R.string.reader_typography_group), style = MaterialTheme.typography.titleMedium)
-                        HorizontalDivider()
-                        ReaderTypographyControls(
-                            state = state,
-                            expanded = true,
-                            onAction = onAction,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                        ReaderTypographyDetails(state, onAction)
+                        Column(
+                            modifier = Modifier.testTag("reader-full-settings-typography"),
+                            verticalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Sm),
+                        ) {
+                            Text(stringResource(R.string.reader_typography_group), style = MaterialTheme.typography.titleMedium)
+                            HorizontalDivider()
+                            ReaderTypographyControls(
+                                state = state,
+                                expanded = true,
+                                onAction = onAction,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            ReaderTypographyDetails(state, onAction)
+                        }
                     }
                 }
                 TsuyomiVisibility(
@@ -424,22 +427,25 @@ private fun ReaderSettingsContent(
                         }
                     }
                 }
-                TsuyomiVisibility(
-                    visible = expanded,
-                    enterFrom = TsuyomiVisibilityEdge.BOTTOM,
-                    exitTo = TsuyomiVisibilityEdge.BOTTOM,
-                ) {
-                    Column(verticalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Xs)) {
-                        ReaderFullSettings(
-                            state = state,
-                            effectiveFlow = effectiveFlow,
-                            hasFlowOverride = hasFlowOverride,
-                            onAction = onAction,
-                            onFollowGlobalFlow = onFollowGlobalFlow,
-                            foregroundDraft = pagerStates.foregroundDraft,
-                            backgroundDraft = pagerStates.backgroundDraft,
-                        )
-                        Spacer(Modifier.height(TsuyomiSpacing.Lg))
+                if (expandedVisited) {
+                    TsuyomiVisibility(
+                        visible = expanded,
+                        enterFrom = TsuyomiVisibilityEdge.BOTTOM,
+                        exitTo = TsuyomiVisibilityEdge.BOTTOM,
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Xs)) {
+                            ReaderFullSettings(
+                                state = state,
+                                effectiveFlow = effectiveFlow,
+                                hasFlowOverride = hasFlowOverride,
+                                replySetting = replySetting,
+                                onAction = onAction,
+                                onFollowGlobalFlow = onFollowGlobalFlow,
+                                foregroundDraft = foregroundDraft,
+                                backgroundDraft = backgroundDraft,
+                            )
+                            Spacer(Modifier.height(TsuyomiSpacing.Lg))
+                        }
                     }
                 }
             }
@@ -623,7 +629,7 @@ private fun ReaderTypographyControls(
 ) {
     val compact = !expanded && LocalDensity.current.fontScale <= 1.3f
     Column(
-        modifier = modifier.tsuyomiAnimateContentSize().testTag("reader-typography-controls"),
+        modifier = modifier.testTag("reader-typography-controls"),
         verticalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Xs),
     ) {
         ReaderSliderSetting(
@@ -730,29 +736,42 @@ private fun QuickTogglePill(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    TsuyomiToggleChip(
-        text = text,
-        selected = selected,
-        stateDescription = if (selected) "已开启" else "已关闭",
-        onClick = onClick,
-        compact = true,
-        fillWidth = true,
-        modifier = modifier,
-        labelContent = {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                androidx.compose.material3.Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    modifier = Modifier.size(16.dp),
-                )
-                Text(text = text, style = MaterialTheme.typography.labelMedium, maxLines = 1, softWrap = false)
+    val scheme = MaterialTheme.colorScheme
+    val shape = RoundedCornerShape(8.dp)
+    val stateText = if (selected) "已开启" else "已关闭"
+    val container = if (selected) scheme.accentContainer else Color.Transparent
+    val borderColor = if (selected) scheme.accentContainerBorder else scheme.outlineVariant
+    val contentColor = if (selected) scheme.onAccentContainer else scheme.onSurfaceVariant
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 40.dp)
+            .clip(shape)
+            .background(container, shape)
+            .border(if (selected) 1.5.dp else 1.dp, borderColor, shape)
+            .clickable(role = Role.Checkbox, onClick = onClick)
+            .semantics {
+                this.selected = selected
+                this.stateDescription = stateText
             }
-        },
-    )
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            modifier = Modifier.size(16.dp),
+            tint = contentColor,
+        )
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelMedium,
+            color = contentColor,
+            maxLines = 1,
+            softWrap = false,
+        )
+    }
 }
 
 @Composable
@@ -760,6 +779,7 @@ private fun ReaderFullSettings(
     state: ReaderSettingsUiState,
     effectiveFlow: ReaderFlow,
     hasFlowOverride: Boolean,
+    replySetting: (@Composable () -> Unit)?,
     onAction: (ReaderSettingsAction) -> Unit,
     onFollowGlobalFlow: () -> Unit,
     foregroundDraft: MutableState<TextFieldValue>,
@@ -890,6 +910,7 @@ private fun ReaderFullSettings(
                     onForegroundDraftAction = { onAction(ReaderSettingsAction.ForegroundColor(it)) },
                 )
             }
+            replySetting?.invoke()
         }
         ReaderSettingsSection(stringResource(R.string.reader_navigation_group)) {
             ReaderSwitchSetting(
@@ -1139,7 +1160,7 @@ private fun ReaderSliderSetting(
 ) {
     val tag = if (eInk) eInkTag?.let { "$it-slider" } else sliderTag
     val sliderModifier = if (tag == null) Modifier else Modifier.testTag(tag)
-    Column(Modifier.fillMaxWidth().tsuyomiAnimateContentSize()) {
+    Column(Modifier.fillMaxWidth()) {
         if (compact) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(label, Modifier.widthIn(min = 56.dp, max = 72.dp), style = MaterialTheme.typography.bodyMedium, maxLines = 1)

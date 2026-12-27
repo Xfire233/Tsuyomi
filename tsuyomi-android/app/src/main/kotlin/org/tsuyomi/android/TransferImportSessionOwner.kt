@@ -46,9 +46,26 @@ import org.tsuyomi.shared.backup.TransferCodec
 
 @Stable
 internal class TransferPresentationState {
-    var state: TransferUiState by mutableStateOf(TransferUiState.Idle)
+    internal val startupGate = kotlinx.coroutines.CompletableDeferred<Unit>()
+    private var _state by mutableStateOf<TransferUiState>(TransferUiState.Idle)
+    var state: TransferUiState
+        get() = _state
+        set(value) {
+            _state = value
+            if (value !is TransferUiState.Idle && value !is TransferUiState.Recovery) {
+                startupGate.complete(Unit)
+            }
+        }
     var recoveryReady: Boolean by mutableStateOf(false)
-    var isolationReady: Boolean by mutableStateOf(false)
+    @Volatile
+    var isolationMutated: Boolean = false
+    private var _isolationReady by mutableStateOf(false)
+    var isolationReady: Boolean
+        get() = _isolationReady
+        set(value) {
+            _isolationReady = value
+            if (value) startupGate.complete(Unit)
+        }
 }
 
 internal class TransferImportSessionOwner(
@@ -83,24 +100,30 @@ internal class TransferImportSessionOwner(
         recoverCurrentImport()
     }
 
-    /** Scope discovery finishes before normal mutation surfaces open, not after recovery finishes. */
-    suspend fun identifyPendingImport(explicitRetry: Boolean = false) {
-        val session = repository.pending()
-        val preferenceSession = session?.takeIf { it.status == ImportSessionStatus.PREPARED || it.status == ImportSessionStatus.ROOM_APPLIED }
-        preferences?.releaseOrphanedImport(preferenceSession?.id, preferenceSession?.planDigest)
-        sweepOrphanedJournals(session)
-        if (session != null && JSONObject(session.preferencePatchJson).optInt("isolationVersion") == 1) {
+    /** Rows and preference receipts published with the journal isolate only the affected
+     * objects. A legacy PREPARED plan must establish its actual scope before opening reads. */
+    private suspend fun identifyPendingImport(session: ImportSession, explicitRetry: Boolean): ConfirmedImport? {
+        presentation.isolationMutated = true
+        val preferencesPending = session.status == ImportSessionStatus.PREPARED || session.status == ImportSessionStatus.ROOM_APPLIED
+        preferences?.releaseOrphanedImport(session.id.takeIf { preferencesPending }, session.planDigest.takeIf { preferencesPending })
+        if (JSONObject(session.preferencePatchJson).optInt("isolationVersion") == 1 || !preferencesPending) {
             presentation.isolationReady = true
         }
-        if (session != null && session.status in setOf(ImportSessionStatus.PREPARED, ImportSessionStatus.ROOM_APPLIED)) {
+        sweepOrphanedJournals(session)
+        if (session.status == ImportSessionStatus.ABORTED_CLEANUP_PENDING) return null
+        val confirmed = withContext(Dispatchers.IO) {
             val file = checkedPlanFile(session.normalizedPlanPath)
-            val bytes = withContext(Dispatchers.IO) { file.readBytes() }
-            require(TransferCodec.digest(bytes) == session.planDigest)
-            val plan = ImportPlanCodec.decode(bytes).getOrThrow()
-            repository.restoreIsolation(session, plan)
+            val bytes = file.readBytes()
+            require(TransferCodec.digest(bytes) == session.planDigest) { "Normalized plan digest mismatch" }
+            ConfirmedImport(session.id, session.planDigest, ImportPlanCodec.decode(bytes).getOrThrow(), file)
+        }
+        if (preferencesPending) {
+            val plan = confirmed.plan
+            if (session.status == ImportSessionStatus.PREPARED) repository.restoreIsolation(session, plan)
             preferences?.beginImport(session.id, session.planDigest, plan.readerPreferences, plan.forceManualEInk, recovering = !explicitRetry)
         }
         presentation.isolationReady = true
+        return confirmed
     }
 
     suspend fun retryRecovery() {
@@ -339,21 +362,31 @@ internal class TransferImportSessionOwner(
     }
 
     private suspend fun recoverCurrentImport(explicitRetry: Boolean = false) {
-        val pending = repository.pending()
+        val pending = withContext(Dispatchers.IO) { repository.pending() }
         if (pending == null) {
-            preferences?.releaseOrphanedImport(null, null)
+            withContext(Dispatchers.IO) {
+                preferences?.releaseOrphanedImport(null, null)
+            }
+            withContext(Dispatchers.Main.immediate) {
+                presentation.isolationReady = true
+            }
             sweepOrphanedJournals(null)
-            presentation.isolationReady = true
-            presentation.recoveryReady = true
-            if (presentation.state is TransferUiState.Recovery || presentation.state is TransferUiState.RecoveryFailure) {
-                presentation.state = TransferUiState.Idle
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            withContext(Dispatchers.Main.immediate) {
+                presentation.recoveryReady = true
+                if (presentation.state is TransferUiState.Recovery || presentation.state is TransferUiState.RecoveryFailure) {
+                    presentation.state = TransferUiState.Idle
+                }
             }
             return
         }
-        presentation.state = TransferUiState.Recovery(appContext.getString(R.string.transfer_recovery_working))
+        withContext(Dispatchers.Main.immediate) {
+            presentation.state = TransferUiState.Recovery(appContext.getString(R.string.transfer_recovery_working))
+        }
         try {
-            identifyPendingImport(explicitRetry)
-            resume(pending)
+            val confirmed = identifyPendingImport(pending, explicitRetry)
+            resume(pending, confirmed)
+            kotlinx.coroutines.currentCoroutineContext().ensureActive()
             presentation.recoveryReady = true
             if (presentation.state is TransferUiState.Recovery) presentation.state = TransferUiState.Idle
         } catch (cancelled: CancellationException) {
@@ -379,17 +412,14 @@ internal class TransferImportSessionOwner(
         )
     }
 
-    private suspend fun resume(session: ImportSession) {
+    private suspend fun resume(session: ImportSession, confirmed: ConfirmedImport?) {
         if (session.status == ImportSessionStatus.ABORTED_CLEANUP_PENDING) {
             val file = checkedPlanPath(session.normalizedPlanPath)
             preferences?.abandonImport(session.id, session.planDigest)
             check(cleanupAborted(session, file))
             return
         }
-        val file = checkedPlanFile(session.normalizedPlanPath)
-        val bytes = withContext(Dispatchers.IO) { file.readBytes() }
-        require(TransferCodec.digest(bytes) == session.planDigest) { "Normalized plan digest mismatch" }
-        val plan = ImportPlanCodec.decode(bytes).getOrThrow()
+        val (_, _, plan, file) = checkNotNull(confirmed)
         when (session.status) {
             ImportSessionStatus.PREPARED -> applyPrepared(session.id, session.planDigest, plan, file)
             ImportSessionStatus.ROOM_APPLIED -> applyPreferencesAndComplete(session.id, session.planDigest, plan, file)
@@ -419,17 +449,19 @@ internal class TransferImportSessionOwner(
 
     private suspend fun applyRestoredPlan(session: ImportSession, plan: ImportPlan, file: File) {
         val restored = restoredPublicationIds(session)
-        val verifiedRestored = plan.books.mapNotNullTo(linkedSetOf()) { book ->
-            val identity = book.identity as? BookIdentity.Local ?: return@mapNotNullTo null
-            if (identity !in restored) return@mapNotNullTo null
-            val metadata = book.localPublication ?: return@mapNotNullTo null
-            val expected = OriginalCatalogState(
-                metadata.format,
-                metadata.originalSha256,
-                metadata.originalSizeBytes,
-                originalAvailable = false,
-            )
-            identity.takeIf { originals().verifyOriginalForTransferRecovery(identity.publicationId, expected) }
+        val verifiedRestored = withContext(Dispatchers.IO) {
+            plan.books.mapNotNullTo(linkedSetOf()) { book ->
+                val identity = book.identity as? BookIdentity.Local ?: return@mapNotNullTo null
+                if (identity !in restored) return@mapNotNullTo null
+                val metadata = book.localPublication ?: return@mapNotNullTo null
+                val expected = OriginalCatalogState(
+                    metadata.format,
+                    metadata.originalSha256,
+                    metadata.originalSizeBytes,
+                    originalAvailable = false,
+                )
+                identity.takeIf { originals().verifyOriginalForTransferRecovery(identity.publicationId, expected) }
+            }
         }
         check(verifiedRestored == restored) { "Prepared transfer originals no longer match reviewed metadata" }
         repository.applyRoomPlan(session.id, session.planDigest, plan, verifiedRestored)

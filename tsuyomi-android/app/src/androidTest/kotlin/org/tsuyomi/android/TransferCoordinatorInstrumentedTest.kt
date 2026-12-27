@@ -540,6 +540,8 @@ class TransferCoordinatorInstrumentedTest {
 
             val failure = fixture.coordinator.state as TransferUiState.RecoveryFailure
             assertFalse(failure.canAbort)
+            assertTrue(fixture.coordinator.isolationReady)
+            assertNull(fixture.coordinator.pendingPreparedPublicationIds())
             assertEquals(ImportSessionStatus.ROOM_APPLIED, fixture.repository.pending()?.status)
         } finally {
             fixture.close()

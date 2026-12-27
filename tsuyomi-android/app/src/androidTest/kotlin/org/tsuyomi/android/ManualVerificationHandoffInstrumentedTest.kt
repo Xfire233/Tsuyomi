@@ -54,6 +54,7 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.assertIsNotDisplayed
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipe
+import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -340,7 +341,7 @@ class ManualVerificationHandoffInstrumentedTest {
             assertAppliedResultsRetained()
 
             // Retain the original already-hidden-IME Status/Back negative control as well.
-            results.performScrollToNode(hasText("搜索完成"))
+            composeRule.onNodeWithText("搜索完成").performScrollTo()
             composeRule.onNodeWithText("搜索完成").performClick()
             waitForComposeText("来源状态")
             composeRule.onNodeWithText("Wenku8 搜索测试：已加载 2 项").assertIsDisplayed()
@@ -1866,11 +1867,18 @@ class ManualVerificationHandoffInstrumentedTest {
 
         composeRule.onNodeWithText("分类").performClick()
         waitForText("按更新")
-        composeRule.onNodeWithContentDescription("题材，展开选项").performClick()
+        val category = composeRule.onNodeWithTag("source-home-book-grid-category")
+        category.performTouchInput { swipeUp() }
+        composeRule.waitUntil(timeoutMillis = 15_000) { Phase2SourceGateway.homeRequestCount() == 4 }
+        val pager = composeRule.onNodeWithTag("source-home-pager")
+        pager.performSemanticsAction(SemanticsActions.Expand)
+        composeRule.onNodeWithContentDescription("题材，展开选项").assertIsDisplayed().performClick()
         waitForText("奇幻")
-        composeRule.onAllNodesWithText("奇幻")[1].performClick()
+        composeRule.onNode(hasText("奇幻") and hasAnyAncestor(hasTestTag("source-home-filter-panel"))).performClick()
+        composeRule.waitUntil(timeoutMillis = 15_000) { Phase2SourceGateway.homeRequestCount() == 5 }
+        category.performTouchInput { swipeUp() }
         composeRule.waitUntil(timeoutMillis = 15_000) { Phase2SourceGateway.homeRequestCount() == 6 }
-
+        pager.performSemanticsAction(SemanticsActions.Expand)
         composeRule.onNodeWithText("推荐").performClick()
         composeRule.onNodeWithTag("source-home-book-grid-recommend").assertIsDisplayed()
         assertEquals(6, Phase2SourceGateway.homeRequestCount())
@@ -1878,7 +1886,8 @@ class ManualVerificationHandoffInstrumentedTest {
         composeRule.onNodeWithTag("source-home-book-grid-category").assertIsDisplayed()
         assertEquals(6, Phase2SourceGateway.homeRequestCount())
 
-        composeRule.onNodeWithTag("source-home-book-1234").performClick()
+        composeRule.onNode(hasTestTag("source-home-book-1234") and
+            hasAnyAncestor(hasTestTag("source-home-book-grid-category"))).assertIsDisplayed().performClick()
         waitForText("简介")
         assertEquals(6, Phase2SourceGateway.homeRequestCount())
         pressBack()

@@ -98,4 +98,47 @@ class SourcePolicyExternalChapterTest {
             h.execution.admitDirectoryChapterResponse(evidence, h.lease, context, projectionResponse("https://source.example/foreign"))
         } }
     }
+
+    @Test fun persistedDirectoryProofAdmitsValidChaptersAndRejectsNonGrantedOriginOrWrongBook() = runBlocking<Unit> {
+        val h = Harness()
+        val persisted = h.directory(complete = true)
+        val evidence = h.execution.admitPersistedDirectoryProof("book", persisted, h.lease) { it.admission() }
+        val context = h.execution.directoryChapterContext("book", h.chapter, h.request, evidence, h.lease)
+        assertEquals(h.request, context.request)
+
+        val historyMatchFailure = runCatching {
+            runBlocking {
+                h.execution.matchesDirectoryHistoryChapter(
+                    "book",
+                    SourceHistoryChapterV1("opaque", "Chapter", h.chapter.url),
+                    h.chapter,
+                    evidence,
+                    h.lease,
+                )
+            }
+        }.exceptionOrNull() as? SourceProjectionException
+        assertEquals(SourceFailureCodeV1.INCOMPLETE, historyMatchFailure?.code)
+
+        val historyAbsenceFailure = runCatching {
+            runBlocking {
+                h.execution.admitHistoryChapterAbsence(
+                    "book",
+                    SourceHistoryChapterV1("missing", "Missing", h.chapter.url),
+                    persisted,
+                    evidence,
+                    h.lease,
+                )
+            }
+        }.exceptionOrNull() as? SourceProjectionException
+        assertEquals(SourceFailureCodeV1.INCOMPLETE, historyAbsenceFailure?.code)
+
+        val evilUrlChapter = h.chapter.copy(url = "https://evil.example/ch1")
+        val evilDir = SourceDirectory(BookIdentity.Remote(projectionSource, "book"), listOf(evilUrlChapter), complete = true)
+        assertThrows(Exception::class.java) {
+            runBlocking { h.execution.admitPersistedDirectoryProof("book", evilDir, h.lease) { it.admission() } }
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            runBlocking { h.execution.admitPersistedDirectoryProof("other-book", persisted, h.lease) { it.admission() } }
+        }
+    }
 }

@@ -21,7 +21,6 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.tsuyomi.shared.librarydomain.LibraryBook
 import org.tsuyomi.shared.librarydomain.LibraryEntry
-import org.tsuyomi.core.database.RemoteAddRequest
 import org.tsuyomi.core.database.RemoteMutationRequest
 import org.tsuyomi.shared.librarydomain.RemoteReconciliationRecord
 import org.tsuyomi.shared.librarydomain.RemoteReconciliationState
@@ -48,6 +47,18 @@ import org.tsuyomi.source.extensionmanager.HxpRemoteOperationPolicy
 import org.tsuyomi.source.extensionmanager.RemoteOperation
 import org.tsuyomi.source.extensionmanager.VerifiedHxpPackage
 
+internal suspend fun <T> commitMirrorPublication(
+    admission: suspend () -> Unit,
+    onCommitted: (T) -> Unit,
+    write: suspend (suspend () -> Unit) -> T,
+): T = commitAdmittedShelfWrite({ checkActive ->
+    write {
+        checkActive()
+        admission()
+        checkActive()
+    }
+}, onCommitted)
+
 internal class SourceRemoteLibraryCoordinator(
     private val context: Context,
     private val library: RoomLibraryRepository,
@@ -60,6 +71,14 @@ internal class SourceRemoteLibraryCoordinator(
     private val credentialStore = VerifiedBrowserSessionStore(context)
     private val remoteAddMutex = Mutex()
     private val remoteRefreshMutex = Mutex()
+    // A return may reuse display rows only across reads of the same committed mirror.
+    @Volatile internal var folderDisplayRevision = Any()
+        private set
+
+    internal fun invalidateFolderDisplay() {
+        folderDisplayRevision = Any()
+    }
+
     private var selectedIdentity: BookIdentity.Remote? = null
     private data class CapturedRemoteClient(
         val active: ActiveSourceSession,
@@ -82,6 +101,9 @@ internal class SourceRemoteLibraryCoordinator(
 
     var selectedLibraryEntry: LibraryEntry? by mutableStateOf(null)
         private set
+    private var entryKnown by mutableStateOf(false)
+    val selectedReadLater: Boolean?
+        get() = if (entryKnown) selectedLibraryEntry?.readLater == true else null
     var selectedBookInLibrary: Boolean by mutableStateOf(false)
         private set
     var selectedBookReconciliation: RemoteReconciliationState? by mutableStateOf(null)
@@ -97,9 +119,13 @@ internal class SourceRemoteLibraryCoordinator(
     var selectedBookMoveWritesRemote: Boolean by mutableStateOf(false)
         private set
 
+    private var selectionRevision = 0L
+
     fun reset() {
+        selectionRevision++
         selectedIdentity = null
         selectedLibraryEntry = null
+        entryKnown = false
         selectedBookInLibrary = false
         selectedBookReconciliation = null
         selectedBookReconciliationOperation = null
@@ -110,8 +136,10 @@ internal class SourceRemoteLibraryCoordinator(
     }
 
     fun beginSelection(identity: BookIdentity.Remote) {
+        selectionRevision++
         selectedIdentity = identity
         selectedLibraryEntry = null
+        entryKnown = false
         selectedBookInLibrary = false
         selectedBookReconciliation = null
         selectedBookReconciliationOperation = null
@@ -132,6 +160,7 @@ internal class SourceRemoteLibraryCoordinator(
         client: SourceFlowSession?,
     ) {
         if (selectedIdentity != summary.identity) return
+        val revision = ++selectionRevision
         val activePackage = active?.packageInfo
         val addPolicy = activePackage?.manifest?.capabilities?.remoteLibrary?.policies?.get(RemoteOperation.ADD)
         val availability = library.sourceAvailability(summary.identity.sourceId)
@@ -150,8 +179,9 @@ internal class SourceRemoteLibraryCoordinator(
         val reconciliation = activePackage?.let { reconciliation(it, summary.identity) }
         val sourceEnabled = library.sourceRemotePolicy(summary.identity.sourceId)?.sourceEnabled == true
         val publishSelection = {
-            if (selectedIdentity == summary.identity) {
+            if (revision == selectionRevision && selectedIdentity == summary.identity) {
                 selectedLibraryEntry = entry
+                entryKnown = true
                 selectedBookAddWritesRemote = addWritesRemote && sourceEnabled
                 selectedBookRemoveWritesRemote = removeWritesRemote && sourceEnabled
                 selectedBookMoveWritesRemote = moveWritesRemote && sourceEnabled
@@ -210,7 +240,7 @@ internal class SourceRemoteLibraryCoordinator(
                     remoteAdmissionFailure(session, favoritesPull = true)?.let {
                         return@snapshotLock RemoteLibrarySnapshotRefreshResult.Failure(it)
                     }
-                    val targetRead = readRemoteTargets(session, favoritesPull = true)
+                    val targetRead = readRemoteTargets(session)
                     val targets = when (targetRead) {
                         is RemoteTargetReadResult.Success -> targetRead.targets
                         RemoteTargetReadResult.Unsupported -> library.remoteMirrorSnapshot(session.sourceId,
@@ -241,7 +271,7 @@ internal class SourceRemoteLibraryCoordinator(
                         return@snapshotLock RemoteLibrarySnapshotRefreshResult.Success(pull.books, emptyList(), membershipComplete = false)
                     }
                     if (pull.membershipComplete) {
-                        try { observeLegacyTraversal(session, normalizeRemoteTargetMembership(pull.books, targets), recovery) }
+                        try { observeLegacyTraversal(session, pull.books, recovery) }
                         catch (error: SourceException) { return@snapshotLock RemoteLibrarySnapshotRefreshResult.Failure(error.diagnostic.safeCode) }
                     }
                     remoteAdmissionFailure(session, favoritesPull = true)?.let {
@@ -344,7 +374,9 @@ internal class SourceRemoteLibraryCoordinator(
             val listed = byId[record.remoteBookId]
             if (record.operation.equals("MOVE", ignoreCase = true) && listed != null && listed.remoteTargetId == null) continue
             val observed = SourceGatewayFactory.withSourcePublication(context) {
-                library.observeRemoteMutation(record, Instant.now()) { requireRemoteAdmission(session, favoritesPull = true) }
+                commitMirrorPublication({ requireRemoteAdmission(session, favoritesPull = true) }, { changed ->
+                    if (changed) reconciliationChanged(BookIdentity.Remote(record.sourceId, record.remoteBookId))
+                }) { admit -> library.observeRemoteMutation(record, Instant.now(), admit) }
             }
             if (observed && identity?.remoteBookId == record.remoteBookId && remoteAdmissionFailure(session, favoritesPull = true) == null) {
                 sessionOwner.performWithCurrentClient(session.active, session.client) {
@@ -404,21 +436,20 @@ internal class SourceRemoteLibraryCoordinator(
 
     private suspend fun readRemoteTargets(
         session: CapturedRemoteClient,
-        favoritesPull: Boolean = false,
     ): RemoteTargetReadResult {
-        remoteAdmissionFailure(session, favoritesPull)?.let { return RemoteTargetReadResult.Failure(it) }
+        remoteAdmissionFailure(session, favoritesPull = true)?.let { return RemoteTargetReadResult.Failure(it) }
         if (session.packageInfo.manifest.capabilities.remoteLibrary.policies[RemoteOperation.TARGETS] == null) {
             return RemoteTargetReadResult.Unsupported
         }
         val targets = try {
-            session.client.listRemoteTargets(admission = { requireRemoteAdmission(session, favoritesPull) })
+            session.client.listRemoteTargets(admission = { requireRemoteAdmission(session, favoritesPull = true) })
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: SourceException) {
-            remoteAdmissionFailure(session, favoritesPull)?.let { return RemoteTargetReadResult.Failure(it) }
+            remoteAdmissionFailure(session, favoritesPull = true)?.let { return RemoteTargetReadResult.Failure(it) }
             return error.toTargetReadResult()
         }
-        remoteAdmissionFailure(session, favoritesPull)?.let { return RemoteTargetReadResult.Failure(it) }
+        remoteAdmissionFailure(session, favoritesPull = true)?.let { return RemoteTargetReadResult.Failure(it) }
         if (targets.sourceId != session.sourceId) return RemoteTargetReadResult.Failure("source-identity-mismatch")
         return RemoteTargetReadResult.Success(session.sourceId, targets.targets)
     }
@@ -431,8 +462,7 @@ internal class SourceRemoteLibraryCoordinator(
         updatedAt: Instant = Instant.ofEpochMilli(clockEpochMillis()),
     ): List<SourceBookSummary>? {
         if (remoteAdmissionFailure(session, favoritesPull = true) != null) return null
-        val normalizedBooks = if (membershipComplete) normalizeRemoteTargetMembership(books, targets) else books
-        val enrichedBooks = normalizedBooks.map { summary ->
+        val enrichedBooks = books.map { summary ->
             val existing = library.book(summary.identity)
             summary.copy(
                 author = summary.author ?: existing?.author,
@@ -443,34 +473,44 @@ internal class SourceRemoteLibraryCoordinator(
         }
         return SourceGatewayFactory.withSourcePublication(context) {
             if (remoteAdmissionFailure(session, favoritesPull = true) != null) return@withSourcePublication null
-            val saved = library.saveRemoteMirrorSnapshotIfSourceCurrent(
-                RemoteMirrorReplaceRequest(
-                    sourceId = session.sourceId,
-                    sourceName = session.packageInfo.manifest.displayName,
-                    books = enrichedBooks.map { RemoteMirrorBookSnapshot(it.toLibraryBook(updatedAt), it.remoteTargetId) },
-                    targets = targets.map {
-                        RemoteMirrorTargetSnapshot(
-                            sourceId = session.sourceId,
-                            targetId = it.targetId,
-                            displayName = it.displayName,
-                            parentId = it.parentId,
-                            kind = it.kind,
-                            updatedAtEpochSecond = updatedAt.epochSecond,
-                        )
-                    },
-                    updatedAt = updatedAt,
-                    durableOwner = session.durableOwner,
-                    membershipComplete = membershipComplete,
-                ),
-                expectedVersion = session.lease.packageVersion,
-                expectedGeneration = session.lease.sourceGeneration,
-                expectedCapabilityFingerprint = session.lease.capabilitySetFingerprint,
-                expectedSourceEnabledRevision = session.sourceEnabledRevision,
-                expectedFavoritesPullRevision = session.favoritesPullRevision,
-                mirrorAlignment = session.mirrorAlignment,
-                admission = { requireRemoteAdmission(session, favoritesPull = true) },
-            )
-            if (!saved || remoteAdmissionFailure(session, favoritesPull = true) != null) return@withSourcePublication null
+            val rewritten = enrichedBooks.mapTo(hashSetOf()) { it.identity }
+            val saved = commitMirrorPublication({ requireRemoteAdmission(session, favoritesPull = true) }, { committed ->
+                if (committed) {
+                    invalidateFolderDisplay()
+                    onMirrorPublished?.invoke(session.sourceId, rewritten,
+                        if (membershipComplete) MirrorPublication.REPLACE else MirrorPublication.MERGE)
+                }
+            }) { admit ->
+                library.saveRemoteMirrorSnapshotIfSourceCurrent(
+                    RemoteMirrorReplaceRequest(
+                        sourceId = session.sourceId,
+                        sourceName = session.packageInfo.manifest.displayName,
+                        books = enrichedBooks.map { RemoteMirrorBookSnapshot(it.toLibraryBook(updatedAt), it.remoteTargetId) },
+                        targets = targets.map {
+                            RemoteMirrorTargetSnapshot(
+                                sourceId = session.sourceId,
+                                targetId = it.targetId,
+                                displayName = it.displayName,
+                                parentId = it.parentId,
+                                kind = it.kind,
+                                updatedAtEpochSecond = updatedAt.epochSecond,
+                            )
+                        },
+                        updatedAt = updatedAt,
+                        durableOwner = session.durableOwner,
+                        membershipComplete = membershipComplete,
+                    ),
+                    expectedVersion = session.lease.packageVersion,
+                    expectedGeneration = session.lease.sourceGeneration,
+                    expectedCapabilityFingerprint = session.lease.capabilitySetFingerprint,
+                    expectedSourceEnabledRevision = session.sourceEnabledRevision,
+                    expectedFavoritesPullRevision = session.favoritesPullRevision,
+                    mirrorAlignment = session.mirrorAlignment,
+                    admission = admit,
+                )
+            }
+            if (!saved) return@withSourcePublication null
+            if (remoteAdmissionFailure(session, favoritesPull = true) != null) return@withSourcePublication null
             if (membershipComplete) enrichedBooks else library.remoteMirrorSnapshot(session.sourceId, session.durableOwner,
                 mirrorAlignment = session.mirrorAlignment)?.books?.map { item ->
                 SourceBookSummary(item.book.identity as BookIdentity.Remote, item.book.title, item.book.author,
@@ -498,38 +538,69 @@ internal class SourceRemoteLibraryCoordinator(
                 throw CancellationException("Mirror selection retired")
         }
         SourceGatewayFactory.withSourcePublication(context) {
-            library.copyRemoteMirrorToLocal(sourceId, owner, alignment, selected, ::admit)
+            commitMirrorPublication(::admit, { added ->
+                if (added != null && added != 0) onMirrorPublished?.invoke(sourceId, selected, MirrorPublication.COPY)
+            }) { admission -> library.copyRemoteMirrorToLocal(sourceId, owner, alignment, selected, admission) }
         }?.let { RemoteLibraryCopyResult(selected.size, it) }
     } catch (_: CredentialStorageException) { null }
     catch (_: CancellationException) { currentCoroutineContext().ensureActive(); null }
     catch (_: android.database.sqlite.SQLiteException) { null }
 
-    suspend fun addLocalBook(summary: SourceBookSummary?, importedAt: Instant = Instant.now()): RemoteAddUiResult =
+    var onMirrorPublished: ((String, Set<BookIdentity.Remote>, MirrorPublication) -> Unit)? = null
+
+    var onShelfChange: ((BookIdentity, ShelfChange) -> Unit)? = null
+
+    fun shelfChanged(identity: BookIdentity, change: ShelfChange) {
+        onShelfChange?.invoke(identity, change)
+    }
+
+    // An operation's actor may already have retired. Only the shelf's next owner-qualified
+    // ledger read can supply a badge; withdraw stale cards without projecting that actor's state.
+    private fun reconciliationChanged(identity: BookIdentity.Remote) {
+        invalidateFolderDisplay()
+        shelfChanged(identity, ShelfChange.Metadata)
+    }
+
+    suspend fun addLocalBook(summary: SourceBookSummary?, importedAt: Instant = Instant.now(),
+        mergeDetail: ((LibraryBook?) -> LibraryBook)? = null): RemoteAddUiResult =
         remoteAddMutex.withLock {
             val selected = summary?.takeIf { selectedIdentity == it.identity }
                 ?: return@withLock RemoteAddUiResult.Failure("book-not-selected")
             if (selectedBookInLibrary) return@withLock RemoteAddUiResult.Failure("book-already-added")
-            library.addToLibrary(selected.toLibraryBook(importedAt))
-            if (selectedIdentity == selected.identity) {
-                selectedLibraryEntry = library.libraryEntry(selected.identity)
-                selectedBookInLibrary = true
-            }
+            library.commitShelfWrite({
+                if (mergeDetail != null) {
+                    val existing = library.book(selected.identity)
+                    val merged = mergeDetail(existing)
+                    if (merged != existing) library.saveBook(merged)
+                }
+                library.pinRemoteBook(selected.identity, importedAt, if (mergeDetail == null) selected.toLibraryBook(importedAt) else null) {
+                    if (selectedIdentity != selected.identity) throw CancellationException("Pin selection retired")
+                }
+            }) { shelfChanged(selected.identity, ShelfChange.Membership) }
+            // A cached Detail can pin before its initial selection read finishes. Supersede
+            // that older read with a complete selection, including Read Later and website actions.
+            refreshSelection(selected)
             RemoteAddUiResult.LocalOnly
         }
 
-    suspend fun toggleReadLater(summary: SourceBookSummary?, importedAt: Instant = Instant.now()): Boolean =
+    suspend fun setReadLater(summary: SourceBookSummary, enabled: Boolean, current: () -> Boolean) =
         remoteAddMutex.withLock {
-            val selected = summary?.takeIf { selectedIdentity == it.identity }
-                ?: error("Book is not selected")
-            val current = library.libraryEntry(selected.identity)
-            val next = !(current?.readLater ?: false)
-            library.setReadLater(selected.toLibraryBook(importedAt), next, importedAt)
-            val updated = requireNotNull(library.libraryEntry(selected.identity)) { "Book is not in library" }
-            if (selectedIdentity == selected.identity) {
-                selectedLibraryEntry = updated
-                selectedBookInLibrary = updated.localMembership
+            if (!current() || selectedIdentity != summary.identity || !entryKnown) {
+                throw CancellationException("Read Later selection retired")
             }
-            next
+            val now = Instant.now()
+            library.commitShelfWrite({
+                library.setReadLater(summary.toLibraryBook(now), enabled, now)
+                withContext(Dispatchers.Main.immediate) {
+                    if (!current() || selectedIdentity != summary.identity) throw CancellationException("Read Later selection retired")
+                }
+            }) { shelfChanged(summary.identity, ShelfChange.ReadLater) }
+            val updated = library.libraryEntry(summary.identity)
+            if (!current() || selectedIdentity != summary.identity) throw CancellationException("Read Later selection retired")
+            // A refresh that read the old entry before this commit must not publish over it.
+            selectionRevision++
+            selectedLibraryEntry = updated
+            selectedBookInLibrary = updated?.localMembership == true
         }
 
     suspend fun addBookToWebsite(summary: SourceBookSummary?, importedAt: Instant = Instant.now()): RemoteAddUiResult =
@@ -540,12 +611,13 @@ internal class SourceRemoteLibraryCoordinator(
 
     private suspend inline fun <T> withRemoteMutationClient(
         onFailure: (String) -> T,
+        noinline routeCurrent: (() -> Boolean)? = null,
         action: (CapturedRemoteClient) -> T,
     ): T {
         // Capture before queueing: a later off/on cannot adopt a fresh epoch for an old intent.
         val session = when (val captured = captureRemoteClient(null)) {
             is RemoteClientCapture.Failure -> return onFailure(captured.safeCode)
-            is RemoteClientCapture.Ready -> captured.session
+            is RemoteClientCapture.Ready -> if (routeCurrent == null) captured.session else captured.session.copy(routeCurrent = routeCurrent)
         }
         return remoteAddMutex.withLock {
             remoteAdmissionFailure(session)?.let { return@withLock onFailure(it) }
@@ -585,15 +657,18 @@ internal class SourceRemoteLibraryCoordinator(
 
     suspend fun removeBook(summary: SourceBookSummary?): Boolean {
         val selected = summary ?: return false
-        val removed = library.removeFromLibrary(selected.identity)
+        val removed = library.commitShelfWrite({ library.removeFromLibrary(selected.identity) }) { changed ->
+            if (changed) shelfChanged(selected.identity, ShelfChange.Unpin)
+        }
         if (removed && selectedIdentity == selected.identity) refreshSelection(selected)
         return removed
     }
 
 
 
-    suspend fun removeBookFromWebsite(summary: SourceBookSummary?, importedAt: Instant = Instant.now()): RemoteMutationUiResult =
-        withRemoteMutationClient({ RemoteMutationUiResult.Failure(it) }) withLock@ { session ->
+    suspend fun removeBookFromWebsite(summary: SourceBookSummary?, importedAt: Instant = Instant.now(),
+        routeCurrent: (() -> Boolean)? = null): RemoteMutationUiResult =
+        withRemoteMutationClient({ RemoteMutationUiResult.Failure(it) }, routeCurrent) withLock@ { session ->
             val selected = summary ?: return@withLock RemoteMutationUiResult.Failure("book-not-selected")
             if (remoteMutationBlocked(selected.identity, session)) {
                 return@withLock RemoteMutationUiResult.Failure("remote-mutation-blocked-unresolved")
@@ -692,7 +767,8 @@ internal class SourceRemoteLibraryCoordinator(
         targetId: String,
         targetName: String,
         importedAt: Instant = Instant.now(),
-    ): RemoteMutationUiResult = withRemoteMutationClient({ RemoteMutationUiResult.Failure(it) }) withLock@ { session ->
+        routeCurrent: (() -> Boolean)? = null,
+    ): RemoteMutationUiResult = withRemoteMutationClient({ RemoteMutationUiResult.Failure(it) }, routeCurrent) withLock@ { session ->
         val selected = summary ?: return@withLock RemoteMutationUiResult.Failure("book-not-selected")
         if (remoteMutationBlocked(selected.identity, session)) {
             return@withLock RemoteMutationUiResult.Failure("remote-mutation-blocked-unresolved")
@@ -700,9 +776,11 @@ internal class SourceRemoteLibraryCoordinator(
         executeAuthorizedMoveLocked(selected, targetId, targetName, importedAt, expectedSession = session)
     }
 
-    suspend fun listRemoteTargets(): RemoteTargetReadResult = when (val captured = captureRemoteClient(null)) {
+    suspend fun listRemoteTargets(
+        routeCurrent: (() -> Boolean)? = null,
+    ): RemoteTargetReadResult = when (val captured = captureRemoteClient(null, favoritesPull = true)) {
         is RemoteClientCapture.Failure -> RemoteTargetReadResult.Failure(captured.safeCode)
-        is RemoteClientCapture.Ready -> readRemoteTargets(captured.session)
+        is RemoteClientCapture.Ready -> readRemoteTargets(captured.session.copy(routeCurrent = routeCurrent))
     }
 
     suspend fun remoteMirrorSnapshot(packageInfo: VerifiedHxpPackage): RemoteMirrorSnapshot? =
@@ -738,22 +816,21 @@ internal class SourceRemoteLibraryCoordinator(
 
     suspend fun addBookToWebsiteTarget(
         summary: SourceBookSummary,
-        targetId: String,
-        targetName: String,
-        defaultTargetId: String,
+        target: RemoteTarget?,
         importedAt: Instant = Instant.now(),
         pinLocally: Boolean = false,
-    ): RemoteTargetedAddResult = withRemoteMutationClient({ RemoteTargetedAddResult.Failure(it) }) withLock@ { session ->
+        routeCurrent: (() -> Boolean)? = null,
+    ): RemoteTargetedAddResult = withRemoteMutationClient({ RemoteTargetedAddResult.Failure(it) }, routeCurrent) withLock@ { session ->
         if (session.sourceId != summary.identity.sourceId) {
             return@withLock RemoteTargetedAddResult.Failure("source-changed")
         }
-        val pendingTarget = targetId.takeIf { it != defaultTargetId }
+        // ADD itself is untargeted. Preserve any explicit choice for reconciliation.
         var pinnedLocally = false
         val add = addBookToWebsiteLocked(
             summary = summary,
             importedAt = importedAt,
-            continuationTargetId = pendingTarget,
-            continuationTargetName = targetName.takeIf { pendingTarget != null },
+            continuationTargetId = target?.targetId,
+            continuationTargetName = target?.displayName,
             expectedSession = session,
             pinLocally = pinLocally,
             onPinnedLocally = { pinnedLocally = true },
@@ -908,10 +985,7 @@ internal class SourceRemoteLibraryCoordinator(
         if (session.packageInfo.packageSha256 != packageInfo.packageSha256 || session.sourceId != summary.identity.sourceId) {
             return RemoteMutationUiResult.Failure("source-changed")
         }
-        val client = session.client
-        val lease = session.lease
-        remoteAdmissionFailure(session)?.let { return RemoteMutationUiResult.Failure(it) }
-        val reconciliationId = library.beginRemoteMutation(
+        return executeLegacyWrite(session, summary.identity, removePolicy.origin,
             RemoteMutationRequest(
                 book = summary.toLibraryBook(importedAt),
                 operation = "remove",
@@ -922,69 +996,8 @@ internal class SourceRemoteLibraryCoordinator(
                 startedAt = importedAt,
                 durableOwner = session.durableOwner,
             ),
-        )
-        val token = sessionOwner.directActionTokens.mint(
-            DirectActionBinding(
-                summary.identity.sourceId,
-                summary.identity.remoteBookId,
-                reconciliationId,
-                lease.packageSha256,
-                lease.packageVersion,
-                lease.capabilitySetFingerprint,
-                lease.sourceGeneration,
-                lease.ownerGeneration,
-            ),
-        ) {
-            if (!remoteClientLeaseStillValid(session) ||
-                !remoteAddCredentialReady(packageInfo, removePolicy.origin)
-            ) return@mint false
-            library.transitionRemoteMutation(
-                reconciliationId,
-                RemoteReconciliationState.PENDING_USER_ACTION,
-                RemoteReconciliationState.IN_FLIGHT,
-                Instant.now(),
-                expectedSourceEnabledRevision = session.sourceEnabledRevision,
-                admission = { requireRemoteAdmission(session, favoritesPull = false) },
-            )
-        }
-        return try {
-            if (selectedIdentity == summary.identity && remoteClientLeaseStillValid(session)) {
-                selectedBookReconciliation = RemoteReconciliationState.PENDING_USER_ACTION
-                selectedBookReconciliationOperation = "remove"
-            }
-            if (remoteAdmissionFailure(session) != null) {
-                return settleFailedRemoteMutation(
-                    session,
-                    token,
-                    reconciliationId,
-                    summary.identity,
-                    null,
-                )
-            }
-            val result = client.removeRemoteLibrary(summary.identity.remoteBookId, token)
-            check(result.identity == summary.identity)
-            // The legacy grant has a list read but no exact independent write readback.
-            // A signed acknowledgement (even "already absent") cannot settle the effect.
-            settleFailedRemoteMutation(session, token, reconciliationId, summary.identity, null)
-        } catch (cancelled: CancellationException) {
-            withContext(NonCancellable) {
-                settleFailedRemoteMutation(
-                    session,
-                    token,
-                    reconciliationId,
-                    summary.identity,
-                    null,
-                )
-            }
-            throw cancelled
-        } catch (error: Throwable) {
-            settleFailedRemoteMutation(
-                session,
-                token,
-                reconciliationId,
-                summary.identity,
-                (error as? SourceException)?.diagnostic?.correlationId,
-            )
+        ) { token ->
+            check(session.client.removeRemoteLibrary(summary.identity.remoteBookId, token).identity == summary.identity)
         }
     }
 
@@ -1003,10 +1016,7 @@ internal class SourceRemoteLibraryCoordinator(
         if (session.packageInfo.packageSha256 != packageInfo.packageSha256 || session.sourceId != summary.identity.sourceId) {
             return RemoteMutationUiResult.Failure("source-changed")
         }
-        val client = session.client
-        val lease = session.lease
-        remoteAdmissionFailure(session)?.let { return RemoteMutationUiResult.Failure(it) }
-        val reconciliationId = library.beginRemoteMutation(
+        return executeLegacyWrite(session, summary.identity, movePolicy.origin,
             RemoteMutationRequest(
                 book = summary.toLibraryBook(importedAt),
                 operation = "move",
@@ -1019,98 +1029,126 @@ internal class SourceRemoteLibraryCoordinator(
                 startedAt = importedAt,
                 durableOwner = session.durableOwner,
             ),
-        )
-        val token = sessionOwner.directActionTokens.mint(
-            DirectActionBinding(
-                summary.identity.sourceId,
-                summary.identity.remoteBookId,
-                reconciliationId,
-                lease.packageSha256,
-                lease.packageVersion,
-                lease.capabilitySetFingerprint,
-                lease.sourceGeneration,
-                lease.ownerGeneration,
-            ),
-        ) {
-            if (!remoteClientLeaseStillValid(session) ||
-                !remoteAddCredentialReady(packageInfo, movePolicy.origin)
-            ) return@mint false
-            library.transitionRemoteMutation(
-                reconciliationId,
-                RemoteReconciliationState.PENDING_USER_ACTION,
-                RemoteReconciliationState.IN_FLIGHT,
-                Instant.now(),
-                expectedSourceEnabledRevision = session.sourceEnabledRevision,
-                admission = { requireRemoteAdmission(session, favoritesPull = false) },
-            )
-        }
-        return try {
-            if (selectedIdentity == summary.identity && remoteClientLeaseStillValid(session)) {
-                selectedBookReconciliation = RemoteReconciliationState.PENDING_USER_ACTION
-                selectedBookReconciliationOperation = "move"
-            }
-            if (remoteAdmissionFailure(session) != null) {
-                return settleFailedRemoteMutation(
-                    session,
-                    token,
-                    reconciliationId,
-                    summary.identity,
-                    null,
-                )
-            }
-            val result = client.moveRemoteLibrary(summary.identity.remoteBookId, targetId, token)
+        ) { token ->
+            val result = session.client.moveRemoteLibrary(summary.identity.remoteBookId, targetId, token)
             check(result.identity == summary.identity && result.targetId == targetId)
-            settleFailedRemoteMutation(session, token, reconciliationId, summary.identity, null)
-        } catch (cancelled: CancellationException) {
-            withContext(NonCancellable) {
-                settleFailedRemoteMutation(
-                    session,
-                    token,
-                    reconciliationId,
-                    summary.identity,
-                    null,
-                )
-            }
-            throw cancelled
-        } catch (error: Throwable) {
-            settleFailedRemoteMutation(
-                session,
-                token,
-                reconciliationId,
-                summary.identity,
-                (error as? SourceException)?.diagnostic?.correlationId,
-            )
         }
     }
 
-    private suspend fun settleFailedRemoteMutation(
+    private suspend fun executeLegacyWrite(
         session: CapturedRemoteClient,
-        token: String,
-        reconciliationId: String,
         identity: BookIdentity.Remote,
-        diagnosticId: String?,
-    ): RemoteMutationUiResult = withContext(NonCancellable) {
-        sessionOwner.directActionTokens.revoke(token)
-        val cancelled = library.transitionRemoteMutation(
-            reconciliationId,
-            RemoteReconciliationState.PENDING_USER_ACTION,
-            RemoteReconciliationState.CANCELLED,
-            Instant.now(),
-        )
-        if (cancelled) {
-            updateReconciliation(session, identity, RemoteReconciliationState.CANCELLED)
-            RemoteMutationUiResult.Cancelled
-        } else {
-            val changed = library.transitionRemoteMutation(
-                reconciliationId,
-                RemoteReconciliationState.IN_FLIGHT,
-                RemoteReconciliationState.UNRESOLVED,
-                Instant.now(),
-                diagnosticId,
-            )
-            if (changed) updateReconciliation(session, identity, RemoteReconciliationState.UNRESOLVED)
-            RemoteMutationUiResult.Unresolved
+        origin: HttpsOrigin,
+        request: RemoteMutationRequest,
+        onPinnedLocally: () -> Unit = {},
+        send: suspend (String) -> Unit,
+    ): RemoteMutationUiResult {
+        remoteAdmissionFailure(session)?.let { return RemoteMutationUiResult.Failure(it) }
+        val lease = session.lease
+        var recordId: String? = null
+        var token: String? = null
+        var diagnostic: String? = null
+        var acknowledged = false
+        var outcome: RemoteMutationUiResult = RemoteMutationUiResult.Cancelled
+        try {
+            // Hand the committed ID to this finally before cancellation can resume the caller.
+            val id = withContext(NonCancellable) {
+                library.beginRemoteMutation(request).also { recordId = it }
+            }
+            currentCoroutineContext().ensureActive()
+            val action = sessionOwner.directActionTokens.mint(DirectActionBinding(
+                identity.sourceId, identity.remoteBookId, id, lease.packageSha256, lease.packageVersion,
+                lease.capabilitySetFingerprint, lease.sourceGeneration, lease.ownerGeneration,
+            )) {
+                if (!remoteClientLeaseStillValid(session) || !remoteAddCredentialReady(session.packageInfo, origin)) return@mint false
+                library.transitionRemoteMutation(id, RemoteReconciliationState.PENDING_USER_ACTION,
+                    RemoteReconciliationState.IN_FLIGHT, Instant.now(),
+                    expectedSourceEnabledRevision = session.sourceEnabledRevision,
+                    admission = { requireRemoteAdmission(session, favoritesPull = false) })
+            }
+            token = action
+            if (selectedIdentity == identity && remoteClientLeaseStillValid(session)) {
+                val adding = request.operation.equals("add", true)
+                val entry = if (adding) library.libraryEntry(identity) else null
+                if (sameSelectedOwner(session) && session.routeIsCurrent()) {
+                    sessionOwner.performWithCurrentClient(session.active, session.client) {
+                        if (selectedIdentity == identity) {
+                            if (adding) {
+                                selectedLibraryEntry = entry
+                                selectedBookInLibrary = entry?.localMembership == true
+                            }
+                            selectedBookReconciliation = RemoteReconciliationState.PENDING_USER_ACTION
+                            selectedBookReconciliationOperation = request.operation.lowercase()
+                        }
+                    }
+                }
+            }
+            if (remoteAdmissionFailure(session) == null) {
+                send(action)
+                acknowledged = true
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            if (recordId == null) throw error
+            diagnostic = (error as? SourceException)?.diagnostic?.correlationId
+        } finally {
+            val id = recordId
+            if (id != null) withContext(NonCancellable) {
+                token?.let { sessionOwner.directActionTokens.revoke(it) }
+                if (library.transitionRemoteMutation(id, RemoteReconciliationState.PENDING_USER_ACTION,
+                        RemoteReconciliationState.CANCELLED, Instant.now())) {
+                    updateReconciliation(session, identity, RemoteReconciliationState.CANCELLED)
+                } else {
+                    // An ACK is not independent readback. Only our accepted transition can carry a local effect.
+                    val accepted = library.transitionRemoteMutation(id, RemoteReconciliationState.IN_FLIGHT,
+                        RemoteReconciliationState.UNRESOLVED, Instant.now(), diagnostic)
+                    // A transferred record can already be unresolved under its new owner.
+                    if (accepted) withContext(Dispatchers.Main.immediate) { reconciliationChanged(identity) }
+                    else invalidateFolderDisplay()
+                    outcome = RemoteMutationUiResult.Unresolved
+                    if (accepted && acknowledged && request.pinLocalBook) {
+                        when (pinAcceptedAdd(session, identity, request.startedAt)) {
+                            true -> onPinnedLocally()
+                            false -> outcome = RemoteMutationUiResult.Failure("remote-unresolved-local-pin-failed")
+                            null -> Unit // The captured actor retired; never offer a retry under a different actor.
+                        }
+                    }
+                    if (accepted) updateReconciliation(session, identity, RemoteReconciliationState.UNRESOLVED)
+                }
+            }
         }
+        return outcome
+    }
+
+    private suspend fun pinAcceptedAdd(session: CapturedRemoteClient, identity: BookIdentity.Remote, at: Instant): Boolean? {
+        try {
+            SourceGatewayFactory.withSourcePublication(context) {
+                library.pinRemoteBook(identity, at) {
+                    if (!remoteClientLeaseStillValid(session)) throw CancellationException("Website actor retired")
+                }
+            }
+        } catch (_: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            return null
+        } catch (_: android.database.sqlite.SQLiteException) {
+            return false
+        } catch (_: IllegalStateException) {
+            return false
+        }
+        withContext(Dispatchers.Main.immediate) { shelfChanged(identity, ShelfChange.Membership) }
+        if (selectedIdentity == identity && session.routeIsCurrent()) {
+            val entry = library.libraryEntry(identity)
+            if (sameSelectedOwner(session) && session.routeIsCurrent()) {
+                sessionOwner.performWithCurrentClient(session.active, session.client) {
+                    if (selectedIdentity == identity) {
+                        selectedLibraryEntry = entry
+                        selectedBookInLibrary = entry?.localMembership == true
+                    }
+                }
+            }
+        }
+        return true
     }
 
     private suspend fun retryRemoteAddLocked(
@@ -1221,11 +1259,8 @@ internal class SourceRemoteLibraryCoordinator(
         if (session.packageInfo.packageSha256 != packageInfo.packageSha256 || session.sourceId != summary.identity.sourceId) {
             return RemoteAddUiResult.Failure("source-changed")
         }
-        val client = session.client
-        val lease = session.lease
-        remoteAdmissionFailure(session)?.let { return RemoteAddUiResult.Failure(it) }
-        val reconciliationId = library.beginRemoteAdd(
-            RemoteAddRequest(
+        val result = executeLegacyWrite(session, summary.identity, addPolicy.origin,
+            RemoteMutationRequest(
                 book = book,
                 targetId = continuationTargetId,
                 targetName = continuationTargetName,
@@ -1235,121 +1270,16 @@ internal class SourceRemoteLibraryCoordinator(
                 registryGeneration = availability.generation,
                 startedAt = importedAt,
                 durableOwner = session.durableOwner,
-                pinLocalBook = false,
+                pinLocalBook = pinLocally,
             ),
-        )
-        val token = sessionOwner.directActionTokens.mint(
-            DirectActionBinding(
-                summary.identity.sourceId,
-                summary.identity.remoteBookId,
-                reconciliationId,
-                lease.packageSha256,
-                lease.packageVersion,
-                lease.capabilitySetFingerprint,
-                lease.sourceGeneration,
-                lease.ownerGeneration,
-            ),
-        ) {
-            if (!remoteClientLeaseStillValid(session) ||
-                !remoteAddCredentialReady(packageInfo, addPolicy.origin)
-            ) return@mint false
-            library.transitionRemoteAdd(
-                reconciliationId,
-                RemoteReconciliationState.PENDING_USER_ACTION,
-                RemoteReconciliationState.IN_FLIGHT,
-                Instant.now(),
-                expectedSourceEnabledRevision = session.sourceEnabledRevision,
-                admission = { requireRemoteAdmission(session, favoritesPull = false) },
-            )
+            onPinnedLocally,
+        ) { token ->
+            check(session.client.addRemoteLibrary(summary.identity.remoteBookId, token).identity == summary.identity)
         }
-        return try {
-            if (selectedIdentity == summary.identity && remoteClientLeaseStillValid(session)) {
-                val currentEntry = library.libraryEntry(summary.identity)
-                selectedLibraryEntry = currentEntry
-                selectedBookInLibrary = currentEntry?.localMembership == true
-                selectedBookReconciliation = RemoteReconciliationState.PENDING_USER_ACTION
-                selectedBookReconciliationOperation = "add"
-            }
-            if (remoteAdmissionFailure(session) != null) {
-                return settleFailedRemoteAdd(
-                    session,
-                    token,
-                    reconciliationId,
-                    summary.identity,
-                    null,
-                )
-            }
-            val result = client.addRemoteLibrary(summary.identity.remoteBookId, token)
-            check(result.identity == summary.identity)
-            val leaseValidForPin = if (pinLocally) remoteAdmissionFailure(session) == null else false
-            val settled = settleFailedRemoteAdd(session, token, reconciliationId, summary.identity, null)
-            if (pinLocally && leaseValidForPin && settled == RemoteAddUiResult.Unresolved) {
-                withContext(NonCancellable) {
-                    library.addToLibrary(book)
-                    val updatedEntry = library.libraryEntry(summary.identity)
-                    if (selectedIdentity == summary.identity && sameSelectedOwner(session)) {
-                        sessionOwner.performWithCurrentClient(session.active, session.client) {
-                            if (selectedIdentity == summary.identity) {
-                                selectedLibraryEntry = updatedEntry
-                                selectedBookInLibrary = updatedEntry?.localMembership == true
-                            }
-                        }
-                    }
-                    if (updatedEntry?.localMembership == true) {
-                        onPinnedLocally()
-                    }
-                }
-            }
-            settled
-        } catch (cancelled: CancellationException) {
-            withContext(NonCancellable) {
-                settleFailedRemoteAdd(
-                    session,
-                    token,
-                    reconciliationId,
-                    summary.identity,
-                    null,
-                )
-            }
-            throw cancelled
-        } catch (error: Throwable) {
-            settleFailedRemoteAdd(
-                session,
-                token,
-                reconciliationId,
-                summary.identity,
-                (error as? SourceException)?.diagnostic?.correlationId,
-            )
-        }
-    }
-
-    private suspend fun settleFailedRemoteAdd(
-        session: CapturedRemoteClient,
-        token: String,
-        reconciliationId: String,
-        identity: BookIdentity.Remote,
-        diagnosticId: String?,
-    ): RemoteAddUiResult = withContext(NonCancellable) {
-        sessionOwner.directActionTokens.revoke(token)
-        val cancelled = library.transitionRemoteAdd(
-            reconciliationId,
-            RemoteReconciliationState.PENDING_USER_ACTION,
-            RemoteReconciliationState.CANCELLED,
-            Instant.now(),
-        )
-        if (cancelled) {
-            updateReconciliation(session, identity, RemoteReconciliationState.CANCELLED)
-            RemoteAddUiResult.Cancelled
-        } else {
-            val changed = library.transitionRemoteAdd(
-                reconciliationId,
-                RemoteReconciliationState.IN_FLIGHT,
-                RemoteReconciliationState.UNRESOLVED,
-                Instant.now(),
-                diagnosticId,
-            )
-            if (changed) updateReconciliation(session, identity, RemoteReconciliationState.UNRESOLVED)
-            RemoteAddUiResult.Unresolved
+        return when (result) {
+            RemoteMutationUiResult.Cancelled -> RemoteAddUiResult.Cancelled
+            is RemoteMutationUiResult.Failure -> RemoteAddUiResult.Failure(result.safeCode)
+            else -> RemoteAddUiResult.Unresolved
         }
     }
 
@@ -1366,12 +1296,15 @@ internal class SourceRemoteLibraryCoordinator(
             sessionOwner.clientFor(session.active) === session.client
     } catch (_: CredentialStorageException) { false }
 
+    private suspend fun CapturedRemoteClient.routeIsCurrent(): Boolean =
+        routeCurrent?.let { withContext(Dispatchers.Main.immediate) { it() } } != false
+
     private suspend fun remoteAdmissionFailure(
         session: CapturedRemoteClient,
         favoritesPull: Boolean = false,
     ): String? {
         currentCoroutineContext().ensureActive()
-        if (session.routeCurrent?.let { withContext(Dispatchers.Main.immediate) { it() } } == false) return "source-changed"
+        if (!session.routeIsCurrent()) return "source-changed"
         if (!remoteClientLeaseStillValid(session)) return "source-changed"
         val policy = library.sourceRemotePolicy(session.sourceId) ?: return "source-changed"
         if (!policy.sourceEnabled) return "source-disabled"
@@ -1433,7 +1366,7 @@ internal class SourceRemoteLibraryCoordinator(
     }
 
     private suspend fun updateReconciliation(session: CapturedRemoteClient, identity: BookIdentity.Remote, state: RemoteReconciliationState) {
-        if (selectedIdentity != identity || !sameSelectedOwner(session)) return
+        if (selectedIdentity != identity || !sameSelectedOwner(session) || !session.routeIsCurrent()) return
         sessionOwner.performWithCurrentClient(session.active, session.client) {
             if (selectedIdentity == identity) selectedBookReconciliation = state
         }
@@ -1483,19 +1416,7 @@ internal class SourceRemoteLibraryCoordinator(
     }
 }
 
-internal fun defaultRemoteTarget(targets: List<RemoteTarget>): RemoteTarget? =
-    targets.firstOrNull { it.kind == "default" || it.displayName.contains("默认") }
-        ?: targets.firstOrNull()
 
-internal fun normalizeRemoteTargetMembership(
-    books: List<SourceBookSummary>,
-    targets: List<RemoteTarget>,
-): List<SourceBookSummary> {
-    val defaultTargetId = targets.singleOrNull { it.kind == "default" || it.displayName.contains("默认") }?.targetId ?: return books
-    return books.map { book ->
-        if (book.remoteTargetId == null) book.copy(remoteTargetId = defaultTargetId) else book
-    }
-}
 
 sealed interface RemoteLibraryPullResult {
     data class Success(val books: List<SourceBookSummary>, val membershipComplete: Boolean = true) : RemoteLibraryPullResult

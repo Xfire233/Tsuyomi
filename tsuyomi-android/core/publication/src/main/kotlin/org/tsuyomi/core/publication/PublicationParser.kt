@@ -1116,7 +1116,7 @@ private class BoundedArchive private constructor(
             throw PublicationParseException(PublicationFailureCode.INVALID_ARCHIVE, cause = error)
         }
         if (readBytes != item.entry.sizeBytes) throw PublicationParseException(PublicationFailureCode.INVALID_ARCHIVE)
-        return StreamedEntry(readBytes, digest.digest().toHex(), prefix.copyOf(prefixSize))
+        return StreamedEntry(readBytes, digest.digest().toHexString(), prefix.copyOf(prefixSize))
     }
 
     fun read(path: String, limit: Int, check: () -> Unit): ByteArray {
@@ -1295,7 +1295,7 @@ private class VerifiedResourceStream(
     private fun verifyEnd() {
         if (verified) return
         verified = true
-        if (readBytes != expected.byteLength || digest.toHex() != expected.reference.sha256) failResource()
+        if (readBytes != expected.byteLength || digest.digest().toHexString() != expected.reference.sha256) failResource()
     }
 
     private fun failResource(): Nothing = throw IOException("Publication resource failed its digest or size check")
@@ -1363,9 +1363,7 @@ private fun hasValidSignature(mime: String, bytes: ByteArray): Boolean = when (m
     else -> false
 }
 private fun ByteArray.startsWith(prefix: ByteArray): Boolean = size >= prefix.size && prefix.indices.all { this[it] == prefix[it] }
-private fun sha256(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes).toHex()
-private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it.toInt() and 0xff) }
-private fun MessageDigest.toHex(): String = digest().toHex()
+private fun sha256(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes).toHexString()
 private fun collapse(value: String): String = value.trim().replace(Regex("[\\s　]+"), " ")
 private fun PublicationMarkupElement.descendants(): List<PublicationMarkupElement> = buildList {
     fun visit(parent: PublicationMarkupElement) {

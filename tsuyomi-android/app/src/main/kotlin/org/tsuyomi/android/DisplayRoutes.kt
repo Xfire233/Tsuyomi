@@ -35,6 +35,7 @@ import org.tsuyomi.core.display.DisplayEnvironmentResolver
 import org.tsuyomi.core.display.DisplaySystemState
 import org.tsuyomi.core.preferences.ColorSchemePreference
 import org.tsuyomi.core.preferences.DisplayPreference
+import org.tsuyomi.core.preferences.DisplayPreferences
 import org.tsuyomi.core.ui.components.CoverCardPresentationProvider
 import org.tsuyomi.core.ui.theme.TsuyomiBootScreen
 import org.tsuyomi.core.ui.theme.TsuyomiTheme
@@ -48,30 +49,19 @@ import org.tsuyomi.shared.model.CoverCardPresentation
 @Composable
 internal fun TsuyomiApplicationRoot(
     controller: DisplayController,
+    currentPreferences: DisplayPreferences?,
     updateNavigationSignal: Int = 0,
+    insetsReady: Boolean = true,
 ) {
+    if (currentPreferences == null) {
+        TsuyomiBootScreen { BootLoading() }
+        return
+    }
+
     val redrawEpoch by controller.redrawEpoch.collectAsStateWithLifecycle()
     val systemDark = isSystemInDarkTheme()
     val reducedMotion = rememberSystemReducedMotion()
     val resolver = remember { DisplayEnvironmentResolver() }
-    val preferences by controller.preferences.collectAsStateWithLifecycle(initialValue = null)
-
-    val currentPreferences = preferences
-    if (currentPreferences == null) {
-        TsuyomiBootScreen {
-            Surface(
-                modifier = Modifier.fillMaxSize(),
-                color = MaterialTheme.colorScheme.background,
-            ) {
-                Text(
-                    text = stringResource(R.string.boot_loading),
-                    modifier = Modifier.background(MaterialTheme.colorScheme.background),
-                )
-            }
-        }
-        return
-    }
-
     val environment = resolver.resolve(
         preferences = currentPreferences,
         classification = controller.classification,
@@ -87,11 +77,23 @@ internal fun TsuyomiApplicationRoot(
         CoverCardPresentationProvider(currentPreferences.coverCardPresentation) {
             TsuyomiTheme {
                 SystemBarPolicy(environment)
-                TsuyomiApp(environment, controller, updateNavigationSignal)
+                TsuyomiApp(environment, controller, updateNavigationSignal, insetsReady)
             }
         }
     }
+}
 
+@Composable
+internal fun BootLoading() {
+    Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = MaterialTheme.colorScheme.background,
+    ) {
+        Text(
+            text = stringResource(R.string.boot_loading),
+            modifier = Modifier.background(MaterialTheme.colorScheme.background),
+        )
+    }
 }
 
 @Composable

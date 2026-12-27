@@ -42,6 +42,7 @@ import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.Label
 import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.PushPin
@@ -59,54 +60,55 @@ import androidx.compose.ui.graphics.vector.ImageVector
 
 /** Standard Material icon catalogue used by production UI. */
 object TsuyomiIcons {
-    val Back: ImageVector = Icons.AutoMirrored.Filled.ArrowBack
-    val Disclosure: ImageVector = Icons.Filled.ArrowDropDown
-    val Shelf: ImageVector = Icons.AutoMirrored.Filled.MenuBook
-    val Compass: ImageVector = Icons.Filled.Explore
-    val More: ImageVector = Icons.Filled.MoreHoriz
-    val Search: ImageVector = Icons.Filled.Search
-    val Add: ImageVector = Icons.Filled.Add
-    val Grid: ImageVector = Icons.Filled.GridView
-    val List: ImageVector = Icons.AutoMirrored.Filled.ViewList
-    val Compact: ImageVector = Icons.Filled.Reorder
-    val Overflow: ImageVector = Icons.Filled.MoreVert
-    val Refresh: ImageVector = Icons.Filled.Refresh
-    val ContinueReading: ImageVector = Icons.Filled.PlayArrow
-    val Recent: ImageVector = Icons.Filled.History
-    val Bookmark: ImageVector = Icons.Filled.Bookmark
-    val BookmarkOutline: ImageVector = Icons.Filled.BookmarkBorder
-    val Selected: ImageVector = Icons.Filled.Check
-    val Previous: ImageVector = Icons.AutoMirrored.Filled.NavigateBefore
-    val Next: ImageVector = Icons.AutoMirrored.Filled.NavigateNext
-    val Chapters: ImageVector = Icons.AutoMirrored.Filled.FormatListBulleted
-    val Settings: ImageVector = Icons.Filled.Settings
-    val Dormant: ImageVector = Icons.Filled.VisibilityOff
-    val Folder: ImageVector = Icons.Filled.Folder
-    val SmartCollection: ImageVector = Icons.Filled.AutoAwesome
-    val Mirror: ImageVector = Icons.Filled.SyncAlt
-    val Updates: ImageVector = Icons.Filled.Notifications
-    val ViewAll: ImageVector = Icons.Filled.OpenInFull
-    val Lock: ImageVector = Icons.Filled.Lock
-    val LockOpen: ImageVector = Icons.Filled.LockOpen
-    val Info: ImageVector = Icons.Filled.Info
-    val Verify: ImageVector = Icons.Filled.VerifiedUser
-    val Cache: ImageVector = Icons.Filled.Download
-    val Star: ImageVector = Icons.Filled.Star
-    val StarOutline: ImageVector = Icons.Filled.StarBorder
-    val Filter: ImageVector = Icons.Filled.FilterList
-    val Downloaded: ImageVector = Icons.Filled.DownloadDone
-    val ToTop: ImageVector = Icons.Filled.ArrowUpward
-    val ToBottom: ImageVector = Icons.Filled.ArrowDownward
-    val Close: ImageVector = Icons.Filled.Close
-    val Pin: ImageVector = Icons.Filled.PushPin
-    val PinOutline: ImageVector = Icons.Outlined.PushPin
-    val Copy: ImageVector = Icons.Filled.ContentCopy
-    val Delete: ImageVector = Icons.Filled.Delete
-    val CreateFolder: ImageVector = Icons.Filled.CreateNewFolder
-    val MoveToFolder: ImageVector = Icons.AutoMirrored.Filled.DriveFileMove
-    val SelectAll: ImageVector = Icons.Filled.SelectAll
-    val DeselectAll: ImageVector = Icons.Filled.Deselect
-    val Tag: ImageVector = Icons.Filled.Label
-    val Fullscreen: ImageVector = Icons.Filled.Fullscreen
-    val ReadingInfo: ImageVector = Icons.Filled.Subtitles
+    val Back: ImageVector get() = Icons.AutoMirrored.Filled.ArrowBack
+    val Disclosure: ImageVector get() = Icons.Filled.ArrowDropDown
+    val Shelf: ImageVector get() = Icons.AutoMirrored.Filled.MenuBook
+    val Compass: ImageVector get() = Icons.Filled.Explore
+    val More: ImageVector get() = Icons.Filled.MoreHoriz
+    val Search: ImageVector get() = Icons.Filled.Search
+    val Add: ImageVector get() = Icons.Filled.Add
+    val Grid: ImageVector get() = Icons.Filled.GridView
+    val List: ImageVector get() = Icons.AutoMirrored.Filled.ViewList
+    val Compact: ImageVector get() = Icons.Filled.Reorder
+    val Overflow: ImageVector get() = Icons.Filled.MoreVert
+    val Refresh: ImageVector get() = Icons.Filled.Refresh
+    val ContinueReading: ImageVector get() = Icons.Filled.PlayArrow
+    val Recent: ImageVector get() = Icons.Filled.History
+    val Bookmark: ImageVector get() = Icons.Filled.Bookmark
+    val BookmarkOutline: ImageVector get() = Icons.Filled.BookmarkBorder
+    val Selected: ImageVector get() = Icons.Filled.Check
+    val Previous: ImageVector get() = Icons.AutoMirrored.Filled.NavigateBefore
+    val Next: ImageVector get() = Icons.AutoMirrored.Filled.NavigateNext
+    val Chapters: ImageVector get() = Icons.AutoMirrored.Filled.FormatListBulleted
+    val Settings: ImageVector get() = Icons.Filled.Settings
+    val Dormant: ImageVector get() = Icons.Filled.VisibilityOff
+    val Folder: ImageVector get() = Icons.Filled.Folder
+    val SmartCollection: ImageVector get() = Icons.Filled.AutoAwesome
+    val Mirror: ImageVector get() = Icons.Filled.SyncAlt
+    val Updates: ImageVector get() = Icons.Filled.Notifications
+    val ViewAll: ImageVector get() = Icons.Filled.OpenInFull
+    val Lock: ImageVector get() = Icons.Filled.Lock
+    val LockOpen: ImageVector get() = Icons.Filled.LockOpen
+    val Info: ImageVector get() = Icons.Filled.Info
+    val Verify: ImageVector get() = Icons.Filled.VerifiedUser
+    val Cache: ImageVector get() = Icons.Filled.Download
+    val Star: ImageVector get() = Icons.Filled.Star
+    val StarOutline: ImageVector get() = Icons.Filled.StarBorder
+    val Filter: ImageVector get() = Icons.Filled.FilterList
+    val Downloaded: ImageVector get() = Icons.Filled.DownloadDone
+    val ToTop: ImageVector get() = Icons.Filled.ArrowUpward
+    val ToBottom: ImageVector get() = Icons.Filled.ArrowDownward
+    val Close: ImageVector get() = Icons.Filled.Close
+    val Pin: ImageVector get() = Icons.Filled.PushPin
+    val PinOutline: ImageVector get() = Icons.Outlined.PushPin
+    val Copy: ImageVector get() = Icons.Filled.ContentCopy
+    val Delete: ImageVector get() = Icons.Filled.Delete
+    val CreateFolder: ImageVector get() = Icons.Filled.CreateNewFolder
+    val MoveToFolder: ImageVector get() = Icons.AutoMirrored.Filled.DriveFileMove
+    val SelectAll: ImageVector get() = Icons.Filled.SelectAll
+    val DeselectAll: ImageVector get() = Icons.Filled.Deselect
+    val Tag: ImageVector get() = Icons.Filled.Label
+    val Fullscreen: ImageVector get() = Icons.Filled.Fullscreen
+    val FullscreenExit: ImageVector get() = Icons.Filled.FullscreenExit
+    val ReadingInfo: ImageVector get() = Icons.Filled.Subtitles
 }

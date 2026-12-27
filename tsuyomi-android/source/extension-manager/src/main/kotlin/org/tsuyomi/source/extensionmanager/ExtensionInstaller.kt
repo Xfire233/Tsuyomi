@@ -6,7 +6,6 @@ package org.tsuyomi.source.extensionmanager
 
 import java.io.File
 import java.nio.charset.StandardCharsets
-import java.util.UUID
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
@@ -16,7 +15,7 @@ import org.tsuyomi.shared.sourcecontract.SourceId
 class ExtensionInstaller(
     private val verifier: HxpArchiveVerifier,
     private val store: InstalledExtensionStore,
-    private val stagingDirectory: File,
+    stagingDirectory: File,
     private val packageExecutionTrust: PackageExecutionTrust = BuiltInPackageExecutionTrust,
 ) {
     init {
@@ -99,6 +98,10 @@ class ExtensionInstaller(
     /** One short-lived durable rollback journal, owned by this installer, not a session archive. */
     fun beginActivation(prepared: PreparedExtensionInstall, protectedAppState: ByteArray) {
         check(store.readActivationJournal() == null) { "Source activation recovery is pending" }
+        // Disclosed consent cannot cross an uninstall/reinstall, even for byte-identical packages.
+        if (prepared.active != null && !store.isCurrent(prepared.active)) {
+            throw ExtensionInstallException(ExtensionInstallError.APPROVAL_MISMATCH)
+        }
         val previous = store.readActive(prepared.candidate.manifest.sourceId)
         val bytes = java.io.ByteArrayOutputStream().use { output ->
             java.io.DataOutputStream(output).use { data ->
@@ -151,7 +154,7 @@ class ExtensionInstaller(
                 throw ExtensionInstallException(ExtensionInstallError.CANDIDATE_RECHECK_FAILED, error)
             }
             if (reverified.packageSha256 != prepared.candidate.packageSha256 ||
-                reverified.publisherIdentity != prepared.candidate.publisherIdentity ||
+                reverified.publisherIdentity != prepared.candidate.publisherIdentity || reverified.publisherTrust != prepared.candidate.publisherTrust ||
                 reverified.manifest != prepared.candidate.manifest
                 || reverified.effectiveGrantFingerprint != prepared.candidate.effectiveGrantFingerprint
             ) throw ExtensionInstallException(ExtensionInstallError.APPROVAL_MISMATCH)
@@ -162,7 +165,7 @@ class ExtensionInstaller(
             if (current?.packageSha256 != prepared.active?.packageSha256)
                 throw ExtensionInstallException(ExtensionInstallError.APPROVAL_MISMATCH)
             val previousBytes = store.readActive(sourceId)
-            store.writeActive(reverified)
+            store.replaceActive(reverified, verifier)
             try {
                 (packageExecutionTrust as? PackageActivationTrust)?.activationSucceeded(prepared)
             } catch (error: Exception) {
@@ -179,17 +182,10 @@ class ExtensionInstaller(
         }
     }
 
-    fun readVerifiedActive(sourceId: SourceId): VerifiedHxpPackage? {
-        val bytes = store.readActive(sourceId) ?: return null
-        val temporary = File(stagingDirectory, "${sourceId.value}-${UUID.randomUUID()}.hxp")
-        return try {
-            temporary.writeBytes(bytes)
-            verifier.verify(temporary)
-        } catch (error: HxpVerificationException) {
-            throw ExtensionInstallException(ExtensionInstallError.INSTALLED_PACKAGE_INVALID, error)
-        } finally {
-            temporary.delete()
-        }
+    fun readVerifiedActive(sourceId: SourceId): VerifiedHxpPackage? = try {
+        store.readVerified(sourceId, verifier)
+    } catch (error: HxpVerificationException) {
+        throw ExtensionInstallException(ExtensionInstallError.INSTALLED_PACKAGE_INVALID, error)
     }
 
     private fun readReplaceableActive(sourceId: SourceId): VerifiedHxpPackage? = try {
@@ -341,11 +337,9 @@ class ExtensionInstaller(
 
 /** The same exact capability identity used by the installed package's remote policy. */
 fun installedRemoteCapabilityFingerprint(packageInfo: VerifiedHxpPackage): String =
-    packageInfo.effectiveGrantFingerprint ?: legacyRemoteCapabilityFingerprint(
-        packageInfo.manifest, packageInfo.publisherFingerprint ?: "local-unsigned:${packageInfo.packageSha256}",
-    )
+    packageInfo.effectiveGrantFingerprint ?: packageInfo.legacyGrantFingerprint
 
-private fun legacyRemoteCapabilityFingerprint(manifest: HxpManifest, publisherFingerprint: String): String = sha256(
+internal fun legacyRemoteCapabilityFingerprint(manifest: HxpManifest, publisherFingerprint: String): String = sha256(
         buildString {
             fun field(name: String, value: String) {
                 append(name).append(':').append(value.length).append(':').append(value).append('\n')

@@ -19,12 +19,17 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.tsuyomi.core.database.RemoteMirrorReplaceRequest
+import org.tsuyomi.shared.librarydomain.LibraryBook
+import org.tsuyomi.shared.librarydomain.ReadingProgress
+import org.tsuyomi.shared.locator.DocumentIdentity
+import org.tsuyomi.shared.locator.ReaderLocator
 import org.tsuyomi.shared.librarydomain.RemoteReconciliationState
 import org.tsuyomi.shared.sourcecontract.RemoteLibraryAddOutcome
 import org.tsuyomi.shared.sourcecontract.RemoteLibraryAddResult
 import org.tsuyomi.shared.sourcecontract.RemoteLibraryPage
 import org.tsuyomi.shared.sourcecontract.RemoteLibraryMoveOutcome
 import org.tsuyomi.shared.sourcecontract.RemoteLibraryMoveResult
+import org.tsuyomi.shared.sourcecontract.RemoteTarget
 import org.tsuyomi.shared.sourcecontract.SourceBookDetail
 import org.tsuyomi.shared.sourcecontract.SourceDiagnostic
 import org.tsuyomi.shared.sourcecontract.SourceErrorCode
@@ -74,6 +79,41 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
     }
 
     @Test
+    fun leavingDetailCancelsUnacceptedTargetButCannotUndoAnAcceptedAddOrRepublishIt() = runBlocking {
+        val installed = installFixture()
+        val sourceId = installed.manifest.sourceId.value
+        putCredential(sourceId)
+        val foreground = java.util.concurrent.atomic.AtomicBoolean(true)
+        var writes = 0
+        val flow = controller {
+            FakeSession(addRemote = { id, token ->
+                if (id == "before") foreground.set(false)
+                directActionTokens.accept(sourceId, id, token)
+                writes++
+                foreground.set(false)
+                RemoteLibraryAddResult(summary(sourceId, id, id).identity, RemoteLibraryAddOutcome.APPLIED)
+            })
+        }
+        try {
+            flow.open(installed)
+            for (id in listOf("before", "after")) {
+                foreground.set(true)
+                val book = summary(sourceId, id, id)
+                flow.selectBook(book)
+                val result = flow.remoteLibrary.addBookToWebsiteTarget(book, null,
+                    pinLocally = true, routeCurrent = foreground::get)
+                val accepted = id == "after"
+                assertEquals(if (accepted) RemoteTargetedAddResult.PinnedPendingRemoteVerify else RemoteTargetedAddResult.Cancelled, result)
+                assertEquals(if (accepted) RemoteReconciliationState.UNRESOLVED else RemoteReconciliationState.CANCELLED,
+                    library.bookReconciliation(sourceId, id, SourceGatewayFactory.durableOwner(context, installed))?.state)
+                assertEquals(accepted, library.libraryEntry(book.identity)?.localMembership == true)
+                assertFalse(flow.remoteLibrary.selectedBookInLibrary)
+            }
+            assertEquals(1, writes)
+        } finally { flow.close() }
+    }
+
+    @Test
     fun acceptedTargetedAddKeepsTruthfulOutcomeButDisabledSourceCannotDispatchMoveOrPull() = runBlocking {
         val packageInfo = installFixture()
         val sourceId = packageInfo.manifest.sourceId.value
@@ -104,13 +144,23 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
             
             flow.open(packageInfo)
             flow.selectBook(book)
-            val add = async { flow.addBookToWebsiteTarget(book, "favorites", "特别收藏", "default") }
+            val retained = LibraryBook(book.identity, "Authoritative", SOURCE_FLOW_TEST_TIME, SOURCE_FLOW_TEST_TIME,
+                author = "A", authors = linkedSetOf("A", "B"), status = "ongoing", remoteTags = setOf("tag"),
+                coverUrl = "https://example.org/retained.jpg")
+            library.ensureRetainedLibraryEntry(retained)
+            val position = ReadingProgress(book.identity, ReaderLocator(DocumentIdentity(book.identity, "chapter"),
+                bookProgress = 0.4, capturedAt = SOURCE_FLOW_TEST_TIME))
+            library.saveProgress(position)
+            val add = async { flow.remoteLibrary.addBookToWebsiteTarget(book, RemoteTarget("favorites", "特别收藏"), pinLocally = true) }
             withTimeout(5_000) { accepted.await() }
             library.setFavoritesPullEnabled(sourceId, false)
             library.setSourceEnabled(sourceId, false)
             flow.sourceOptionsChanged(sourceId, sourceEnabledChanged = true, favoritesPullChanged = true)
             release.complete(Unit)
-            assertEquals(RemoteTargetedAddResult.Unresolved, add.await())
+            assertEquals(RemoteTargetedAddResult.PinnedPendingRemoteVerify, add.await())
+            assertTrue(requireNotNull(library.libraryEntry(book.identity)).localMembership)
+            assertEquals(retained, library.book(book.identity))
+            assertEquals(position, library.progress(book.identity))
             assertEquals(RemoteReconciliationState.UNRESOLVED, library.bookReconciliation(sourceId, book.identity.remoteBookId, SourceGatewayFactory.durableOwner(context, packageInfo))?.state)
             assertTrue(requireNotNull(flow.remoteMirrorSnapshot(packageInfo)).books.isEmpty())
             assertEquals(RemoteLibrarySnapshotRefreshResult.Failure("source-disabled"), flow.refreshRemoteLibrarySnapshot(packageInfo))
@@ -121,13 +171,81 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
             assertEquals(1, adds)
             assertEquals(0, moves)
             assertEquals(0, pulls)
-            val retained = requireNotNull(library.sourceRemotePolicy(sourceId))
-            assertTrue(retained.sourceEnabled)
-            assertFalse(retained.favoritesPullEnabled)
+            val retainedPolicy = requireNotNull(library.sourceRemotePolicy(sourceId))
+            assertTrue(retainedPolicy.sourceEnabled)
+            assertFalse(retainedPolicy.favoritesPullEnabled)
         } finally {
             release.complete(Unit)
             flow.close()
         }
+    }
+
+    @Test
+    fun credentialReplacementAfterAcceptedAddCannotPinForReplacementActor() = runBlocking {
+        val pkg = installFixture()
+        val sourceId = pkg.manifest.sourceId.value
+        putCredential(sourceId)
+        val book = summary(sourceId, "actor-change", "Private book")
+        var writes = 0
+        val flow = controller {
+            FakeSession(addRemote = { id, token ->
+                directActionTokens.accept(sourceId, id, token)
+                writes++
+                putCredential(sourceId, cookieHeader = "fixture_session=replaced")
+                RemoteLibraryAddResult(book.identity, RemoteLibraryAddOutcome.APPLIED)
+            })
+        }
+        try {
+            flow.open(pkg)
+            flow.selectBook(book)
+            val original = SourceGatewayFactory.durableOwner(context, pkg)
+            val result = flow.remoteLibrary.addBookToWebsiteTarget(book, null, pinLocally = true)
+            assertEquals(RemoteTargetedAddResult.Unresolved, result)
+            assertEquals(RemoteReconciliationState.UNRESOLVED,
+                library.bookReconciliation(sourceId, book.identity.remoteBookId, original)?.state)
+            assertFalse(library.libraryEntry(book.identity)?.localMembership == true)
+            assertFalse(flow.remoteLibrary.selectedBookInLibrary)
+            assertEquals(1, writes)
+        } finally { flow.close() }
+    }
+
+    @Test
+    fun acceptedAddLocalFaultKeepsLedgerUnresolvedAndRetryOnlyPins() = runBlocking {
+        val pkg = installFixture()
+        val sourceId = pkg.manifest.sourceId.value
+        putCredential(sourceId)
+        val book = summary(sourceId, "local-fault", "Local failure")
+        var calls = 0
+        val flow = controller {
+            FakeSession(addRemote = { remoteId, token ->
+                directActionTokens.accept(sourceId, remoteId, token)
+                calls++
+                RemoteLibraryAddResult(book.identity, RemoteLibraryAddOutcome.APPLIED)
+            })
+        }
+        try {
+            flow.open(pkg)
+            flow.selectBook(book)
+            val db = database.openHelper.writableDatabase
+            db.execSQL("CREATE TRIGGER block_pin BEFORE INSERT ON library_entries BEGIN SELECT RAISE(ABORT, 'isolated'); END")
+            val result = try {
+                flow.remoteLibrary.addBookToWebsiteTarget(book, null, pinLocally = true)
+            } finally { db.execSQL("DROP TRIGGER block_pin") }
+            assertEquals(RemoteTargetedAddResult.Failure("remote-unresolved-local-pin-failed"), result)
+            val owner = SourceGatewayFactory.durableOwner(context, pkg)
+            val ledger = requireNotNull(library.bookReconciliation(sourceId, book.identity.remoteBookId, owner))
+            assertEquals(RemoteReconciliationState.UNRESOLVED, ledger.state)
+            assertFalse(library.libraryEntry(book.identity)?.localMembership == true)
+            assertEquals(RemoteAddUiResult.LocalOnly, flow.remoteLibrary.addLocalBook(book))
+            assertTrue(requireNotNull(library.libraryEntry(book.identity)).localMembership)
+            assertEquals(ledger, library.bookReconciliation(sourceId, book.identity.remoteBookId, owner))
+            assertEquals(1, calls)
+        } finally { flow.close() }
+    }
+
+    @Test
+    fun cancellationInsideAddRecordCreationCannotStrandPendingIntent() = runBlocking {
+        assertPostBeginAddCancellation(null)
     }
 
     @Test
@@ -145,7 +263,7 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
         assertPostBeginAddCancellation("books", selectBook = true)
     }
 
-    private suspend fun assertPostBeginAddCancellation(table: String, selectBook: Boolean = false) =
+    private suspend fun assertPostBeginAddCancellation(table: String?, selectBook: Boolean = false) =
         kotlinx.coroutines.coroutineScope {
             val packageInfo = installFixture()
             val sourceId = packageInfo.manifest.sourceId.value
@@ -167,7 +285,15 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
                 val add = async(start = CoroutineStart.LAZY) {
                     flow.remoteLibrary.addBookToWebsite(book, SOURCE_FLOW_TEST_TIME)
                 }
-                val cancelledAtLookup = cancelAtPostBeginLookup(table, add)
+                val cancelledAtLookup = if (table != null && !selectBook) cancelAtPostBeginLookup(table, add)
+                else java.util.concurrent.atomic.AtomicBoolean().also { reached ->
+                    val began = java.util.concurrent.atomic.AtomicBoolean()
+                    queryObserver = { sql ->
+                        if (sql.startsWith("INSERT", true) && sql.contains("remote_library_reconciliation", true)) began.set(true)
+                        if (began.get() && (table == null || sql.trimStart().startsWith("SELECT", true) && sql.contains("FROM $table", true)) &&
+                            reached.compareAndSet(false, true)) add.cancel()
+                    }
+                }
                 add.start()
                 withTimeout(5_000) { add.join() }
 
@@ -216,13 +342,14 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
             controller.open(packageInfo)
             controller.selectBook(selected)
 
-            val add = async { controller.addSelectedBookToWebsite(SOURCE_FLOW_TEST_TIME) }
+            val add = async { controller.remoteLibrary.addBookToWebsiteTarget(selected, null,
+                SOURCE_FLOW_TEST_TIME, pinLocally = true) }
             withTimeout(5_000) { accepted.await() }
             val availability = requireNotNull(library.sourceAvailability(sourceId))
             library.setSourceAvailability(sourceId, availability.verifiedVersion, false, availability.generation + 1)
             releaseResponse.complete(Unit)
 
-            assertEquals(RemoteAddUiResult.Unresolved, add.await())
+            assertEquals(RemoteTargetedAddResult.Unresolved, add.await())
             assertFalse(library.libraryEntry(selected.identity)?.localMembership == true)
             assertEquals(RemoteReconciliationState.UNRESOLVED, library.bookReconciliation(sourceId, selected.identity.remoteBookId, SourceGatewayFactory.durableOwner(context, packageInfo))?.state)
         } finally {
@@ -587,11 +714,8 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
             controller.open(packageInfo)
 
             controller.selectBook(selected)
-            val initial = controller.addBookToWebsiteTarget(
-                selected,
-                "favorites",
-                "特别收藏",
-                "default",
+            val initial = controller.remoteLibrary.addBookToWebsiteTarget(
+                selected, RemoteTarget("favorites", "特别收藏"),
             )
             assertEquals(RemoteTargetedAddResult.Unresolved, initial)
             assertEquals(1, addCalls)
@@ -655,11 +779,8 @@ internal class SourceRemoteLibraryAddInstrumentedTest : SourceFlowInstrumentedTe
             firstController.open(packageInfo)
             assertEquals(
                 RemoteTargetedAddResult.Unresolved,
-                firstController.addBookToWebsiteTarget(
-                    selected,
-                    "favorites",
-                    "特别收藏",
-                    "default",
+                firstController.remoteLibrary.addBookToWebsiteTarget(
+                    selected, RemoteTarget("favorites", "特别收藏"),
                 ),
             )
         }

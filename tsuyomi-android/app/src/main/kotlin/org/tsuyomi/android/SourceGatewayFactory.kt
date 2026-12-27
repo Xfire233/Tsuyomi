@@ -126,11 +126,98 @@ internal object SourceGatewayFactory {
         return (context.applicationContext as TsuyomiApplication).sourceCredentials.withExclusiveAccess(action)
     }
 
+    private data class BindingMemoKey(
+        val sourceId: String,
+        val packageSha256: String,
+        val grantFingerprint: String,
+        val publisherFingerprint: String?,
+    )
+
+    private data class AuthorityMemoKey(
+        val storeIdentity: Int,
+        val sourceId: String,
+        val packageSha256: String,
+        val grantFingerprint: String,
+        val publisherFingerprint: String?,
+        val handoverGeneration: String,
+        val stableUid: String?,
+        val privatePartition: String?,
+        val handoverRevision: Long,
+        val mutationEpoch: Long,
+    )
+
+    private class AuthorityMemoEntry(
+        val ownerState: SourceCredentialHandoverState,
+        @Volatile var durableOwnerDefault: String? = null,
+        @Volatile var credentialStorageRevision: String? = null,
+        @Volatile var mirrorAlignmentResolved: Boolean = false,
+        @Volatile var mirrorAlignment: String? = null,
+        @Volatile var searchCredentialAuthority: String? = null,
+    )
+
+    private val bindingMemos = ConcurrentHashMap<BindingMemoKey, SourceCredentialHandoverBinding>()
+    private val authorityMemos = ConcurrentHashMap<AuthorityMemoKey, AuthorityMemoEntry>()
+
+    private fun appStoreOrNull(context: Context): SourceCredentialStore? =
+        (context.applicationContext as? TsuyomiApplication)?.sourceCredentials
+
+    private fun memoKey(
+        store: SourceCredentialStore,
+        packageInfo: VerifiedHxpPackage,
+        state: SourceCredentialHandoverState,
+    ): AuthorityMemoKey =
+        AuthorityMemoKey(
+            storeIdentity = System.identityHashCode(store),
+            sourceId = packageInfo.manifest.sourceId.value,
+            packageSha256 = packageInfo.packageSha256,
+            grantFingerprint = packageInfo.effectiveGrantFingerprint.orEmpty(),
+            publisherFingerprint = packageInfo.publisherFingerprint,
+            handoverGeneration = state.generation,
+            stableUid = state.stableUid,
+            privatePartition = state.privatePartition,
+            handoverRevision = store.handoverChanges.value,
+            mutationEpoch = store.mutationEpoch,
+        )
+
+    private fun memoEntry(
+        context: Context,
+        packageInfo: VerifiedHxpPackage,
+        store: SourceCredentialStore,
+    ): Pair<AuthorityMemoKey, AuthorityMemoEntry> {
+        val state = store.handoverState(packageInfo.manifest.sourceId.value)
+        if (state.kind != SourceCredentialHandoverKind.READY ||
+            (state.binding != null && state.binding != handoverBinding(packageInfo)))
+            throw CredentialStorageException(CredentialStorageError.UNAVAILABLE)
+        val key = memoKey(store, packageInfo, state)
+        authorityMemos[key]?.let { return key to it }
+        val created = AuthorityMemoEntry(state)
+        if (store.handoverChanges.value == key.handoverRevision && store.mutationEpoch == key.mutationEpoch) {
+            if (authorityMemos.size >= 32) authorityMemos.clear()
+            authorityMemos.putIfAbsent(key, created)
+        }
+        return key to (authorityMemos[key] ?: created)
+    }
+
     fun handoverBinding(packageInfo: VerifiedHxpPackage): SourceCredentialHandoverBinding {
+        val key = BindingMemoKey(
+            sourceId = packageInfo.manifest.sourceId.value,
+            packageSha256 = packageInfo.packageSha256,
+            grantFingerprint = packageInfo.effectiveGrantFingerprint.orEmpty(),
+            publisherFingerprint = packageInfo.publisherFingerprint,
+        )
+        bindingMemos[key]?.let { return it }
         val publisher = packageInfo.publisherFingerprint ?: "local-unsigned"
         val authorization = installedRemoteCapabilityFingerprint(packageInfo)
-        return SourceCredentialHandoverBinding(packageInfo.manifest.sourceId.value, publisher,
-            packageInfo.packageSha256, authorization, packageInfo.manifest.capabilities.cookies.origins.mapTo(linkedSetOf()) { it.canonical })
+        return SourceCredentialHandoverBinding(
+            packageInfo.manifest.sourceId.value,
+            publisher,
+            packageInfo.packageSha256,
+            authorization,
+            packageInfo.manifest.capabilities.cookies.origins.mapTo(linkedSetOf()) { it.canonical },
+        ).also {
+            if (bindingMemos.size >= 32) bindingMemos.clear()
+            bindingMemos.putIfAbsent(key, it)
+        }
     }
 
     fun requiresStableHandoverUid(packageInfo: VerifiedHxpPackage): Boolean =
@@ -140,6 +227,8 @@ internal object SourceGatewayFactory {
         (context.applicationContext as? TsuyomiApplication)?.sourceCredentials ?: SourceCredentialStore(context)
 
     private fun ownerState(context: Context, packageInfo: VerifiedHxpPackage): SourceCredentialHandoverState {
+        val appStore = appStoreOrNull(context)
+        if (appStore != null) return memoEntry(context, packageInfo, appStore).second.ownerState
         val state = credentials(context).handoverState(packageInfo.manifest.sourceId.value)
         if (state.kind != SourceCredentialHandoverKind.READY ||
             (state.binding != null && state.binding != handoverBinding(packageInfo)))
@@ -159,7 +248,20 @@ internal object SourceGatewayFactory {
     } catch (_: CredentialStorageException) { null }
 
     /** A new interactive login changes alignment, while compatible rebind/renewal preserves it. */
-    fun mirrorAlignment(context: Context, packageInfo: VerifiedHxpPackage): String? = mirrorAlignment(ownerState(context, packageInfo))
+    fun mirrorAlignment(context: Context, packageInfo: VerifiedHxpPackage): String? {
+        val appStore = appStoreOrNull(context)
+        if (appStore != null) {
+            val (key, entry) = memoEntry(context, packageInfo, appStore)
+            if (entry.mirrorAlignmentResolved) return entry.mirrorAlignment
+            val resolved = mirrorAlignment(entry.ownerState)
+            if (appStore.handoverChanges.value == key.handoverRevision && appStore.mutationEpoch == key.mutationEpoch) {
+                entry.mirrorAlignment = resolved
+                entry.mirrorAlignmentResolved = true
+            }
+            return resolved
+        }
+        return mirrorAlignment(ownerState(context, packageInfo))
+    }
 
     private fun mirrorAlignment(state: SourceCredentialHandoverState): String? {
         if (state.binding == null) return null
@@ -221,7 +323,8 @@ internal object SourceGatewayFactory {
 
     private data class SearchAuthority(
         val publisher: String,
-        val storageVersions: List<Pair<String, String?>>,
+        val generation: String,
+        val storageVersions: Map<HttpsOrigin, String?>,
         val credentialAuthority: String,
     )
     private val searchAuthorities = java.util.concurrent.ConcurrentHashMap<String, SearchAuthority>()
@@ -333,11 +436,22 @@ internal object SourceGatewayFactory {
                     }
                 }.encodeToByteArray(),
             )
-            rawCache(context, cachePartition)
+            // Cover repositories can be mounted before a first actual read, including on Main.
+            // Opening the shared backing belongs to that first request, not composition.
+            object : HostNetworkCache {
+                private val disk by lazy { rawCache(context, cachePartition) }
+                override fun beginRefresh(key: HostNetworkCacheKey) = disk.beginRefresh(key)
+                override fun get(key: HostNetworkCacheKey) = disk.get(key)
+                override fun put(key: HostNetworkCacheKey, response: SourceNetworkResponse) = disk.put(key, response)
+                override fun remove(key: HostNetworkCacheKey) = disk.remove(key)
+                override fun putIfAbsent(key: HostNetworkCacheKey, response: SourceNetworkResponse) = disk.putIfAbsent(key, response)
+                override fun removeIfSame(key: HostNetworkCacheKey, response: SourceNetworkResponse) = disk.removeIfSame(key, response)
+            }
         }
         val gateway = HostNetworkGateway(
             transport = sessionTransport,
             cache = backing?.let { delegate -> object : HostNetworkCache {
+                override fun beginRefresh(key: HostNetworkCacheKey) = delegate.beginRefresh(key)
                 override fun get(key: HostNetworkCacheKey): SourceNetworkResponse? {
                     admitCache()
                     return delegate.get(key).also { admitCache() }
@@ -347,6 +461,11 @@ internal object SourceGatewayFactory {
                     delegate.put(key, response)
                 }
                 override fun remove(key: HostNetworkCacheKey) = delegate.remove(key)
+                override fun putIfAbsent(key: HostNetworkCacheKey, response: SourceNetworkResponse) {
+                    admitCache()
+                    delegate.putIfAbsent(key, response)
+                }
+                override fun removeIfSame(key: HostNetworkCacheKey, response: SourceNetworkResponse) = delegate.removeIfSame(key, response)
             } },
             directActionTokens = directActionTokens,
             nativeSingleHandoff = singleHandoff,
@@ -624,23 +743,43 @@ internal object SourceGatewayFactory {
 
     /** Persistence only: this value never admits a request or revives a retired live lease. */
     fun durableOwner(context: Context, packageInfo: VerifiedHxpPackage, provenAccountId: String? = null): String {
+        val appStore = appStoreOrNull(context)
+        val memo = if (provenAccountId == null && appStore != null) {
+            memoEntry(context, packageInfo, appStore).also { (_, entry) ->
+                entry.durableOwnerDefault?.let { return it }
+            }
+        } else null
         val publisher = packageInfo.publisherFingerprint ?: "local-unsigned"
-        val sessions = VerifiedBrowserSessionStore(context)
-        val state = ownerState(context, packageInfo)
+        val state = memo?.second?.ownerState ?: ownerState(context, packageInfo)
         if (state.binding != null) {
             if (provenAccountId != null && provenAccountId != state.stableUid &&
                 (state.stableUid != null || requiresStableHandoverUid(packageInfo)))
                 throw CredentialStorageException(CredentialStorageError.UNAVAILABLE)
             return deriveDurableOwner(packageInfo.manifest.sourceId.value, publisher, state.stableUid, state.privatePartition)
+                .also { owner ->
+                    if (memo != null && appStore != null &&
+                        appStore.handoverChanges.value == memo.first.handoverRevision &&
+                        appStore.mutationEpoch == memo.first.mutationEpoch) {
+                        memo.second.durableOwnerDefault = owner
+                    }
+                }
         }
         val source = packageInfo.manifest.sourceId.value
+        val sessions = VerifiedBrowserSessionStore(credentials(context))
         val legacyAccount = legacyDurableAccount(sessions, source, packageInfo.manifest.capabilities.cookies.origins, publisher)
         if (provenAccountId != null && legacyAccount != null && provenAccountId != legacyAccount) {
             throw CredentialStorageException(CredentialStorageError.UNAVAILABLE)
         }
         val account = provenAccountId ?: legacyAccount
         if (ownerState(context, packageInfo) != state) throw CredentialStorageException(CredentialStorageError.UNAVAILABLE)
-        return deriveDurableOwner(source, publisher, account, if (account == null) privatePartition(context, source) else null)
+        return deriveDurableOwner(source, publisher, account, if (account == null) sessions.privatePartition(source) else null)
+            .also { owner ->
+                if (memo != null && appStore != null &&
+                    appStore.handoverChanges.value == memo.first.handoverRevision &&
+                    appStore.mutationEpoch == memo.first.mutationEpoch) {
+                    memo.second.durableOwnerDefault = owner
+                }
+            }
     }
 
     /** Browser evidence can contradict an existing UID, but cannot choose one. */
@@ -684,31 +823,54 @@ internal object SourceGatewayFactory {
 
     /** Live opaque change detection, not credential authentication; no cookie values or UA. */
     fun credentialStorageRevision(context: Context, packageInfo: VerifiedHxpPackage): String {
-        val state = ownerState(context, packageInfo)
-        val sessions = VerifiedBrowserSessionStore(context)
+        val appStore = appStoreOrNull(context)
+        val memo = if (appStore != null) {
+            memoEntry(context, packageInfo, appStore).also { (_, entry) ->
+                entry.credentialStorageRevision?.let { return it }
+            }
+        } else null
+        val state = memo?.second?.ownerState ?: ownerState(context, packageInfo)
+        val credentials = credentials(context)
         val revision = packageInfo.manifest.capabilities.cookies.origins.sortedBy { it.canonical }.joinToString("|") { origin ->
-            origin.canonical + ":" + (sessions.recordRevision(SourceCredentialPartition(packageInfo.manifest.sourceId.value, origin)) ?: "missing")
+            origin.canonical + ":" + (credentials.recordRevision(SourceCredentialPartition(packageInfo.manifest.sourceId.value, origin)) ?: "missing")
         }.ifEmpty { "missing" }
         if (ownerState(context, packageInfo) != state) throw CredentialStorageException(CredentialStorageError.UNAVAILABLE)
-        return if (state.binding == null) revision else "${state.generation}|$revision"
+        val resolved = if (state.binding == null) revision else "${state.generation}|$revision"
+        if (memo != null && appStore != null &&
+            appStore.handoverChanges.value == memo.first.handoverRevision &&
+            appStore.mutationEpoch == memo.first.mutationEpoch) {
+            memo.second.credentialStorageRevision = resolved
+        }
+        return resolved
     }
 
     /** Search authority binds actual stored session values; it is not the legacy cookie-name partition. */
     fun searchCredentialAuthority(context: Context, packageInfo: VerifiedHxpPackage): String {
+        val appStore = appStoreOrNull(context)
+        val memo = if (appStore != null) {
+            memoEntry(context, packageInfo, appStore).also { (_, entry) ->
+                entry.searchCredentialAuthority?.let { return it }
+            }
+        } else null
         val sourceId = packageInfo.manifest.sourceId.value
         val publisher = packageInfo.publisherFingerprint ?: "local-unsigned"
-        val state = ownerState(context, packageInfo)
-        val sessions = VerifiedBrowserSessionStore(context)
-        val origins = packageInfo.manifest.capabilities.cookies.origins.sortedBy { it.canonical }
-        val currentVersions = origins.map { origin ->
-            origin.canonical to sessions.recordRevision(SourceCredentialPartition(sourceId, origin))
-        }
+        val state = memo?.second?.ownerState ?: ownerState(context, packageInfo)
+        val credentials = appStore ?: credentials(context)
+        val sessions = VerifiedBrowserSessionStore(credentials)
+        val declared = packageInfo.manifest.capabilities.cookies.origins
         if (state.binding == null) {
             // Enforce legacy publisher/multi-origin conflict fail-closed even on cache hits.
-            legacyDurableAccount(sessions, sourceId, origins, publisher)
-            searchAuthorities[sourceId]?.takeIf { it.publisher == publisher && it.storageVersions == currentVersions }?.let {
-                if (ownerState(context, packageInfo) != state) throw CredentialStorageException(CredentialStorageError.UNAVAILABLE)
-                return it.credentialAuthority
+            legacyDurableAccount(sessions, sourceId, declared, publisher)
+        }
+        searchAuthorities[sourceId]?.let { cached ->
+            if (cached.publisher == publisher && cached.generation == state.generation &&
+                cached.storageVersions.keys == declared && credentials.matchesReadySnapshots(sourceId, state.generation, cached.storageVersions)) {
+                if (memo != null && appStore != null &&
+                    appStore.handoverChanges.value == memo.first.handoverRevision &&
+                    appStore.mutationEpoch == memo.first.mutationEpoch) {
+                    memo.second.searchCredentialAuthority = cached.credentialAuthority
+                }
+                return cached.credentialAuthority
             }
         }
         val authenticated = sessions.readySnapshots(
@@ -717,14 +879,21 @@ internal object SourceGatewayFactory {
             packageInfo.manifest.capabilities.cookies.origins,
             publisher = publisher,
         ) ?: throw CredentialStorageException(CredentialStorageError.UNAVAILABLE)
-        val snapshots = origins.map { origin -> origin.canonical to authenticated[origin] }
+        val versions = authenticated.mapValues { it.value?.storageRevision }
         if (ownerState(context, packageInfo) != state) throw CredentialStorageException(CredentialStorageError.UNAVAILABLE)
-        if (snapshots.all { it.second == null }) {
-            searchAuthorities.remove(sourceId)
+        // Absence is reusable only while the store still proves the entire origin set
+        // under this publisher and handover generation, just like authenticated hits.
+        if (authenticated.values.all { it == null }) {
+            searchAuthorities[sourceId] = SearchAuthority(publisher, state.generation, versions, "anonymous")
+            if (memo != null && appStore != null &&
+                appStore.handoverChanges.value == memo.first.handoverRevision &&
+                appStore.mutationEpoch == memo.first.mutationEpoch) {
+                memo.second.searchCredentialAuthority = "anonymous"
+            }
             return "anonymous"
         }
         // A writer may replace a record after the probe. Key only by the bytes actually authenticated.
-        val versions = snapshots.map { (origin, snapshot) -> origin to snapshot?.storageRevision }
+        val snapshots = declared.sortedBy { it.canonical }.map { origin -> origin.canonical to authenticated[origin] }
         val mac = Mac.getInstance("HmacSHA256").apply { init(searchAuthorityKey) }
         fun field(value: String) {
             val bytes = value.encodeToByteArray()
@@ -738,8 +907,13 @@ internal object SourceGatewayFactory {
                 field(origin); field(snapshot.session.requestCookies); field(snapshot.session.userAgent)
             }
         }
-        val authority = mac.doFinal().joinToString("") { "%02x".format(it.toInt() and 0xff) }
-        searchAuthorities[sourceId] = SearchAuthority(publisher, versions, authority)
+        val authority = mac.doFinal().toHexString()
+        searchAuthorities[sourceId] = SearchAuthority(publisher, state.generation, versions, authority)
+        if (memo != null && appStore != null &&
+            appStore.handoverChanges.value == memo.first.handoverRevision &&
+            appStore.mutationEpoch == memo.first.mutationEpoch) {
+            memo.second.searchCredentialAuthority = authority
+        }
         return authority
     }
 
@@ -801,6 +975,5 @@ internal object SourceGatewayFactory {
     private fun URI.withoutFragment(): URI = if (rawFragment == null) this else URI(toASCIIString().substringBefore('#'))
 
     private fun sha256(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256")
-        .digest(bytes)
-        .joinToString(separator = "") { byte -> "%02x".format(byte) }
+        .digest(bytes).toHexString()
 }

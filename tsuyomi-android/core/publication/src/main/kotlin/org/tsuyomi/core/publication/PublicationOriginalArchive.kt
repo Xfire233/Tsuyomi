@@ -443,7 +443,7 @@ class PublicationOriginalArchive(private val store: PublicationOriginalStore) {
                 total += count
             }
         }
-        return digest.digest().toHex() to total
+        return digest.digest().toHexString() to total
     }
 
     private suspend fun readBounded(input: InputStream, maximumBytes: Long): ByteArray {
@@ -482,7 +482,7 @@ class PublicationOriginalArchive(private val store: PublicationOriginalStore) {
             digest.update(buffer, 0, count)
             total += count
         }
-        if (total != descriptor.sizeBytes || digest.digest().toHex() != descriptor.sha256) {
+        if (total != descriptor.sizeBytes || digest.digest().toHexString() != descriptor.sha256) {
             throw PublicationArchiveException(PublicationArchiveError.CHECKSUM_MISMATCH, "Original changed during archive export")
         }
     }
@@ -508,7 +508,7 @@ class PublicationOriginalArchive(private val store: PublicationOriginalStore) {
             digest.update(bytes, offset, count)
             offset += count
         }
-        return digest.digest().toHex()
+        return digest.digest().toHexString()
     }
 
     private suspend fun writeCancellable(output: OutputStream, bytes: ByteArray) {
@@ -555,8 +555,6 @@ class PublicationOriginalArchive(private val store: PublicationOriginalStore) {
         override fun flush() = delegate.flush()
         override fun close() = delegate.flush()
     }
-
-    private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it) }
 
     private fun String.matches(other: PublicationArchiveOriginal): Boolean =
         this == other.sha256 && length.toLong() == other.sizeBytes

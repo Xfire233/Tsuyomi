@@ -6,6 +6,7 @@ package org.tsuyomi.android
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import java.time.Instant
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -20,9 +21,95 @@ import org.tsuyomi.shared.librarydomain.LibraryBook
 import org.tsuyomi.shared.librarydomain.UpdateRunOutcome
 import org.tsuyomi.shared.librarydomain.UpdateSessionStates
 import org.tsuyomi.shared.model.BookIdentity
+import org.tsuyomi.source.extensionmanager.ExtensionInstaller
+import org.tsuyomi.source.extensionmanager.HxpArchiveVerifier
+import org.tsuyomi.source.extensionmanager.PublisherKeyResolver
 
 @RunWith(AndroidJUnit4::class)
 internal class UpdateSourceResumeInstrumentedTest : SourceFlowInstrumentedTestFixture() {
+    @Test
+    fun onlyMissingPublisherCanReverifyOnceAndCancellationEscapes() = runBlocking {
+        val pkg = installFixture()
+        val app = context.applicationContext as TsuyomiApplication
+        val keys = OfficialRepositoryConfiguration.publisherKeys(app.officialRepository, app)
+        var available = false
+        var revoked = false
+        val resolver = object : PublisherKeyResolver by keys {
+            override fun isRevokedPublisher(keyId: String, fingerprint: String) =
+                revoked || keys.isRevokedPublisher(keyId, fingerprint)
+            override fun resolve(keyId: String) = if (available) keys.resolve(keyId) else null
+        }
+        val installer = ExtensionInstaller(HxpArchiveVerifier(resolver), app.installedExtensions, context.cacheDir)
+        var reads = 0
+        suspend fun probe(recover: (String) -> Boolean) = readUpdatePackage(recover) {
+            reads++
+            installer.readVerifiedActive(pkg.manifest.sourceId)
+        }
+
+        assertNull(probe { false })
+        assertEquals(1, reads)
+        reads = 0
+        assertNull(probe { true }) // Key disappeared again before revalidation.
+        assertEquals(2, reads)
+        reads = 0
+        val recovered = probe { keyId ->
+            available = keyId == pkg.manifest.publisherKeyId
+            available
+        }
+        assertEquals(pkg.packageSha256, recovered?.packageSha256)
+        assertEquals(2, reads)
+
+        revoked = true
+        assertNull(probe { error("Revocation must not trigger recovery") })
+        revoked = false
+        available = false
+        val cancelled = CancellationException("cancel revalidation")
+        reads = 0
+        try {
+            readUpdatePackage({ true }) {
+                if (++reads == 2) throw cancelled
+                installer.readVerifiedActive(pkg.manifest.sourceId)
+            }
+            error("Cancellation became source unavailability")
+        } catch (failure: CancellationException) {
+            org.junit.Assert.assertSame(cancelled, failure)
+        }
+    }
+
+    @Test
+    fun pinnedOnlyCaptureDoesNotResolveUnrelatedInstalledSourcesAndProbesStillCheckCurrentBytes() = runBlocking {
+        val pkg = installFixture()
+        val other = installSignedSwitchOverlay(fixtureInstaller, "source-switch-home")
+        val sourceId = pkg.manifest.sourceId.value
+        val identity = BookIdentity.Remote(sourceId, "pinned")
+        assertTrue(library.addToLibrary(LibraryBook(identity, "Pinned", addedAt = Instant.EPOCH, metadataUpdatedAt = Instant.EPOCH)))
+        val resolved = mutableListOf<String>()
+        val runtime = UpdateSourceRuntime(context, library) { ctx, source ->
+            resolved += source.manifest.sourceId.value
+            SourceGatewayFactory.searchCredentialAuthority(ctx, source)
+        }
+        assertEquals(listOf(identity), runtime.candidates().books.map { it.identity })
+        assertTrue(other.manifest.sourceId.value !in resolved)
+        org.junit.Assert.assertSame(pkg, runtime.currentSource(sourceId)?.packageInfo)
+        val search = InstalledSourceSearchSessionProvider(context, library, fixtureInstaller)
+        val live = requireNotNull(search.evidence(sourceId))
+        assertTrue(search.isCurrent(live))
+        val file = java.io.File(context.noBackupFilesDir, "extensions/active/$sourceId.hxp")
+        val original = file.readBytes()
+        val modified = file.lastModified()
+        try {
+            file.writeBytes(ByteArray(original.size))
+            check(file.setLastModified(modified))
+            org.junit.Assert.assertSame(pkg, fixtureInstaller.trustedInstalledPackage(sourceId))
+            assertNull(search.evidence(sourceId))
+            assertTrue(!search.isCurrent(live))
+            assertNull(runtime.currentSource(sourceId))
+            assertNull(fixtureInstaller.trustedInstalledPackage(sourceId))
+        } finally {
+            file.writeBytes(original)
+        }
+    }
+
     @Test
     fun resumed_pending_candidate_records_source_unavailable_without_evidence_or_request() = runBlocking {
         val packageInfo = installFixture()

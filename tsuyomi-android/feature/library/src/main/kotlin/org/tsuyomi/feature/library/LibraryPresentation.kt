@@ -104,7 +104,7 @@ internal fun LibraryPresentation(
         }
     }
     if (!showNavigationNodes) {
-        val dragCoordinator = remember { LibraryDragCoordinator() }
+        val dragCoordinator = remember(currentCollectionId) { LibraryDragCoordinator(reorderNodes = false) }
         Column(modifier.fillMaxSize()) {
             LibraryRefreshFailure(state.refreshFailure, onDismissRefreshFailure)
             Box(Modifier.weight(1f)) {
@@ -187,8 +187,6 @@ internal fun LibraryPresentation(
             }
         }
     }
-    val structuralCollections = collections.filter { it.parentCollectionId == null }
-    val rootMirrors = state.mirrorShortcuts.filter { it.targetId == null }
     val showDestinationRail = !eink && showNavigationNodes && state.isRootProjection &&
         activeDragCoordinator.activeBookIds.isNotEmpty()
 
@@ -297,8 +295,8 @@ internal fun LibraryPresentation(
             }
             if (showDestinationRail) {
                 LibraryDragDestinationRail(
-                    collections = structuralCollections,
-                    mirrors = rootMirrors,
+                    collections = collections.filter { it.parentCollectionId == null },
+                    mirrors = state.mirrorShortcuts.filter { it.targetId == null },
                     coordinator = activeDragCoordinator,
                 )
             }
@@ -433,27 +431,36 @@ private fun LibraryPrimaryTabPage(
     onViewportSettled: suspend (Int, Int) -> Unit,
     reorderEnabled: Boolean,
 ) {
-    dragCoordinator.onLongPress = onLongPressBook
+    // Keep the pager and its transition alive when the selected tab is fetched on demand.
+    // A precomposed neighbour has not yet been read; it is not an authoritative empty list.
+    if (state.loading) {
+        StateView(TsuyomiStateKind.LOADING, stringResource(R.string.library_loading), modifier = Modifier.fillMaxSize())
+        return
+    }
+
     dragCoordinator.onDrop = onDropBooks
     dragCoordinator.onDropRejected = onDropRejected
-    val filtered = state.projectedEntries()
-    val structuralCollections = collections.filter { it.parentCollectionId == null }
-    val rootItems = if (state.isRootProjection) {
-        buildLibraryRootItems(
-            entries = filtered,
-            collections = structuralCollections,
-            collectionCounts = state.collectionCounts,
-            mirrors = state.mirrorShortcuts.filter { it.targetId == null },
-            placements = state.rootNodePlacements,
-            customOrder = state.sortMode == LibrarySortMode.CUSTOM,
-        )
-    } else if (currentCollectionId != null) {
-        collections.filter { it.parentCollectionId == currentCollectionId }
-            .sortedWith(compareBy<LibraryCollection> { it.displayOrder }.thenBy { it.collectionId })
-            .map { LibraryRootItem.Collection(it, state.collectionCounts[it.collectionId] ?: 0) } +
-            filtered.map(LibraryRootItem::Book)
-    } else {
-        null
+    val filtered = remember(state.entries, state.filter, state.isRootProjection, state.updateFilter,
+        state.updateOnlyEntries, state.updates, state.sortMode, state.sortDescending) {
+        state.projectedEntries()
+    }
+    val rootItems = remember(filtered, collections, currentCollectionId, state.isRootProjection,
+        state.collectionCounts, state.mirrorShortcuts, state.rootNodePlacements, state.sortMode) {
+        when {
+            state.isRootProjection -> buildLibraryRootItems(
+                entries = filtered,
+                collections = collections.filter { it.parentCollectionId == null },
+                collectionCounts = state.collectionCounts,
+                mirrors = state.mirrorShortcuts.filter { it.targetId == null },
+                placements = state.rootNodePlacements,
+                customOrder = state.sortMode == LibrarySortMode.CUSTOM,
+            )
+            currentCollectionId != null -> collections.filter { it.parentCollectionId == currentCollectionId }
+                .sortedWith(compareBy<LibraryCollection> { it.displayOrder }.thenBy { it.collectionId })
+                .map { LibraryRootItem.Collection(it, state.collectionCounts[it.collectionId]) } +
+                filtered.map(LibraryRootItem::Book)
+            else -> null
+        }
     }
     val viewportScopeKey = when {
         currentCollectionId != null -> "collection:$currentCollectionId:${state.filter}:${state.updateFilter}"

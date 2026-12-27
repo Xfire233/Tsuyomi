@@ -6,10 +6,12 @@ package org.tsuyomi.feature.search
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -33,6 +35,7 @@ internal fun addSearchStatusControls(
     statusModifier: Modifier,
     onOpenStatus: () -> Unit,
     eInk: Boolean,
+    compactForm: Boolean,
 ) {
     val phase = state.phase
     val primaryKind = if (state.items.isEmpty()) {
@@ -81,6 +84,9 @@ internal fun addSearchStatusControls(
         }
     }
 
+    val canCancel = phase == SearchPhase.WORKING || state.loadingMore || state.statuses.any { it.actionPending }
+    // Keep Cancel beside the summary only when both labels have room.
+    val inlineCancel = !eInk && compactForm && state.items.isNotEmpty() && phase == SearchPhase.WORKING
     if (phase != SearchPhase.IDLE || state.statuses.isNotEmpty()) {
         controls += SearchControl("status") {
             val details = stringResource(R.string.search_status_details)
@@ -93,17 +99,21 @@ internal fun addSearchStatusControls(
                 else -> state.statusMessage ?: stringResource(phaseLabel(phase))
             }
             // Keep the same focus target as the phase changes or the primary state yields to results.
-            SearchLabelAction(
-                label = label,
-                onClick = onOpenStatus,
-                modifier = statusModifier.semantics {
-                    if (hasInlineSummary) {
-                        onClick(label = details, action = null)
-                        if (!hasFailures) liveRegion = LiveRegionMode.Polite
-                    }
-                },
-                trailingIcon = TsuyomiIcons.Next,
-            )
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Sm)) {
+                SearchLabelAction(
+                    label = label,
+                    onClick = onOpenStatus,
+                    modifier = statusModifier.weight(1f).semantics {
+                        if (hasInlineSummary) {
+                            onClick(label = details, action = null)
+                            if (!hasFailures) liveRegion = LiveRegionMode.Polite
+                        }
+                    },
+                    trailingIcon = TsuyomiIcons.Next,
+                )
+                if (inlineCancel) SearchCancelButton(onAction)
+            }
         }
     }
 
@@ -125,14 +135,9 @@ internal fun addSearchStatusControls(
         }
     }
 
-    if (phase == SearchPhase.WORKING || state.loadingMore || state.statuses.any { it.actionPending }) {
+    if (canCancel && !inlineCancel) {
         controls += SearchControl("cancel") {
-            TsuyomiButton(
-                text = stringResource(R.string.search_cancel),
-                onClick = { onAction(SearchAction.Cancel) },
-                modifier = Modifier.padding(vertical = TsuyomiSpacing.Xs),
-                style = TsuyomiButtonStyle.SECONDARY,
-            )
+            SearchCancelButton(onAction, Modifier.padding(vertical = TsuyomiSpacing.Xs))
         }
     }
     state.statuses.forEach { status ->
@@ -147,6 +152,16 @@ internal fun addSearchStatusControls(
             onVerify = { onAction(SearchAction.Verify(status.sourceId)) },
         )
     }
+}
+
+@androidx.compose.runtime.Composable
+private fun SearchCancelButton(onAction: (SearchAction) -> Unit, modifier: Modifier = Modifier) {
+    TsuyomiButton(
+        text = stringResource(R.string.search_cancel),
+        onClick = { onAction(SearchAction.Cancel) },
+        modifier = modifier,
+        style = TsuyomiButtonStyle.SECONDARY,
+    )
 }
 
 internal fun addSearchRecoveryActions(

@@ -148,15 +148,15 @@ class RepositoryCatalog internal constructor(
     revokedPublisherFingerprints: Set<String>,
     revokedPackageDigests: Set<String>,
     internal val signedDigest: String,
-    internal val encodedEnvelope: ByteArray,
+    private val encodedEnvelope: ByteArray,
 ) {
-    private val authenticatedPublishers = Collections.unmodifiableList(publishers.map(::copyPublisherKey))
+    private val authenticatedPublishers = Collections.unmodifiableList(publishers.toList())
     private val authenticatedPackages = Collections.unmodifiableList(packages.toList())
     private val authenticatedRevokedPublisherFingerprints = Collections.unmodifiableSet(revokedPublisherFingerprints.toSet())
     private val authenticatedRevokedPackageDigests = Collections.unmodifiableSet(revokedPackageDigests.toSet())
 
     val publishers: List<PublisherKey>
-        get() = authenticatedPublishers.map(::copyPublisherKey)
+        get() = authenticatedPublishers
     val packages: List<RepositoryPackage>
         get() = authenticatedPackages
     val revokedPublisherFingerprints: Set<String>
@@ -165,8 +165,10 @@ class RepositoryCatalog internal constructor(
         get() = authenticatedRevokedPackageDigests
 
     fun isExpired(clock: Instant = Instant.now()): Boolean = !expiresAt.isAfter(clock)
+    internal fun encoded(): ByteArray = encodedEnvelope.copyOf()
+    internal fun matchesEnvelope(bytes: ByteArray): Boolean = encodedEnvelope.contentEquals(bytes)
 
-    internal fun publisher(keyId: String): PublisherKey? = authenticatedPublishers.singleOrNull { it.keyId == keyId }?.let(::copyPublisherKey)
+    internal fun publisher(keyId: String): PublisherKey? = authenticatedPublishers.singleOrNull { it.keyId == keyId }
 }
 
 /** Bounded transport seam. Production uses [HttpsRepositoryFetcher]; tests may inject deterministic bytes. */
@@ -1001,7 +1003,11 @@ class OfficialRepositoryClient(
         val bytes = readBoundedFile(file, MAX_STATE_BYTES)
         if (bytes.isEmpty()) throw RepositoryCatalogException(RepositoryCatalogError.STORAGE_UNAVAILABLE)
         val state = RepositoryCatalogParser.parseState(bytes)
-        val catalog = RepositoryCatalogParser.parse(state.envelope, root, clock())
+        // Keep reading the locked durable state and high-water journal on every operation.
+        // Only the signature/parser work over an identical envelope under this root is static.
+        val now = clock()
+        val catalog = cachedCatalog?.takeIf { it.matchesEnvelope(state.envelope) && it.issuedAt <= now.plus(MAX_ISSUED_FUTURE) }
+            ?: RepositoryCatalogParser.parse(state.envelope, root, now)
         if (catalog.repositoryId != state.repositoryId || catalog.sequence != state.sequence || catalog.signedDigest != state.signedDigest) {
             throw RepositoryCatalogException(RepositoryCatalogError.INVALID_CATALOG)
         }
@@ -1131,7 +1137,7 @@ class OfficialRepositoryClient(
                 "repositoryId" to JsonPrimitive(catalog.repositoryId),
                 "sequence" to JsonPrimitive(catalog.sequence),
                 "signedDigest" to JsonPrimitive(catalog.signedDigest),
-                "envelope" to JsonPrimitive(Base64.getEncoder().encodeToString(catalog.encodedEnvelope)),
+                "envelope" to JsonPrimitive(Base64.getEncoder().encodeToString(catalog.encoded())),
             ),
         ).toString().toByteArray(StandardCharsets.UTF_8)
         if (state.size > MAX_STATE_BYTES) throw RepositoryCatalogException(RepositoryCatalogError.STORAGE_UNAVAILABLE)
@@ -1189,14 +1195,13 @@ class OfficialRepositoryClient(
 
 /**
  * A snapshot resolver ensures a refresh atomically changes publisher identity and revocation state.
- * Returning copies prevents a caller from mutating a cached key array.
  */
 private class RepositoryPublisherKeyResolver(rootTrust: PublisherTrust) : PublisherKeyResolver {
     override val hasGlobalRevocationAuthority = rootTrust == PublisherTrust.BUILT_IN_OFFICIAL
     @Volatile
     private var snapshot = PublisherSnapshot(emptyMap(), emptySet(), emptySet(), denyAll = false)
 
-    override fun resolve(keyId: String): PublisherKey? = snapshot.keys[keyId]?.let(::copyPublisherKey)
+    override fun resolve(keyId: String): PublisherKey? = snapshot.keys[keyId]
 
     override fun isRevokedFingerprint(fingerprint: String): Boolean = snapshot.denyAll || fingerprint in snapshot.revokedFingerprints
 
@@ -1207,7 +1212,7 @@ private class RepositoryPublisherKeyResolver(rootTrust: PublisherTrust) : Publis
         snapshot = PublisherSnapshot(
             // Keep prior authenticated identities in-process so a newer catalog can revoke a
             // removed publisher/package instead of losing the subject before revocation checks.
-            keys = current.keys + catalog.publishers.associateBy(PublisherKey::keyId).mapValues { (_, key) -> copyPublisherKey(key) },
+            keys = current.keys + catalog.publishers.associateBy(PublisherKey::keyId),
             revokedFingerprints = current.revokedFingerprints + catalog.revokedPublisherFingerprints,
             revokedPackages = current.revokedPackages + catalog.revokedPackageDigests,
             denyAll = false,
@@ -1579,12 +1584,6 @@ internal fun requireHttpsRepositoryUrl(value: String): URI {
     require(uri.port == -1 || uri.port in 1..65_535) { "Repository URL is invalid" }
     return uri
 }
-
-internal fun copyPublisherKey(key: PublisherKey): PublisherKey = PublisherKey(
-    keyId = key.keyId,
-    publicKey = key.publicKey.copyOf(),
-    trust = key.trust,
-)
 
 private fun invalid(): Nothing = throw RepositoryCatalogException(RepositoryCatalogError.INVALID_CATALOG)
 private fun readBoundedFile(file: File, maximumBytes: Int): ByteArray = FileInputStream(file).use { input ->

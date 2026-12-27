@@ -12,6 +12,14 @@ import org.tsuyomi.shared.sourcecontract.ForumCatalogueSource
 import org.tsuyomi.shared.sourcecontract.SourceAuthorReference
 import org.tsuyomi.shared.sourcecontract.SourceBookSummary
 
+/** Value identity only. A retained position must never retain a foreground admission callback. */
+internal data class SourceReadAuthority(
+    private val sourceId: String, private val packageSha256: String, private val effectiveGrantFingerprint: String,
+    private val credentialRevision: Long, private val ownerGeneration: Long, private val credentialAuthorityHmac: String,
+) {
+    override fun toString(): String = "SourceReadAuthority(redacted)"
+}
+
 /** Host-only captured authority. The admission callback MUST reject retired/cancelled leases. */
 class SourceReadLease(
     val sourceId: String,
@@ -19,9 +27,11 @@ class SourceReadLease(
     val effectiveGrantFingerprint: String,
     val credentialRevision: Long,
     val ownerGeneration: Long,
-    private val credentialAuthorityHmac: String,
+    credentialAuthorityHmac: String,
     internal val admission: suspend () -> Unit,
 ) {
+    internal val authority = SourceReadAuthority(sourceId, packageSha256, effectiveGrantFingerprint,
+        credentialRevision, ownerGeneration, credentialAuthorityHmac)
     init {
         require(sourceId.isNotBlank() && packageSha256.matches(Regex("[a-f0-9]{64}")))
         require(effectiveGrantFingerprint.isNotBlank() && credentialAuthorityHmac.isNotBlank())
@@ -30,10 +40,7 @@ class SourceReadLease(
     /** Rechecks this captured host lease; never recaptures credentials or replaces its authority. */
     suspend fun admit() = admission()
     /** Host-only equality; credential authority remains private and never enters JS or diagnostics. */
-    fun sameAuthority(other: SourceReadLease): Boolean = sourceId == other.sourceId &&
-        packageSha256 == other.packageSha256 && effectiveGrantFingerprint == other.effectiveGrantFingerprint &&
-        credentialRevision == other.credentialRevision && ownerGeneration == other.ownerGeneration &&
-        credentialAuthorityHmac == other.credentialAuthorityHmac
+    fun sameAuthority(other: SourceReadLease): Boolean = authority == other.authority
     override fun toString(): String = "SourceReadLease(redacted)"
 }
 
@@ -129,7 +136,10 @@ class SourceListTraversal internal constructor(
 }
 
 class SourceHomeTraversal internal constructor(internal val lease: SourceReadLease, internal val client: Any,
-    internal val selectedFilters: Map<String, String>, internal val retryBudget: SourceReadRetryBudget = SourceReadRetryBudget()) {
+    internal val selectedFilters: Map<String, String>, internal val retryBudget: SourceReadRetryBudget,
+    // Hold through the budget charge, including cancellation cleanup of a superseded traversal.
+    internal val lock: kotlinx.coroutines.sync.Mutex,
+) {
     internal var cursor: String? = null
     internal var page = 1
     internal var complete = false
@@ -138,17 +148,17 @@ class SourceHomeTraversal internal constructor(internal val lease: SourceReadLea
     internal var renewalContinuation: SourceHomeContinuation? = null
     internal var renewalAttempted = false
     internal val cursors = mutableSetOf<String>()
-    internal val lock = kotlinx.coroutines.sync.Mutex()
 }
 
 /** Opaque host-memory continuation bound to its original SDK client and captured authority. */
 class SourceHomeContinuation internal constructor(
-    internal val client: Any, internal val lease: SourceReadLease,
+    internal val client: Any, internal val authority: SourceReadAuthority,
     internal val selectedFilters: Map<String, String>, internal val cursor: String?,
     internal val page: Int, internal val cursors: Set<String>,
     // A pending one-use renewal cannot be cloned into an ordinary traversal, even for defaults.
-    internal val renewalOnly: Boolean = false,
-    internal val retryBudget: SourceReadRetryBudget = SourceReadRetryBudget(),
+    internal val renewalOnly: Boolean,
+    internal val retryBudget: SourceReadRetryBudget,
+    internal val lock: kotlinx.coroutines.sync.Mutex,
 ) {
     override fun toString(): String = "SourceHomeContinuation(redacted)"
 }
@@ -297,12 +307,12 @@ class SourceReadVerification internal constructor(
         Pair<SourceHomeContinuation, org.tsuyomi.core.network.ProtectedSourceRequestContext> = synchronized(this) {
         val original = homeContinuation ?: throw SourceProjectionException(SourceFailureCodeV1.CANCELLED)
         val matches = if (continuation == null) original.page == 1 && original.cursor == null && original.cursors.isEmpty()
-        else original.client === continuation.client && original.lease.sameAuthority(continuation.lease) &&
+        else original.client === continuation.client && original.authority == continuation.authority &&
             original.selectedFilters == continuation.selectedFilters && original.cursor == continuation.cursor &&
             original.page == continuation.page && original.cursors == continuation.cursors && original.renewalOnly == continuation.renewalOnly &&
             original.retryBudget === continuation.retryBudget
         if (!automaticResumeAllowed || !homeRenewalApproved || homeRenewalConsumed || context.rule.operation != "home.read" || !matches ||
-            !lease.sameAuthority(original.lease) || current.sourceId != lease.sourceId || current.packageSha256 != lease.packageSha256 ||
+            lease.authority != original.authority || current.sourceId != lease.sourceId || current.packageSha256 != lease.packageSha256 ||
             current.effectiveGrantFingerprint != lease.effectiveGrantFingerprint) throw SourceProjectionException(SourceFailureCodeV1.CANCELLED)
         homeRenewalApproved = false
         homeRenewalConsumed = true

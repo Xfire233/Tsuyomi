@@ -39,6 +39,14 @@ Room enforces these logical keys:
 
 Room row IDs are private implementation details and never appear in protocol documents, extension APIs, or durable file names.
 
+### Library reads
+
+Select ordered identities and read their book, local entry, availability, progress and normalized-order tags in one Room snapshot. Batches must preserve the selection order and full identity, not the order of an `IN` query or a remote ID alone. Never multiply a book by its tags, shelves or ledger records. Continue Reading orders explicit visits by second, nanosecond and identity; only valid progress substitutes for a missing visit. Neither completion nor unpinning erases a visit, and metadata alone cannot create one.
+
+Count direct manual memberships of pinned books, including zero for an empty folder. Smart counts use the [same rules](SHELVES.md#smart-rule-language), evaluated at the same instant and under the same readable mirror and update scopes as entries, without loading the matching books. Day windows include the boundary second; the next possible change is the following second. Re-evaluate on clock changes and restore. Owner and scope batches do not consume any of the 900 rule parameters. Clear connection-local scope before and after use, including reuse after rollback. Invalidation signals prompt a fresh read; they neither grant authority nor replace revalidation before publication.
+
+Batch reconciliation reads only within one source and durable actor. For each requested remote book return the most recently inserted active intent, otherwise the most recently inserted record, with its own operation, target, evidence and revision. Omit misses and unknown actors. A newer terminal record or a later wall clock cannot hide an active intent. This display lookup is not mutation admission or independent readback.
+
 ### Room v21: owner-scoped website state
 
 `books` is a shared catalogue keyed by `BookIdentity`; a row proves neither local pin nor website membership. Local organization is defined in [SHELVES](SHELVES.md#tables-and-invariants). The v20→v21 cutover makes the mirror binding the authority for persisted mirror ownership and retires the single-slot `legacy-mirror-owner`:
@@ -111,7 +119,7 @@ Canonical progress contains `updatedAt`, stable chapter ID and document revision
 
 Conflict selection follows protocol rules before writing Room. The newer valid `updatedAt` wins, including intentional backward movement. Legacy imports without row timestamps use the backup `createdAt` and retain a reduced-precision warning.
 
-A mounted forum observation commits its canonical book lookup/metadata merge, semantic progress and optional first visit in one Room transaction. Recheck the same captured source/document admission after suspended metadata lookup/write and before transaction completion. Retirement or cancellation rolls back metadata as well as progress/history; a late rejected observation cannot recreate a book or replace its metadata.
+A mounted forum observation commits its canonical book lookup/metadata merge, semantic progress and optional first visit in one Room transaction. Equal merged metadata needs no book write; the observation still follows the same progress, visit and admission checks. Recheck the same captured source/document admission after suspended metadata lookup/write and before transaction completion. Retirement or cancellation rolls back metadata as well as progress/history; a late rejected observation cannot recreate a book or replace its metadata.
 
 Website History is an owner-scoped source observation, not timestamped local progress. Its guarded adoption, including same-document locator retention and transaction-current validation against local progress, is specified by [ADR 0009](../adr/0009-stable-identity-and-progress.md#decision). A favorites observation or a foreground preview does not authorize protected history import.
 

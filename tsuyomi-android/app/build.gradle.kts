@@ -46,9 +46,16 @@ android {
             applicationIdSuffix = ".fixture"
             versionNameSuffix = "-fixture"
         }
+        getByName("release") {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+        }
         create("online") {
             initWith(getByName("release"))
             isDebuggable = true
+            isMinifyEnabled = false
+            isShrinkResources = false
             signingConfig = signingConfigs.getByName("debug")
             matchingFallbacks += "release"
         }

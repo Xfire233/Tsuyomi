@@ -18,12 +18,23 @@ data class SourceFlowSnapshot(
     val book: SourceBookSummary,
     val chapter: SourceChapter?,
     val handoverGeneration: String? = null,
+    val fragment: String? = null,
+    val selectionId: String? = null,
 )
 
 /** Non-secret navigation target. Content and progress remain in their dedicated stores. */
 class SourceFlowSnapshotStore(private val dataStore: DataStore<Preferences>) {
-    suspend fun saveBook(book: SourceBookSummary, handoverGeneration: String? = null) {
+    /** Publish a single complete selection, never a transient book without its known chapter. */
+    suspend fun saveBook(
+        book: SourceBookSummary,
+        handoverGeneration: String? = null,
+        chapter: SourceChapter? = null,
+        fragment: String? = null,
+        selectionId: String? = null,
+        current: () -> Boolean = { true },
+    ) {
         dataStore.edit { values ->
+            if (!current()) return@edit
             values[SourceId] = book.identity.sourceId
             values[RemoteBookId] = book.identity.remoteBookId
             putOptional(values, HandoverGeneration, handoverGeneration)
@@ -34,19 +45,12 @@ class SourceFlowSnapshotStore(private val dataStore: DataStore<Preferences>) {
             putOptional(values, CoverUrl, book.coverUrl)
             values[CoverPurpose] = book.coverPurpose.name
             values[CanonicalUrl] = book.canonicalUrl
-            values.remove(ChapterId)
-            values.remove(ChapterTitle)
-            values.remove(ChapterUrl)
-        }
-    }
-
-    suspend fun saveChapter(chapter: SourceChapter, book: BookIdentity.Remote? = null, handoverGeneration: String? = null) {
-        dataStore.edit { values ->
-            if (book != null && (values[SourceId] != book.sourceId || values[RemoteBookId] != book.remoteBookId ||
-                    values[HandoverGeneration] != handoverGeneration)) return@edit
-            values[ChapterId] = chapter.chapterId
-            values[ChapterTitle] = chapter.title
-            values[ChapterUrl] = chapter.url
+            putOptional(values, ChapterId, chapter?.chapterId)
+            putOptional(values, ChapterTitle, chapter?.title)
+            putOptional(values, ChapterUrl, chapter?.url)
+            putOptional(values, ChapterFragment, fragment)
+            putOptional(values, SelectionId, selectionId)
+            if (!current()) throw kotlinx.coroutines.CancellationException("Navigation target retired")
         }
     }
 
@@ -73,14 +77,15 @@ class SourceFlowSnapshotStore(private val dataStore: DataStore<Preferences>) {
             title = values[ChapterTitle] ?: return@map null,
             url = values[ChapterUrl] ?: return@map null,
         )
-        SourceFlowSnapshot(book, chapter, values[HandoverGeneration])
+        SourceFlowSnapshot(book, chapter, values[HandoverGeneration], values[ChapterFragment], values[SelectionId])
     }.first()
 
     suspend fun removeSource(sourceId: String) {
         dataStore.edit { values ->
             if (values[SourceId] == sourceId) {
                 listOf(SourceId, RemoteBookId, BookTitle, BookAuthor, CoverUrl, CoverPurpose, CanonicalUrl,
-                    ChapterId, ChapterTitle, ChapterUrl, AuthorReferenceId, AuthorReferenceName, HandoverGeneration).forEach(values::remove)
+                    ChapterId, ChapterTitle, ChapterUrl, ChapterFragment, SelectionId,
+                    AuthorReferenceId, AuthorReferenceName, HandoverGeneration).forEach(values::remove)
             }
         }
     }
@@ -103,5 +108,7 @@ class SourceFlowSnapshotStore(private val dataStore: DataStore<Preferences>) {
         val ChapterId = stringPreferencesKey("source_flow_chapter_id")
         val ChapterTitle = stringPreferencesKey("source_flow_chapter_title")
         val ChapterUrl = stringPreferencesKey("source_flow_chapter_url")
+        val ChapterFragment = stringPreferencesKey("source_flow_chapter_fragment")
+        val SelectionId = stringPreferencesKey("source_flow_selection_id")
     }
 }

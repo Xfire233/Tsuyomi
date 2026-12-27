@@ -73,6 +73,55 @@ class RoomCollectionInstrumentedTest {
     }
 
     @Test
+    fun detailDraftPinsAndJoinsExactlyOnceOrRollsBackTheWholeOperation() = runBlocking {
+        val identity = BookIdentity.Remote("fixture.source", "new")
+        val book = LibraryBook(identity, "Authoritative", Instant.EPOCH, Instant.EPOCH, author = "Author")
+        val folder = LibraryCollection("draft", CollectionKind.MANUAL, "Novel", null, 0)
+        var admitted = false
+        val cancelled = runCatching {
+            repository.createManualCollectionWithMemberships(folder, setOf(identity), book) {
+                if (admitted) throw CancellationException("Detail retired before commit")
+                admitted = true
+            }
+        }
+        assertTrue(cancelled.exceptionOrNull() is CancellationException)
+        assertTrue(repository.collections().isEmpty())
+        assertEquals(null, repository.book(identity))
+        assertEquals(null, repository.libraryEntry(identity))
+        assertTrue(repository.manualCollectionIds(identity).isEmpty())
+
+        val first = async(Dispatchers.IO) { repository.createManualCollectionWithMemberships(folder, setOf(identity), book) }
+        repository.createManualCollectionWithMemberships(folder, setOf(identity), book)
+        first.await()
+        assertEquals(listOf(identity), repository.collectionEntries(folder.collectionId).map { it.book.identity })
+        assertTrue(requireNotNull(repository.libraryEntry(identity)).localMembership)
+        assertTrue(runCatching {
+            repository.createManualCollectionWithMemberships(folder.copy(title = "Other"), setOf(identity), book)
+        }.isFailure)
+        val other = book.copy(identity = BookIdentity.Remote("fixture.source", "other"))
+        assertTrue(runCatching { repository.createManualCollectionWithMemberships(folder, setOf(other.identity), other) }.isFailure)
+        assertEquals(null, repository.book(other.identity))
+        repository.joinManualCollection(folder.collectionId, book.copy(title = "Stale")) {}
+        assertEquals("Authoritative", repository.book(identity)?.title)
+        assertEquals(listOf(folder), repository.collections())
+    }
+
+    @Test
+    fun publicationDraftPinsExistingRecordWithoutRecreatingDeletedBooks() = runBlocking {
+        val identity = BookIdentity.Local("f2b8ef64-9375-4fc1-b7c9-274b4beafed1")
+        val book = LibraryBook(identity, "Local", Instant.EPOCH, Instant.EPOCH,
+            localPublication = LocalPublicationMetadata(LocalPublicationFormat.EPUB, "a".repeat(64), 1234, false))
+        val folder = LibraryCollection("local-draft", CollectionKind.MANUAL, "Offline", null, 0)
+        assertTrue(runCatching { repository.createManualCollectionWithMemberships(folder, setOf(identity)) }.isFailure)
+        assertTrue(repository.collections().isEmpty())
+        repository.saveBook(book)
+        repository.createManualCollectionWithMemberships(folder, setOf(identity))
+        assertEquals(identity, repository.collectionEntries(folder.collectionId).single().book.identity)
+        assertTrue(requireNotNull(repository.libraryEntry(identity)).localMembership)
+        assertEquals(book.localPublication, repository.book(identity)?.localPublication)
+    }
+
+    @Test
     fun concurrentOppositeParentAssignmentsLeaveExactlyOneAcyclicDirection() = runBlocking {
         repository.createCollection(LibraryCollection("alpha", CollectionKind.MANUAL, "Alpha", null, 0))
         repository.createCollection(LibraryCollection("beta", CollectionKind.MANUAL, "Beta", null, 0))
@@ -267,6 +316,60 @@ class RoomCollectionInstrumentedTest {
     }
 
     @Test
+    fun sourceDependenciesFollowWholeRuleIncludingNegationAndZeroMatches() = runBlocking {
+        val scope = UpdateResultScope.Owner("reader")
+        val a = BookIdentity.Remote("fixture.a", "a")
+        val b = BookIdentity.Remote("fixture.b", "b")
+        for (id in listOf(a, b)) {
+            repository.addToLibrary(LibraryBook(id, id.remoteBookId, Instant.EPOCH, Instant.EPOCH))
+            database.updateDao().upsertUnresolved(UnresolvedUpdateEntity(
+                id.sourceId, id.remoteBookId, scope.key, id.remoteBookId, "anchor",
+                """[{"id":"new","title":"New"}]""", """["new"]""", "[]", null, 1, 0,
+            ))
+        }
+        val aOnly = SmartRuleNode.Predicate(SmartPredicate.SourceIn(setOf(a.sourceId)))
+        val bOnly = SmartRuleNode.Predicate(SmartPredicate.SourceIn(setOf(b.sourceId)))
+        val u = SmartRuleNode.Predicate(SmartPredicate.HasUnresolvedUpdate)
+        val either = SmartRuleNode.Any(listOf(aOnly, SmartRuleNode.All(listOf(bOnly, u))))
+        val tautology = SmartRuleNode.Any(listOf(u, SmartRuleNode.Not(u)))
+        val impossible = SmartRuleNode.Not(tautology)
+        val rules = mapOf("either" to either, "inverse" to SmartRuleNode.Not(either),
+            "always" to tautology, "never" to impossible,
+            "title" to SmartRuleNode.Any(listOf(SmartRuleNode.Predicate(SmartPredicate.TitleContains(setOf("a"))), u)))
+        for ((id, root) in rules) {
+            repository.createSmartCollection(LibraryCollection(id, CollectionKind.SMART, id, null, 0), SmartRule(root = root))
+        }
+        val scopes = mapOf(a.sourceId to scope, b.sourceId to scope)
+        val deps = mutableSetOf<Pair<String, String>>()
+        val counts = repository.smartCollectionCounts(rules.keys, Instant.EPOCH, scopes, emptyMap()) { id, source, retired, _ ->
+            if (retired) deps.add(id to source)
+        }
+        assertEquals(mapOf("either" to 2, "inverse" to 0, "always" to 2, "never" to 0, "title" to 2), counts)
+        for (id in rules.keys) {
+            val baseline = repository.collectionEntries(id, updateScopes = scopes).map { it.book.identity }
+            assertEquals(counts[id], baseline.size)
+            for (source in scopes.keys) {
+                val after = repository.collectionEntries(id, updateScopes = scopes - source).map { it.book.identity }
+                assertEquals("$id retiring $source", baseline != after, (id to source) in deps)
+            }
+        }
+        // Losing B's mirror cannot add a result. Ignoring its update while still
+        // displaying that mirror can add one, even when the old count was zero.
+        val mirror = LibraryBook(b, "b", Instant.EPOCH, Instant.EPOCH)
+        repository.saveRemoteMirrorSnapshot(RemoteMirrorReplaceRequest(b.sourceId, "B",
+            listOf(RemoteMirrorBookSnapshot(mirror, null)), emptyList(), Instant.EPOCH, durableOwner = "owner"))
+        assertTrue(repository.removeFromLibrary(b))
+        val owners = mapOf(b.sourceId to "owner")
+        val reasons = mutableMapOf<String, Pair<Boolean, Boolean>>()
+        val inverse = repository.smartCollectionCounts(setOf("inverse"), Instant.EPOCH, scopes, owners) { _, source, retired, updates ->
+            reasons[source] = retired to updates
+        }
+        assertEquals(0, inverse["inverse"])
+        assertEquals(mapOf(b.sourceId to (false to true)), reasons)
+        assertEquals(listOf(b), repository.collectionEntries("inverse", Instant.EPOCH, scopes - b.sourceId, owners).map { it.book.identity })
+    }
+
+    @Test
     fun smartUpdateRulesUseOnlyAdmittedSourceScopesWithoutSpendingRuleBinds() = runBlocking {
         val a = UpdateResultScope.Owner("owner-a")
         val b = UpdateResultScope.Owner("owner-b")
@@ -306,8 +409,25 @@ class RoomCollectionInstrumentedTest {
 
         val ownerA = (1..120).associate { "extra-$it" to a } + mapOf(own.sourceId to a, open.sourceId to public)
         val ownerB = mapOf(own.sourceId to b, open.sourceId to public)
+        val ids = setOf("updates", "not-updates")
+        assertEquals(mapOf("updates" to 2, "not-updates" to 4),
+            repository.smartCollectionCounts(ids, Instant.EPOCH, ownerA, emptyMap()))
         assertEquals(setOf(own, open), members("updates", ownerA))
         assertEquals(pinned - setOf(own, open), members("not-updates", ownerA))
+        val onlyOwn = SmartRule(root = SmartRuleNode.All(listOf(
+            SmartRuleNode.Predicate(SmartPredicate.SourceIn(setOf(own.sourceId))),
+            SmartRuleNode.Predicate(SmartPredicate.TitleContains(setOf("own"))),
+            SmartRuleNode.Not(atom),
+        )))
+        repository.createSmartCollection(LibraryCollection("negative", CollectionKind.SMART, "Negative", null, 2), onlyOwn)
+        val dependencies = mutableSetOf<String>()
+        val negativeIds = setOf("negative")
+        val before = repository.smartCollectionCounts(negativeIds, Instant.EPOCH, ownerA, emptyMap()) { _, source, retired, _ ->
+            if (retired) dependencies.add(source)
+        }
+        assertEquals(0, before["negative"])
+        assertEquals(setOf(own.sourceId), dependencies)
+        assertEquals(setOf(own), members("negative", ownerA - own.sourceId))
         assertEquals(setOf(other, open), members("updates", ownerB))
         assertEquals(pinned - setOf(other, open), members("not-updates", ownerB))
         assertEquals(emptySet<BookIdentity>(), members("updates"))
@@ -322,10 +442,12 @@ class RoomCollectionInstrumentedTest {
         val aborted = runCatching {
             database.withTransaction {
                 assertEquals(setOf(own, open), members("updates", ownerA))
+                assertEquals(2, repository.smartCollectionCounts(ids, Instant.EPOCH, ownerA, emptyMap())["updates"])
                 throw CancellationException("abort scoped query transaction")
             }
         }
         assertTrue(aborted.exceptionOrNull() is CancellationException)
+        assertEquals(0, repository.smartCollectionCounts(ids, Instant.EPOCH, emptyMap(), emptyMap())["updates"])
         assertEquals(emptySet<BookIdentity>(), members("updates"))
         assertEquals(setOf(other, open), members("updates", ownerB))
     }
@@ -468,7 +590,9 @@ class RoomCollectionInstrumentedTest {
                 durableOwner = ownerB,
             ),
         )
-        // Untouched mirror-only book can receive unpinned local tags without pinning to root shelf.
+        // A retained local date still precedes the newer mirror observation after unpin.
+        repository.addToLibrary(LibraryBook(mirrorOnlyId, "Mirror Only Unrated", now.minusSeconds(3 * 86_400L), now))
+        assertTrue(repository.removeFromLibrary(mirrorOnlyId))
         repository.setLocalTags(mirrorOnlyId, listOf("  ＦｕｌｌＷｉｄｔｈ  Tag "))
         assertFalse(requireNotNull(repository.libraryEntry(mirrorOnlyId)).localMembership)
         assertEquals(listOf(bothId), repository.libraryEntries().map { it.book.identity })
@@ -482,7 +606,7 @@ class RoomCollectionInstrumentedTest {
         // Empty owner scope returns local pins only, never leaking ownerA or ownerB.
         assertEquals(listOf(bothId), repository.collectionEntries("smart-unrated", now, activeMirrorOwners = emptyMap()).map { it.book.identity })
 
-        // AddedWithinDays(5) uses local added_at (10d ago -> false) for pinned `bothId` and first_observed_at (2d ago -> true) for `mirrorOnlyId`.
+        // The pinned and unpinned entries both use their local dates (10 and 3 days).
         val recentRule = SmartRule(root = SmartRuleNode.Predicate(SmartPredicate.AddedWithinDays(5)))
         repository.createSmartCollection(LibraryCollection("smart-recent", CollectionKind.SMART, "Recent", null, 1), recentRule)
         assertEquals(listOf(mirrorOnlyId), repository.collectionEntries("smart-recent", now, activeMirrorOwners = activeA).map { it.book.identity })
@@ -503,5 +627,62 @@ class RoomCollectionInstrumentedTest {
             for (i in 1..149) put("pad.owner.$i", "pub/owner-$i")
         }
         assertEquals(setOf(bothId, mirrorOnlyId), repository.collectionEntries("smart-900", now, activeMirrorOwners = manyOwners).map { it.book.identity }.toSet())
+        val wide = SmartRule(root = SmartRuleNode.Not(SmartRuleNode.Not(SmartRuleNode.Any(
+            (1..900).chunked(64).map { terms -> SmartRuleNode.Predicate(
+                SmartPredicate.AuthorContains(terms.mapTo(linkedSetOf()) { "no-author-$it" })) },
+        ))))
+        assertEquals(900, SmartShelfQueryCompiler.compile(wide, now).argCount)
+        repository.createSmartCollection(LibraryCollection("wide", CollectionKind.SMART, "Wide", null, 4), wide)
+        assertEquals(0, repository.smartCollectionCounts(setOf("wide"), now, emptyMap(), manyOwners)["wide"])
+        assertTrue(repository.collectionEntries("wide", now, activeMirrorOwners = manyOwners).isEmpty())
+        val smartIds = setOf("smart-900", "smart-tag", "smart-recent", "smart-unrated")
+        assertEquals(mapOf("smart-900" to 2, "smart-tag" to 1, "smart-recent" to 1, "smart-unrated" to 2),
+            repository.smartCollectionCounts(smartIds, now, emptyMap(), manyOwners))
+        val expiry = now.plusSeconds(2 * 86_400L + 1)
+        assertEquals(expiry, repository.nextSmartRuleExpiry(smartIds, now, manyOwners))
+        assertEquals(1, repository.smartCollectionCounts(smartIds, expiry.minusNanos(1), emptyMap(), manyOwners)["smart-recent"])
+        assertEquals(0, repository.smartCollectionCounts(smartIds, expiry, emptyMap(), manyOwners)["smart-recent"])
+        assertEquals(null, repository.nextSmartRuleExpiry(smartIds, expiry, manyOwners))
+        assertEquals(null, repository.nextSmartRuleExpiry(smartIds, now, emptyMap()))
+        val mirror = repository.activeMirrorEntries(manyOwners)
+        assertEquals(listOf(bothId, mirrorOnlyId), mirror.map { it.book.identity })
+        assertEquals(now.minusSeconds(10 * 86_400L), mirror.first().libraryAddedAt)
+        assertEquals(now.minusSeconds(3 * 86_400L), mirror.last().libraryAddedAt)
+        assertEquals(mirror, repository.collectionEntries("smart-900", now, activeMirrorOwners = manyOwners))
+    }
+
+    @Test
+    fun bindingBatchesMatchNullableAlignmentAndNeverSubstituteAnotherActor() = runBlocking {
+        repository.ensureRemoteMirrorBinding("z.source", "Z", "owner")
+        repository.saveRemoteMirrorSnapshot(RemoteMirrorReplaceRequest("a.source", "A", emptyList(), emptyList(),
+            Instant.EPOCH, "owner"), mirrorAlignment = "era")
+        val readers = buildMap {
+            put("z.source", ReadableMirrorOwner("owner"))
+            repeat(299) { put("unused.$it", ReadableMirrorOwner("unused")) }
+            put("a.source", ReadableMirrorOwner("owner", "era"))
+        }
+        assertEquals(listOf("a.source", "z.source"), repository.remoteMirrorBindings(readers).map { it.sourceId })
+        assertTrue(repository.remoteMirrorBindings(mapOf(
+            "z.source" to ReadableMirrorOwner("other"), "a.source" to ReadableMirrorOwner("owner"),
+        )).isEmpty())
+    }
+
+    @Test
+    fun negatedTimeAtomsExpireIndependentlyEvenWhenNoBooksCurrentlyMatch() = runBlocking {
+        val now = Instant.ofEpochSecond(1_700_000_000)
+        val id = BookIdentity.Remote("fixture.source", "clock")
+        repository.addToLibrary(LibraryBook(id, "Clock", now, now.minusSeconds(86_400L - 10)))
+        repository.saveProgress(progress(id, "chapter", 1, 0.1, now.minusSeconds(86_400)))
+        val rule = SmartRule(root = SmartRuleNode.Not(SmartRuleNode.Any(listOf(
+            SmartRuleNode.Predicate(SmartPredicate.LastReadWithinDays(1)),
+            SmartRuleNode.Predicate(SmartPredicate.MetadataUpdatedWithinDays(1)),
+        ))))
+        repository.createSmartCollection(LibraryCollection("clock", CollectionKind.SMART, "Clock", null, 0), rule)
+        val ids = setOf("clock")
+        assertEquals(now.plusSeconds(1), repository.nextSmartRuleExpiry(ids, now, emptyMap()))
+        assertEquals(now.plusSeconds(11), repository.nextSmartRuleExpiry(ids, now.plusSeconds(1), emptyMap()))
+        assertEquals(0, repository.smartCollectionCounts(ids, now.plusSeconds(10), emptyMap(), emptyMap())["clock"])
+        assertEquals(1, repository.smartCollectionCounts(ids, now.plusSeconds(11), emptyMap(), emptyMap())["clock"])
+        assertEquals(null, repository.nextSmartRuleExpiry(ids, now.plusSeconds(11), emptyMap()))
     }
 }

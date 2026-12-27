@@ -85,6 +85,28 @@ internal class SourceGatewayFactoryInstrumentedTest : SourceFlowInstrumentedTest
         }
     }
     @Test
+    fun authenticatedSearchAuthorityRetiresAtHandoverBeforeNewCredentialsAreAvailable() = runBlocking {
+        val pkg = installFixture()
+        val binding = SourceGatewayFactory.handoverBinding(pkg)
+        val credentials = (context.applicationContext as TsuyomiApplication).sourceCredentials
+        val sessions = VerifiedBrowserSessionStore(credentials)
+        val original = credentials.handoverActivationSnapshot(binding.sourceId, binding)
+        try {
+            val pending = requireNotNull(credentials.beginHandover(binding, credentials.handoverState(binding.sourceId).generation))
+            val values = binding.origins.associateWith { org.tsuyomi.core.security.VerifiedBrowserSession("session=first", "fixture-agent") }
+            assertTrue(sessions.completeHandover(binding, pending, values, requiresStableUid = false))
+            val first = SourceGatewayFactory.searchCredentialAuthority(context, pkg)
+            assertTrue(first != "anonymous")
+            assertEquals(first, SourceGatewayFactory.searchCredentialAuthority(context, pkg))
+            requireNotNull(credentials.beginHandover(binding, credentials.handoverState(binding.sourceId).generation))
+            val failure = runCatching { SourceGatewayFactory.searchCredentialAuthority(context, pkg) }.exceptionOrNull()
+            assertTrue(failure is org.tsuyomi.core.security.CredentialStorageException)
+        } finally {
+            credentials.restoreHandoverActivationSnapshot(binding.sourceId, original)
+        }
+    }
+
+    @Test
     fun wenku8_native_http_preserves_cookies_without_spoofing_webview_chrome_user_agent() = runBlocking {
         val pkg = installFixture()
         putCredential(

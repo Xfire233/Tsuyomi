@@ -15,11 +15,17 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.paddingFromBaseline
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.requiredHeight
+import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.TabRowDefaults
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.snapshotFlow
@@ -47,6 +53,7 @@ import org.tsuyomi.core.ui.R
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import org.tsuyomi.core.display.DisplayProfile
 import org.tsuyomi.core.display.LocalDisplayEnvironment
@@ -145,7 +152,6 @@ fun TsuyomiTabRow(
             )
         }
     }
-    val indicatorShape = RoundedCornerShape(topStart = 3.dp, topEnd = 3.dp)
     if (equalWidthWhenFits && options.size <= 4) {
         PrimaryTabRow(
             selectedTabIndex = selectedIndex,
@@ -153,10 +159,9 @@ fun TsuyomiTabRow(
             containerColor = Color.Transparent,
             contentColor = activeAccent,
             indicator = {
-                TabRowDefaults.PrimaryIndicator(
-                    modifier = Modifier.tabIndicatorOffset(selectedIndex, matchContentSize = true),
+                TsuyomiPrimaryTabIndicator(
                     color = activeAccent,
-                    shape = indicatorShape,
+                    modifier = Modifier.tabIndicatorOffset(selectedIndex, matchContentSize = true),
                 )
             },
             divider = {},
@@ -169,10 +174,9 @@ fun TsuyomiTabRow(
             containerColor = Color.Transparent,
             contentColor = activeAccent,
             indicator = {
-                TabRowDefaults.PrimaryIndicator(
-                    modifier = Modifier.tabIndicatorOffset(selectedIndex, matchContentSize = true),
+                TsuyomiPrimaryTabIndicator(
                     color = activeAccent,
-                    shape = indicatorShape,
+                    modifier = Modifier.tabIndicatorOffset(selectedIndex, matchContentSize = true),
                 )
             },
             edgePadding = 16.dp,
@@ -180,6 +184,31 @@ fun TsuyomiTabRow(
             tabs = tabs,
         )
     }
+}
+
+@Composable
+private fun TsuyomiPrimaryTabIndicator(
+    color: Color,
+    modifier: Modifier = Modifier,
+    width: Dp = 24.dp,
+    height: Dp = 3.dp,
+) {
+    Spacer(
+        modifier
+            .requiredHeight(height)
+            .requiredWidth(width)
+            .drawBehind {
+                val radius = height.toPx().coerceAtMost(size.width * 0.5f)
+                clipRect(left = 0f, top = 0f, right = size.width, bottom = size.height) {
+                    drawRoundRect(
+                        color = color,
+                        topLeft = Offset.Zero,
+                        size = Size(size.width, size.height + radius),
+                        cornerRadius = CornerRadius(radius, radius),
+                    )
+                }
+            },
+    )
 }
 
 @Composable

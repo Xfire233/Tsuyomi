@@ -77,6 +77,7 @@ fun TsuyomiTheme(
     val overscrollFactory = if (staticMotion) null else LocalOverscrollFactory.current
 
     CompositionLocalProvider(
+        org.tsuyomi.core.ui.components.LocalPaintedJackets provides remember { java.util.WeakHashMap() },
         LocalIndication provides indication,
         LocalRippleConfiguration provides rippleConfiguration,
         LocalOverscrollFactory provides overscrollFactory,

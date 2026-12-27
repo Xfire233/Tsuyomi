@@ -148,9 +148,9 @@ fun LibraryUiState.projectedEntries(): List<LibraryEntry> {
     } else {
         entries
     }
-    val filtered = candidates
-        .filter(filter::accepts)
-        .filter { !isRootProjection || updateFilter == LibraryUpdateFilter.ALL || it.book.identity in updates }
+    val filtered = candidates.filter { entry ->
+        filter.accepts(entry) && (!isRootProjection || updateFilter == LibraryUpdateFilter.ALL || entry.book.identity in updates)
+    }
     return when (sortMode) {
         LibrarySortMode.SMART -> if (isRootProjection) smartOrder(filtered, updates) else filtered
         LibrarySortMode.CUSTOM -> when (filter) {
@@ -176,6 +176,7 @@ private fun smartOrder(
     updates: Map<BookIdentity, org.tsuyomi.shared.librarydomain.UnresolvedUpdate>,
 ): List<LibraryEntry> {
     val updated = entries.filter { it.book.identity in updates }
+    if (updated.isEmpty()) return entries
     val lastRead = updated.filter { it.progress != null }.maxByOrNull { requireNotNull(it.progress).updatedAt }
     val remainingUpdates = updated.filterNot { it === lastRead }.sortedWith(
         compareByDescending<LibraryEntry> { entry ->
@@ -253,10 +254,10 @@ fun LibraryScreen(
     onUndoUpdate: suspend (org.tsuyomi.shared.librarydomain.UpdateUndo) -> Unit = {},
 ) {
     val selectedTab = state.filter.takeIf { it in SystemLibraryFilter.primaryTabs } ?: SystemLibraryFilter.ALL
-    var pagerTabSource by remember { mutableStateOf<State<SystemLibraryFilter>?>(null) }
+    val pagerTabSource = remember { mutableStateOf<State<SystemLibraryFilter>?>(null) }
     val body: @Composable (Modifier) -> Unit = { contentModifier ->
         when {
-            state.loading -> StateView(
+            state.loading && !showNavigationNodes -> StateView(
                 TsuyomiStateKind.LOADING,
                 stringResource(R.string.library_loading),
                 modifier = contentModifier,
@@ -271,7 +272,7 @@ fun LibraryScreen(
             )
             else -> LibraryPresentation(
                 state = state,
-                onDisplayedTabSourceChanged = { pagerTabSource = it },
+                onDisplayedTabSourceChanged = { pagerTabSource.value = it },
                 primaryTabStates = primaryTabStates,
             collections = collections,
             currentCollectionId = currentCollectionId,
@@ -318,7 +319,7 @@ fun LibraryScreen(
             LibraryTopBarSlot(
                 topBar = topBar,
                 selectedTab = selectedTab,
-                pagerTabSource = pagerTabSource.takeIf { !state.loading && state.failure == null && showNavigationNodes },
+                pagerTabSource = pagerTabSource.takeIf { state.failure == null && showNavigationNodes },
             )
             body(Modifier.weight(1f).fillMaxWidth())
         }
@@ -355,9 +356,10 @@ fun LibraryScreen(
 private fun LibraryTopBarSlot(
     topBar: @Composable (SystemLibraryFilter) -> Unit,
     selectedTab: SystemLibraryFilter,
-    pagerTabSource: State<SystemLibraryFilter>?,
+    pagerTabSource: State<State<SystemLibraryFilter>?>?,
 ) {
-    topBar(pagerTabSource?.value ?: selectedTab)
+    // Pager attachment changes the header's source, not the page content.
+    topBar(pagerTabSource?.value?.value ?: selectedTab)
 }
 
 @Composable

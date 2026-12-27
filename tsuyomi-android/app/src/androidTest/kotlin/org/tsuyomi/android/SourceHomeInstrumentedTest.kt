@@ -78,7 +78,7 @@ internal class SourceHomeInstrumentedTest : SourceFlowInstrumentedTestFixture() 
                         onSelectPrimary = { flow.home.selectPrimary(it) { filters, cursor -> flow.loadHome(filters, cursor) } },
                         onSelectFilters = {}, onRefresh = {}, onLoadMore = {}, onRetryReplacement = {},
                         onUseOfflineCache = {}, onOpenBook = {}, onOpenFeature = {}, onOpenVerification = {},
-                        onScrollPositionChanged = { _, _, _, _ -> },
+                        onScrollPositionChanged = { _, _, _, _, _ -> },
                         coverState = { CoverUiState.Fallback(FallbackSpec(it.title, "Wenku8")) },
                     )
                 } }

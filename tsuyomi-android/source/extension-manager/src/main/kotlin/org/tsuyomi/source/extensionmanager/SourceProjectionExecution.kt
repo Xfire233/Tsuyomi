@@ -349,14 +349,19 @@ internal class SourceProjectionExecution(
         SourceReadTrace.current()?.pass(SourceReadTrace.Stage.PUBLICATION_ADMISSION)
         } catch (cancelled: java.util.concurrent.CancellationException) { traversal.retired = true; throw cancelled }
     }
+    // Unlike the client itself, this identity cannot retain host callbacks through a saved position.
+    private val homeOwner = Any()
+
     suspend fun beginHome(lease: SourceReadLease, selectedFilters: Map<String, String>,
         continuation: SourceHomeContinuation? = null): SourceHomeTraversal {
         admit(lease)
         if (packageInfo.sourcePolicy?.home == null) throw SourceProjectionException(SourceFailureCodeV1.UNSUPPORTED)
         val selected = projection { SourceProjectionJsonCodec.selection(JsonObject(selectedFilters.mapValues { JsonPrimitive(it.value) })) }
-        if (continuation != null && (continuation.renewalOnly || continuation.client !== client || !continuation.lease.sameAuthority(lease) ||
+        if (continuation != null && (continuation.renewalOnly || continuation.client !== homeOwner || continuation.authority != lease.authority ||
                 continuation.selectedFilters != selected)) throw SourceProjectionException(SourceFailureCodeV1.CANCELLED)
-        return SourceHomeTraversal(lease, client, selected, continuation?.retryBudget ?: sourceReadRetryBudgetFor(packageInfo.manifest.capabilities.network.requestTimeoutMs)).also { traversal ->
+        return SourceHomeTraversal(lease, homeOwner, selected,
+            continuation?.retryBudget ?: sourceReadRetryBudgetFor(packageInfo.manifest.capabilities.network.requestTimeoutMs),
+            continuation?.lock ?: kotlinx.coroutines.sync.Mutex()).also { traversal ->
             if (continuation != null) {
                 traversal.cursor = continuation.cursor
                 traversal.page = continuation.page
@@ -365,16 +370,16 @@ internal class SourceProjectionExecution(
         }
     }
     suspend fun homeContinuation(traversal: SourceHomeTraversal): SourceHomeContinuation = traversal.lock.withLock {
-        if (traversal.client !== client || traversal.retired || traversal.complete)
+        if (traversal.client !== homeOwner || traversal.retired || traversal.complete)
             throw SourceProjectionException(SourceFailureCodeV1.CURSOR_EXPIRED)
         admit(traversal.lease)
         captureHomeContinuation(traversal)
     }
 
-    private fun captureHomeContinuation(traversal: SourceHomeTraversal) = SourceHomeContinuation(client, traversal.lease,
+    private fun captureHomeContinuation(traversal: SourceHomeTraversal) = SourceHomeContinuation(homeOwner, traversal.lease.authority,
         java.util.Collections.unmodifiableMap(traversal.selectedFilters.toMap()), traversal.cursor,
         traversal.page, java.util.Collections.unmodifiableSet(traversal.cursors.toSet()), traversal.renewalContinuation != null,
-        traversal.retryBudget)
+        traversal.retryBudget, traversal.lock)
 
     suspend fun renewHome(lease: SourceReadLease, continuation: SourceHomeContinuation?,
         verification: SourceReadVerification): SourceHomeTraversal {
@@ -384,7 +389,7 @@ internal class SourceProjectionExecution(
             lease.effectiveGrantFingerprint != packageInfo.effectiveGrantFingerprint) throw SourceProjectionException(SourceFailureCodeV1.CANCELLED)
         val (original, context) = verification.consumeHomeRenewal(continuation, lease)
         // Approval carries only the exact failed read and its remaining shared attempt allowance.
-        return SourceHomeTraversal(lease, client, original.selectedFilters, original.retryBudget).also { traversal ->
+        return SourceHomeTraversal(lease, homeOwner, original.selectedFilters, original.retryBudget, original.lock).also { traversal ->
             traversal.cursor = original.cursor
             traversal.page = original.page
             traversal.cursors.addAll(original.cursors)
@@ -397,7 +402,7 @@ internal class SourceProjectionExecution(
         SourceReadTrace.read(SourceReadTrace.Operation.HOME) {
         try {
         projection(traversal.retryBudget) {
-            if (traversal.client !== client || traversal.retired || traversal.complete) throw SourceProjectionException(SourceFailureCodeV1.INVALID_INPUT)
+            if (traversal.client !== homeOwner || traversal.retired || traversal.complete) throw SourceProjectionException(SourceFailureCodeV1.INVALID_INPUT)
             admit(traversal.lease)
             val renewal = traversal.renewalContinuation
             if (renewal != null && (traversal.renewalAttempted || traversal.selectedFilters != renewal.selectedFilters || traversal.cursor != renewal.cursor ||

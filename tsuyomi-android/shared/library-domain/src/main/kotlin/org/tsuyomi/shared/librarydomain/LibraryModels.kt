@@ -124,6 +124,8 @@ data class LibraryEntry(
     val localMembership: Boolean = true,
     /** Website-mirror listed revision changed (L042-M25); never appended-chapter evidence. */
     val sourceMetadataChanged: Boolean = false,
+    /** Update value required for this smart-folder match, or null for an independent match. */
+    val smartUpdateMatch: Boolean? = null,
 )
 
 enum class RemoteReconciliationState {

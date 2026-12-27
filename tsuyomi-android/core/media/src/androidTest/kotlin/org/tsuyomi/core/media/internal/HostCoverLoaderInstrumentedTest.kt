@@ -35,6 +35,7 @@ import org.tsuyomi.core.files.QuotaFileStore
 import org.tsuyomi.core.files.StorageQuota
 import org.tsuyomi.core.files.StorageRoot
 import org.tsuyomi.core.files.StorageRoots
+import org.tsuyomi.core.media.api.CoverFailureReason
 import org.tsuyomi.core.media.api.CoverMediaFetcher
 import org.tsuyomi.core.media.api.CoverMediaPayload
 import org.tsuyomi.core.media.api.CoverRequest
@@ -42,6 +43,7 @@ import org.tsuyomi.core.media.api.CoverUiState
 import org.tsuyomi.core.media.api.FallbackSpec
 import org.tsuyomi.core.media.api.MediaKind
 import org.tsuyomi.core.media.api.OfflineMediaReadbacks
+import org.tsuyomi.core.media.api.OfflineMediaTarget
 import org.tsuyomi.shared.sourcecontract.HttpsOrigin
 import org.tsuyomi.shared.sourcecontract.MediaPurpose
 
@@ -121,8 +123,8 @@ class HostCoverLoaderInstrumentedTest {
         var requests = 0
         val network = CoverMediaFetcher { _, _ -> requests++; CoverMediaPayload(encoded, "image/png") }
         val offline = CoverMediaFetcher { _, _ -> throw AssertionError("Durable offline lookup fetched") }
-        fun assertRetained(bitmap: Bitmap?) {
-            val retained = requireNotNull(bitmap)
+        fun assertRetained(result: CoverUiState?) {
+            val retained = (result as CoverUiState.Ready).bitmap
             assertEquals(4, retained.width)
             assertEquals(6, retained.height)
             assertEquals(android.graphics.Color.rgb(20, 40, 60), retained.getPixel(2, 3))
@@ -132,13 +134,13 @@ class HostCoverLoaderInstrumentedTest {
             val originalReadback = try {
                 val readback = old.cacheForOffline(request) { it() }
                 assertTrue(readback.verify {})
-                assertRetained(old.readOffline(request) {}?.bitmap)
+                assertRetained(old.readOffline(request) {})
                 readback
             } finally { old.close() }
             factory.migrateOwnedBytes(context, sourceId, "old-package", "old-credential", "publisher-a/account-42")
             val same = factory.create(context, origins, 1_048_576, sourceId, "new-package", "evolved-cookie", offline, "publisher-a/account-42")
             try {
-                assertRetained(same.readOffline(request.copy(packageRevision = "new-package", credentialRevision = "evolved-cookie")) {}?.bitmap)
+                assertRetained(same.readOffline(request.copy(packageRevision = "new-package", credentialRevision = "evolved-cookie")) {})
             } finally { same.close() }
             val stranger = factory.create(context, origins, 1_048_576, sourceId, "new-package", "evolved-cookie", offline, "publisher-a/account-99")
             try {
@@ -148,7 +150,7 @@ class HostCoverLoaderInstrumentedTest {
             factory.migrateOwnedBytes(context, sourceId, "", "", "publisher-b/account-42", previousOwner = "publisher-a/account-42")
             val transferred = factory.create(context, origins, 1_048_576, sourceId, "transferred-package", "same-partition", offline, "publisher-b/account-42")
             try {
-                assertRetained(transferred.readOffline(request.copy(packageRevision = "transferred-package", credentialRevision = "same-partition")) {}?.bitmap)
+                assertRetained(transferred.readOffline(request.copy(packageRevision = "transferred-package", credentialRevision = "same-partition")) {})
             } finally { transferred.close() }
             assertEquals(1, requests)
         } finally {
@@ -215,6 +217,26 @@ class HostCoverLoaderInstrumentedTest {
                 assertEquals(1, requests)
             } finally { loader.close() }
         }
+    }
+
+    @Test
+    fun diskHitCannotPublishDecodedBytesAfterOwnerRetirement() = runBlocking {
+        val encoded = encodedBitmap(4, 6, Bitmap.CompressFormat.PNG)
+        val url = "https://image.example/disk-publication.png"
+        val policy = MediaOriginPolicy(setOf(HttpsOrigin("https://image.example")))
+        val namespace = "cover-media-test-retired-disk"
+        val writer = HostCoverLoader(context, policy, namespace,
+            mediaFetcher = CoverMediaFetcher { _, _ -> CoverMediaPayload(encoded, "image/png") })
+        try { writer.load(url, 4, 6) } finally { writer.close() }
+        val denied = object : CoverMediaFetcher {
+            override suspend fun fetch(url: String, referrerUrl: String?): CoverMediaPayload = error("Expected disk hit")
+            override suspend fun admitPublication(action: () -> Unit) { throw CancellationException("retired") }
+        }
+        val reader = HostCoverLoader(context, policy, namespace, mediaFetcher = denied)
+        try {
+            assertTrue(runCatching { reader.load(url, 4, 6) }.exceptionOrNull() is CancellationException)
+            assertTrue(reader.cached(url, 4, 6) == null)
+        } finally { reader.close() }
     }
 
     @Test
@@ -285,6 +307,37 @@ class HostCoverLoaderInstrumentedTest {
     }
 
     @Test
+    fun rejectedMediaSetReleasesOnlyUnclaimedSlots() = runBlocking {
+        val bytes = encodedBitmap(4, 6, Bitmap.CompressFormat.PNG)
+        val policy = MediaOriginPolicy(setOf(HttpsOrigin("https://image.example")))
+        fun open() = HostCoverLoader(context, policy, "cover-media-test-claims",
+            mediaFetcher = CoverMediaFetcher { _, _ -> CoverMediaPayload(bytes, "image/png") },
+            offlineDiskQuota = StorageQuota(4096, 2))
+        val first = open()
+        val second = open()
+        suspend fun save(loader: HostCoverLoader, id: String) {
+            assertTrue(loader.cacheForOffline("https://image.example/$id.png", null, 4, 6) { it() }.verify {})
+        }
+        try {
+            val failed = runCatching {
+                OfflineMediaTarget().track {
+                    save(first, "shared")
+                    save(first, "rejected")
+                    val accepted = OfflineMediaTarget()
+                    accepted.track { save(second, "shared"); accepted.accept() }
+                    save(first, "too-many")
+                }
+            }
+            assertTrue(failed.exceptionOrNull() is org.tsuyomi.core.files.StorageException)
+            save(second, "unrelated")
+            val kind = MediaKind.READER_ILLUSTRATION
+            assertNull(second.readOffline("https://image.example/rejected.png", 4, 6, kind))
+            assertEquals(4, second.readOffline("https://image.example/shared.png", 4, 6, kind)?.width)
+            assertEquals(4, first.readOffline("https://image.example/unrelated.png", 4, 6, kind)?.width)
+        } finally { first.close(); second.close() }
+    }
+
+    @Test
     fun downloadReadbackDoesNotDecodeAgainOrWarmTheReaderBitmapCache() = runBlocking {
         val encoded = encodedBitmap(400, 600, Bitmap.CompressFormat.PNG)
         val url = "https://image.example/counted.png"
@@ -318,7 +371,12 @@ class HostCoverLoaderInstrumentedTest {
     fun downloadReadbackChecksTheExactEncodedBytesIncludingSizeAndEof() = runBlocking {
         val encoded = encodedBitmap(4, 6, Bitmap.CompressFormat.PNG)
         val url = "https://image.example/corrupted.png"
-        val namespace = "cover-media-test-corrupted-readback"
+        val request = CoverRequest("fixture.corrupted.${System.nanoTime()}", "package", "credential", url,
+            targetWidthPx = 4, targetHeightPx = 6, fallback = FallbackSpec("Reader", null), mediaKind = MediaKind.READER_ILLUSTRATION)
+        val repository = DefaultCoverRepository(context, setOf(HttpsOrigin("https://image.example")), 1_048_576,
+            request.sourceId, request.packageRevision, request.credentialRevision,
+            CoverMediaFetcher { _, _ -> throw AssertionError("Offline read attempted transport") })
+        val namespace = repository.cacheNamespace
         val quota = StorageQuota(1_048_576, 10)
         val disk = QuotaFileStore(StorageRoots.from(context), StorageRoot.NO_BACKUP,
             org.tsuyomi.core.media.api.offlineMediaNamespace(namespace), quota)
@@ -341,7 +399,24 @@ class HostCoverLoaderInstrumentedTest {
             disk.write(path, encoded.copyOf(8)) // PNG signature alone is not a decodable image.
             val rejected = runCatching { loader.cacheForOffline(url, null, 4, 6) { it() } }.exceptionOrNull()
             assertTrue(rejected is MediaLoadException)
-        } finally { loader.close() }
+            val failed = repository.readOffline(request) {}
+            assertEquals(CoverUiState.Failed(CoverFailureReason.DECODE_FAILED, request.fallback), failed)
+            assertFalse(repository.verifyOffline(request, null) {})
+            assertNull(repository.cached(request))
+            val retired = CancellationException("Landing retired during decode")
+            var admissions = 0
+            val cancellation = runCatching {
+                repository.readOffline(request) { if (++admissions == 2) throw retired }
+            }.exceptionOrNull()
+            assertSame(retired, cancellation)
+            disk.write(path, encoded)
+            assertTrue(repository.readOffline(request) {} is CoverUiState.Ready)
+        } finally {
+            repository.close()
+            loader.close()
+            java.io.File(context.cacheDir, namespace).deleteRecursively()
+            java.io.File(context.noBackupFilesDir, org.tsuyomi.core.media.api.offlineMediaNamespace(namespace)).deleteRecursively()
+        }
     }
 
     @Test
@@ -382,6 +457,17 @@ class HostCoverLoaderInstrumentedTest {
             assertSame(rendered, loader.cached(firstUrl, 4, 6, kind))
             assertFalse(first.verify {})
             assertEquals(4, requests)
+            val repaired = loader.cacheForOffline(firstUrl, null, 4, 6) { it() }
+            assertTrue(repaired.verify {})
+            offlineDisk.write(offlineDisk.entries().single().relativePath, byteArrayOf(1, 2, 3))
+            assertFalse(repaired.verify {})
+            val path = offlineDisk.entries().single().relativePath
+            val observed = requireNotNull(offlineDisk.read(path))
+            val restored = loader.cacheForOffline(firstUrl, null, 4, 6) { it() }
+            OfflineMediaTarget.removeCorrupt(offlineDisk, path, observed)
+            assertTrue(restored.verify {})
+            assertTrue(loader.cacheForOffline(firstUrl, null, 4, 6) { it() }.verify {})
+            assertEquals("Only missing and corrupt durable images require fresh bytes", 6, requests)
         } finally { loader.close() }
     }
 
@@ -499,22 +585,35 @@ class HostCoverLoaderInstrumentedTest {
             bitmap.recycle()
             output.toByteArray()
         }
+        var checks = 0
+        var retired = false
         val repository = DefaultCoverRepository(
             context, setOf(HttpsOrigin("https://pic.wenku8.com")), 1_024,
             "fixture", "package", "credentials",
-            CoverMediaFetcher { _, _ -> org.tsuyomi.core.media.api.CoverMediaPayload(encoded, "image/png") },
+            object : CoverMediaFetcher {
+                override suspend fun fetch(url: String, referrerUrl: String?) = CoverMediaPayload(encoded, "image/png")
+                override fun checkCurrent() {
+                    checks++
+                    if (retired) throw CancellationException("retired")
+                }
+            },
         )
         val request = CoverRequest(
             "fixture", "package", "credentials", "https://pic.wenku8.com/reentry.png",
             targetWidthPx = 4, targetHeightPx = 6, fallback = FallbackSpec("Cover", null),
         )
         repository.observe(request).collect {}
+        checks = 0
         assertTrue(repository.cached(request) is CoverUiState.Ready)
+        assertEquals(1, checks)
         val reentry = mutableListOf<CoverUiState>()
         repository.observe(request).collect { reentry += it }
         assertEquals(1, reentry.size)
         assertTrue(reentry.single() is CoverUiState.Ready)
         assertEquals(null, repository.cached(request.copy(credentialRevision = "other-session")))
+        retired = true
+        assertNull(repository.cached(request))
+        assertFalse(repository.canDisplay())
         repository.close()
     }
 

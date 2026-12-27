@@ -9,6 +9,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import java.io.Closeable
 import java.util.LinkedHashMap
+import org.tsuyomi.core.ui.components.TsuyomiChromePosition
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -18,6 +19,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import org.tsuyomi.feature.browse.SourceHomeFailure
+import org.tsuyomi.feature.browse.SourceHomeGridGeometry
 import org.tsuyomi.feature.browse.SourceHomePageViewState
 import org.tsuyomi.feature.browse.SourceHomeViewState
 import org.tsuyomi.shared.sourcecontract.SourceHomeFilter
@@ -30,7 +32,7 @@ internal class SourceHomeController(
     private val canReplayMediaPurpose: () -> Boolean = { false },
     private val replayMediaPurpose: (suspend (Map<String, String>, () -> Boolean) -> Result<SourceHomePage>)? = null,
 ) : Closeable {
-    private data class CacheEntry(
+    internal data class CacheEntry(
         val queryKey: String,
         val selectedFilters: Map<String, String>,
         val page: SourceHomePage? = null,
@@ -48,7 +50,26 @@ internal class SourceHomeController(
         val appendFailure: SourceHomeFailure? = null,
         val firstVisibleItemIndex: Int = 0,
         val firstVisibleItemScrollOffset: Int = 0,
+        val gridGeometry: SourceHomeGridGeometry? = null,
     )
+
+    internal class ParkedHome internal constructor(
+        internal val sourceId: String,
+        internal val revision: String?,
+        internal val entries: Map<String, CacheEntry>,
+        internal val queries: Map<String, String>,
+        internal val committedKey: String,
+        internal val returnKey: String?,
+        internal val featureTitle: String?,
+        internal val menuPosition: TsuyomiChromePosition,
+    ) {
+        // Cursor snapshots retain even the duplicate books omitted by the merged display.
+        val cost = entries.size + entries.values.sumOf { entry ->
+            if (!entry.pageIsCurrent) 0 else entry.cursorPages.sumOf { page ->
+                1 + page.sections.sumOf { it.items.size }
+            }
+        }
+    }
 
     private data class CachedMediaPurpose(
         val requestedFilters: Map<String, String>,
@@ -64,6 +85,8 @@ internal class SourceHomeController(
     private var packageRevision: String? = null
     private var sourceIdentity: String? = null
     private var generation = 0L
+    private var visit = 0L
+    private var committedKey: String? = null
     private var nextPageEpoch = 0L
     private var title = ""
     private var primaryFilter: SourceHomeFilter? = null
@@ -71,6 +94,7 @@ internal class SourceHomeController(
     private var activeQueryKey: String? = null
     private var featureReturnQueryKey: String? = null
     private var featureTitle: String? = null
+    private var menuPosition = TsuyomiChromePosition()
 
     var state: SourceHomeViewState by mutableStateOf(SourceHomeViewState.Idle)
         private set
@@ -83,6 +107,57 @@ internal class SourceHomeController(
 
     internal val activePageMissingMediaPurpose: Boolean
         get() = activeEntry()?.missingMediaPurpose == true
+
+    /** Called before reset. A pending filter's borrowed page is not a successful query. */
+    internal fun parkHome(): ParkedHome? {
+        val source = sourceIdentity ?: return null
+        if (state !is SourceHomeViewState.Content) return null
+        val committed = committedKey ?: return null
+        val entries = linkedMapOf<String, CacheEntry>()
+        val queries = mutableMapOf<String, String>()
+        cache.forEach { (key, entry) ->
+            val current = entry.pageIsCurrent && entry.page != null
+            // Verified feature renewal can leave a return selection without a page.
+            if (current || key == featureReturnQueryKey) {
+                entries[key] = if (entry.replacing || entry.appending) {
+                    entry.copy(replacing = false, appending = false)
+                } else entry
+                if (current) queries[primaryValue(entry.selectedFilters)] = key
+            }
+        }
+        val settled = entries[committed]?.takeIf { it.pageIsCurrent && it.page != null } ?: return null
+        lastQueryByPrimary.forEach { (primary, key) -> if (key in entries) queries[primary] = key }
+        // Keep an explicit retry against the committed display, not a second set of seed pages.
+        val failed = activeEntry()?.takeIf { !it.pageIsCurrent && it.replacementFailure != null && it.page != null }
+        val selected = if (failed == null) settled else failed.copy(
+            page = settled.page,
+            cursorPages = settled.cursorPages,
+            cursorIndex = settled.cursorIndex,
+            missingMediaPurpose = settled.missingMediaPurpose,
+        ).also { entries[it.queryKey] = it }
+        queries[primaryValue(settled.selectedFilters)] = selected.queryKey
+        val back = featureReturnQueryKey?.takeIf { it != selected.queryKey && it in entries }
+        return ParkedHome(source, packageRevision, entries, queries, committed, back,
+            featureTitle.takeIf { back != null }, menuPosition.snapshot())
+    }
+
+    /** The caller has revalidated the session and bound its archive and cache partition. */
+    fun restoreHome(saved: ParkedHome) {
+        if (sourceIdentity != saved.sourceId || packageRevision != saved.revision || state !is SourceHomeViewState.Idle) return
+        cache.putAll(saved.entries)
+        lastQueryByPrimary.putAll(saved.queries)
+        val committed = saved.entries.getValue(saved.committedKey)
+        val page = requireNotNull(committed.page)
+        title = page.title
+        primaryFilter = page.filters.firstOrNull()
+        committedKey = committed.queryKey
+        activePrimary = primaryValue(committed.selectedFilters)
+        activeQueryKey = lastQueryByPrimary.getValue(activePrimary)
+        featureReturnQueryKey = saved.returnKey
+        featureTitle = saved.featureTitle
+        menuPosition = saved.menuPosition
+        publish()
+    }
 
     internal fun markCachedMediaPurposeMissing(
         page: SourceHomePage,
@@ -141,10 +216,12 @@ internal class SourceHomeController(
                 if (page !== previous.cursorPages[index]) {
                     val key = entry.key
                     val epoch = updated.pageEpoch
+                    val owner = visit
                     adopted += AdoptedCoverPage(updated.selectedFilters,
                         if (index == 0) null else updated.cursorPages[index - 1].nextCursor, page) {
-                        val current = cache[key]
-                        current != null && current.pageEpoch == epoch && current.cursorPages.getOrNull(index) === page
+                        visit == owner && cache[key]?.let { current ->
+                            current.pageEpoch == epoch && current.cursorPages.getOrNull(index) === page
+                        } == true
                     }
                 }
             }
@@ -162,6 +239,7 @@ internal class SourceHomeController(
     /** Keeps the explicitly admitted page, never pages from the previous credential partition. */
     fun retainVerifiedPageAfterSessionRenewal() {
         val verified = activeEntry()?.takeIf { it.page != null && it.pageIsCurrent } ?: return invalidateSession()
+        visit += 1L
         val returnEntry = featureReturnQueryKey?.let(cache::get)?.copy(
             page = null,
             cursorPages = emptyList(),
@@ -419,13 +497,18 @@ internal class SourceHomeController(
                 } catch (error: Throwable) {
                     Result.failure(error)
                 }
+                if (appendJobs[key] !== coroutineContext[Job]) return@launch
                 val current = cache[key] ?: return@launch
-                if (current.pageEpoch != entry.pageEpoch || appendJobs[key] !== coroutineContext[Job]) return@launch
+                if (current.pageEpoch != entry.pageEpoch) return@launch
                 cache[key] = result.fold(
                     onSuccess = { incoming ->
                         val incomingMediaPurpose = cachedPagesMissingMediaPurpose.remove(incoming)
+                        val merged = mergeHomePages(current.page ?: page, incoming)
+                        val anchor = current.relocateIn(merged)
                         current.copy(
-                            page = mergeHomePages(current.page ?: page, incoming),
+                            page = merged,
+                            firstVisibleItemIndex = anchor ?: current.firstVisibleItemIndex,
+                            firstVisibleItemScrollOffset = if (anchor != null) current.firstVisibleItemScrollOffset else 0,
                             cursorPages = current.cursorPages + incoming,
                             cursorIndex = if (moveToNextCursorPage) current.cursorPages.size else current.cursorIndex,
                             appending = false,
@@ -460,13 +543,43 @@ internal class SourceHomeController(
         job.start()
     }
 
-    fun updateScrollPosition(primary: String, queryKey: String, index: Int, offset: Int) {
-        if (lastQueryByPrimary[primary] != queryKey) return
-        val entry = cache[queryKey] ?: return
-        if (entry.firstVisibleItemIndex == index && entry.firstVisibleItemScrollOffset == offset) return
-        cache[queryKey] = entry.copy(
+    // A hidden tab has no grid observing its keys. Resolve the old item against both immutable
+    // pages once at publication, not on every pixel of scrolling. Headings occupy one slot each.
+    private fun CacheEntry.relocateIn(next: SourceHomePage): Int? {
+        val previous = page ?: return null
+        var index = firstVisibleItemIndex
+        for (section in previous.sections) {
+            if (index <= section.items.size) {
+                var start = 0
+                for (target in next.sections) {
+                    if (target.id == section.id) {
+                        if (index == 0) return start
+                        val book = section.items[index - 1].identity
+                        val position = target.items.indexOfFirst { it.identity == book }
+                        return if (position < 0) null else start + 1 + position
+                    }
+                    start += target.items.size + 1
+                }
+                return null
+            }
+            index -= section.items.size + 1
+        }
+        val feature = previous.features.getOrNull(index) ?: return null
+        val position = next.features.indexOfFirst { it.id == feature.id }
+        return if (position < 0) null else next.sections.sumOf { it.items.size + 1 } + position
+    }
+
+    fun updateScrollPosition(
+        primary: String, queryKey: String, index: Int, offset: Int, geometry: SourceHomeGridGeometry? = null,
+    ) {
+        val key = lastQueryByPrimary[primary] ?: return
+        if ((state as? SourceHomeViewState.Content)?.pages?.get(primary)?.queryKey != queryKey) return
+        val entry = cache[key] ?: return
+        if (entry.firstVisibleItemIndex == index && entry.firstVisibleItemScrollOffset == offset && entry.gridGeometry == geometry) return
+        cache[key] = entry.copy(
             firstVisibleItemIndex = index.coerceAtLeast(0),
             firstVisibleItemScrollOffset = offset.coerceAtLeast(0),
+            gridGeometry = geometry,
         )
     }
     /**
@@ -486,6 +599,8 @@ internal class SourceHomeController(
 
     /** Discards credential-bound pages while retaining the selected archive identity. */
     fun invalidateSession() {
+        visit += 1L
+        committedKey = null
         generation += 1L
         replacementJob?.cancel()
         replacementJob = null
@@ -501,6 +616,7 @@ internal class SourceHomeController(
         activeQueryKey = null
         featureReturnQueryKey = null
         featureTitle = null
+        menuPosition = TsuyomiChromePosition()
         state = SourceHomeViewState.Idle
     }
 
@@ -550,6 +666,7 @@ internal class SourceHomeController(
             replacing = true,
             firstVisibleItemIndex = if (preserveScroll) seed?.firstVisibleItemIndex ?: 0 else 0,
             firstVisibleItemScrollOffset = if (preserveScroll) seed?.firstVisibleItemScrollOffset ?: 0 else 0,
+            gridGeometry = if (preserveScroll) seed?.gridGeometry else null,
         )
         activePrimary = primary
         activeQueryKey = key
@@ -623,6 +740,7 @@ internal class SourceHomeController(
             activePrimary = normalizedPrimary
             activeQueryKey = normalizedKey
         }
+        val anchor = existing?.relocateIn(enriched)
         cache[normalizedKey] = CacheEntry(
             queryKey = normalizedKey,
             selectedFilters = normalizedSelection,
@@ -633,8 +751,9 @@ internal class SourceHomeController(
             mediaPurposeReplayAttempted = existing?.mediaPurposeReplayAttempted == true,
             mediaPurposeReplayAllowed = cachedMediaPurpose?.allowReplay != false,
             mediaPurposeReplayFilters = cachedMediaPurpose?.requestedFilters,
-            firstVisibleItemIndex = existing?.firstVisibleItemIndex ?: 0,
-            firstVisibleItemScrollOffset = existing?.firstVisibleItemScrollOffset ?: 0,
+            firstVisibleItemIndex = anchor ?: existing?.firstVisibleItemIndex ?: 0,
+            firstVisibleItemScrollOffset = if (anchor != null) existing.firstVisibleItemScrollOffset else 0,
+            gridGeometry = existing?.gridGeometry,
         )
         if (isActiveRequest || lastQueryByPrimary[normalizedPrimary] == requestKey) {
             lastQueryByPrimary[normalizedPrimary] = normalizedKey
@@ -650,11 +769,14 @@ internal class SourceHomeController(
             state = SourceHomeViewState.Failure(failure.code, failure.safeCode)
             return
         }
+        // Reveal a new failure once. Remounting retained content is not a second failure.
+        if (requestKey == activeQueryKey && featureReturnQueryKey == null) menuPosition.reveal()
         cache[requestKey] = current.copy(replacing = false, replacementFailure = failure)
         publish()
     }
 
     private fun publish() {
+        activeEntry()?.takeIf { it.page != null && it.pageIsCurrent }?.let { committedKey = it.queryKey }
         val filter = primaryFilter
         val values = filter?.options?.map { it.value } ?: listOf(DEFAULT_PRIMARY)
         if (activePrimary !in values) activePrimary = values.first()
@@ -662,7 +784,7 @@ internal class SourceHomeController(
             val key = lastQueryByPrimary[primary]
             val entry = key?.let(cache::get)
             entry?.toViewState() ?: SourceHomePageViewState(
-                queryKey = queryKey(filter?.let { mapOf(it.id to primary) }.orEmpty()),
+                queryKey = viewportKey(queryKey(filter?.let { mapOf(it.id to primary) }.orEmpty())),
                 selectedFilters = filter?.let { mapOf(it.id to primary) }.orEmpty(),
             )
         }
@@ -672,8 +794,22 @@ internal class SourceHomeController(
             selectedPrimary = activePrimary,
             pages = pages,
             featureOpen = featureReturnQueryKey != null,
+            menuPosition = menuPosition,
         )
         replayMissingMediaPurpose()
+    }
+
+    // Scrolling updates only the query cache, not observable state on every pixel. A remounted
+    // destination must synchronously see that latest anchor, before its first layout or openHome.
+    fun presentationState(): SourceHomeViewState {
+        val current = state as? SourceHomeViewState.Content ?: return state
+        val visible = current.activePageState ?: return current
+        val entry = activeEntry() ?: return current
+        if (visible.queryKey != viewportKey(entry.queryKey) ||
+            visible.firstVisibleItemIndex == entry.firstVisibleItemIndex &&
+            visible.firstVisibleItemScrollOffset == entry.firstVisibleItemScrollOffset && visible.gridGeometry == entry.gridGeometry
+        ) return current
+        return current.copy(pages = current.pages + (current.selectedPrimary to entry.toViewState()))
     }
 
     private fun activeEntry(): CacheEntry? = activeQueryKey?.let(cache::get)
@@ -700,15 +836,18 @@ internal class SourceHomeController(
     private fun trimCache() {
         while (cache.size > MAX_CACHED_QUERIES) {
             val removable = cache.keys.firstOrNull {
-                it != activeQueryKey && it != featureReturnQueryKey
+                it != activeQueryKey && it != featureReturnQueryKey && it != committedKey
             } ?: break
             cache.remove(removable)
             lastQueryByPrimary.entries.removeAll { it.value == removable }
         }
     }
 
+    // A disposed grid can report a final position even after A -> B -> A.
+    private fun viewportKey(key: String) = "$visit:$key"
+
     private fun CacheEntry.toViewState() = SourceHomePageViewState(
-        queryKey = queryKey,
+        queryKey = viewportKey(queryKey),
         selectedFilters = selectedFilters,
         page = page,
         cursorPage = cursorPages.getOrNull(cursorIndex),
@@ -722,6 +861,7 @@ internal class SourceHomeController(
         appendFailure = appendFailure,
         firstVisibleItemIndex = firstVisibleItemIndex,
         firstVisibleItemScrollOffset = firstVisibleItemScrollOffset,
+        gridGeometry = gridGeometry,
     )
 
     private fun Throwable.toHomeFailure(): SourceHomeFailure {

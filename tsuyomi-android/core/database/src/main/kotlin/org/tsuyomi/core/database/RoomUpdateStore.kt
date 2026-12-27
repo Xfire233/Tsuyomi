@@ -385,7 +385,7 @@ class RoomUpdateStore(
         true
     }
 
-    override suspend fun ignore(update: UnresolvedUpdate): UpdateUndo? = transaction {
+    override suspend fun ignore(update: UnresolvedUpdate, admit: () -> Unit): UpdateUndo? = transaction {
         val now = clock()
         val identity = update.identity
         val authority = access.current(identity.sourceId)?.read ?: return@transaction null
@@ -400,13 +400,15 @@ class RoomUpdateStore(
             row.chaptersJson, row.newChapterIdsJson, row.completedIdsJson, row.lastUpdatedDate, row.detectedAt,
             row.revision + 1L, now + 30_000L,
         ))
-        UpdateUndo(token)
+        admit()
+        UpdateUndo(token, identity)
     }
 
-    override suspend fun undo(token: UpdateUndo): Boolean = transaction {
+    override suspend fun undo(token: UpdateUndo, admit: () -> Unit): Boolean = transaction {
         val now = clock()
         dao.deleteExpiredUndos(now)
         val row = dao.undo(token.id) ?: return@transaction false
+        if (row.sourceId != token.identity.sourceId || row.remoteBookId != token.identity.remoteBookId) return@transaction false
         val authority = access.current(row.sourceId)?.read ?: return@transaction false
         if (authority.scope.key != row.resultScope || authority.generation != row.readGeneration) return@transaction false
         val baseline = dao.baseline(row.sourceId, row.remoteBookId, row.resultScope)
@@ -416,6 +418,7 @@ class RoomUpdateStore(
             row.completedIdsJson, row.lastUpdatedDate, row.detectedAt, row.revision,
         )) != -1L
         dao.deleteUndo(token.id)
+        admit()
         restored
     }
 
@@ -424,29 +427,31 @@ class RoomUpdateStore(
         chapterIds: Set<String>,
         authority: UpdateReadAuthority,
         isCurrent: () -> Boolean,
-    ) {
-        if (chapterIds.isEmpty() || !isCurrent()) return
-        try {
+    ): Boolean {
+        if (chapterIds.isEmpty() || !isCurrent()) return false
+        return try {
             transaction {
-                if (access.current(identity.sourceId)?.read != authority || !isCurrent()) return@transaction
+                if (access.current(identity.sourceId)?.read != authority || !isCurrent()) return@transaction false
                 val scope = authority.scope.key
                 val completed = dao.completedChapterIds(identity.sourceId, identity.remoteBookId).toHashSet()
-                if (!completed.containsAll(chapterIds)) return@transaction
+                if (!completed.containsAll(chapterIds)) return@transaction false
                 dao.deleteScopedUndos(identity.sourceId, identity.remoteBookId, scope)
+                var removed = false
                 dao.unresolved(identity.sourceId, identity.remoteBookId, scope)?.let { row ->
                     val newIds = row.newChapterIds()
                     val already = decodeIds(row.completedIdsJson)
                     val acknowledged = (already + newIds.filter { it in chapterIds }).distinct()
                     if (acknowledged.size > already.size) {
-                        if (newIds.all(acknowledged::contains)) delete(row) else {
+                        if (newIds.all(acknowledged::contains)) removed = delete(row) else {
                             dao.upsertUnresolved(row.copy(completedIdsJson = encodeIds(acknowledged), revision = row.revision + 1L))
                         }
                     }
                 }
                 if (!isCurrent()) throw RetiredPublication()
+                removed
             }
         } catch (_: RetiredPublication) {
-            // The mounted chapter changed before its acknowledgement committed.
+            false
         }
     }
 

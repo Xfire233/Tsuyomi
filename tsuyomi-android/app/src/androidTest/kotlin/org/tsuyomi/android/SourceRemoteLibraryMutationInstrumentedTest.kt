@@ -7,7 +7,6 @@ package org.tsuyomi.android
 import android.net.Uri
 import java.io.File
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
@@ -38,6 +37,9 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.tsuyomi.shared.librarydomain.RemoteMirrorBookSnapshot
 import org.tsuyomi.shared.librarydomain.RemoteReconciliationState
+import org.tsuyomi.shared.locator.DocumentIdentity
+import org.tsuyomi.shared.locator.ReaderLocator
+import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.sourcecontract.RemoteLibraryAddOutcome
 import org.tsuyomi.shared.sourcecontract.RemoteLibraryAddResult
 import org.tsuyomi.shared.sourcecontract.RemoteLibraryMoveOutcome
@@ -47,10 +49,291 @@ import org.tsuyomi.shared.sourcecontract.RemoteLibraryRemoveOutcome
 import org.tsuyomi.shared.sourcecontract.RemoteLibraryRemoveResult
 import org.tsuyomi.shared.sourcecontract.RemoteLibraryTargetsResult
 import org.tsuyomi.shared.sourcecontract.RemoteTarget
+import org.tsuyomi.shared.sourcecontract.SourceBookDetail
 import org.tsuyomi.source.extensionmanager.RemoteOperation
 
 @RunWith(AndroidJUnit4::class)
 internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumentedTestFixture() {
+    @Test
+    fun cancelledDetailWriteRollsBackBeforeCommitWithoutPublishing() = runBlocking {
+        val book = summary(SOURCE_FLOW_TEST_SOURCE_ID, "before-commit", "取消前")
+        val flow = controller { FakeSession() }
+        try {
+            flow.open(installFixture())
+            flow.prepareBook(book)
+            assertEquals(RemoteAddUiResult.LocalOnly, flow.addSelectedBook(null))
+            val changes = mutableListOf<ShelfChange>()
+            flow.remoteLibrary.onShelfChange = { _, change -> changes += change }
+            val removal = async(start = CoroutineStart.LAZY) { flow.removeSelectedBook() }
+            queryObserver = { sql ->
+                if (sql.startsWith("UPDATE library_entries", ignoreCase = true)) removal.cancel()
+            }
+            withTimeout(5_000) { removal.join() }
+            assertTrue(removal.isCancelled)
+            assertTrue(requireNotNull(library.libraryEntry(book.identity)).localMembership)
+            assertTrue(changes.isEmpty())
+        } finally {
+            queryObserver = null
+            flow.close()
+        }
+    }
+
+    @Test
+    fun committedDetailAndReaderWritesReachShelfWhenOriginIsCancelledBeforeRoomReturns() = runBlocking {
+        val book = summary(SOURCE_FLOW_TEST_SOURCE_ID, "after-commit", "提交后")
+        val flow = controller { FakeSession() }
+        val changes = mutableListOf<Pair<BookIdentity, ShelfChange>>()
+        val executor = Executors.newSingleThreadExecutor()
+        val dispatcher = executor.asCoroutineDispatcher()
+        suspend fun cancelOnReturn(write: suspend () -> Unit, verifyCommit: suspend () -> Unit) {
+            val release = CountDownLatch(1)
+            val parked = CompletableDeferred<Future<Boolean>>()
+            val armed = AtomicBoolean(true)
+            queryObserver = { sql ->
+                if ((sql.startsWith("UPDATE", true) || sql.startsWith("INSERT", true)) &&
+                    (sql.contains("library_entries", true) || sql.contains("reading_progress", true)) &&
+                    armed.compareAndSet(true, false)) {
+                    parked.complete(executor.parkRoomCaller(release))
+                }
+            }
+            val origin = async(dispatcher) { write() }
+            try {
+                val gate = withTimeout(5_000) { parked.await() }
+                // A second Room transaction sees the commit while the originating dispatcher is parked.
+                withTimeout(5_000) { verifyCommit() }
+                origin.cancel()
+                release.countDown()
+                withTimeout(5_000) { origin.join() }
+                assertTrue(gate.get())
+                assertTrue(origin.isCancelled)
+            } finally {
+                release.countDown()
+                queryObserver = null
+            }
+        }
+        try {
+            flow.open(installFixture())
+            flow.prepareBook(book)
+            flow.remoteLibrary.onShelfChange = { identity, change ->
+                check(android.os.Looper.myLooper() == android.os.Looper.getMainLooper())
+                changes += identity to change
+            }
+            cancelOnReturn({ flow.addSelectedBook(null) }) {
+                assertTrue(requireNotNull(library.libraryEntry(book.identity)).localMembership)
+            }
+            assertEquals(listOf(book.identity to ShelfChange.Membership), changes)
+            changes.clear()
+            flow.prepareBook(book)
+            cancelOnReturn({ flow.setSelectedRating(4) }) {
+                assertEquals(4, library.libraryEntry(book.identity)?.rating)
+            }
+            assertEquals(listOf(book.identity to ShelfChange.Metadata), changes)
+            changes.clear()
+            cancelOnReturn({ flow.setSelectedReadLater(book, true) { true } }) {
+                assertTrue(requireNotNull(library.libraryEntry(book.identity)).readLater)
+            }
+            assertEquals(listOf(book.identity to ShelfChange.ReadLater), changes)
+            changes.clear()
+            cancelOnReturn({ flow.removeSelectedBook() }) {
+                assertFalse(requireNotNull(library.libraryEntry(book.identity)).localMembership)
+            }
+            assertEquals(listOf(book.identity to ShelfChange.Unpin), changes)
+            changes.clear()
+            flow.prepareBook(book.copy(title = "新标题"))
+            val locator = ReaderLocator(DocumentIdentity(book.identity, "chapter"), chapterProgress = 0.25, capturedAt = SOURCE_FLOW_TEST_TIME)
+            cancelOnReturn({ flow.saveProgress(locator, locator.precision, firstVisit = true) }) {
+                assertEquals(locator, library.readerHistoryEntry(book.identity)?.progress?.locator)
+            }
+            assertEquals(book.identity to ShelfChange.Metadata, changes.removeAt(0))
+            val reader = changes.single()
+            assertEquals(book.identity, reader.first)
+            val change = reader.second as ShelfChange.Reader
+            assertNotNull(change.visit)
+            assertEquals(locator, change.progress?.locator)
+            changes.clear()
+            val next = locator.copy(chapterProgress = 0.5, capturedAt = SOURCE_FLOW_TEST_TIME.plusSeconds(1))
+            flow.saveProgress(next, next.precision)
+            assertEquals(next, (changes.single().second as ShelfChange.Reader).progress?.locator)
+        } finally {
+            dispatcher.close()
+            flow.close()
+        }
+    }
+
+    @Test
+    fun cachedDetailPinSupersedesInFlightHydrationWithCompleteSelection() = runBlocking {
+        val pkg = installFixture()
+        val source = pkg.manifest.sourceId.value
+        putCredential(source)
+        val book = summary(source, "cached-pin", "缓存详情")
+        val detail = SourceBookDetail(book, "简介", emptyList(), null)
+        val flow = controller {
+            FakeSession(moveRemote = { id, target, token ->
+                directActionTokens.accept(source, id, token)
+                RemoteLibraryMoveResult(book.identity, target, RemoteLibraryMoveOutcome.APPLIED)
+            })
+        }
+        val executor = Executors.newSingleThreadExecutor()
+        val dispatcher = executor.asCoroutineDispatcher()
+        val release = CountDownLatch(1)
+        try {
+            flow.open(pkg)
+            assertEquals(RemoteMutationUiResult.Unresolved, flow.moveBookOnWebsite(book, "favorites", "特别收藏"))
+            NormalizedSourceStore(context).writeDetail(detail, SourceGatewayFactory.durableOwner(context, pkg), pkg.packageSha256)
+            flow.beginSummarySelection(book, pkg, null)
+            flow.seedCachedDetailForNavigation(book, pkg) { true }
+            val cached = CompletableDeferred<SourceBookDetail>()
+            val parked = CompletableDeferred<Future<Boolean>>()
+            val armed = AtomicBoolean(true)
+            // The initial selection already read the absent local entry. Delay its publication
+            // until a pin from the cached Detail has finished refreshing the same selection.
+            queryObserver = { sql ->
+                if (sql.contains("FROM remote_library_reconciliation", true) && armed.compareAndSet(true, false)) {
+                    parked.complete(executor.parkRoomCaller(release))
+                }
+            }
+            val hydration = async(dispatcher) { flow.prepareDetail(book.identity, onDetail = { cached.complete(it) }) }
+            val gate = withTimeout(5_000) { parked.await() }
+            val visible = withTimeout(5_000) { cached.await() }
+            assertEquals(null, flow.remoteLibrary.selectedReadLater)
+            assertEquals(RemoteAddUiResult.LocalOnly, flow.addSelectedBook(visible))
+            assertEquals(false, flow.remoteLibrary.selectedReadLater)
+            release.countDown()
+            assertTrue(withTimeout(5_000) { hydration.await() })
+            assertTrue(gate.get())
+            assertTrue(flow.remoteLibrary.selectedBookInLibrary)
+            assertTrue(flow.remoteLibrary.selectedBookMoveWritesRemote)
+            assertEquals(RemoteReconciliationState.UNRESOLVED, flow.remoteLibrary.selectedBookReconciliation)
+            assertEquals("move", flow.remoteLibrary.selectedBookReconciliationOperation)
+            flow.setSelectedReadLater(book, true) { true }
+            assertTrue(requireNotNull(library.libraryEntry(book.identity)).readLater)
+        } finally {
+            release.countDown()
+            queryObserver = null
+            dispatcher.close()
+            flow.close()
+        }
+    }
+
+    @Test
+    fun cancelledAcceptedLegacyWritesInvalidateOnlyTheirPinnedCardUntilOwnerReadback() = runBlocking {
+        val pkg = installFixture()
+        val source = pkg.manifest.sourceId.value
+        putCredential(source)
+        val actor = SourceGatewayFactory.durableOwner(context, pkg)
+        val shelf = LibraryFlowController(library, (context.applicationContext as TsuyomiApplication).libraryPreferencesRepository)
+        shelf.configureSourceReconciliationOwners { actor }
+        for (operation in listOf("move", "remove", "add")) {
+            val book = summary(source, "accepted-cancel-$operation", "已受理 $operation")
+            val accepted = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            suspend fun accept(id: String, token: String) {
+                directActionTokens.accept(source, id, token)
+                accepted.complete(Unit)
+                release.await()
+            }
+            val flow = controller {
+                FakeSession(
+                    moveRemote = { id, target, token ->
+                        accept(id, token)
+                        RemoteLibraryMoveResult(book.identity, target, RemoteLibraryMoveOutcome.APPLIED)
+                    },
+                    removeRemote = { id, token ->
+                        accept(id, token)
+                        RemoteLibraryRemoveResult(book.identity, RemoteLibraryRemoveOutcome.APPLIED)
+                    },
+                    addRemote = { id, token ->
+                        accept(id, token)
+                        RemoteLibraryAddResult(book.identity, RemoteLibraryAddOutcome.APPLIED)
+                    },
+                    listRemote = { RemoteLibraryPage(emptyList(), null, true) },
+                )
+            }
+            try {
+                flow.open(pkg)
+                library.addToLibrary(org.tsuyomi.shared.librarydomain.LibraryBook(book.identity, book.title, SOURCE_FLOW_TEST_TIME, SOURCE_FLOW_TEST_TIME))
+                shelf.reload("failed")
+                val before = shelf.state.entries.map { it.book.identity }
+                assertTrue(book.identity in before)
+                flow.remoteLibrary.onShelfChange = shelf::bookChanged
+                val mutation = async {
+                    when (operation) {
+                        "move" -> flow.moveBookOnWebsite(book, "favorites", "特别收藏")
+                        "remove" -> flow.removeBookFromWebsite(book)
+                        else -> flow.remoteLibrary.addBookToWebsite(book)
+                    }
+                }
+                withTimeout(5_000) { accepted.await() }
+                assertEquals(before, shelf.state.entries.map { it.book.identity })
+                mutation.cancel()
+                withTimeout(5_000) { mutation.join() }
+                assertTrue(mutation.isCancelled)
+                assertEquals(before - book.identity, shelf.state.entries.map { it.book.identity })
+                shelf.reload("failed")
+                val pinned = shelf.state.entries.single { it.book.identity == book.identity }
+                assertEquals(RemoteReconciliationState.UNRESOLVED, pinned.reconciliation)
+                assertEquals(operation, pinned.reconciliationOperation?.lowercase())
+                assertTrue(flow.remoteLibrary.acknowledgeUnresolved(book.identity))
+                assertTrue(shelf.state.entries.none { it.book.identity == book.identity })
+                shelf.reload("failed")
+                assertEquals(RemoteReconciliationState.CURRENT_STATE_OBSERVED,
+                    shelf.state.entries.single { it.book.identity == book.identity }.reconciliation)
+            } finally {
+                release.complete(Unit)
+                flow.close()
+            }
+        }
+    }
+
+    @Test
+    fun detailRouteLossFencesLegacyRemoveAndMoveOnlyUntilAcceptance() = runBlocking {
+        val installed = installFixture()
+        val sourceId = installed.manifest.sourceId.value
+        putCredential(sourceId)
+        val foreground = AtomicBoolean(true)
+        var writes = 0
+        var publications = 0
+        suspend fun handoff(id: String, token: String) {
+            if (id.endsWith("-before")) foreground.set(false)
+            directActionTokens.accept(sourceId, id, token)
+            writes++
+            foreground.set(false)
+        }
+        val flow = controller {
+            FakeSession(
+                removeRemote = { id, token ->
+                    handoff(id, token)
+                    RemoteLibraryRemoveResult(summary(sourceId, id, id).identity, RemoteLibraryRemoveOutcome.APPLIED)
+                },
+                moveRemote = { id, target, token ->
+                    handoff(id, token)
+                    RemoteLibraryMoveResult(summary(sourceId, id, id).identity, target, RemoteLibraryMoveOutcome.APPLIED)
+                },
+            )
+        }
+        try {
+            flow.open(installed)
+            val actor = SourceGatewayFactory.durableOwner(context, installed)
+            for (action in listOf("remove", "move")) for (loss in listOf("before", "after")) {
+                val id = "$action-$loss"
+                flow.selectBook(summary(sourceId, id, id))
+                val detail = SourceDetailRouteOwner(flow, androidx.lifecycle.SavedStateHandle()) { publications++ }
+                try {
+                    foreground.set(true)
+                    val previous = writes
+                    if (action == "remove") detail.removeSelectedBookFromWebsite(foreground = foreground::get)
+                    else detail.moveSelectedBookOnWebsite("favorites", "特别收藏", foreground::get)
+                    val accepted = loss == "after"
+                    assertEquals(id, previous + if (accepted) 1 else 0, writes)
+                    assertEquals(id, if (accepted) RemoteReconciliationState.UNRESOLVED else RemoteReconciliationState.CANCELLED,
+                        library.bookReconciliation(sourceId, id, actor)?.state)
+                    assertEquals("A retired Detail cannot publish a mutation result", null, detail.mutation)
+                    assertEquals(0, publications)
+                } finally { detail.dispose() }
+            }
+        } finally { flow.close() }
+    }
+
     @Test
     fun queuedLegacyActionsCannotAdoptNewSourceEpochBehindAcceptedMutation() = runBlocking {
         val packageInfo = installFixture()
@@ -108,7 +391,7 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
                         // Capture already built the lease from read #1; park on leaseStillValid's
                         // policy read (#2) so the off/on toggle settles before remoteAdmissionFailure
                         // inspects sourceEnabled on read #3. No sleeps or transport callback.
-                        capturedEpoch.complete(continuationExecutor.parkPolicyLookupCaller(releaseCapture))
+                        capturedEpoch.complete(continuationExecutor.parkRoomCaller(releaseCapture))
                     }
                 }
                 val queued = async(continuationDispatcher) {
@@ -116,7 +399,7 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
                         "add" -> flow.remoteLibrary.addBookToWebsite(queuedBook)
                         "remove" -> flow.removeBookFromWebsite(queuedBook)
                         "move" -> flow.moveBookOnWebsite(queuedBook, "favorites", "特别收藏")
-                        "targeted-add" -> flow.addBookToWebsiteTarget(queuedBook, "favorites", "特别收藏", "default")
+                        "targeted-add" -> flow.remoteLibrary.addBookToWebsiteTarget(queuedBook, RemoteTarget("favorites", "特别收藏"))
                         "refresh" -> flow.refreshRemoteLibrarySnapshot(packageInfo)
                         else -> error("Unsupported queued action")
                     }
@@ -195,7 +478,7 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
                             sql.contains("FROM source_remote_policy", ignoreCase = true) &&
                             armed.compareAndSet(true, false)
                         ) {
-                            callbackSuspended.complete(continuationExecutor.parkPolicyLookupCaller(release))
+                            callbackSuspended.complete(continuationExecutor.parkRoomCaller(release))
                         }
                     }
                     val mutation = async(dispatcher) {
@@ -352,7 +635,7 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
     }
 
     @Test
-    fun pullOptOutDoesNotGrantOrBlockIndependentWritesAndWriteTargetReads() = runBlocking {
+    fun pullOptOutBlocksTargetDiscoveryButNotAnExactIndependentWrite() = runBlocking {
         val packageInfo = installFixture()
         val sourceId = packageInfo.manifest.sourceId.value
         val book = summary(sourceId, "pull-independent", "Independent website writes")
@@ -393,12 +676,14 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
             flow.sourceOptionsChanged(sourceId, sourceEnabledChanged = false, favoritesPullChanged = true)
             val initial = requireNotNull(library.sourceRemotePolicy(sourceId))
             assertFalse(initial.favoritesPullEnabled)
-            assertTrue(flow.listRemoteTargets() is RemoteTargetReadResult.Success)
+            assertEquals(RemoteTargetReadResult.Failure("favorites-pull-disabled"),
+                flow.remoteLibrary.listRemoteTargets { true })
+            assertEquals(RemoteTargetReadResult.Failure("favorites-pull-disabled"), flow.listRemoteTargets())
             assertEquals(RemoteAddUiResult.Unresolved, flow.addSelectedBookToWebsite())
             assertEquals(RemoteMutationUiResult.Failure("remote-mutation-blocked-unresolved"), flow.moveBookOnWebsite(book, "favorites", "特别收藏"))
             assertEquals(RemoteMutationUiResult.Failure("remote-mutation-blocked-unresolved"), flow.removeBookFromWebsite(book))
             assertEquals(RemoteLibrarySnapshotRefreshResult.Failure("favorites-pull-disabled"), flow.refreshRemoteLibrarySnapshot(packageInfo))
-            assertEquals(listOf(1, 0, 0, 1, 0), listOf(adds, removes, moves, targets, pulls))
+            assertEquals(listOf(1, 0, 0, 0, 0), listOf(adds, removes, moves, targets, pulls))
             assertFalse(library.libraryEntry(book.identity)?.localMembership == true)
         } finally { flow.close() }
     }
@@ -508,7 +793,7 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
                     sql.contains("FROM source_remote_policy", ignoreCase = true) &&
                     armed.compareAndSet(true, false)
                 ) {
-                    readReached.complete(continuationExecutor.parkPolicyLookupCaller(releaseRead))
+                    readReached.complete(continuationExecutor.parkRoomCaller(releaseRead))
                 }
             }
             val staleAuthorization = async(continuationDispatcher) {
@@ -546,19 +831,6 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
             flow.close()
             archive.delete()
         }
-    }
-
-    private fun ExecutorService.parkPolicyLookupCaller(release: CountDownLatch): Future<Boolean> {
-        val callerSuspended = CountDownLatch(1)
-        val gate = submit<Boolean> {
-            callerSuspended.countDown()
-            release.await(10, TimeUnit.SECONDS)
-        }
-        // The query callback must not return until the gate actually runs. Merely queueing it
-        // lets a fast Room result complete before withContext suspends, bypassing the queue.
-        // Room waits only for that handoff, not for the option change or replacement install.
-        check(callerSuspended.await(5, TimeUnit.SECONDS)) { "Policy lookup caller did not yield its dispatcher" }
-        return gate
     }
 
     private suspend fun installUnsignedLegacyFixture(): VerifiedHxpPackage {
@@ -631,6 +903,16 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
     }
 
     @Test
+    fun cancellationInsideRemoveRecordCreationCannotStrandPendingIntent() = runBlocking {
+        assertPostBeginMutationCancellation(RemoteOperation.REMOVE, null)
+    }
+
+    @Test
+    fun cancellationInsideMoveRecordCreationCannotStrandPendingIntent() = runBlocking {
+        assertPostBeginMutationCancellation(RemoteOperation.MOVE, null)
+    }
+
+    @Test
     fun cancellationDuringPostBeginRemoveAvailabilityLookupCancelsAndUnblocksExplicitRemove() = runBlocking {
         assertPostBeginMutationCancellation(RemoteOperation.REMOVE, "source_availability")
     }
@@ -650,7 +932,7 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
         assertPostBeginMutationCancellation(RemoteOperation.MOVE, "source_remote_policy")
     }
 
-    private suspend fun assertPostBeginMutationCancellation(operation: RemoteOperation, table: String) =
+    private suspend fun assertPostBeginMutationCancellation(operation: RemoteOperation, table: String?) =
         kotlinx.coroutines.coroutineScope {
             val packageInfo = installFixture()
             val sourceId = packageInfo.manifest.sourceId.value
@@ -683,7 +965,13 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
                 flow.open(packageInfo)
                 flow.selectBook(book)
                 val mutation = async(start = CoroutineStart.LAZY) { mutate(SOURCE_FLOW_TEST_TIME) }
-                val cancelledAtLookup = cancelAtPostBeginLookup(table, mutation)
+                val cancelledAtLookup = if (table != null) cancelAtPostBeginLookup(table, mutation)
+                else AtomicBoolean().also { reached ->
+                    queryObserver = { sql ->
+                        if (sql.startsWith("INSERT", true) && sql.contains("remote_library_reconciliation", true) &&
+                            reached.compareAndSet(false, true)) mutation.cancel()
+                    }
+                }
                 mutation.start()
                 withTimeout(5_000) { mutation.join() }
 
@@ -750,7 +1038,12 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
         val sourceId = packageInfo.manifest.sourceId.value
         val book = summary(sourceId, "4002", "移动测试")
         putCredential(sourceId)
+        var observedTarget: String? = null
         val session = FakeSession(
+            listRemote = { RemoteLibraryPage(listOf(book.copy(remoteTargetId = observedTarget)), null, true) },
+            targetsResult = { RemoteLibraryTargetsResult(sourceId, listOf(
+                RemoteTarget("ordinary", "默认书架"), RemoteTarget("favorites", "特别收藏"),
+            )) },
             moveRemote = { remoteBookId, targetId, token ->
                 directActionTokens.accept(sourceId, remoteBookId, token)
                 assertEquals("favorites", targetId)
@@ -773,6 +1066,18 @@ internal class SourceRemoteLibraryMutationInstrumentedTest : SourceFlowInstrumen
             assertEquals("favorites", record.targetId)
             assertEquals("特别收藏", record.targetName)
             assertEquals(RemoteReconciliationState.UNRESOLVED, record.state)
+
+            val owner = SourceGatewayFactory.durableOwner(context, packageInfo)
+            suspend fun refresh(): String? {
+                assertTrue(controller.refreshRemoteLibrarySnapshot(packageInfo) is RemoteLibrarySnapshotRefreshResult.Success)
+                return requireNotNull(controller.remoteMirrorSnapshot(packageInfo)).books.single().targetId
+            }
+            assertEquals(null, refresh())
+            assertEquals(record, library.bookReconciliation(sourceId, book.identity.remoteBookId, owner))
+            observedTarget = "favorites"
+            assertEquals("favorites", refresh())
+            assertEquals(RemoteReconciliationState.CURRENT_STATE_OBSERVED,
+                library.bookReconciliation(sourceId, book.identity.remoteBookId, owner)?.state)
         } finally {
             controller.close()
         }

@@ -4,23 +4,26 @@
  */
 package org.tsuyomi.feature.book
 
-import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
-import androidx.compose.ui.unit.dp
-import org.tsuyomi.core.ui.icons.TsuyomiIcons
-import org.tsuyomi.shared.sourcecontract.RemoteTarget
+import java.util.UUID
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
+import org.tsuyomi.core.ui.components.TsuyomiDialog
 import org.tsuyomi.core.ui.components.TsuyomiMenuItem
+import org.tsuyomi.core.ui.components.TsuyomiTextField
+import org.tsuyomi.core.ui.icons.TsuyomiIcons
 
 /** One independently selectable local manual-collection destination. */
 data class DetailCollectionDestination(
@@ -29,177 +32,161 @@ data class DetailCollectionDestination(
     val selected: Boolean,
 )
 
-fun bookDestinationMenuItemCount(
-    collections: List<DetailCollectionDestination>,
-    remoteTargets: List<RemoteTarget>,
-    loadingRemoteTargets: Boolean,
-    websiteGroupingEnabled: Boolean,
-    websiteAvailable: Boolean,
-): Int = 2 + collections.size + if (websiteAvailable) {
-    1 + if (loadingRemoteTargets || remoteTargets.isEmpty() || !websiteGroupingEnabled) 1 else remoteTargets.size
-} else 0
-
-fun bookDestinationMenuItemKey(
-    index: Int,
-    collections: List<DetailCollectionDestination>,
-    remoteTargets: List<RemoteTarget>,
-    loadingRemoteTargets: Boolean,
-    websiteGroupingEnabled: Boolean,
-    websiteAvailable: Boolean,
-): String {
-    if (index == 0) return "read-later"
-    val websiteRows = if (!websiteAvailable) 0 else
-        1 + if (loadingRemoteTargets || remoteTargets.isEmpty() || !websiteGroupingEnabled) 1 else remoteTargets.size
-    if (websiteAvailable && index == 1) return "website-heading"
-    if (index in 2..websiteRows) return if (loadingRemoteTargets || remoteTargets.isEmpty()) "website-status"
-        else if (!websiteGroupingEnabled) "website-default" else "website:${remoteTargets[index - 2].targetId}"
-    if (index == 1 + websiteRows) return "local-heading"
-    return "collection:${collections[index - websiteRows - 2].id}"
-}
-
-/** Compact actions rendered inside the Detail split button's anchored Material dropdown menu. */
-@Composable
-fun BookDestinationMenu(
-    itemIndex: Int,
-    readLater: Boolean,
-    collections: List<DetailCollectionDestination>,
-    remoteTargets: List<RemoteTarget>,
-    selectedRemoteTargetId: String?,
-    loadingRemoteTargets: Boolean,
-    websiteGroupingEnabled: Boolean,
-    onToggleReadLater: () -> Unit,
-    onToggleCollection: (String) -> Unit,
-    onApplyWebsite: ((String) -> Unit)?,
-    onDismiss: () -> Unit,
-    onApplyFlatWebsite: (() -> Unit)? = null,
-    flatWebsiteUnavailableReason: String? = null,
-    sourceName: String? = null,
+/** Both Detail routes use the same action order, keys and checked-state projection. */
+class BookDestinationMenu(
+    private val readLater: Boolean?,
+    internal val collections: List<DetailCollectionDestination>,
+    private val onToggleReadLater: (Boolean) -> Unit,
+    private val onToggleCollection: (String) -> Unit,
+    private val onCreateCollection: () -> Unit,
+    internal val website: List<WebsiteAction> = emptyList(),
+    internal val refresh: WebsiteAction? = null,
 ) {
-    val flatWebsiteLabel = sourceName?.trim()?.takeIf(String::isNotEmpty)?.let { "${it}网页收藏" } ?: "网页收藏"
-    val websiteRows = if (onApplyWebsite == null && onApplyFlatWebsite == null) 0 else
-        1 + if (loadingRemoteTargets || remoteTargets.isEmpty() || !websiteGroupingEnabled) 1 else remoteTargets.size
-    if (itemIndex == 0) {
-    DestinationMenuItem(
-        label = stringResource(R.string.book_read_later),
-        selectedStateDescription = stringResource(
-            if (readLater) R.string.book_read_later_selected else R.string.book_read_later_unselected,
-        ),
-        icon = if (readLater) TsuyomiIcons.Bookmark else TsuyomiIcons.BookmarkOutline,
-        selected = readLater,
-        modifier = Modifier.testTag("detail-read-later-action"),
-        onClick = {
-            onToggleReadLater()
-            onDismiss()
-        },
+    class WebsiteAction(
+        val key: String,
+        val label: String,
+        val selected: Boolean? = null,
+        val onClick: () -> Unit,
     )
-        return
-    }
-    if ((onApplyWebsite != null || onApplyFlatWebsite != null) && itemIndex <= websiteRows) {
-        if (itemIndex == 1) {
-            DestinationSectionLabel("网站收藏")
-            return
+
+    internal val createIndex = 1 + website.size + if (refresh == null) 0 else 1
+
+    @Composable
+    fun Item(index: Int, dismiss: () -> Unit) {
+        fun invoke(action: () -> Unit) {
+            dismiss()
+            action()
         }
         when {
-        onApplyFlatWebsite != null && flatWebsiteUnavailableReason != null -> DestinationStatusRow(flatWebsiteUnavailableReason)
-        onApplyFlatWebsite != null -> DestinationMenuItem(
-            label = flatWebsiteLabel,
-            icon = TsuyomiIcons.Mirror,
-            selected = false,
-            modifier = Modifier.testTag("detail-apply-website-destination"),
-            onClick = { onApplyFlatWebsite(); onDismiss() },
-        )
-        loadingRemoteTargets -> DestinationStatusRow(
-            if (websiteGroupingEnabled) "正在读取网站目标…" else "正在读取网站收藏…",
-        )
-        remoteTargets.isEmpty() -> DestinationStatusRow(
-            if (websiteGroupingEnabled) "没有可用的网站目标" else "网站收藏不可用",
-        )
-        !websiteGroupingEnabled -> {
-            val defaultTarget = remoteTargets.firstOrNull { it.targetId == selectedRemoteTargetId }
-                ?: remoteTargets.first()
-            DestinationMenuItem(
-                label = flatWebsiteLabel,
-                icon = TsuyomiIcons.Mirror,
-                selected = false,
-                modifier = Modifier.testTag("detail-apply-website-destination"),
-                onClick = {
-                    requireNotNull(onApplyWebsite)(defaultTarget.targetId)
-                    onDismiss()
-                },
+            index == 0 -> {
+                val description = stringResource(
+                    when (readLater) {
+                        null -> R.string.book_read_later_loading
+                        true -> R.string.book_read_later_selected
+                        false -> R.string.book_read_later_unselected
+                    },
+                )
+                TsuyomiMenuItem(
+                    label = stringResource(R.string.book_read_later),
+                    maxLines = Int.MAX_VALUE,
+                    leadingIcon = if (readLater == true) TsuyomiIcons.Bookmark else TsuyomiIcons.BookmarkOutline,
+                    enabled = readLater != null,
+                    selected = readLater == true,
+                    modifier = Modifier.testTag("detail-read-later-action").semantics {
+                        stateDescription = description
+                    },
+                    onClick = { if (readLater != null) invoke { onToggleReadLater(!readLater) } },
+                )
+            }
+            index <= website.size -> {
+                val action = website[index - 1]
+                val tag = when {
+                    action.key == "flat" -> Modifier.testTag("detail-apply-website-destination")
+                    action.selected == true -> Modifier.testTag("detail-selected-website-destination")
+                    else -> Modifier
+                }
+                TsuyomiMenuItem(
+                    label = action.label,
+                    maxLines = Int.MAX_VALUE,
+                    leadingIcon = TsuyomiIcons.Mirror,
+                    selected = action.selected == true,
+                    modifier = tag,
+                    onClick = { invoke(action.onClick) },
+                )
+            }
+            index < createIndex -> {
+                val action = requireNotNull(refresh)
+                TsuyomiMenuItem(action.label, { invoke(action.onClick) }, leadingIcon = TsuyomiIcons.Refresh, maxLines = Int.MAX_VALUE)
+            }
+            index == createIndex -> TsuyomiMenuItem(
+                label = stringResource(R.string.book_create_collection),
+                maxLines = Int.MAX_VALUE,
+                leadingIcon = TsuyomiIcons.CreateFolder,
+                onClick = { invoke(onCreateCollection) },
             )
-        }
-        else -> {
-            val target = remoteTargets[itemIndex - 2]
-            DestinationMenuItem(
-                label = target.displayName,
-                icon = TsuyomiIcons.Mirror,
-                selected = target.targetId == selectedRemoteTargetId,
-                modifier = if (target.targetId == selectedRemoteTargetId) {
-                    Modifier.testTag("detail-selected-website-destination")
-                } else {
-                    Modifier
-                },
-                onClick = {
-                    requireNotNull(onApplyWebsite)(target.targetId)
-                    onDismiss()
-                },
-            )
+            else -> {
+                val collection = collections[index - createIndex - 1]
+                TsuyomiMenuItem(
+                    label = collection.label,
+                    leadingIcon = TsuyomiIcons.Folder,
+                    selected = collection.selected,
+                    maxLines = Int.MAX_VALUE,
+                    onClick = { invoke { onToggleCollection(collection.id) } },
+                )
+            }
         }
     }
+
+    companion object {
+        /** Only the local draft survives recreation. A restored draft never submits itself. */
+        @Composable
+        fun rememberCreateAction(
+            bookKey: String,
+            bookTitle: String,
+            create: suspend (title: String, draftId: String) -> Boolean,
+        ): () -> Unit = key(bookKey) {
+            var draftId by rememberSaveable { mutableStateOf<String?>(null) }
+            val id = draftId
+            if (id != null) {
+                val scope = rememberCoroutineScope()
+                var title by rememberSaveable(id) { mutableStateOf("") }
+                var failed by rememberSaveable(id) { mutableStateOf(false) }
+                var saving by remember(id) { mutableStateOf(false) }
+                val tooLong = title.trim().length > 256
+                TsuyomiDialog(
+                    title = stringResource(R.string.book_create_collection),
+                    text = stringResource(R.string.book_create_collection_message, bookTitle),
+                    body = {
+                        TsuyomiTextField(
+                            value = title,
+                            onValueChange = { title = it; failed = false },
+                            label = stringResource(R.string.book_collection_name),
+                            enabled = !saving,
+                            singleLine = true,
+                            isError = tooLong || failed,
+                            supportingText = when {
+                                tooLong -> stringResource(R.string.book_collection_too_long)
+                                failed -> stringResource(R.string.book_create_collection_failed)
+                                else -> null
+                            },
+                            modifier = Modifier.testTag("detail-collection-name"),
+                        )
+                    },
+                    onDismissRequest = { if (!saving) draftId = null },
+                    dismissLabel = if (saving) null else stringResource(R.string.book_cancel),
+                    confirmLabel = stringResource(R.string.book_create_and_join),
+                    confirmEnabled = title.isNotBlank() && !tooLong && !saving,
+                    onConfirm = {
+                        if (!saving && draftId == id) {
+                            saving = true
+                            failed = false
+                            scope.launch {
+                                try {
+                                    if (create(title.trim(), id)) draftId = null else failed = true
+                                } catch (cancelled: CancellationException) {
+                                    throw cancelled
+                                } catch (_: Exception) {
+                                    failed = true
+                                } finally {
+                                    saving = false
+                                }
+                            }
+                        }
+                    },
+                )
+            }
+            val open: () -> Unit = { if (draftId == null) draftId = UUID.randomUUID().toString() }
+            open
+        }
     }
-    if ((onApplyWebsite != null || onApplyFlatWebsite != null) && itemIndex <= websiteRows) return
-    if (itemIndex == 1 + websiteRows) {
-        DestinationSectionLabel(if (collections.isEmpty()) "本地收藏夹（暂无）" else "本地收藏夹")
-        return
-    }
-    val destination = collections[itemIndex - websiteRows - 2]
-    DestinationMenuItem(
-        label = destination.label,
-        icon = TsuyomiIcons.Folder,
-        selected = destination.selected,
-        onClick = {
-            onToggleCollection(destination.id)
-            onDismiss()
-        },
-    )
 }
 
-@Composable
-private fun DestinationSectionLabel(label: String) {
-    Text(
-        text = label,
-        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-        style = MaterialTheme.typography.labelMedium,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-    )
-}
+fun bookDestinationMenuItemCount(menu: BookDestinationMenu): Int = menu.createIndex + 1 + menu.collections.size
 
-@Composable
-private fun DestinationStatusRow(message: String) {
-    TsuyomiMenuItem(
-        label = message,
-        onClick = {},
-        enabled = false,
-    )
-}
-
-@Composable
-private fun DestinationMenuItem(
-    label: String,
-    icon: ImageVector,
-    selected: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    selectedStateDescription: String = if (selected) "已选择" else "未选择",
-) {
-    TsuyomiMenuItem(
-        label = label,
-        leadingIcon = icon,
-        onClick = onClick,
-        selected = selected,
-        modifier = modifier.semantics {
-            this.selected = selected
-            stateDescription = selectedStateDescription
-        },
-    )
+fun bookDestinationMenuItemKey(index: Int, menu: BookDestinationMenu): String = when {
+    index == 0 -> "read-later"
+    index <= menu.website.size -> "website:${menu.website[index - 1].key}"
+    index < menu.createIndex -> "refresh-website"
+    index == menu.createIndex -> "create-collection"
+    else -> "collection:${menu.collections[index - menu.createIndex - 1].id}"
 }

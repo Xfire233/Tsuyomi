@@ -20,6 +20,8 @@ import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
@@ -27,6 +29,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.tsuyomi.core.database.RoomLibraryRepository
+import org.tsuyomi.shared.librarydomain.SourceAvailability
 import org.tsuyomi.shared.librarydomain.SourceRemotePolicy
 import org.tsuyomi.core.files.QuotaFileStore
 import org.tsuyomi.core.files.StorageQuota
@@ -39,6 +42,7 @@ import org.tsuyomi.core.security.SourceCredentialHandoverKind
 import org.tsuyomi.core.security.SourceCredentialTransferIntent
 import org.tsuyomi.core.security.SourceCredentialTransferStep
 import org.tsuyomi.core.security.VerifiedBrowserSessionStore
+import org.tsuyomi.shared.sourcecontract.SourceId
 import org.tsuyomi.shared.sourcecontract.HttpsOrigin
 import org.tsuyomi.feature.browse.BrowseCatalogAction
 import org.tsuyomi.feature.browse.BrowseSessionChoice
@@ -80,33 +84,27 @@ class SourceInstallController(
         (context.applicationContext as TsuyomiApplication).packageTrust,
     private val preferencesDataStore: DataStore<Preferences> = (context.applicationContext as TsuyomiApplication).preferencesDataStore,
 ) {
-    private val credentials = SourceCredentialStore(context)
+    private val credentials = (context.applicationContext as? TsuyomiApplication)?.sourceCredentials ?: SourceCredentialStore(context)
     private val credentialStore = VerifiedBrowserSessionStore(credentials)
-    private val stagingDirectory = File(context.cacheDir, "hxp-staging")
+    private val stagingDirectory by lazy { File(context.cacheDir, "hxp-staging") }
     private val installerMutex = Mutex()
     private val mutationMutex = (context.applicationContext as TsuyomiApplication).extensionMutationMutex
     private val publisherKeys = org.tsuyomi.source.extensionmanager.CompositePublisherKeyResolver(
         listOf(OfficialRepositoryConfiguration.publisherKeys(repositoryClient), subscriptions.publisherKeys, packageTrust.publisherKeys),
     )
-    private val store = InstalledExtensionStore(
-        QuotaFileStore(
-            roots = StorageRoots.from(context),
-            root = StorageRoot.NO_BACKUP,
-            namespace = "extensions",
-            quota = StorageQuota(maxBytes = 64L * 1024 * 1024, maxEntries = 16),
-        ),
-    )
-    private val installer = ExtensionInstaller(
-        verifier = HxpArchiveVerifier(publisherKeys),
-        store = store,
-        stagingDirectory = stagingDirectory,
-        packageExecutionTrust = packageTrust,
-    )
+    private val store by lazy { (context.applicationContext as TsuyomiApplication).installedExtensions }
+    private val installer by lazy {
+        ExtensionInstaller(
+            verifier = HxpArchiveVerifier(publisherKeys),
+            store = store,
+            stagingDirectory = stagingDirectory,
+            packageExecutionTrust = packageTrust,
+        )
+    }
 
     private var selectedPackage: VerifiedHxpPackage? by mutableStateOf(null)
     var activePackage: VerifiedHxpPackage?
-        get() = selectedPackage?.takeUnless { transferPending(it.manifest.sourceId.value) }
-            ?.takeIf { OfficialRepositoryConfiguration.isTrusted(it, publisherKeys, packageTrust) }
+        get() = selectedPackage?.takeIf(::isCurrentInstallation)
         private set(value) { selectedPackage = value }
     private var prepared: PreparedExtensionInstall? = null
     private var preparedRepositoryInstall: BrowseCatalogAction.Install? = null
@@ -128,7 +126,9 @@ class SourceInstallController(
             (choice != BrowseSessionChoice.TRANSFER || disclosedTransfer != null)) sessionChoice = choice
     }
     private var pendingLocalArchive: File? = null
-    private var installedLoaded = false
+    // A foreground package can be usable before the management inventory is complete.
+    internal var installedLoaded by mutableStateOf(false)
+        private set
     var installedPackages: List<VerifiedHxpPackage> by mutableStateOf(emptyList())
         private set
     var unavailableSourceIds: List<String> by mutableStateOf(emptyList())
@@ -136,10 +136,19 @@ class SourceInstallController(
     var managementRevision: Long by mutableLongStateOf(0L)
         private set
 
+    /** Main-facing projection only; disk and operation admission remain with their respective owners. */
+    internal fun trustedInstalledPackage(sourceId: String): VerifiedHxpPackage? =
+        (selectedPackage?.takeIf { it.manifest.sourceId.value == sourceId }
+            ?: installedPackages.firstOrNull { it.manifest.sourceId.value == sourceId })?.takeIf(::isCurrentInstallation)
+
+    internal fun isCurrentInstallation(pkg: VerifiedHxpPackage): Boolean = store.isCurrent(pkg) &&
+        !transferPending(pkg.manifest.sourceId.value) && OfficialRepositoryConfiguration.isTrusted(pkg, publisherKeys, packageTrust)
+
+    internal fun matchesCurrentArchiveFast(pkg: VerifiedHxpPackage): Boolean =
+        !store.recoveryPending() && store.matchesCurrentArchive(pkg) && isCurrentInstallation(pkg)
+
     internal val trustedInstalledPackages: List<VerifiedHxpPackage>
-        get() = installedPackages.filter {
-            !transferPending(it.manifest.sourceId.value) && OfficialRepositoryConfiguration.isTrusted(it, publisherKeys, packageTrust)
-        }
+        get() = installedPackages.filter(::isCurrentInstallation)
 
     var sourcePolicies: Map<String, SourceRemotePolicy> by mutableStateOf(emptyMap())
         private set
@@ -148,7 +157,7 @@ class SourceInstallController(
     var sourceOptionsErrors: Set<String> by mutableStateOf(emptySet())
         private set
     internal val executableInstalledPackages: List<VerifiedHxpPackage>
-        get() = trustedInstalledPackages.filter { isSourceEnabled(it.manifest.sourceId.value) }
+        get() = installedPackages.filter { isSourceEnabled(it.manifest.sourceId.value) && isCurrentInstallation(it) }
 
     internal fun isSourceEnabled(sourceId: String): Boolean = sourcePolicies[sourceId]?.sourceEnabled == true
 
@@ -194,38 +203,52 @@ class SourceInstallController(
             mutationMutex.lock()
             try {
             if (prepared != null || pendingLocalArchive != null) return null
-            recoverActivation()
-            if (libraryRepository.sourceRemotePolicy(sourceId)?.sourceEnabled != true) return null
-            val restored = try {
-                withContext(Dispatchers.IO) {
-                    installer.readVerifiedActive(org.tsuyomi.shared.sourcecontract.SourceId(sourceId))
-                }
-            } catch (_: ExtensionInstallException) {
-                null
-            } catch (_: IllegalArgumentException) {
-                null
-            }?.takeIf { OfficialRepositoryConfiguration.isTrusted(it, publisherKeys, packageTrust) } ?: return null
-            if (transferPending(sourceId)) return null
+            val fastCandidate = if (expectedPackageSha256 == null && commit == null) trustedInstalledPackage(sourceId) else null
+            val (policy, fastMatches, previousId) = coroutineScope {
+                val policyDeferred = async { libraryRepository.sourceRemotePolicy(sourceId)?.takeIf { it.sourceEnabled } }
+                val archiveDeferred = if (fastCandidate != null) {
+                    async(Dispatchers.IO) { matchesCurrentArchiveFast(fastCandidate) }
+                } else null
+                val persistedDeferred = async { persistedActiveSourceId()?.value }
+                Triple(policyDeferred.await(), archiveDeferred?.await() == true, persistedDeferred.await())
+            }
+            policy ?: return null
+            val fastResident = fastCandidate?.takeIf { fastMatches }
+            val restored = fastResident ?: run {
+                recoverActivation(sourceId)
+                try {
+                    withContext(Dispatchers.IO) {
+                        installer.readVerifiedActive(org.tsuyomi.shared.sourcecontract.SourceId(sourceId))
+                    }
+                } catch (_: ExtensionInstallException) {
+                    null
+                } catch (_: IllegalArgumentException) {
+                    null
+                }?.takeIf(::isCurrentInstallation)
+            } ?: return null
             if (expectedPackageSha256 != null && restored.packageSha256 != expectedPackageSha256) return null
-            val previous = activePackage
+            val activeName = restored.manifest.sourceId.value
             val caller = currentCoroutineContext()
             return withContext(NonCancellable) {
                 try {
                     caller.ensureActive()
-                    persistActiveSource(restored.manifest.sourceId.value)
-                    caller.ensureActive()
-                    if (!OfficialRepositoryConfiguration.isTrusted(restored, publisherKeys, packageTrust) ||
+                    if (previousId != activeName) {
+                        persistActiveSource(activeName)
+                        caller.ensureActive()
+                    }
+                    if (!isCurrentInstallation(restored) ||
                         commit?.invoke(restored) == false) {
-                        persistActiveSource(previous?.manifest?.sourceId?.value)
+                        if (previousId != activeName) persistActiveSource(previousId)
                         null
                     } else {
                         // No suspension between session commit and observable package publication.
+                        if (sourceId !in sourcePolicies) sourcePolicies = sourcePolicies + (sourceId to policy)
                         activePackage = restored
                         showInstalled(restored)
                         restored
                     }
                 } catch (error: Throwable) {
-                    persistActiveSource(previous?.manifest?.sourceId?.value)
+                    if (previousId != activeName) persistActiveSource(previousId)
                     throw error
                 }
             }
@@ -240,38 +263,55 @@ class SourceInstallController(
     /** Resolves a trusted installed archive without changing the foreground source selection. */
     internal suspend fun resolveInstalledSource(sourceId: String): VerifiedHxpPackage? {
         if (prepared != null || pendingLocalArchive != null) return null
+        // Borrow the cold step's mutation fence only for a different, already published
+        // source. The step cannot unlock until this read finishes. Anything requiring
+        // recovery or a new resident must go through normal exclusive admission below.
+        startupRead.withLock {
+            val peer = processingSource
+            val target = selectedPackage
+            if (peer != null && peer.value != sourceId && target?.manifest?.sourceId?.value == sourceId &&
+                prepared == null && pendingLocalArchive == null) {
+                withContext(Dispatchers.IO) {
+                    if (store.recoveryPending() || transferPending(sourceId)) return@withContext null
+                    refreshPublisherKeys()
+                    target.takeIf { store.matchesCurrentArchive(it) && isCurrentInstallation(it) }
+                }?.let { return it }
+            }
+        }
         return mutationMutex.withLock {
             if (prepared != null || pendingLocalArchive != null) return@withLock null
-            recoverActivation()
-            try {
-                withContext(Dispatchers.IO) {
-                    installer.readVerifiedActive(org.tsuyomi.shared.sourcecontract.SourceId(sourceId))
-                }
-            } catch (_: ExtensionInstallException) {
-                null
-            } catch (_: IllegalArgumentException) {
-                null
-            }?.takeIf { !transferPending(sourceId) && OfficialRepositoryConfiguration.isTrusted(it, publisherKeys, packageTrust) }
+            recoverActivation(sourceId)
+            withContext(Dispatchers.IO) { readTrusted(sourceId) }
         }
+    }
+
+    private fun readTrusted(sourceId: String): VerifiedHxpPackage? = try {
+        installer.readVerifiedActive(SourceId(sourceId))?.takeIf(::isCurrentInstallation)
+    } catch (_: ExtensionInstallException) {
+        null
+    } catch (_: IllegalArgumentException) {
+        null
     }
 
     internal fun dismissRepositoryApproval() {
         if (preparedRepositoryInstall != null) dismissApproval()
     }
 
-    internal suspend fun trustedInstalledSources(): List<VerifiedHxpPackage> = withContext(Dispatchers.IO) {
-        mutationMutex.withLock {
-            recoverActivation()
-            store.installedSourceIds().mapNotNull { sourceId ->
-                if (transferPending(sourceId.value)) return@mapNotNull null
-                val installed = try {
-                    installer.readVerifiedActive(sourceId)
-                } catch (_: ExtensionInstallException) {
-                    null
-                } catch (_: IllegalArgumentException) {
-                    null
-                } ?: return@mapNotNull null
-                installed.takeIf { OfficialRepositoryConfiguration.isTrusted(it, publisherKeys, packageTrust) }
+    internal suspend fun trustedInstalledSources(): List<VerifiedHxpPackage> {
+        // Join cold restoration. A later discovery must still see another controller's installs
+        // and validate the actual active files, without changing this controller's selection.
+        if (!installedLoaded && prepared == null && pendingLocalArchive == null) {
+            val before = managementRevision
+            restoreInstalled()
+            // Pending transfers remain retryable, but a finished scan still has valid peers.
+            if (!installedLoaded && managementRevision == before) return emptyList()
+            if (managementRevision == managementEpoch.get()) {
+                return trustedInstalledPackages.sortedBy { it.manifest.sourceId.value }
+            }
+        }
+        return withContext(Dispatchers.IO) {
+            mutationMutex.withLock {
+                recoverActivation().mapNotNull { readTrusted(it.value) }
             }
         }
     }
@@ -288,13 +328,15 @@ class SourceInstallController(
             )
         }
 
+    private val restoration = Mutex()
+
     suspend fun restoreInstalled() {
         if (installedLoaded) return
-        mutationMutex.lock()
-        try {
-            if (!installedLoaded) loadInstalledPackages()
-        } finally {
-            mutationMutex.unlock()
+        restoration.withLock {
+            if (!installedLoaded) withContext(NonCancellable) {
+                // Once started, recovery is owned by the installer, not its first observer.
+                loadInstalledPackages(startup = true)
+            }
         }
     }
 
@@ -376,7 +418,6 @@ class SourceInstallController(
                 )
                 val removedSelected = selectedPackage?.manifest?.sourceId == id
                 if (removedSelected) selectedPackage = null
-                installedLoaded = true
                 try {
                     if (removedSelected) persistActiveSource(null)
                     catalog.onInstalledPackagesChanged()
@@ -500,11 +541,13 @@ class SourceInstallController(
         repositoryInstall: BrowseCatalogAction.Install?,
         load: () -> PreparedExtensionInstall,
     ) {
+        if (!installedLoaded) restoreInstalled()
         if (!installerMutex.tryLock()) return
         try {
             mutationMutex.lock()
             try {
-            recoverActivation()
+            recoverJournal()
+            withContext(Dispatchers.IO) { refreshPublisherKeys() }
             clearPreparedState()
             state = BrowseUiState.Preparing(name)
             val result = withContext(Dispatchers.IO) { load() }
@@ -617,15 +660,15 @@ class SourceInstallController(
                 val next = candidate.candidate
                 val source = next.manifest.sourceId.value
                 val transferring = sessionChoice == BrowseSessionChoice.TRANSFER
-                credentials.withMutation {
+                val committed = credentials.withMutation {
                     withContext(Dispatchers.Main.immediate) {
                         state = BrowseUiState.Preparing(next.manifest.displayName)
                         managementRevision = managementEpoch.incrementAndGet()
                     }
                     val activation = preparedInstaller ?: installer
                     withContext(Dispatchers.IO) { activation.beginActivation(candidate, snapshotActivationState(candidate)) }
-                    try {
-                        withContext(Dispatchers.IO) {
+                    val committedPackage = try {
+                        val activated = withContext(Dispatchers.IO) {
                             if (transferring) {
                                 val disclosed = checkNotNull(disclosedTransfer)
                                 if (disclosedTransfer(candidate) != disclosed)
@@ -648,32 +691,46 @@ class SourceInstallController(
                             }
                             activation.activate(candidate, ExtensionInstallApproval.approve(candidate, allowDowngrade, allowLegacyMigration))
                             if (!transferring) applySessionChoice(candidate, sessionChoice)
+                            checkNotNull(installer.readVerifiedActive(next.manifest.sourceId)).also {
+                                check(it.packageSha256 == next.packageSha256 && it.publisherTrust == next.publisherTrust &&
+                                    it.publisherIdentity == next.publisherIdentity)
+                            }
                         }
                         persistActiveSource(source)
-                        synchronizeVerifiedPackage(next, admitOwner = !transferring)
                         withContext(Dispatchers.IO) { activation.finishActivation() }
+                        activated
                     } catch (error: Throwable) {
                         withContext(Dispatchers.IO) { activation.recoverActivation(::restoreActivationState) }
                         throw error
                     }
-                }
-                // The rollback record is gone. From here, leave any failed transfer pending and retry forward only.
-                if (transferring) {
+                    // Journal clearance is the only commit. Management is reconstructible from
+                    // the committed archive; a failed Room projection must never roll it back.
                     installedLoaded = false
-                    publishManagement(installedPackages.filterNot { it.manifest.sourceId.value == source }, unavailableSourceIds)
+                    if (transferring) {
+                        withdrawManagement(source)
+                    } else try {
+                        synchronizeVerifiedPackage(committedPackage)
+                    } catch (error: Throwable) {
+                        withdrawManagement(source)
+                        throw error
+                    }
+                    committedPackage
+                }
+                // Keep the destination out of management until its authenticated migration completes.
+                if (transferring) {
                     withContext(Dispatchers.IO) {
                         val intent = checkNotNull(credentials.pendingSignerTransfer(source))
                         resumeSignerTransfer(next.manifest.sourceId, intent)
                     }
-                    synchronizeVerifiedPackage(next)
+                    synchronizeVerifiedPackage(committed)
                 }
-                activePackage = next
-                publishManagement((installedPackages.filterNot { it.manifest.sourceId.value == source } + next)
+                activePackage = committed
+                publishManagement((installedPackages.filterNot { it.manifest.sourceId.value == source } + committed)
                     .sortedBy { it.manifest.displayName }, unavailableSourceIds - source)
                 installedLoaded = true
                 clearPreparedState()
                 catalog.onInstalledPackagesChanged()
-                showInstalled(next)
+                showInstalled(committed)
             }
         } catch (cancelled: CancellationException) {
             clearPreparedState()
@@ -701,44 +758,111 @@ class SourceInstallController(
         }
     }
 
-    private suspend fun loadInstalledPackages() {
-        recoverActivation()
-        val previousId = persistedActiveSourceId() ?: activePackage?.manifest?.sourceId
-        val sourceIds = withContext(Dispatchers.IO) { store.installedSourceIds() }
-        libraryRepository.markMissingSourcesUnavailable(sourceIds.map { it.value })
+    private val startupRead = Mutex()
+    private var processingSource: SourceId? = null
+
+    // Explicit refresh already owns mutationMutex. Only cold per-source work permits
+    // a concurrent exact read; neither discovery nor final publication shares the fence.
+    private suspend inline fun <T> restoreStep(startup: Boolean, source: SourceId? = null, action: () -> T): T {
+        if (!startup) return action()
+        if (source == null) return mutationMutex.withLock { action() }
+        startupRead.withLock {
+            mutationMutex.lock()
+            processingSource = source
+        }
+        try {
+            return action()
+        } finally {
+            // Startup runs non-cancellably. Drain the read before letting any writer in.
+            startupRead.withLock {
+                processingSource = null
+                mutationMutex.unlock()
+            }
+        }
+    }
+
+    private suspend fun loadInstalledPackages(startup: Boolean = false) {
+        val initialState = state
+        val (sourceIds, previousId, revision) = restoreStep(startup) {
+            if (startup && (installedLoaded || prepared != null || pendingLocalArchive != null)) return
+            val ids = recoverActivation(resumeTransfers = false)
+            libraryRepository.markMissingSourcesUnavailable(ids.map { it.value })
+            Triple(ids, persistedActiveSourceId() ?: activePackage?.manifest?.sourceId, managementEpoch.get())
+        }
         val packages = mutableListOf<VerifiedHxpPackage>()
         val unavailable = mutableListOf<String>()
         var pending = false
-        for (sourceId in sourceIds) {
-            if (transferPending(sourceId.value)) {
-                pending = true
-                continue
+        for (sourceId in sourceIds.sortedBy { it != previousId }) {
+            var publishedTarget = false
+            restoreStep(startup, sourceId) {
+                if (managementEpoch.get() != revision) return@restoreStep
+                val restored = withContext(Dispatchers.IO) {
+                    resumePendingTransfer(sourceId) ?: if (transferPending(sourceId.value)) null else readTrusted(sourceId.value)
+                }
+                when {
+                    transferPending(sourceId.value) -> pending = true
+                    restored == null -> {
+                        unavailable += sourceId.value
+                        markSourceUnavailable(sourceId.value)
+                    }
+                    else -> {
+                        try {
+                            synchronizeVerifiedPackage(restored)
+                        } catch (error: android.database.sqlite.SQLiteException) {
+                            if (!startup) throw error
+                            // Keep any already admitted foreground package usable. A failed
+                            // scan is retryable and cannot claim to have a complete inventory.
+                            if (state === initialState || state !is BrowseUiState.Failure) {
+                                resetToFailure(BrowseInstallFailure.STORAGE, inventory = true)
+                            }
+                            return
+                        }
+                        packages += restored
+                        // Only the requested source, never a speculative fallback. Explicit selection
+                        // can run between steps; a partial result is not a management revision.
+                        if (startup && sourceId == previousId && sourceIds.size > 1 &&
+                            state === initialState && persistedActiveSourceId() == sourceId &&
+                            managementEpoch.get() == revision && isCurrentInstallation(restored)) {
+                            activePackage = restored
+                            publishedTarget = true
+                        }
+                    }
+                }
             }
-            val restored = try {
-                withContext(Dispatchers.IO) { installer.readVerifiedActive(sourceId) }
-            } catch (_: ExtensionInstallException) {
-                null
-            } catch (_: IllegalArgumentException) {
-                null
-            }
-            if (restored == null || !OfficialRepositoryConfiguration.isTrusted(restored, publisherKeys, packageTrust)) {
-                unavailable += sourceId.value
-                markSourceUnavailable(sourceId.value)
-            } else {
-                synchronizeVerifiedPackage(restored)
-                packages += restored
-            }
+            // Give foreground admission a turn outside the shared publication lock.
+            if (publishedTarget) kotlinx.coroutines.yield()
         }
-        publishManagement(packages.sortedBy { it.manifest.displayName }, unavailable)
-        activePackage = packages.firstOrNull { it.manifest.sourceId == previousId } ?: packages.firstOrNull()
-        // Preserve the committed selection while that source alone is temporarily fenced.
-        if (previousId?.value?.let(::transferPending) != true) persistActiveSource(activePackage?.manifest?.sourceId?.value)
-        installedLoaded = !pending
-        catalog.onInstalledPackagesChanged()
-        when {
-            pending -> resetToFailure(BrowseInstallFailure.STORAGE)
-            unavailable.isNotEmpty() -> resetToFailure(BrowseInstallFailure.VERIFICATION)
-            else -> resetToInstalledOrEmpty()
+        val superseded = restoreStep(startup) {
+            if (managementEpoch.get() != revision) return@restoreStep true
+            // An explicit selection can win while the scan was between sources. Never publish
+            // the old preference over it. Fallback order is storage ID order, not label order.
+            val persisted = persistedActiveSourceId()
+            // Resident identity can retire even on a byte-identical rewrite without an
+            // installer management event. Rebuild rather than publishing the retired scan.
+            if (packages.any { !isCurrentInstallation(it) }) {
+                if (startup) return@restoreStep true
+                installedLoaded = false
+                resetToFailure(BrowseInstallFailure.VERIFICATION)
+                return@restoreStep false
+            }
+            val selected = packages.firstOrNull { it.manifest.sourceId == persisted } ?: packages.firstOrNull()
+            if (persisted?.value?.let(::transferPending) != true && persisted != selected?.manifest?.sourceId) {
+                persistActiveSource(selected?.manifest?.sourceId?.value)
+            }
+            publishManagement(packages.sortedBy { it.manifest.displayName }, unavailable.sorted())
+            activePackage = selected
+            installedLoaded = !pending
+            catalog.onInstalledPackagesChanged()
+            if (startup && state !== initialState && state is BrowseUiState.Failure) return@restoreStep false
+            when {
+                pending -> resetToFailure(BrowseInstallFailure.STORAGE, inventory = true)
+                unavailable.isNotEmpty() -> resetToFailure(BrowseInstallFailure.VERIFICATION)
+                else -> resetToInstalledOrEmpty()
+            }
+            false
+        }
+        if (superseded) mutationMutex.withLock {
+            if (!installedLoaded && prepared == null && pendingLocalArchive == null) loadInstalledPackages()
         }
     }
 
@@ -795,9 +919,10 @@ class SourceInstallController(
     private fun resetToFailure(
         reason: BrowseInstallFailure,
         repositoryInstall: BrowseCatalogAction.Install? = null,
+        inventory: Boolean = false,
     ) {
         clearPreparedState()
-        state = BrowseUiState.Failure(reason, repositoryInstall)
+        state = BrowseUiState.Failure(reason, repositoryInstall, inventory = inventory)
     }
 
     private fun clearPreparedState() {
@@ -896,6 +1021,11 @@ class SourceInstallController(
         )
     }
 
+    private suspend fun withdrawManagement(source: String) = withContext(Dispatchers.Main.immediate) {
+        sourcePolicies = sourcePolicies - source
+        publishManagement(installedPackages.filterNot { it.manifest.sourceId.value == source }, unavailableSourceIds)
+    }
+
     private suspend fun synchronizeVerifiedPackage(packageInfo: VerifiedHxpPackage, admitOwner: Boolean = true) {
         val sourceId = packageInfo.manifest.sourceId.value
         val currentAvailability = libraryRepository.sourceAvailability(sourceId)
@@ -903,37 +1033,70 @@ class SourceInstallController(
         val capabilityFingerprint = packageInfo.effectiveGrantFingerprint ?: installer.remoteCapabilitySetFingerprint(packageInfo)
         val policyIdentity = packageInfo.publisherFingerprint ?: "local-unsigned:${packageInfo.packageSha256}"
         val readPolicy = packageInfo.manifest.capabilities.remoteLibrary.policies[RemoteOperation.READ]
-        val synchronizedPolicy = libraryRepository.synchronizeSourceRemotePolicy(
+        val policy = SourceRemotePolicy(
             sourceId = sourceId,
             trustedPublisherFingerprint = policyIdentity,
             capabilitySetFingerprint = capabilityFingerprint,
             approvedOrigin = packageInfo.sourcePolicy?.favorites?.read?.destination?.origin?.canonical ?: readPolicy?.origin?.canonical.orEmpty(),
         )
+        if (admitOwner) withContext(Dispatchers.IO) {
+            if (SourceGatewayFactory.canUseOwner(context, packageInfo)) SourceGatewayFactory.rememberSessionOwner(context, packageInfo)
+        }
+        // This transaction merges the current option values/revisions and commits both rows
+        // together. A failed availability write cannot leave just the new publisher visible.
+        libraryRepository.restoreSourceActivationState(sourceId, policy,
+            SourceAvailability(sourceId, packageInfo.manifest.version.original, admitOwner, generation))
+        if (!admitOwner) return
+        val synchronizedPolicy = checkNotNull(libraryRepository.sourceRemotePolicy(sourceId))
         withContext(Dispatchers.Main.immediate) {
             sourcePolicies = sourcePolicies + (sourceId to synchronizedPolicy)
         }
-        libraryRepository.setSourceAvailability(sourceId, packageInfo.manifest.version.original, admitOwner, generation)
-        if (!admitOwner) return
-        withContext(Dispatchers.IO) {
-            if (SourceGatewayFactory.canUseOwner(context, packageInfo)) SourceGatewayFactory.rememberSessionOwner(context, packageInfo)
+    }
+
+    private suspend fun recoverJournal(): Unit = withContext(NonCancellable + Dispatchers.IO) {
+        if (store.recoveryPending()) credentials.withMutation {
+            installer.recoverActivation(::restoreActivationState)
         }
     }
 
-    private suspend fun recoverActivation() = withContext(NonCancellable + Dispatchers.IO) {
-        credentials.withMutation {
-            installer.recoverActivation(::restoreActivationState)
-        }
-        // A staged intent is not a commit marker. Inspect only after the installer restored any rollback journal.
-        catalog.restoreCache()
-        for (sourceId in store.installedSourceIds()) {
-            try {
-                val intent = credentials.pendingSignerTransfer(sourceId.value) ?: continue
-                synchronizeVerifiedPackage(resumeSignerTransfer(sourceId, intent))
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: Exception) {
-                // The authenticated intent still fences this source. Failure cannot block unrelated installs.
+    private suspend fun recoverActivation(target: String? = null, resumeTransfers: Boolean = true): List<SourceId> =
+        withContext(NonCancellable + Dispatchers.IO) {
+            recoverJournal()
+            // Always consult durable repository floors. A targeted read does not rebuild
+            // the catalog UI or enumerate unrelated installed archives and handovers.
+            val sources = if (target == null) {
+                catalog.restoreCache()
+                store.installedSourceIds()
+            } else {
+                refreshPublisherKeys()
+                listOfNotNull(runCatching { SourceId(target) }.getOrNull())
             }
+            if (resumeTransfers) for (sourceId in sources) {
+                resumePendingTransfer(sourceId)?.let { synchronizeVerifiedPackage(it) }
+            }
+            sources
+        }
+
+    private fun refreshPublisherKeys() {
+        fun refresh(client: OfficialRepositoryClient) {
+            try { client.cached() } catch (_: RepositoryCatalogException) {
+                // cached() already installed restrictive trust for the failed root.
+            }
+        }
+        repositoryClient?.let(::refresh)
+        subscriptions.activeClients().values.forEach(::refresh)
+    }
+
+    private suspend fun resumePendingTransfer(sourceId: SourceId): VerifiedHxpPackage? {
+        if (!transferPending(sourceId.value)) return null
+        return try {
+            val intent = credentials.pendingSignerTransfer(sourceId.value) ?: return null
+            resumeSignerTransfer(sourceId, intent)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // The authenticated intent still fences this source. Failure cannot block unrelated installs.
+            null
         }
     }
 
@@ -945,6 +1108,8 @@ class SourceInstallController(
         val installed = checkNotNull(installer.readVerifiedActive(source))
         check(OfficialRepositoryConfiguration.isTrusted(installed, publisherKeys, packageTrust) &&
             installed.packageSha256 == initial.installationId && SourceGatewayFactory.handoverBinding(installed) == initial.newBinding)
+        // A crash after journal clearance may have preceded even the first Room write.
+        if (initial.step == SourceCredentialTransferStep.ROOM) synchronizeVerifiedPackage(installed, admitOwner = false)
         completeOwnerMigration(context, credentials, libraryRepository, initial)
         return installed
     }
@@ -1032,7 +1197,7 @@ class SourceInstallController(
             }
             val policy = if (!data.readBoolean()) null else SourceRemotePolicy(source.value,
                 data.readUTF(), data.readUTF(), data.readUTF(), data.readBoolean(), data.readBoolean(), data.readLong(), data.readLong())
-            val availability = if (!data.readBoolean()) null else org.tsuyomi.shared.librarydomain.SourceAvailability(source.value,
+            val availability = if (!data.readBoolean()) null else SourceAvailability(source.value,
                 data.readUTF().takeIf(String::isNotEmpty), data.readBoolean(), data.readLong())
             // Only a real v1 snapshot predates the journal. A truncated v2 record is not absence.
             val handover = if (version == 1) null else when (val size = data.readInt()) {
@@ -1047,18 +1212,16 @@ class SourceInstallController(
             persistActiveSource(selected)
             // Restore visibility last, after the exact origin records and app state are back.
             credentials.restoreHandoverActivationSnapshot(source.value, handover)
-            val restoredSelected = selected?.let {
-                try {
-                    installer.readVerifiedActive(org.tsuyomi.shared.sourcecontract.SourceId(it))
-                } catch (_: ExtensionInstallException) {
-                    null
-                } catch (_: IllegalArgumentException) {
-                    null
-                }
-            }
+            val restoredSelected = selected?.let(::readTrusted)
+            val restoredSource = if (selected == source.value) restoredSelected else readTrusted(source.value)
             withContext(Dispatchers.Main.immediate) {
                 sourcePolicies = if (policy == null) sourcePolicies - source.value else sourcePolicies + (source.value to policy)
-                selectedPackage = restoredSelected
+                // Cold restoration publishes the recovered selection only after policy sync.
+                if (installedLoaded) {
+                    selectedPackage = restoredSelected
+                    val prior = installedPackages.filterNot { it.manifest.sourceId == source }
+                    publishManagement((prior + listOfNotNull(restoredSource)).sortedBy { it.manifest.displayName }, unavailableSourceIds)
+                }
             }
         }
     }
@@ -1127,11 +1290,18 @@ class SourceInstallController(
         }
     }
 
-    private companion object {
+    internal companion object {
+        fun createStore(context: Context): InstalledExtensionStore = InstalledExtensionStore(
+            QuotaFileStore(
+                roots = StorageRoots.from(context), root = StorageRoot.NO_BACKUP, namespace = "extensions",
+                quota = StorageQuota(maxBytes = 64L * 1024 * 1024, maxEntries = 16),
+            ),
+        )
+
         // All controller instances share the app's mutation lock; another publication retires old dialogs.
-        val managementEpoch = AtomicLong()
-        const val MAX_ARCHIVE_BYTES = 16L * 1024 * 1024
-        val ActiveSourceIdKey = stringPreferencesKey("source.active-id")
+        private val managementEpoch = AtomicLong()
+        private const val MAX_ARCHIVE_BYTES = 16L * 1024 * 1024
+        private val ActiveSourceIdKey = stringPreferencesKey("source.active-id")
     }
 }
 

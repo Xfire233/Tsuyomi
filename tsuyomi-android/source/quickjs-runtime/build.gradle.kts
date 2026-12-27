@@ -10,6 +10,7 @@ android {
     ndkVersion = "28.2.13676358"
 
     defaultConfig {
+        consumerProguardFiles("consumer-rules.pro")
         externalNativeBuild {
             cmake {
                 cppFlags += listOf("-std=c++20", "-fno-exceptions", "-fno-rtti")

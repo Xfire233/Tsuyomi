@@ -228,4 +228,5 @@
     <string name="source_book_rate_limited">网站暂时限制请求，请稍后重试。</string>
     <string name="source_book_unavailable">来源当前不可用，请检查来源状态。</string>
     <string name="source_book_failed">内容未能加载，请稍后重试。</string>
+    <string name="library_opening_title">正在打开：%1$s</string>
 </resources>

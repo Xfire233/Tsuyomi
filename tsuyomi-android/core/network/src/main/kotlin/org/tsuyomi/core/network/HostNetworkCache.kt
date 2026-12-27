@@ -28,13 +28,55 @@ data class HostNetworkCacheKey(
 )
 
 interface HostNetworkCache {
+    fun beginRefresh(key: HostNetworkCacheKey): HostNetworkRefresh
     fun get(key: HostNetworkCacheKey): SourceNetworkResponse?
     fun put(key: HostNetworkCacheKey, response: SourceNetworkResponse)
     fun remove(key: HostNetworkCacheKey)
+    fun removeIfSame(key: HostNetworkCacheKey, response: SourceNetworkResponse)
+    fun putIfAbsent(key: HostNetworkCacheKey, response: SourceNetworkResponse)
+}
+
+/** Lives only from request preparation through classification and DTO admission. */
+class HostNetworkRefresh internal constructor(
+    private val order: Order,
+    private val sequence: Long,
+    private val release: () -> Unit,
+) : java.io.Closeable {
+    internal class Order {
+        var issued = 0L
+        var active = 0
+        var accepted = 0L
+    }
+
+    internal fun publish(write: () -> Unit) = synchronized(order) {
+        if (sequence > order.accepted) {
+            write()
+            order.accepted = sequence
+        }
+    }
+
+    override fun close() = release()
+}
+
+// Only overlapping reads need a watermark. Don't retain a history of URLs or hold a
+// partition-wide monitor over cache I/O. Failed/cancelled attempts never advance it.
+private class RefreshOrders<K> {
+    private val orders = mutableMapOf<K, HostNetworkRefresh.Order>()
+
+    @Synchronized fun begin(key: K): HostNetworkRefresh {
+        val order = orders.getOrPut(key) { HostNetworkRefresh.Order() }
+        order.active++
+        return HostNetworkRefresh(order, ++order.issued) {
+            synchronized(this) { if (--order.active == 0) orders.remove(key) }
+        }
+    }
 }
 
 class InMemoryHostNetworkCache : HostNetworkCache {
     private val responses = ConcurrentHashMap<Lookup, SourceNetworkResponse>()
+    private val refreshes = RefreshOrders<Lookup>()
+
+    override fun beginRefresh(key: HostNetworkCacheKey) = refreshes.begin(lookup(key))
 
     override fun get(key: HostNetworkCacheKey): SourceNetworkResponse? = responses[lookup(key)]
 
@@ -45,7 +87,21 @@ class InMemoryHostNetworkCache : HostNetworkCache {
     override fun remove(key: HostNetworkCacheKey) {
         responses.remove(lookup(key))
     }
+
+    override fun removeIfSame(key: HostNetworkCacheKey, response: SourceNetworkResponse) {
+        responses.computeIfPresent(lookup(key)) { _, stored -> stored.takeUnless { it.sameRecord(response) } }
+    }
+
+    override fun putIfAbsent(key: HostNetworkCacheKey, response: SourceNetworkResponse) {
+        responses.putIfAbsent(lookup(key), response)
+    }
 }
+
+// Replay changes cacheState; diagnosticId survives replay but is not a unique storage token.
+// Compare the fields actually persisted, including the body, only on rejection.
+private fun SourceNetworkResponse.sameRecord(other: SourceNetworkResponse): Boolean =
+    this === other || diagnosticId == other.diagnosticId && status == other.status && finalUrl == other.finalUrl &&
+        decodeUsed == other.decodeUsed && headers == other.headers && text == other.text && bytes.contentEquals(other.bytes)
 
 private data class Lookup(val sourceId: String, val identity: String, val decode: DecodeMode, val version: String?)
 
@@ -76,7 +132,11 @@ class FileHostNetworkCache(private val files: QuotaFileStore) {
     }
     private val legacyPaths = mutableMapOf<Lookup, MutableList<LegacyEntry>>()
 
+    private val refreshes = RefreshOrders<String>()
+
     private inner class Partition(private val partition: String) : HostNetworkCache {
+        override fun beginRefresh(key: HostNetworkCacheKey) = refreshes.begin(path(key, partition))
+
         override fun get(key: HostNetworkCacheKey): SourceNetworkResponse? {
             val canonical = path(key, partition)
             return synchronized(lockFor(canonical)) {
@@ -96,6 +156,28 @@ class FileHostNetworkCache(private val files: QuotaFileStore) {
             val canonical = path(key, partition)
             synchronized(lockFor(canonical)) {
                 runCatching { files.write(canonical, encode(key, response)) }
+            }
+        }
+
+        override fun putIfAbsent(key: HostNetworkCacheKey, response: SourceNetworkResponse) {
+            val canonical = path(key, partition)
+            synchronized(lockFor(canonical)) {
+                if (get(key) == null) put(key, response)
+            }
+        }
+
+        override fun removeIfSame(key: HostNetworkCacheKey, response: SourceNetworkResponse) {
+            val canonical = path(key, partition)
+            synchronized(lockFor(canonical)) {
+                if (readDecoded(canonical, key, partition)?.sameRecord(response) == true) {
+                    runCatching { files.delete(canonical) }
+                }
+                // A failed migration or another installed version may have left another copy.
+                for (legacy in legacyPathsFor(key, partition)) {
+                    if (readDecoded(legacy, key, partition, legacy = true)?.sameRecord(response) == true) {
+                        runCatching { files.delete(legacy) }
+                    }
+                }
             }
         }
 

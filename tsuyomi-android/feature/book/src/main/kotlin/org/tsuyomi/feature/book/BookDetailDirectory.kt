@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -39,6 +40,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.runtime.Immutable
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
@@ -60,10 +63,13 @@ import org.tsuyomi.core.ui.theme.onAccentContainer
 import org.tsuyomi.core.ui.theme.rememberSystemReducedMotion
 import org.tsuyomi.core.ui.theme.tsuyomiAnimateFloatAsState
 import org.tsuyomi.core.ui.components.TsuyomiToggleChip
+import org.tsuyomi.core.ui.components.TsuyomiMeasuredPager
+import org.tsuyomi.core.ui.components.rememberTsuyomiMeasuredPagerState
 import org.tsuyomi.core.ui.components.TsuyomiIconButton
 import org.tsuyomi.core.ui.components.TsuyomiButton
 import org.tsuyomi.core.ui.components.TsuyomiButtonStyle
 import org.tsuyomi.core.ui.components.TsuyomiCheckboxRow
+import org.tsuyomi.core.ui.components.TsuyomiRadioRow
 import org.tsuyomi.core.ui.components.TsuyomiTriStateCheckboxRow
 import org.tsuyomi.core.ui.components.TsuyomiDialog
 import org.tsuyomi.shared.sourcecontract.ReaderNavigationTarget
@@ -239,74 +245,118 @@ internal fun DetailModuleHeader(icon: ImageVector, title: String) {
     }
 }
 
+@Immutable
+internal data class DetailChapterStatusLabels(
+    val updated: String,
+    val read: String,
+    val unread: String,
+    val downloaded: String,
+    val current: String,
+    val currentBadge: String,
+)
+
 @Composable
-internal fun DetailChapterRow(item: DetailChapterItem, onSelectChapter: (ReaderNavigationTarget) -> Unit,
-    cacheState: DetailCacheState) {
-    val downloaded = item.downloaded || cacheState.chapters[item.chapter.contentId] == DetailChapterCachePhase.CACHED
-    val status = buildList {
-        if (item.updated) add(stringResource(R.string.book_chapter_updated))
-        item.read?.let { add(stringResource(if (it) R.string.book_chapter_read else R.string.book_chapter_unread)) }
-        if (downloaded) add(stringResource(R.string.book_chapter_downloaded))
-        if (item.current) add(stringResource(R.string.book_chapter_current))
-    }.joinToString("，")
+internal fun rememberDetailChapterStatusLabels(): DetailChapterStatusLabels {
+    val updated = stringResource(R.string.book_chapter_updated)
+    val read = stringResource(R.string.book_chapter_read)
+    val unread = stringResource(R.string.book_chapter_unread)
+    val downloaded = stringResource(R.string.book_chapter_downloaded)
+    val current = stringResource(R.string.book_chapter_current)
+    val currentBadge = stringResource(R.string.book_current_badge)
+    return remember(updated, read, unread, downloaded, current, currentBadge) {
+        DetailChapterStatusLabels(updated, read, unread, downloaded, current, currentBadge)
+    }
+}
+
+@Immutable
+internal data class DetailChapterTextStyles(
+    val current: TextStyle,
+    val read: TextStyle,
+    val unread: TextStyle,
+)
+
+@Composable
+internal fun rememberDetailChapterTextStyles(): DetailChapterTextStyles {
+    val base = MaterialTheme.typography.bodyMedium
+    return remember(base) {
+        DetailChapterTextStyles(
+            current = base.copy(fontWeight = FontWeight.Bold),
+            read = base.copy(fontWeight = FontWeight.Normal),
+            unread = base.copy(fontWeight = FontWeight.Medium),
+        )
+    }
+}
+
+@Composable
+internal fun DetailChapterRow(
+    item: DetailChapterItem,
+    onSelectChapter: (ReaderNavigationTarget) -> Unit,
+    downloaded: Boolean,
+    statusLabels: DetailChapterStatusLabels = rememberDetailChapterStatusLabels(),
+    textStyles: DetailChapterTextStyles = rememberDetailChapterTextStyles(),
+) {
+    val status = buildString {
+        fun appendLabel(label: String) {
+            if (isNotEmpty()) append('，')
+            append(label)
+        }
+        if (item.updated) appendLabel(statusLabels.updated)
+        item.read?.let { appendLabel(if (it) statusLabels.read else statusLabels.unread) }
+        if (downloaded) appendLabel(statusLabels.downloaded)
+        if (item.current) appendLabel(statusLabels.current)
+    }
     val eInk = LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        color = when {
-            !item.current -> MaterialTheme.colorScheme.surface
-            eInk -> MaterialTheme.colorScheme.surfaceVariant
-            else -> MaterialTheme.colorScheme.accentRowHighlight
-        },
-    ) {
-        Row(
-            modifier = Modifier
-                .clickable(role = Role.Button) { onSelectChapter(item.chapter) }
-                .testTag("detail-chapter-${item.chapter.contentId}")
-                .semantics(mergeDescendants = true) {
-                    if (status.isNotEmpty()) stateDescription = status
-                }
-                .heightIn(min = 56.dp)
-                .padding(horizontal = TsuyomiSpacing.Md, vertical = TsuyomiSpacing.Sm),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            DetailChapterMarker(item)
-            Spacer(Modifier.size(TsuyomiSpacing.Sm))
-            Text(
-                item.chapter.title,
-                modifier = Modifier.weight(1f),
-                style = MaterialTheme.typography.bodyMedium.copy(
-                    fontWeight = when {
-                        item.current -> FontWeight.Bold
-                        item.read == true -> FontWeight.Normal
-                        else -> FontWeight.Medium
-                    },
-                ),
-                color = when {
-                    item.current && !eInk -> MaterialTheme.colorScheme.onAccentRowHighlight
-                    item.read == true -> MaterialTheme.colorScheme.outline
-                    else -> MaterialTheme.colorScheme.onSurface
-                },
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(
+                if (!item.current) Modifier
+                else Modifier.background(if (eInk) MaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.accentRowHighlight),
             )
-            if (downloaded) {
-                Icon(
-                    TsuyomiIcons.Downloaded,
-                    contentDescription = stringResource(R.string.book_chapter_downloaded),
-                    modifier = Modifier.size(20.dp),
-                )
+            .clickable(role = Role.Button) { onSelectChapter(item.chapter) }
+            .testTag("detail-chapter-${item.chapter.contentId}")
+            .semantics(mergeDescendants = true) {
+                if (status.isNotEmpty()) stateDescription = status
             }
-            if (item.current) {
-                Surface(
-                    modifier = Modifier.padding(start = TsuyomiSpacing.Xs),
-                    shape = MaterialTheme.shapes.small,
-                    color = if (eInk) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.accentContainer,
-                    contentColor = if (eInk) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onAccentRowHighlight,
-                ) {
-                    Text(
-                        stringResource(R.string.book_current_badge),
-                        modifier = Modifier.padding(horizontal = TsuyomiSpacing.Sm, vertical = 2.dp),
-                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                    )
-                }
+            .heightIn(min = 56.dp)
+            .padding(horizontal = TsuyomiSpacing.Md, vertical = TsuyomiSpacing.Sm),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        DetailChapterMarker(item)
+        Spacer(Modifier.size(TsuyomiSpacing.Sm))
+        Text(
+            item.chapter.title,
+            modifier = Modifier.weight(1f),
+            style = when {
+                item.current -> textStyles.current
+                item.read == true -> textStyles.read
+                else -> textStyles.unread
+            },
+            color = when {
+                item.current && !eInk -> MaterialTheme.colorScheme.onAccentRowHighlight
+                item.read == true -> MaterialTheme.colorScheme.outline
+                else -> MaterialTheme.colorScheme.onSurface
+            },
+        )
+        if (downloaded) {
+            Icon(
+                TsuyomiIcons.Downloaded,
+                contentDescription = statusLabels.downloaded,
+                modifier = Modifier.size(20.dp),
+            )
+        }
+        if (item.current) {
+            Surface(
+                modifier = Modifier.padding(start = TsuyomiSpacing.Xs),
+                shape = MaterialTheme.shapes.small,
+                color = if (eInk) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.accentContainer,
+                contentColor = if (eInk) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onAccentRowHighlight,
+            ) {
+                Text(
+                    statusLabels.currentBadge,
+                    modifier = Modifier.padding(horizontal = TsuyomiSpacing.Sm, vertical = 2.dp),
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                )
             }
         }
     }
@@ -330,6 +380,10 @@ internal fun DetailChapterMarker(item: DetailChapterItem) {
     }
 }
 
+private enum class CacheControl { MODE, SELECT_ALL, START, CLOSE, PROGRESS, CANCEL }
+private val selectionControls = listOf(CacheControl.MODE, CacheControl.SELECT_ALL, CacheControl.START, CacheControl.CLOSE)
+private val workingControls = listOf(CacheControl.PROGRESS, CacheControl.CANCEL)
+
 @Composable
 internal fun DetailCacheSelectionToolbar(
     cacheState: DetailCacheState,
@@ -338,10 +392,9 @@ internal fun DetailCacheSelectionToolbar(
     focusRequester: FocusRequester,
     hasReadableChapters: Boolean,
 ) {
-    val selectedInScope = cacheState.selectedChapterIds.count { it in selectableChapterIds }
-    val selectedCount = if (hasReadableChapters) {
-        cacheState.selectedChapterIds.count { cacheState.chapters[it] != DetailChapterCachePhase.CACHED }
-    } else 0
+    val redownload = cacheState.mode == DetailCacheMode.REDOWNLOAD
+    val selectedInScope = selectableChapterIds.count { it in cacheState.selectedChapterIds }
+    val selectedCount = if (hasReadableChapters) cacheState.selectedChapterIds.size else 0
     val selectionState = when {
         selectedInScope == 0 -> ToggleableState.Off
         selectedInScope == selectableChapterIds.size -> ToggleableState.On
@@ -350,49 +403,76 @@ internal fun DetailCacheSelectionToolbar(
     val selectAllLabel = stringResource(
         if (selectionState == ToggleableState.On) R.string.book_cache_deselect_all else R.string.book_cache_select_all,
     )
-    FlowRow(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = TsuyomiSpacing.Xs),
-        horizontalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Xs),
-        verticalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Xs),
-        itemVerticalAlignment = Alignment.CenterVertically,
-    ) {
-        if (cacheState.working) {
-            Text(
-                text = stringResource(R.string.book_cache_working, selectedCount),
+    val controls = if (cacheState.working) workingControls else selectionControls
+    val control: @Composable (Int) -> Unit = { index ->
+        when (controls[index]) {
+            CacheControl.PROGRESS -> Text(
+                text = stringResource(if (redownload) R.string.book_redownload_working else R.string.book_cache_working, cacheState.remaining),
                 modifier = Modifier.heightIn(min = 48.dp),
                 style = MaterialTheme.typography.labelLarge,
             )
-            TsuyomiButton(
+            CacheControl.CANCEL -> TsuyomiButton(
                 text = stringResource(R.string.book_cache_cancel),
                 onClick = { onCacheAction(DetailCacheAction.Cancel) },
                 style = TsuyomiButtonStyle.SECONDARY,
-                modifier = Modifier.testTag("detail-cache-cancel"),
+                modifier = Modifier.focusRequester(focusRequester).testTag("detail-cache-cancel"),
             )
-        } else {
-            TsuyomiTriStateCheckboxRow(
+            CacheControl.MODE -> Row(Modifier.fillMaxWidth().selectableGroup()) {
+                for (mode in DetailCacheMode.entries) {
+                    val missing = mode == DetailCacheMode.MISSING
+                    TsuyomiRadioRow(
+                        label = stringResource(if (missing) R.string.book_cache_missing else R.string.book_redownload),
+                        selected = mode == cacheState.mode,
+                        onClick = { onCacheAction(DetailCacheAction.SetMode(mode)) },
+                        modifier = Modifier.weight(1f).then(
+                            if (selectableChapterIds.isEmpty() && mode != cacheState.mode) Modifier.focusRequester(focusRequester)
+                            else Modifier,
+                        ),
+                    )
+                }
+            }
+            CacheControl.SELECT_ALL -> TsuyomiTriStateCheckboxRow(
                 state = selectionState,
                 label = selectAllLabel,
                 enabled = selectableChapterIds.isNotEmpty(),
                 onClick = { onCacheAction(DetailCacheAction.ToggleAll(selectableChapterIds)) },
                 modifier = Modifier
-                    .focusRequester(focusRequester)
+                    .then(if (selectableChapterIds.isNotEmpty()) Modifier.focusRequester(focusRequester) else Modifier)
                     .focusProperties { canFocus = true }
                     .testTag("detail-cache-toggle-all"),
             )
-            TsuyomiButton(
-                text = stringResource(R.string.book_cache_start_selected, selectedCount),
+            CacheControl.START -> TsuyomiButton(
+                text = stringResource(if (redownload) R.string.book_redownload_selected else R.string.book_cache_start_selected, selectedCount),
                 onClick = { onCacheAction(DetailCacheAction.Start) },
                 modifier = Modifier.testTag("detail-cache-start"),
                 enabled = selectedCount > 0,
             )
-            TsuyomiIconButton(
+            CacheControl.CLOSE -> TsuyomiIconButton(
                 imageVector = TsuyomiIcons.Close,
                 contentDescription = stringResource(R.string.book_cache_close_selection),
                 onClick = { onCacheAction(DetailCacheAction.Close) },
                 modifier = Modifier.testTag("detail-cache-close"),
             )
+        }
+    }
+    val modifier = Modifier.fillMaxWidth().padding(horizontal = TsuyomiSpacing.Xs)
+    if (LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK) {
+        // Delegate page navigation to Detail; never require all wrapped control rows to fit together.
+        val pager = androidx.compose.runtime.key(cacheState.working) { rememberTsuyomiMeasuredPagerState() }
+        TsuyomiMeasuredPager(
+            itemCount = controls.size, itemKey = { controls[it].name }, itemContent = control,
+            state = pager, modifier = modifier, fillViewport = false, wrapItems = true,
+            horizontalSpacing = TsuyomiSpacing.Xs, verticalSpacing = TsuyomiSpacing.Xs,
+            verticalAlignment = Alignment.CenterVertically,
+        )
+    } else {
+        FlowRow(
+            modifier = modifier,
+            horizontalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Xs),
+            verticalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Xs),
+            itemVerticalAlignment = Alignment.CenterVertically,
+        ) {
+            for (index in controls.indices) control(index)
         }
     }
 }
@@ -404,7 +484,15 @@ internal fun DetailCacheChapterRow(
     cacheState: DetailCacheState,
     onCacheAction: (DetailCacheAction) -> Unit,
 ) {
-    val phase = cacheState.chapters[item.chapter.contentId]
+    val id = item.chapter.contentId
+    val downloaded = id in cacheState.cachedChapterIds
+    val labels = rememberDetailChapterStatusLabels()
+    val status = listOfNotNull(
+        labels.updated.takeIf { item.updated },
+        item.read?.let { if (it) labels.read else labels.unread },
+        labels.downloaded.takeIf { downloaded },
+        labels.current.takeIf { item.current },
+    ).joinToString("，")
     Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
         TsuyomiCheckboxRow(
             label = item.chapter.title,
@@ -412,10 +500,11 @@ internal fun DetailCacheChapterRow(
             onCheckedChange = { onCacheAction(DetailCacheAction.Toggle(item.chapter.contentId)) },
             modifier = Modifier
                 .padding(end = 48.dp)
-                .testTag("detail-cache-chapter-${item.chapter.contentId}"),
-            enabled = !cacheState.working && phase != DetailChapterCachePhase.CACHED,
+                .testTag("detail-cache-chapter-$id")
+                .semantics { if (status.isNotEmpty()) stateDescription = status },
+            enabled = !cacheState.working && cacheState.eligible(id),
         )
-        when (phase) {
+        when (cacheState.chapters[id]) {
             DetailChapterCachePhase.QUEUED -> DetailCacheStatusIcon(
                 imageVector = TsuyomiIcons.Cache,
                 contentDescription = stringResource(R.string.book_cache_queued),
@@ -424,7 +513,7 @@ internal fun DetailCacheChapterRow(
                 imageVector = TsuyomiIcons.Cache,
                 contentDescription = stringResource(R.string.book_cache_caching),
             )
-            DetailChapterCachePhase.CACHED -> DetailCacheStatusIcon(
+            DetailChapterCachePhase.CACHED, null -> if (downloaded) DetailCacheStatusIcon(
                 imageVector = TsuyomiIcons.Downloaded,
                 contentDescription = stringResource(R.string.book_chapter_downloaded),
             )
@@ -437,7 +526,6 @@ internal fun DetailCacheChapterRow(
                 imageVector = TsuyomiIcons.Close,
                 contentDescription = stringResource(R.string.book_cache_cancelled),
             )
-            null -> Unit
         }
     }
 }

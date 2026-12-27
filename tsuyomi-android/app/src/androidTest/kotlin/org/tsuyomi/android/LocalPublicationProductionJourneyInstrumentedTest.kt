@@ -18,18 +18,28 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.Lifecycle
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.click
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isDisplayed
+import androidx.compose.ui.test.isSelected
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipeUp
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
@@ -50,6 +60,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Before
@@ -58,13 +69,16 @@ import org.junit.Test
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.runner.RunWith
 import org.junit.rules.ExternalResource
 import org.junit.rules.RuleChain
 import org.junit.rules.TestRule
 import org.tsuyomi.core.preferences.DisplayPreference
+import org.tsuyomi.core.preferences.LibraryTabPresentationPreferences
 import org.tsuyomi.feature.backup.TransferUiState
+import org.tsuyomi.feature.browse.BrowseUiState
 import org.tsuyomi.feature.library.LocalBookImportAction
 import org.tsuyomi.shared.backup.PortableReaderPreferences
 import org.tsuyomi.shared.backup.TransferBook
@@ -74,7 +88,10 @@ import org.tsuyomi.shared.backup.TransferProgress
 import org.tsuyomi.shared.backup.TransferCodec
 import org.tsuyomi.shared.backup.TransferLocalPublicationMetadata
 import org.tsuyomi.shared.backup.TransferSnapshot
+import org.tsuyomi.shared.librarydomain.LibraryBook
 import org.tsuyomi.shared.librarydomain.LocalPublicationFormat
+import org.tsuyomi.shared.librarydomain.ReadingProgress
+import org.tsuyomi.shared.locator.DocumentIdentity
 import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.core.publication.PublicationDeleteStatus
 import org.tsuyomi.feature.book.DetailMutationOperation
@@ -85,7 +102,10 @@ import org.tsuyomi.shared.sourcecontract.ReaderBlock
 import org.tsuyomi.shared.sourcecontract.ReaderInlineKind
 import org.tsuyomi.reader.engine.ReaderDocumentSession
 import org.tsuyomi.reader.engine.ReaderPresentation
+import org.tsuyomi.shared.sourcecontract.ReaderDocument
 import org.tsuyomi.shared.sourcecontract.ReaderDocumentPresentation
+import org.tsuyomi.shared.sourcecontract.SourceChapter
+import org.tsuyomi.shared.sourcecontract.SourceDirectory
 
 /** Actual provider grants, MainActivity intake, canonical Detail/Reader and durable Room state. */
 @RunWith(AndroidJUnit4::class)
@@ -105,6 +125,9 @@ class LocalPublicationProductionJourneyInstrumentedTest {
     private val imports get() = ViewModelProvider(composeRule.activity)[PublicationImportCoordinator::class.java]
     private val owned = linkedSetOf<BookIdentity.Local>()
     private val inputs = mutableListOf<File>()
+    private var originalShelf: LibraryTabPresentationPreferences? = null
+    private var cachedBook: BookIdentity.Remote? = null
+    private var installedFixture: SourceInstallController? = null
     private lateinit var originalDisplay: DisplayPreference
     private lateinit var originalReader: PortableReaderPreferences
     private lateinit var baseline: Set<BookIdentity>
@@ -182,10 +205,180 @@ class LocalPublicationProductionJourneyInstrumentedTest {
                     .filter { it !in baseline }.forEach { identity ->
                         application.localPublications.deletePublication(identity, originalOnly = false)
                     }
+                cachedBook?.let { identity ->
+                    // The book owns its history, progress and completed chapters via ON DELETE CASCADE.
+                    application.databaseForTesting.openHelper.writableDatabase.execSQL(
+                        "DELETE FROM books WHERE identity_key = ?", arrayOf(identity.storageKey),
+                    )
+                }
+                originalShelf?.let { application.libraryPreferencesRepository.updateTabPresentation("STANDARD:ALL", it) }
                 application.readerPreferencesRepository.update(originalReader)
                 application.displayController.setDisplayPreference(originalDisplay)
+                installedFixture?.let { installer ->
+                    withContext(Dispatchers.Main) {
+                        // Activity recreation published a new installation inventory revision.
+                        installer.refreshInstalled()
+                        check(installer.uninstall(SOURCE_FLOW_TEST_SOURCE_ID, installer.managementRevision))
+                    }
+                }
             }
             inputs.forEach(File::delete)
+        }
+    }
+
+    @Test fun scrolled_shelf_restores_detail_anchor_and_drops_deleted_book_on_return() {
+        deliver(epub(), Intent.ACTION_VIEW)
+        confirm()
+        val identity = newestBook()
+        val repository = application.libraryRepository
+        // Newer metadata-only publications put the real EPUB beyond the first viewport.
+        val neighbour = runBlocking {
+            originalShelf = application.libraryPreferencesRepository.preferences.first().tabPresentations["STANDARD:ALL"]
+                ?: LibraryTabPresentationPreferences()
+            val book = checkNotNull(repository.book(identity))
+            val metadata = checkNotNull(book.localPublication).copy(originalAvailable = false)
+            val adjacent = BookIdentity.Local(UUID.randomUUID().toString())
+            for (index in 1..23) {
+                val at = book.addedAt.plusSeconds(index * 60L)
+                assertTrue(repository.addToLibrary(book.copy(
+                    identity = if (index == 1) adjacent else BookIdentity.Local(UUID.randomUUID().toString()),
+                    title = "上架样书 $index", addedAt = at, metadataUpdatedAt = at, localPublication = metadata,
+                )))
+            }
+            adjacent
+        }
+        back()
+        val tab = hasTestTag("tsuyomi-tab-ALL") and isSelected()
+        val page = hasAnyAncestor(hasTestTag("library-primary-page-ALL"))
+        val surface = composeRule.onNode(hasTestTag("library-book-surface") and page)
+        val tag = hasTestTag("library-book-${identity.storageKey}")
+        val card = composeRule.onNode(tag and hasClickAction() and page)
+        composeRule.waitUntil(15_000) { composeRule.onNode(tab).isDisplayed() && surface.isDisplayed() }
+        surface.performScrollToIndex(0)
+        assertFalse(card.isDisplayed())
+        surface.performTouchInput { swipeUp() }
+        surface.performScrollToNode(tag)
+        val anchor = card.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        val flow = ViewModelProvider(composeRule.activity)[LocalBookFlow::class.java]
+        fun openDetail() {
+            card.assertIsEnabled().performTouchInput { click() }
+            waitFor("书籍详情")
+            composeRule.waitUntil(15_000) { composeRule.onNode(readingAction).isDisplayed() }
+            assertEquals(identity, flow.identity)
+        }
+        openDetail()
+        back()
+        composeRule.waitUntil(15_000) { composeRule.onNode(tab).isDisplayed() && card.isDisplayed() }
+        assertEquals(anchor, card.fetchSemanticsNode().boundsInRoot)
+        openDetail()
+        confirmDelete(originalOnly = false)
+        // Full deletion pops Detail itself. Do not re-enter Library or scroll the stale card away.
+        composeRule.waitUntil(15_000) { composeRule.onNode(tab).isDisplayed() && surface.isDisplayed() }
+        composeRule.onNode(tag and page).assertDoesNotExist()
+        composeRule.onNode(hasTestTag("library-book-${neighbour.storageKey}") and page).assertIsDisplayed()
+    }
+
+    @Test fun continue_reopens_cached_chapter_at_the_position_saved_on_return() {
+        val repository = application.libraryRepository
+        val target = BookIdentity.Remote(SOURCE_FLOW_TEST_SOURCE_ID, "8128")
+        val installer = SourceInstallController(application, repository)
+        val existing = runBlocking { installer.resolveInstalledSource(target.sourceId) }
+        if (existing == null) {
+            val fixture = File(application.cacheDir, "${UUID.randomUUID()}-wenku8.hxp")
+            inputs += fixture
+            application.assets.open("wenku8-fixture.hxp").use { input -> fixture.outputStream().use(input::copyTo) }
+            awaitMain {
+                installer.prepare(Uri.fromFile(fixture), application.contentResolver)
+                check(installer.state is BrowseUiState.Approval)
+                installer.approve(allowDowngrade = false)
+                check(installer.state is BrowseUiState.Installed)
+                installedFixture = installer
+            }
+        }
+        val chapter = SourceChapter("91", "第91章", "https://www.wenku8.net/novel/8/8128/91.htm")
+        fun paragraph(index: Int) = "第${index}段，雨巷尽头的灯一盏接一盏地亮了起来。"
+        val document = ReaderDocument(DocumentIdentity(target, chapter.chapterId), chapter.title,
+            (1..60).map { ReaderBlock.Paragraph("p-$it", paragraph(it)) })
+        runBlocking(Dispatchers.IO) {
+            check(repository.book(target) == null)
+            val owner = SourceGatewayFactory.durableOwner(application, existing ?: checkNotNull(installer.activePackage))
+            val store = NormalizedSourceStore(application)
+            store.writeDirectory(SourceDirectory(target, listOf(chapter)), owner)
+            store.writeDocument(target, document, owner)
+            val now = Instant.now()
+            cachedBook = target
+            repository.saveBook(LibraryBook(target, "雨巷夜读", now, now, canonicalUrl = "https://www.wenku8.net/book/8128.htm"))
+            repository.recordReaderVisit(target, now)
+            repository.saveProgress(ReadingProgress(target, ReaderLocator(document.identity,
+                blockId = "p-1", characterOffset = 0, chapterProgress = 0.0, capturedAt = now)))
+        }
+        composeRule.activityRule.scenario.recreate()
+        val tab = hasTestTag("tsuyomi-tab-CONTINUE")
+        val page = hasAnyAncestor(hasTestTag("library-primary-page-CONTINUE"))
+        val tag = hasTestTag("library-book-${target.storageKey}")
+        val card = composeRule.onNode(tag and hasClickAction() and page)
+        composeRule.waitUntil(15_000) { composeRule.onNode(tab).isDisplayed() }
+        composeRule.onNode(tab).performClick()
+        // Prior history and a saved viewport are legitimate. Locate the book only before opening it.
+        val surface = composeRule.onNode(hasTestTag("library-book-surface") and page)
+        composeRule.waitUntil(15_000) { composeRule.onNode(tab and isSelected()).isDisplayed() && surface.isDisplayed() }
+        surface.performScrollToNode(tag)
+        fun continueCard(): androidx.compose.ui.test.SemanticsNodeInteraction {
+            composeRule.waitUntil(15_000) { composeRule.onNode(tab and isSelected()).isDisplayed() && card.isDisplayed() }
+            return card.assertIsEnabled()
+        }
+        continueCard().performTouchInput { click() }
+        waitFor(paragraph(1), substring = true)
+        val chrome = composeRule.onNodeWithTag("reader-bottom-chrome")
+        composeRule.waitUntil(15_000) { chrome.isDisplayed() }
+        back()
+        composeRule.waitUntil(15_000) { !chrome.isDisplayed() }
+        composeRule.onNodeWithTag("reader-content-surface").assertIsDisplayed().performTouchInput {
+            swipeUp(startY = center.y * 1.5f, endY = center.y * 0.45f, durationMillis = 450)
+        }
+        val first = composeRule.onNodeWithText(paragraph(1), substring = true)
+        composeRule.waitUntil(15_000) { !first.isDisplayed() }
+        back()
+        val returned = continueCard()
+        val saved = runBlocking { checkNotNull(repository.progress(target)).locator }
+        assertEquals(document.identity, saved.document)
+        val index = checkNotNull(saved.blockId).removePrefix("p-").toInt()
+        assertTrue(index > 1)
+        returned.performTouchInput { click() }
+        composeRule.waitUntil(15_000) { composeRule.onNodeWithText(paragraph(index), substring = true).isDisplayed() }
+        assertFalse(first.isDisplayed())
+    }
+
+    @Test fun detail_creates_one_local_folder_and_joins_only_on_confirmation() {
+        deliver(epub(), Intent.ACTION_VIEW)
+        confirm()
+        val identity = newestBook()
+        openLatestResult()
+        val repository = application.libraryRepository
+        val name = "本地阅读-${UUID.randomUUID()}"
+        fun openDraft() {
+            composeRule.onNodeWithContentDescription("更多加入选项").performClick()
+            composeRule.onNodeWithText("刷新网站收藏").assertDoesNotExist()
+            composeRule.onNodeWithText("新建本地收藏夹").performClick()
+            composeRule.onNodeWithTag("detail-collection-name").performTextInput(name)
+        }
+        try {
+            openDraft()
+            composeRule.onNodeWithText("取消").performClick()
+            assertTrue(runBlocking { repository.collections().none { it.title == name } })
+            openDraft()
+            composeRule.onNodeWithText("新建并加入").performClick()
+            composeRule.waitUntil(15_000) { composeRule.onAllNodes(hasTestTag("detail-collection-name")).fetchSemanticsNodes().isEmpty() }
+            runBlocking {
+                val folder = repository.collections().single { it.title == name }
+                assertEquals(identity, repository.collectionEntries(folder.collectionId).single().book.identity)
+                assertTrue(requireNotNull(repository.libraryEntry(identity)).localMembership)
+            }
+            composeRule.onNodeWithContentDescription("更多加入选项").performClick()
+            waitFor(name)
+            composeRule.onNodeWithText(name).assertIsSelected()
+        } finally {
+            runBlocking { repository.collections().filter { it.title == name }.forEach { repository.deleteCollection(it.collectionId) } }
         }
     }
 
@@ -208,6 +401,15 @@ class LocalPublicationProductionJourneyInstrumentedTest {
                 assertEquals("Page 0", flow.contentPositionLabel(firstLocator, flow.lifecycleOwner, first))
                 assertFalse(flow.chapterCompletionEnabled)
                 assertFalse(flow.complete(first.identity.contentId, flow.documentGeneration))
+                val beforeCancel = application.libraryRepository.progress(identity)
+                val adjacent = flow.navigationTargets[1]
+                val pending = flow.read(adjacent.contentId, fragment = adjacent.fragment, sectionStart = true,
+                    adjacentBoundary = true, segmentRequest = 1)
+                flow.cancelAdjacent(flow.lifecycleOwner)
+                pending?.join()
+                assertFalse(flow.loading)
+                assertTrue(first === flow.document)
+                assertEquals(beforeCancel, application.libraryRepository.progress(identity))
                 for (index in 1..3) {
                     val target = flow.navigationTargets[index]
                     flow.read(target.contentId, fragment = target.fragment, sectionStart = true,
@@ -663,7 +865,7 @@ class LocalPublicationProductionJourneyInstrumentedTest {
         var invoked = false
         assertEquals(null, flow.mutate(DetailMutationOperation.ADD_TO_LIBRARY, owner) { invoked = true })
         assertFalse(invoked)
-        assertFalse(flow.mounted(epoch, owner))
+        assertFalse(flow.mounted(locator, locator.precision, epoch, owner))
         assertFalse(flow.saveProgress(locator, locator.precision, epoch, owner))
         assertFalse(flow.toggleBookmark(locator, owner))
         assertFalse(flow.removeBookmark(locator, owner))
@@ -697,11 +899,7 @@ class LocalPublicationProductionJourneyInstrumentedTest {
         assertEquals(listOf(bookmark), runBlocking { application.libraryRepository.bookmarks(identity) })
         assertNotNull(runBlocking { application.libraryRepository.progress(identity) })
         back()
-        deliver(file, Intent.ACTION_SEND)
-        waitFor("生产 EPUB（重新关联原书）")
-        composeRule.onNodeWithText("生产 EPUB（重新关联原书）").performClick()
-        confirm()
-        assertTrue(runBlocking { application.libraryRepository.book(identity) }!!.localPublication!!.originalAvailable)
+        assertReassociatedCover(file, identity, expectedCover = null)
         assertEquals(listOf(bookmark), runBlocking { application.libraryRepository.bookmarks(identity) })
         openLatestResult()
         composeRule.onNodeWithContentDescription("更多操作").performClick()
@@ -715,6 +913,38 @@ class LocalPublicationProductionJourneyInstrumentedTest {
         assertEquals(emptyList<Any>(), runBlocking { application.libraryRepository.bookmarks(identity) })
         assertEquals(null, runBlocking { application.libraryRepository.progress(identity) })
         assertEquals(null, application.localPublications.originals.original(identity.publicationId))
+    }
+
+    @Test fun missing_native_original_reassociation_replaces_legacy_cover_before_open() {
+        val file = input("reattach.mobi", testContext.assets.open("publications/synthetic-mobi7.mobi").use { it.readBytes() })
+        deliver(file, Intent.ACTION_VIEW)
+        confirm()
+        val identity = newestBook()
+        val originals = application.localPublications.originals
+        val coverId = checkNotNull(runBlocking { application.libraryRepository.book(identity) }?.localPublication?.coverResourceId)
+        val cover = checkNotNull(originals.resource(identity.publicationId, coverId))
+        openLatestResult()
+        confirmDelete(originalOnly = true)
+        back()
+        assertReassociatedCover(file, identity, expectedCover = coverId)
+        assertEquals(cover.sha256, checkNotNull(originals.resource(identity.publicationId, coverId)).sha256)
+    }
+
+    private fun assertReassociatedCover(file: File, identity: BookIdentity.Local, expectedCover: String?) {
+        val repository = application.libraryRepository
+        val missing = checkNotNull(runBlocking { repository.book(identity) })
+        val metadata = checkNotNull(missing.localPublication)
+        assertFalse(metadata.originalAvailable)
+        val legacy = missing.copy(localPublication = metadata.copy(coverResourceId = UUID.randomUUID().toString()))
+        runBlocking { repository.saveBook(legacy) }
+        assertEquals(legacy, runBlocking { repository.book(identity) })
+        deliver(file, Intent.ACTION_SEND)
+        val match = "${missing.title}（重新关联原书）"
+        waitFor(match)
+        composeRule.onNodeWithText(match).performClick()
+        confirm()
+        assertEquals(missing.copy(localPublication = metadata.copy(originalAvailable = true, coverResourceId = expectedCover)),
+            runBlocking { repository.book(identity) })
     }
 
     @Test fun missing_original_full_delete_removes_catalog_and_reading_state() {
@@ -1185,6 +1415,63 @@ class LocalPublicationProductionJourneyInstrumentedTest {
         return file
     }
 
+    @Test fun opening_second_chapter_never_mounts_first_chapter_and_reopening_first_resets_to_start() {
+        val file = twoChapterEpub()
+        deliver(file, Intent.ACTION_VIEW)
+        confirm()
+        newestBook()
+        openLatestResult()
+        val flow = ViewModelProvider(composeRule.activity)[LocalBookFlow::class.java]
+        val sections = checkNotNull(flow.publication).sections
+        assertEquals(2, sections.size)
+
+        composeRule.onNodeWithText("第一章").performClick()
+        waitFor("第一章核心正文", substring = true)
+        assertEquals(sections[0].contentId, flow.document?.identity?.contentId)
+        exitReaderToDetail()
+
+        // Selecting chapter 2 must clear the previous chapter document instead of exposing ch1 first.
+        composeRule.onNodeWithText("第二章").performClick()
+        waitFor("第二章独立正文", substring = true)
+        assertEquals(sections[1].contentId, flow.document?.identity?.contentId)
+        exitReaderToDetail()
+
+        // Explicitly re-opening chapter 1 via sectionStart=true must clear ch2 and enter ch1 cleanly.
+        composeRule.onNodeWithText("第一章").performClick()
+        waitFor("第一章核心正文", substring = true)
+        assertEquals(sections[0].contentId, flow.document?.identity?.contentId)
+        // Verify direct re-read of the currently mounted chapter with sectionStart=true is never ignored.
+        val job = composeRule.runOnUiThread { flow.read(sections[0].contentId, sectionStart = true) }
+        assertNotNull(job)
+        runBlocking { withTimeout(10_000) { job!!.join() } }
+        waitFor("第一章核心正文", substring = true)
+    }
+
+    private fun twoChapterEpub(): File {
+        val file = input("two-chapter.epub", byteArrayOf())
+        ZipOutputStream(file.outputStream()).use { zip ->
+            for ((name, text) in linkedMapOf(
+                "mimetype" to "application/epub+zip",
+                "META-INF/container.xml" to """<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="book.opf" media-type="application/oebps-package+xml"/></rootfiles></container>""",
+                "book.opf" to """<package xmlns="http://www.idpf.org/2007/opf" xmlns:dc="http://purl.org/dc/elements/1.1/" version="3.0" unique-identifier="id"><metadata><dc:identifier id="id">${UUID.randomUUID()}</dc:identifier><dc:title>双章测试 EPUB</dc:title><dc:language>zh</dc:language></metadata><manifest><item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/><item id="ch2" href="ch2.xhtml" media-type="application/xhtml+xml"/><item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/></manifest><spine><itemref idref="ch1"/><itemref idref="ch2"/></spine></package>""",
+                "nav.xhtml" to """<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body><nav epub:type="toc"><ol><li><a href="ch1.xhtml#c1">第一章</a></li><li><a href="ch2.xhtml#c2">第二章</a></li></ol></nav></body></html>""",
+                "ch1.xhtml" to """<html xmlns="http://www.w3.org/1999/xhtml"><body><h1 id="c1">第一章</h1><p>第一章核心正文段落。</p></body></html>""",
+                "ch2.xhtml" to """<html xmlns="http://www.w3.org/1999/xhtml"><body><h1 id="c2">第二章</h1><p>第二章独立正文段落。</p></body></html>""",
+            )) {
+                val bytes = text.toByteArray()
+                val entry = ZipEntry(name)
+                if (name == "mimetype") {
+                    entry.method = ZipEntry.STORED
+                    entry.size = bytes.size.toLong()
+                    entry.compressedSize = bytes.size.toLong()
+                    entry.crc = java.util.zip.CRC32().apply { update(bytes) }.value
+                }
+                zip.putNextEntry(entry); zip.write(bytes); zip.closeEntry()
+            }
+        }
+        return file
+    }
+
     private fun epub(): File {
         val file = input("journey.epub", byteArrayOf())
         ZipOutputStream(file.outputStream()).use { zip ->
@@ -1274,6 +1561,50 @@ class LocalPublicationProductionJourneyInstrumentedTest {
         composeRule.waitUntil(15_000) {
             composeRule.onAllNodesWithText(text, substring = substring).fetchSemanticsNodes().isNotEmpty() ||
                 alternative?.let { composeRule.onAllNodesWithText(it).fetchSemanticsNodes().isNotEmpty() } == true
+        }
+    }
+
+    @Test
+    fun in_reader_failed_cross_chapter_jump_preserves_mounted_document_and_sets_failure() {
+        deliver(twoChapterEpub(), Intent.ACTION_VIEW)
+        confirm()
+        val identity = newestBook()
+        val store = ViewModelStore()
+        val flow = LocalBookFlow(application, SavedStateHandle()).also { store.put("jump-failure", it) }
+        try {
+            awaitMain {
+                flow.open(identity.publicationId)?.join()
+                flow.read()?.join()
+                val mounted = checkNotNull(flow.document)
+                val owner = checkNotNull(flow.lifecycleOwner)
+                val locatorBefore = flow.restoredLocator
+                val otherSection = checkNotNull(flow.publication).sections
+                    .first { it.contentId != mounted.identity.contentId }
+                // Simulated TOC / internal-link cross-chapter jump inside a mounted Reader (default clearMountedBeforeLoad = false)
+                flow.read(
+                    contentId = otherSection.contentId,
+                    fragment = "missing-internal-anchor-81",
+                    sectionStart = true,
+                    owner = owner,
+                )?.join()
+                assertNotNull("Failed cross-chapter jump must expose failure", flow.failure)
+                assertTrue("Failed cross-chapter jump inside Reader must preserve mounted document", flow.document === mounted)
+                assertEquals(mounted.identity.contentId, flow.document?.identity?.contentId)
+                assertEquals(locatorBefore, flow.restoredLocator)
+
+                // New entry navigation (clearMountedBeforeLoad = true) clears prior mounted body immediately.
+                flow.read(
+                    contentId = otherSection.contentId,
+                    fragment = "missing-internal-anchor-81",
+                    sectionStart = true,
+                    owner = owner,
+                    clearMountedBeforeLoad = true,
+                )?.join()
+                assertNotNull("Failed new-entry read must expose failure", flow.failure)
+                assertNull("New-entry read with clearMountedBeforeLoad = true must not retain prior chapter", flow.document)
+            }
+        } finally {
+            awaitMain { flow.close(); store.clear() }
         }
     }
 }

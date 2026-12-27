@@ -4,6 +4,26 @@
  */
 package org.tsuyomi.android
 
+import android.net.Uri
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.isDisplayed
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.navigation.compose.rememberNavController
+import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.coroutines.delay
+import org.json.JSONObject
+import org.tsuyomi.core.ui.layout.TsuyomiWindowSize
+import org.tsuyomi.shared.sourcecontract.SourceHomeFilter
+import org.tsuyomi.shared.sourcecontract.SourceHomeFilterOption
+import org.tsuyomi.shared.sourcecontract.SourceHomePage
+import org.tsuyomi.shared.sourcecontract.SourceHomeSection
+import org.tsuyomi.source.extensionmanager.VerifiedHxpPackage
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.datastore.core.DataStore
@@ -436,6 +456,8 @@ internal class SourceHomeSwitchInstrumentedTest : SourceFlowInstrumentedTestFixt
             assertEquals(SourceHomeSwitchResult.OPENED_SEARCH, owner.switchSourceHome(searchOnly.manifest.sourceId.value))
             assertEquals(searchOnly.manifest.sourceId, installer.activePackage?.manifest?.sourceId)
             assertEquals(Routes.Search, navController.currentDestination?.route)
+            val search = sourceSearchRouteOwner(requireNotNull(navController.currentBackStackEntry), owner)
+            assertEquals(setOf(searchOnly.manifest.sourceId.value), search.uiState.draft.selectedSourceIds)
             assertTrue(navController.popBackStack())
             assertEquals(Routes.Browse, navController.currentDestination?.route)
         }
@@ -471,6 +493,8 @@ internal class SourceHomeSwitchInstrumentedTest : SourceFlowInstrumentedTestFixt
             assertEquals(SourceHomeSwitchResult.OPENED_SEARCH, chooseSearch.await())
             assertEquals(searchOnly.manifest.sourceId, installer.activePackage?.manifest?.sourceId)
             assertEquals(Routes.Search, navController.currentDestination?.route)
+            val search = sourceSearchRouteOwner(requireNotNull(navController.currentBackStackEntry), owner)
+            assertEquals(setOf(searchOnly.manifest.sourceId.value), search.uiState.draft.selectedSourceIds)
             assertTrue(navController.popBackStack())
             assertEquals(Routes.Browse, navController.currentDestination?.route)
         }
@@ -642,6 +666,336 @@ internal class SourceHomeSwitchInstrumentedTest : SourceFlowInstrumentedTestFixt
         }
     }
 
+    // Run the installed legacy client's actual index and feature reads, including its QuickJS
+    // lifetime. Only the category corpus is synthetic: the APK's two-book page cannot scroll.
+    private inner class LegacyVisits(private val pageSize: Int) {
+        val query = mapOf("view" to "category", "sort" to "votes")
+        val opened = CopyOnWriteArrayList<String>()
+        val closed = CopyOnWriteArrayList<String>()
+        val requests = CopyOnWriteArrayList<Pair<String, String?>>()
+        private val factory = SourceSessionOwner.extensionClientFactory(context, directActionTokens)
+        val flow = controller { pkg ->
+            val session = factory(pkg)
+            val id = pkg.manifest.sourceId.value
+            opened += id
+            object : SourceFlowSession by session {
+                override suspend fun home(selectedFilters: Map<String, String>, cursor: String?, offlineOnly: Boolean,
+                    admission: (suspend () -> Unit)?): SourceHomePage {
+                    requests += id to cursor
+                    if (selectedFilters != query) return session.home(selectedFilters, cursor, offlineOnly, admission)
+                    admission?.invoke()
+                    val number = cursor?.removePrefix("page-")?.toInt() ?: 1
+                    check(number in 1..11)
+                    val page = SourceHomePage(
+                        title = "文库 · $id", schemaVersion = 1,
+                        filters = listOf(
+                            SourceHomeFilter("view", "栏目", listOf(SourceHomeFilterOption("recommend", "推荐"),
+                                SourceHomeFilterOption("category", "分类"), SourceHomeFilterOption("ranking", "排行"),
+                                SourceHomeFilterOption("complete", "完结"))),
+                            SourceHomeFilter("sort", "排序", listOf(SourceHomeFilterOption("updated", "按更新"),
+                                SourceHomeFilterOption("votes", "按推荐"))),
+                        ),
+                        selectedFilters = query,
+                        sections = listOf(SourceHomeSection("books", "分类", List(pageSize) { index ->
+                            val book = 10000 + (number - 1) * pageSize + index
+                            summary(id, book.toString(), "文库 $book")
+                        })),
+                        nextCursor = if (number == 11) null else "page-${number + 1}", complete = number == 11,
+                    )
+                    admission?.invoke()
+                    return page
+                }
+
+                override fun close() {
+                    closed += id
+                    session.close()
+                }
+
+                override suspend fun closeAndAwait() {
+                    closed += id
+                    session.closeAndAwait()
+                }
+            }
+        }
+        val load: suspend (Map<String, String>, String?) -> Result<SourceHomePage> = { filters, cursor ->
+            flow.loadHome(filters, cursor)
+        }
+        val state get() = flow.homeState as SourceHomeViewState.Content
+
+        fun assertPublished(id: String, pages: Int) {
+            val active = requireNotNull(state.activePageState)
+            val page = requireNotNull(active.page)
+            assertEquals("category", state.selectedPrimary)
+            assertEquals(query, active.selectedFilters)
+            assertTrue(!active.replacing && !active.appending)
+            val items = page.sections.single().items
+            assertEquals(pages * pageSize, items.size)
+            assertTrue(items.withIndex().all { (index, book) ->
+                book.identity.sourceId == id && book.identity.remoteBookId == (10000 + index).toString()
+            })
+            assertEquals(if (pages == 11) null else "page-${pages + 1}", page.nextCursor)
+        }
+    }
+
+    @Test
+    fun legacy_home_restores_first_grid_feature_and_append_through_both_entries() {
+        fun main(block: suspend () -> Unit) = runBlocking { withContext(Dispatchers.Main.immediate) { block() } }
+        val installer = fixtureInstaller
+        val mounted = mutableStateOf(true)
+        val visits = LegacyVisits(pageSize = 30)
+        val flow = visits.flow
+        val first = SOURCE_FLOW_TEST_SOURCE_ID
+        lateinit var other: String
+        lateinit var nav: NavHostController
+        lateinit var owner: SourceRouteOwner
+        fun grid(primary: String) = composeRule.onNodeWithTag("source-home-book-grid-$primary")
+        val anchor = composeRule.onNodeWithTag("source-home-book-10033")
+        fun anchorTop() = anchor.assertIsDisplayed().fetchSemanticsNode().positionInRoot.y -
+            grid("category").fetchSemanticsNode().positionInRoot.y
+        suspend fun browse(id: String) {
+            if (nav.currentDestination?.route == Routes.SourceHome) assertTrue(nav.popBackStack())
+            assertEquals(Routes.Browse, nav.currentDestination?.route)
+            checkNotNull(installer.activateInstalledSource(id))
+            owner.navigateToSourceHome()
+            assertEquals(Routes.SourceHome, nav.currentDestination?.route)
+        }
+        suspend fun title(id: String) {
+            val entry = nav.currentBackStackEntry
+            assertEquals(SourceHomeSwitchResult.OPENED_HOME, owner.switchSourceHome(id))
+            assertTrue(entry === nav.currentBackStackEntry)
+        }
+        fun awaitIndex() {
+            composeRule.waitUntil(10_000) { grid("recommend").isDisplayed() }
+        }
+        fun awaitBooks(count: Int) {
+            composeRule.waitUntil(10_000) { flow.home.activePage?.sections?.singleOrNull()?.items?.size == count }
+            composeRule.waitForIdle()
+        }
+        try {
+            Phase2SourceGateway.clearLiveValidationMode(context)
+            Phase2SourceGateway.resetOperationCounts()
+            main {
+                installFixture()
+                other = installSignedSwitchOverlay(installer, "source-switch-home").manifest.sourceId.value
+            }
+            composeRule.setContent {
+                if (mounted.value) DisplayEnvironmentProvider(standardEnvironment()) { TsuyomiTheme {
+                    nav = rememberNavController()
+                    owner = androidx.compose.runtime.remember(nav) { routeOwner(installer, flow, nav) }
+                    CompositionLocalProvider(LocalDestinationScaffold provides DestinationScaffold(
+                        windowSize = TsuyomiWindowSize(360, 800), topBar = { _, _ -> }, navigation = { _, _, _ -> },
+                    )) {
+                        NavHost(nav, startDestination = Routes.Browse) {
+                            composable(Routes.Browse) {}
+                            sourceHomeRoute(nav, owner) { false }
+                        }
+                    }
+                } }
+            }
+            composeRule.waitForIdle()
+            main { browse(first) }
+            awaitIndex()
+            composeRule.onNodeWithTag("tsuyomi-tab-category").performClick()
+            composeRule.waitUntil(10_000) { grid("category").isDisplayed() && visits.state.activePageState?.replacing == false }
+            main { flow.home.selectFilters(visits.query, visits.load) }
+            awaitBooks(30)
+            grid("category").performScrollToIndex(29)
+            awaitBooks(60)
+            grid("category").performScrollToIndex(37)
+            grid("category").performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, -143f) }
+            val original = anchorTop()
+            assertTrue("Expected a partially scrolled row: $original", original < 0f)
+            for (viaBrowse in listOf(true, false)) {
+                main { if (viaBrowse) browse(other) else title(other) }
+                awaitIndex()
+                val requests = visits.requests.size
+                val wire = Phase2SourceGateway.homeRequestCount()
+                main {
+                    if (viaBrowse) browse(first) else title(first)
+                    // Before any subsequent openHome/ensureInitial can repair a bad publication.
+                    visits.assertPublished(first, 2)
+                    val position = requireNotNull(visits.state.activePageState)
+                    assertEquals(34, position.firstVisibleItemIndex)
+                    assertTrue(position.firstVisibleItemScrollOffset > 0)
+                }
+                composeRule.onNodeWithTag("tsuyomi-tab-category").assertIsSelected()
+                assertEquals(original, anchorTop(), 1f)
+                assertEquals(requests, visits.requests.size)
+                assertEquals(wire, Phase2SourceGateway.homeRequestCount())
+            }
+            val beforeAppend = visits.requests.size
+            grid("category").performScrollToIndex(59)
+            awaitBooks(90)
+            visits.assertPublished(first, 3)
+            assertEquals(listOf(first to "page-3"), visits.requests.drop(beforeAppend))
+            composeRule.onNodeWithTag("tsuyomi-tab-recommend").performClick()
+            grid("recommend").performScrollToIndex(9)
+            val feature = composeRule.onNodeWithTag("source-home-feature-sugoi-2026")
+            feature.assertIsDisplayed().performClick()
+            composeRule.waitUntil(10_000) {
+                visits.state.featureOpen && visits.state.activePageState?.replacing == false &&
+                    visits.state.activePage?.sections?.firstOrNull()?.title == "文库部门 TOP10"
+            }
+            val award = visits.state.activePage
+            val calls = visits.requests.size
+            main { title(other) }
+            awaitIndex()
+            main {
+                title(first)
+                assertTrue(visits.state.featureOpen)
+                assertEquals(award, visits.state.activePage)
+            }
+            composeRule.waitForIdle()
+            main { assertTrue(owner.navigateBackFromHomeFeature()) }
+            feature.assertIsDisplayed()
+            assertEquals(calls, visits.requests.size)
+            assertEquals(listOf(first, other), visits.opened.toList())
+            assertEquals(0, Phase2SourceGateway.liveTransportRequestCount())
+        } finally {
+            main { mounted.value = false }
+            try { composeRule.waitForIdle() } finally { main { flow.close() } }
+        }
+    }
+
+    @Test
+    fun disabled_and_oversized_homes_reopen_without_a_parked_cursor() = runBlocking(Dispatchers.Main) {
+        val initial = installFixture()
+        val first = initial.manifest.sourceId.value
+        val other = installSignedSwitchOverlay(fixtureInstaller, "source-switch-home").manifest.sourceId.value
+        val visits = LegacyVisits(pageSize = 12)
+        val nav = navigationController()
+        visits.flow.use { flow ->
+            val owner = routeOwner(fixtureInstaller, flow, nav)
+            checkNotNull(fixtureInstaller.activateInstalledSource(first))
+            owner.navigateToSourceHome()
+            flow.openHome(initial)
+            flow.home.ensureInitial(first, initial.packageSha256, visits.load)
+            withTimeout(10_000) { while (flow.home.activePage == null) delay(10) }
+            flow.home.selectFilters(visits.query, visits.load)
+            withTimeout(10_000) { while (visits.state.activePageState?.replacing == true) delay(10) }
+            visits.assertPublished(first, 1)
+            val calls = visits.requests.size
+            owner.setSourceOption(first, enabled = false, favoritesPull = false)
+            owner.setSourceOption(first, enabled = true, favoritesPull = false)
+            assertEquals(calls, visits.requests.size)
+            assertEquals(SourceHomeViewState.Idle, flow.homeState)
+            suspend fun coldReturn(expectedOpens: Int) {
+                assertEquals(SourceHomeSwitchResult.OPENED_HOME, owner.switchSourceHome(other))
+                assertEquals(SourceHomeSwitchResult.OPENED_HOME, owner.switchSourceHome(first))
+                assertEquals(expectedOpens, visits.opened.count { it == first })
+                assertEquals(SourceHomeViewState.Idle, flow.homeState)
+                assertEquals(calls, visits.requests.size)
+            }
+            coldReturn(2)
+            flow.openHome(initial)
+            val books = (1..1100).map { summary(first, it.toString(), "书目 $it") }
+            flow.home.acceptVerifiedPage(SourceHomePage("长书单", 1, emptyList(), emptyMap(),
+                listOf(SourceHomeSection("books", "书目", books)), nextCursor = "page-2", complete = false))
+            assertEquals(books, flow.home.activePage?.sections?.single()?.items)
+            coldReturn(3)
+        }
+        assertEquals(visits.opened.sorted(), visits.closed.sorted())
+    }
+
+    private suspend fun installConsentHome(): VerifiedHxpPackage {
+        val descriptor = InstrumentationRegistry.getInstrumentation().context.assets
+            .open("repository/source-user-consent.json").bufferedReader().use { JSONObject(it.readText()) }
+        val archive = assembleSignedSwitchOverlay("source-user-consent")
+        try {
+            fixtureInstaller.prepare(Uri.fromFile(archive), context.contentResolver)
+            fixtureInstaller.providePublisherKey(descriptor.getJSONObject("provenance").getJSONObject("publisher").getString("publicKeyBase64"))
+            fixtureInstaller.approve(allowDowngrade = false, allowNonOfficial = true)
+            check(fixtureInstaller.state is BrowseUiState.Installed)
+            return requireNotNull(fixtureInstaller.activePackage)
+        } finally {
+            archive.delete()
+        }
+    }
+
+    @Test
+    fun legacy_deep_homes_evict_lru_and_trim_without_retiring_foreground() = runBlocking(Dispatchers.Main) {
+        Phase2SourceGateway.clearLiveValidationMode(context)
+        Phase2SourceGateway.resetOperationCounts()
+        val installer = fixtureInstaller
+        val a = installFixture().manifest.sourceId.value
+        val b = installSignedSwitchOverlay(installer, "source-switch-home").manifest.sourceId.value
+        val c = installConsentHome().manifest.sourceId.value
+        val search = installSignedSwitchOverlay(installer, "source-switch-search").manifest.sourceId.value
+        val visits = LegacyVisits(pageSize = 12)
+        val nav = navigationController()
+        visits.flow.use { flow ->
+            val owner = routeOwner(installer, flow, nav)
+            suspend fun open(id: String) {
+                if (nav.currentDestination?.route == Routes.Browse) {
+                    checkNotNull(installer.activateInstalledSource(id))
+                    owner.navigateToSourceHome()
+                } else {
+                    assertEquals(SourceHomeSwitchResult.OPENED_HOME, owner.switchSourceHome(id))
+                }
+                assertEquals(Routes.SourceHome, nav.currentDestination?.route)
+                val pkg = requireNotNull(installer.activePackage)
+                flow.openHome(pkg)
+                flow.home.ensureInitial(id, pkg.packageSha256, visits.load)
+                withTimeout(10_000) { while (flow.home.activePage == null) delay(10) }
+                assertEquals(id, flow.home.activePage?.sections?.first()?.items?.first()?.identity?.sourceId)
+            }
+            suspend fun append(id: String, number: Int) {
+                val count = visits.requests.size
+                flow.home.append(visits.load)
+                withTimeout(10_000) { while (visits.state.activePageState?.appending == true) delay(1) }
+                visits.assertPublished(id, number)
+                assertEquals(listOf(id to "page-$number"), visits.requests.drop(count))
+            }
+            for (id in listOf(a, b, c)) open(id)
+            for (id in listOf(a, b)) {
+                open(id)
+                flow.home.selectFilters(visits.query, visits.load)
+                withTimeout(10_000) { while (visits.state.activePageState?.replacing == true) delay(10) }
+                visits.assertPublished(id, 1)
+                for (number in 2..10) append(id, number)
+                flow.home.updateScrollPosition("category", requireNotNull(visits.state.activePageState).queryKey, 100, 19)
+            }
+            open(c)
+            val before = visits.requests.size
+            repeat(3) {
+                for (id in listOf(a, b, c)) {
+                    open(id)
+                    if (id != c) {
+                        visits.assertPublished(id, 10)
+                        assertEquals(100, visits.state.activePageState?.firstVisibleItemIndex)
+                        assertEquals(19, visits.state.activePageState?.firstVisibleItemScrollOffset)
+                    }
+                }
+            }
+            assertEquals(before, visits.requests.size)
+            assertEquals(listOf(a, b, c), visits.opened.toList())
+            assertTrue(visits.closed.isEmpty())
+            open(a)
+            append(a, 11)
+            open(b)
+            append(b, 11)
+            open(c)
+            assertEquals(SourceHomeSwitchResult.OPENED_SEARCH, owner.switchSourceHome(search))
+            assertEquals(listOf(a), visits.closed.toList())
+            assertTrue(nav.popBackStack())
+            open(a)
+            assertEquals(2, visits.opened.count { it == a })
+            assertEquals("recommend", visits.state.selectedPrimary)
+            val foreground = visits.state.activePage
+            flow.trimParkedHomes()
+            assertEquals(foreground, visits.state.activePage)
+            assertEquals(1, visits.opened.size - visits.closed.size)
+            open(c)
+            assertEquals(2, visits.opened.count { it == c })
+            val active = visits.state.activePage
+            assertTrue(owner.uninstallSource(a, installer.managementRevision))
+            assertEquals(active, visits.state.activePage)
+            assertEquals(2, visits.closed.count { it == a })
+            assertEquals(0, Phase2SourceGateway.liveTransportRequestCount())
+        }
+        assertEquals(visits.opened.sorted(), visits.closed.sorted())
+    }
+
     private fun routeOwner(
         installer: SourceInstallController,
         flow: SourceFlowController,
@@ -656,7 +1010,15 @@ internal class SourceHomeSwitchInstrumentedTest : SourceFlowInstrumentedTestFixt
         onLibraryChanged = {},
     )
 
+    private val navigationModels = androidx.lifecycle.ViewModelStore()
+
+    @org.junit.After
+    fun clearNavigationModels() {
+        runBlocking(Dispatchers.Main) { navigationModels.clear() }
+    }
+
     private fun navigationController(): NavHostController = NavHostController(context).apply {
+        setViewModelStore(navigationModels)
         navigatorProvider.addNavigator(ComposeNavigator())
         graph = createGraph(startDestination = Routes.Browse) {
             composable(Routes.Browse) {}

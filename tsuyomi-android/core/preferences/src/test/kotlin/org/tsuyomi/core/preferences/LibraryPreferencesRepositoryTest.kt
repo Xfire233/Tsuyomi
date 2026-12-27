@@ -49,9 +49,8 @@ class LibraryPreferencesRepositoryTest {
             "STANDARD:READ_LATER" to LibraryTabPresentationPreferences(sortMode = "ADDED", sortDescending = true),
         )
 
-        repository.migrateLegacyRootPresentation(standardTabs)
-
-        val migrated = repository.preferences.first()
+        val migrated = repository.migrateLegacyRootPresentation(standardTabs)
+        assertEquals(migrated, repository.preferences.first())
         assertEquals(listOf("collection:manual", mirrorId), migrated.rootNodes.map { it.id })
         assertEquals(standardTabs, migrated.tabPresentations)
         assertTrue(migrated.websiteGroupingBySource.getValue(sourceId))
@@ -60,9 +59,11 @@ class LibraryPreferencesRepositoryTest {
         assertTrue(store.current()[RootMigrationComplete] == true)
 
         val einkTab = mapOf("EINK:ALL" to LibraryTabPresentationPreferences(layout = "LIST"))
-        repository.migrateLegacyRootPresentation(einkTab)
-
-        val repeated = repository.preferences.first()
+        val repeated = repository.migrateLegacyRootPresentation(einkTab)
+        assertEquals(repeated, repository.preferences.first())
+        val writes = store.updates
+        assertEquals(repeated, repository.migrateLegacyRootPresentation(standardTabs))
+        assertEquals(writes, store.updates)
         assertEquals(listOf("collection:manual", mirrorId), repeated.rootNodes.map { it.id })
         assertEquals(LibraryTabPresentationPreferences(layout = "LIST"), repeated.tabPresentations["EINK:ALL"])
         assertEquals(standardTabs["STANDARD:ALL"], repeated.tabPresentations["STANDARD:ALL"])
@@ -138,6 +139,19 @@ class LibraryPreferencesRepositoryTest {
         assertTrue(restored.showUpdatesOnly)
     }
 
+    @Test
+    fun invalidRootPlacementCannotCommitTheBookHalfOfAReorder() = runBlocking {
+        val repository = LibraryPreferencesRepository(InMemoryPreferencesDataStore())
+        val roots = List(257) { LibraryRootNodePreference("collection:$it", it) }
+        var writes = 0
+        val result = runCatching { repository.updateRootNodes(roots) { writes++ } }
+        assertTrue(result.exceptionOrNull() is IllegalArgumentException)
+        assertEquals(0, writes)
+        repository.updateRootNodes(roots.take(256)) { writes++ }
+        assertEquals(1, writes)
+        assertEquals(roots.take(256), repository.preferences.first().rootNodes)
+    }
+
     private companion object {
         val LegacyShortcutOrder = stringPreferencesKey("library_shortcut_order")
         val LegacyShortcutLocked = booleanPreferencesKey("library_shortcut_locked")
@@ -148,8 +162,11 @@ class LibraryPreferencesRepositoryTest {
 private class InMemoryPreferencesDataStore(initial: Preferences = emptyPreferences()) : DataStore<Preferences> {
     private val values = MutableStateFlow(initial)
     override val data: Flow<Preferences> = values
+    var updates = 0
+        private set
 
     override suspend fun updateData(transform: suspend (Preferences) -> Preferences): Preferences {
+        updates++
         val updated = transform(values.value)
         values.value = updated
         return updated

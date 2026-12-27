@@ -3,7 +3,7 @@
 
 # 网络与缓存实施计划：快速打开一本书，连续翻到下一章
 
-**状态：#73 的实施与历史机制证据已收录，后续审计修正见下；真实来源延迟预算未验收。** 保留 600 ms、现有 raw store、串行前台优先和 OkHttp；未发布新协议、插件或传输引擎。主仓保护点 `0e4114191392ea88f53dc3a1b3b3401f6e661a81`。以下旧包收据不代表审计修正后的构建、安装或性能结果。
+**状态：#73 的实施与历史机制证据已收录，后续审计修正见下；真实来源延迟预算未验收。** #73 当时保留 600 ms、原有 raw store、串行前台优先和 OkHttp；未发布新协议、插件或传输引擎。主仓保护点 `0e4114191392ea88f53dc3a1b3b3401f6e661a81`。以下旧包收据不代表审计修正后的构建、安装或性能结果。当前预取时机以 [Reader](../architecture/READER.md) 为准。
 
 对应工作包 [#73](https://github.com/Xfire233/Tsuyomi/issues/73)；它是提案，不替代本计划或授予发布权限。
 
@@ -46,7 +46,7 @@
 | 链路 | 当前实际行为 | 对下一步的影响 |
 |---|---|---|
 | Home / Search / Detail | `app` 的 `SourceHomeController`、`SourceFlowController` 已支持带查询与游标的 Home 快照、同账号详情重放；`SourceSearchRouteOwner` 跨来源最多三个子任务，现代在线搜索单独要求网络。`SourceRouteScopedOwners.kt:267–375` 对独立端点可并行启动 Detail/Directory；相同端点可在同一原生操作中复用一次已准入响应，URL 相同本身不足以复用。在线目录目前仍取新。 | 不再造一层 Home 缓存或重复做 Detail 并行；查哪些 UI 动作还在等待无关结果。同一 HTTP 页服务两个投影时，区分省一次 GET 与省一次解析。 |
-| 正文与论坛 | `SourceReaderRouteOwner.claimChapterPreload`、`ForumReaderRouteOwner` / `ForumReaderController.prefetchAdjacent` 接手同目标在途工作；普通章先查归一化磁盘。稳定约 600 ms 后预取一相邻目标及至多两张当前插图；论坛只取已知故事范围内的下一物理页或已验证作者章。 | 只消费仍获准的同目标正文或已接手的失败；不因失败自动补发。以前一章留屏不能证明新章已绘制。 |
+| 正文与论坛 | `SourceReaderRouteOwner.claimChapterPreload`、`ForumReaderRouteOwner` / `ForumReaderController.prefetchAdjacent` 接手同目标在途工作；普通章先查归一化磁盘。首次打开稳定 `150 ms` 后、连续顺向翻章时立即（`0 ms`）预取一相邻目标及至多两张当前插图（2026-12-12/13 授权修订原 `600 ms` 延迟），且未消费投机预取不直接占用持久归一化正文配额或改变下载角标；论坛只取已知故事范围内的下一物理页或已验证作者章。 | 只消费仍获准的同目标正文或已接手的失败；不因失败自动补发。以前一章留屏不能证明新章已绘制。 |
 | 插件执行 | 生产者 `src/{wenku8,esjzone,yamibo}/index.mts`：Wenku8 legacy Home/Detail/Directory/Chapter 声明 `default`；现代搜索、更新、远端书架用 `network-only`。ESJ 多个读操作共用详情页；Yamibo 物理页、PID 与作者语义章节不等价，某些搜索有第二步。两者通用 GET 构造器用 `network-only`。SDK 还独立约束签名操作。 | HTTP 状态、插件解析成功、目录完整、论坛目标已定位是四件事。先消除无用请求/重复解析，再考虑变更生产者协议；Android 不根据站名猜 URL 和页序。 |
 | 传输与调度 | `core/network` 的 `PinnedHttpsHostTransport` 已共享基础 `OkHttpClient`，派生 client 复用底层池，支持 HTTP/2、HTTP/1.1；自管逐跳重定向、地址检查、单次交付、取消和超时，不用 OkHttp 磁盘缓存。`HostNetworkGateway.kt:617–655` 普通缓存未命中后按 source ID 进进程级互斥；受保护事务也占同一通道。媒体走单独入口，并非所有流量都过这把锁。物理交换超时不包含前面的排队。 | 先测队列、连接是否复用、TTFB 和站点限速。不靠调 `Dispatcher.maxRequests` 改一个更外层的协程锁。扩展工作树三份 manifest 配置的并发上限为 2，不等于已安装版本均为 2，更不等于应无条件打满。 |
 | 原始响应缓存 | `SourceGatewayFactory` 按规范根目录共享 64 MiB / 512 项 raw backing；各网关保留自己的会话分区和传输。`HostNetworkCache` 的语义别名按活跃扩展版本分域；同分区和解码模式的 method+URL 可跨版。`DEFAULT` 命中报 `FRESH`；`VALIDATE` 不查 raw，且不合并 304。 | 遵守 [SOURCES](../architecture/SOURCES.md#network-cache-and-diagnostics) 和 [Host API](../../../tsuyomi-protocol/docs/hxp-host-api-v1.md#request)；不能把 `FRESH` 当 HTTP 新鲜度，把 `VALIDATED` 当服务器确认，或把 raw 命中当已准入章节。 |
@@ -115,7 +115,7 @@
 
 **预取与传输（纠偏 4–6，补充 7、8）。**
 
-- N2 已为现有读 owner 保留**一个相邻目标槽**，前台先认领再推进选择代次。普通与论坛图预取均启动独立 job，不等两张图全部结束才取下一正文；区分启动时间与带宽/CPU 竞争。保留 600 ms；进度触发不是本轮行为，也不假定“50%”或“两屏”是通用阈值。
+- N2 已为现有读 owner 保留**一个相邻目标槽**，前台先认领再推进选择代次。普通与论坛图预取均启动独立 job，不等两张图全部结束才取下一正文；区分启动时间与带宽/CPU 竞争。按 2026-12-12/13 授权修订，首次进章在稳定 `150 ms` 后触发预取，连续顺向切章（上一目标亦属相邻顺翻且前序工作完成/顺接）可 `0 ms` 立即启动，且未消费预取与持久归一化配额/下载角标解耦；进度触发与超窗口多章预取仍不引入。
 - N3 的有限并发候选只针对独立普通 HTTP 读。`VerifiedBrowserGetTransport` 的 pace 在取得浏览器之前，实例各有状态；`ControlledWebLoginSession` 的进程级 `tryLock` 忙时可失败，不是一个全局排队器。需要已验证浏览器或站点要求退让时，停止会争用该通道的投机网络工作，不暂停纯本地命中或无关来源，不将浏览器当额外并发槽。页面完成后确有 250 ms 等待，以容纳延迟 DOM；用本地静态页、延迟正文、短有效页、重定向和前台取消比较“内容已就绪即采集”，只有内容等价才缩短。既有主框架过滤、标题和最终 URL 修复不重做；不许诺每页净省 250 ms。
 - N5 仅在普通直连冷读证据支持时试多地址。`PinnedHttpsHostTransport` 同时限制 DNS 结果、建连次数、HTTP 交换次数，且有复用连接检查；代理下一跳不是源站 IP。保持整组地址准入规则，分别计 TCP 尝试、TLS 结果、实际发出的 HTTP 次数；即便竞速也不得把一次动作变成两次提交。不把一次成功的 514 ms TCP 当作首选地址失败。用双地址受控夹具验证失效首地址/健康首地址，另测复用和取消；不向写事务、代理、匿名媒体或已验证浏览器全局开同一个开关。
 
@@ -126,7 +126,7 @@
 1. **§1.1 — 已有机制。** `SourceRequestLanes` 是同源一槽的 B，四次超越上限、等待取消及事务排他均保留（旧调度/策略 XML）；`readDetailForRestore`、`SourceReaderRouteOwner.hydrateDirectory`、在途认领和批末图片读回也已落地。独立机制证据分别见 `network-n1b/candidate.txt`、`network-n2/receipt.json` 及 `network-73-final/final-media.txt`、`final-routes.txt`；这些不替代审计修正的收据。
 2. **§1.2.1 — raw 冷查寿命。** 旧实现每个 `SourceGatewayFactory.create` 构造 backing；现在同一规范缓存根共享 `FileHostNetworkCache` 与惰性 URL 索引，凭据分区及会话传输仍各自持有。进程重启仍可能扫描，无迁完哨兵。`SourceGatewayFactoryInstrumentedTest#successive_factory_sessions_reuse_the_raw_store_but_own_their_transports` 是定向验证入口；旧 `final480`、`ordinal=-1` 仅一个冷 miss，不拆分构造与查找耗时。
 3. **§1.2.2 — 配额成本属实，归因未知。** `QuotaFileStore.scanEntries`、写入 `fd.sync()` 和读时实例锁内 `touch()` 仍在；旧冷 miss 是零 touch，旧 Reader 尾部无各库扫描、锁等待、touch、sync 的分段数据。不能称其中任何一项导致 `offline` / `next_completed` 回退。
-4. **§1.2.3 — 接手失败已修。** `SourceFlowController.prefetchChapter` / `requestChapterBody` 和 `SourceReaderRouteOwner.claimChapterPreload` 向仍当前的认领者交付原 typed failure；不走第二次正文获取，旧页保留。未认领的失败静默，显式 Retry 使用新操作并拒绝迟到结果（`claimed_reader_prefetch_failure_uses_original_error_without_replay`、`explicit_reader_retry_rejects_late_claimed_prefetch_failure`）。论坛 600 ms 内未启动并非接手缺陷；是保留的投机时机。
+4. **§1.2.3 — 接手失败已修。** `SourceFlowController.prefetchChapter` / `requestChapterBody` 和 `SourceReaderRouteOwner.claimChapterPreload` 向仍当前的认领者交付原 typed failure；不走第二次正文获取，旧页保留。未认领的失败静默，显式 Retry 使用新操作并拒绝迟到结果（`claimed_reader_prefetch_failure_uses_original_error_without_replay`、`explicit_reader_retry_rejects_late_claimed_prefetch_failure`）。论坛在稳定窗口结束前尚未发起的请求不计为接手失败。
 5. **§1.2.4 — 直接续读已修，论坛不套捷径。** `prepareResumeLoad` 以同书保存 locator 和匹配本地正文恢复；没有 Detail/Directory 时可使用 Library 摘要和本地章信息，不能据此推导来源 URL、相邻章或网络权限。`navigateReader` 在导航前将已准备状态的 token 绑定到 Reader 参数。`disabled_cold_library_reader_restores_download_and_exact_progress_without_transport` 以无详情/目录的夹具覆盖此路径。论坛仍经 Detail 的 forum Reader，保留 PID/页/span 证明。
 6. **§2.1 — 版本围栏已恢复，双查不一刀切。** `InMemoryHostNetworkCache` / `FileHostNetworkCache` 按活跃版本隔离语义别名，method+URL 的合格 raw 记录仍能跨版。旧版本化路径及头须互证，中间无版本别名不重放（`FileHostNetworkCacheTest#alias_migration_requires_a_versioned_path_and_matching_header`）。`HostNetworkGateway.request` 的 `DEFAULT` 内外查有消费方，内查能使用等待期间写入的结果；`VALIDATE` 不再执行两次无用 lookup，`NETWORK_ONLY` 也不查。保留单独的 `rememberLastGood`，未实施 ETag/Last-Modified 条件请求或 304 合并。
 7. **§2.2 — N5 未实施属实，是停止决策。** `PinnedHttpsHostTransport` 仍选择首个已准入地址，关闭 `fastFallback` 和自动连接恢复；共享池及 HTTP/2 留用。多地址、DNS TTL 缓存、预热和 H3 都不是当前实现，没有证据说明首连足以主导正常冷读。不放宽整组地址、逐跳、取消及单次交付约束。
@@ -162,7 +162,15 @@
 
 **N0 本地成本对照。** 固定书章/位置和响应，分别在小库、接近配额的夹具库测规范命中、普通 raw miss、旧布局首次迁移/迁移后及 `NETWORK_ONLY` 对照；固定同批图片数与目标尺寸。按操作记录枚举条数、真正打开的文件数/字节、touch/sync 次数及用时、配额等待、DAO 次数、JNI 编码字节、图解码次数和目标帧，不采内容。分别阻塞目录、图片、预取三处，判断等待与资源竞争；分别保留显式离线与普通续读的物理请求数。**零网不等于零 I/O，零 I/O 也不等于已绘制。**
 
-**候选验收预算，非实测值。** 先冻结对照与输入，再交替跑 baseline/candidate，每个核心场景每臂至少 30 次；P50、P95、样本数、失败数与字节一起报，接近边界或分布抖动时增加样本并报告范围。章间连续性再跑有长短章和图文混合的固定阅读序列；记录未命中/跳章，不只挑成功预取。
+**#81 体验验收。** 以同一最终候选在原使用路径上的正确性和流畅度为准。整体提速 2× 是参考，不是交付门槛；不要求为收尾跑完整双基线矩阵。记录首击反馈、正确内容首次呈现和连续操作后的落点，覆盖冷启与首次/缓存开书、ESJZone 连续切章、Yamibo 目录与章末回复及开关、混排点按翻页、详情收藏与就地恢复。明显卡顿或空白、漏操作、重复提交、错位、越权和数据丢失不能由平均提速抵消。下表绝对体验预算仍用于定位和报告偏差；保留单项防回退和资源限制。定向回归、实际呈现与人工体验分列，未覆盖项保持待验。
+
+**仅在报告整体提速时。** 保留原始源码及交互候选的独立输入，分别直接对最终同形态产物做 AB/BA 交替配对。冻结 13 项：冷启非空书架、返回历史、进智能夹、首入来源、搜索、缓存详情、续读、相邻章、混排图面翻页、论坛目录、阅读设置、本地 EPUB、同源更新竞争下前台阅读。按系统接纳启动或最后必要输入 UP 至正确目标首次呈现并验证操作。每项取最近秩 P95，速度比为基线除以候选；整对独立重采样 10,000 次，分别报告两线 13 项等权几何平均及 95% 区间。单项候选不得变慢，候选/基线区间上界 ≤1.05；绝对预算和资源限制独立报告。首组 30 对，区间明确失败不刷样；不确定只加独立 100 对确认组并单列初组。缺项、超时（10 s）、错误、越权、漏操作或重复提交阻断整线，不以幸存样本、工作量或绘制代理替代。模拟器后段排队不足以支持更换渲染器或编译选型。
+
+**归因与入口。** 先确认安装包、测试包、实际编译状态、后台负载与执行分支。桌面新开（无附加参数、无恢复状态）与旧任务恢复、空库与非空库分列。优先按用户产物形态隔离首次类校验、编译、收缩和可调试性；不能把调试包与发布形态之差算成代码收益。说明消除的成本、用户少等的时间、如何排除同包波动和首用成本转移。固定矩阵不替代 Yamibo 持续滚动与刷新中滚动、混排连续翻页和 ESJ 已备、在途、未命中连续切章；逐项核对真实落点和副作用。
+
+Android 正式应用使用 R8 优化非调试构建，保留 JNI 入口与按名称构造的异常；调试和 online 维持可诊断形态。安装验证使用完整应用而非裁剪的试验宿主。收缩策略不替代同形态验收、功能回归或实体设备检查。
+
+**候选验收预算，非实测值。** 正式比较分位数时，先冻结对照与输入，再交替跑 baseline/candidate，每个核心场景每臂至少 30 次；P50、P95、样本数、失败数与字节一起报，接近边界或分布抖动时增加样本并报告范围。章间连续性再跑有长短章和图文混合的固定阅读序列；记录未命中/跳章，不只挑成功预取。
 
 | 使用场景（起止均按用户动作） | 建议目标（优网、Standard） | 防止“假快”的观测 |
 |---|---|---|
@@ -188,7 +196,7 @@
 |---|---|---|
 | **N0 基线与责任归因**，从 checkpoint 开始 | `app` 路由、`core/network`、Reader 的调试观测；用第五节同一旅程得到冷/热/竞争 waterfall、请求/体量与可读时刻。用障碍控制在途竞态，区别已完成缓存与真正接手。先回答最慢阶段及去掉一次等待能省多少。 | 无法定位的耗时写为 unknown；不据此换协议。基线已有目标内的场景只做无回退对照。不重复历史修复。 |
 | **N1 优先解决本地重开**，依赖 N0 | N1a：先比较普通 raw miss 与迁移后规范直查、一次读详情的双语义投影；显式下载用字节校验替代不必要的重复解码。N1b：普通缓存优先续读与显式离线分开，正文与 Reader 目录分别发布。N1c：仅当本地 waterfall 指向它们，才改配额索引、章节资源清单、Room/QuickJS 或分页。同步修订 [SOURCES](../architecture/SOURCES.md)、[READER](../architecture/READER.md) 和受影响 UI 契约。 | 迁移后同类 miss 不读无关正文；用 `FileHostNetworkCacheTest` / `QuotaFileStoreTest` 的多实例、满额、取消及重启场景验证；下载后续写入驱逐早期图片时不能报完成。正文先于被阻塞的非必需目录可读，目录返回能更新实际 Reader。存储与显示切片可独立回退；新索引可删后重建，不删正文、进度或旧数据。 |
-| **N2 前台接手预取**，依赖 N0，按普通章 → forum 接入 | `SourceRouteScopedOwners`、`ForumReaderRouteOwner` / `ForumReaderController`；先只改飞行中同目标接手，暂不调 600 ms。再用固定门槛与“剩余阅读时间 ≤ 近期取数+准备耗时+余量”的单章预测 A/B；样本不足用固定门槛，拖动/跳章、弱网/计费/省流、后台及不适用 profile 停止投机，显式阅读不受限。 | 请求在屏障处时点下一章只产生一次底层获取；转读别章/切账号时不发布晚结果、不污染进度。若固定门槛即可达标，不引入读速模型。可独立回退到只消费已完成预取。 |
+| **N2 前台接手预取**，依赖 N0，按普通章 → forum 接入 | `SourceRouteScopedOwners`、`ForumReaderRouteOwner` / `ForumReaderController`；按第四节的稳定窗口预取，支持飞行中同目标接手。拖动/跳章、弱网/计费/省流、后台及不适用 profile 停止投机，显式阅读不受限。 | 请求在屏障处时点下一章只产生一次底层获取；转读别章/切账号时不发布晚结果、不污染进度。若固定门槛即可达标，不引入读速模型。可独立回退到只消费已完成预取。 |
 | **N3 将优先级放到真正的瓶颈处**，依赖 N0、与 N2 联调 | `HostNetworkGateway` / SDK、媒体调度与 `UpdateCoordinator`/下载消费者。可见正文/用户指令优先，下一章与首屏图按截止时间，未展示图、自动更新在后；后台批次在章节/请求之间让出，不中断已发送的写事务。对照第三节 B/C，旧任务用有界公平性避免长期饿死。429 按 Retry-After/现有节流退让，未用新版能力的插件仍按其声明上限。 | 竞争场景前台尾延迟/拒绝率、后台最终取得进展、站点负载均符合预算才替换旧通道；无排队瓶颈则跳过并发扩张。若 C 胜出，在同一变更改协议/架构和旧锁测试；回退到 B 不改数据。 |
 | **N4 收敛缓存语义和容量**，依赖 N0，N1 确定用户动作语义 | `core/network`、`app` stores、`source:extension-manager`、协议及必要的三来源 producer。先确认站点实际是否提供验证器，以及 raw 命中占比；针对可缓存 legacy 文本对照标准 HTTP Cache 与“小型 last-good + normalized”。新增格式记录表示身份/元数据；未知旧条目不可当新鲜确认，按需转入、原子写新，保留有所有者证明的离线归一化数据。配额下优先回收可重取的投机/原始数据，明确保存的内容按原产品生命周期；统计同响应双写和写放大。 | 有验证器的 200→304 不重传 body，变更 200 正确换内容、无验证器正常开书；错误/变体/换账号不串；旧 HXP/缓存重入不用清数据。若大部分来源 network-only 且此层收益小，关闭新增 raw 缓存试验而不影响 N1/N2。 |
 | **N5 传输挑战者**，仅 N0–N4 后冷开仍由网络支配 | `core/network` 先对比同版 OkHttp 下的地址选择、连接复用/H2；有 H3 端点才在单一只读实验入口比较 HttpEngine/Cronet。在同证书、同网络、同正文、同缓存和连接温度下记录实际协议、包体、首连、TTFB、CPU 与失败率；API 29/无 GMS 单列。 | 只有新引擎在真实可用设备范围改善端到端 P95 **至少 15%**、没有新增坏路径且值得维护，才提替换 ADR/版本锁/校验/许可；否则删除试验。若新栈全面胜出，允许替换而非永久双栈。 |

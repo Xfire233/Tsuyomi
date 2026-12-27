@@ -21,6 +21,10 @@ import androidx.compose.ui.test.DeviceConfigurationOverride
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.ForcedSize
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertHasClickAction
+import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.assertWidthIsAtLeast
+import androidx.compose.ui.test.assertHasNoClickAction
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.isDisplayed
 import androidx.compose.ui.test.hasText
@@ -96,6 +100,417 @@ import org.tsuyomi.shared.sourcecontract.ReaderDocumentPresentation
 @OptIn(ExperimentalTestApi::class)
 class ReaderRichContentInstrumentedTest {
     @get:Rule val composeRule = createComposeRule()
+    @Test
+    fun repeatedScrollCommandsCommitEachMeasuredLineBeforeAdvancing() {
+        val doc = document(listOf(ReaderBlock.Paragraph("body", "A measured reader line.\n".repeat(280))))
+        val writes = mutableListOf<Int>()
+        composeRule.setContent { ReaderTestTheme {
+            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(420.dp, 720.dp))) {
+                TestReader(doc, requestedFlow = "scroll", onLocatorChanged = { writes += requireNotNull(it.characterOffset) })
+            }
+        } }
+        composeRule.onNodeWithTag("reader-content-surface").performKeyInput {
+            keyDown(Key.VolumeDown); keyUp(Key.VolumeDown)
+            keyDown(Key.PageDown); keyUp(Key.PageDown)
+            keyDown(Key.PageUp); keyUp(Key.PageUp)
+        }
+        composeRule.waitUntil { writes.size >= 3 }
+        composeRule.runOnIdle {
+            assertEquals(3, writes.size)
+            assertTrue(writes.first() > 0 && writes[1] > writes.first())
+            assertEquals(writes.first(), writes.last())
+        }
+    }
+
+    @Test
+    fun scrollEdgeKeysKeepTheReverseTurnQueuedUntilTheNextChapterMounts() {
+        val book = BookIdentity.Remote("org.tsuyomi.fixture", "edge-keys")
+        fun chapter(id: String) = ReaderDocument(DocumentIdentity(book, id), id,
+            listOf(ReaderBlock.Paragraph("body-$id", "Body of $id")),
+            kind = org.tsuyomi.shared.sourcecontract.ReaderDocumentKind.CHAPTER)
+        val first = chapter("first")
+        val second = chapter("second")
+        val targets = listOf(ReaderNavigationTarget("first", "First"), ReaderNavigationTarget("second", "Second"))
+        val active = mutableStateOf(first)
+        val anchor = ReaderReturnAnchorState()
+        val events = mutableListOf<String>()
+        composeRule.setContent { ReaderTestTheme {
+            TestReader(active.value, requestedFlow = "scroll", returnAnchorState = anchor, navigationTargets = targets,
+                onSelectAdjacentContent = { target, end -> events += "request:${target.contentId}:$end" },
+                onMountedLocator = { locator, _ -> events += "mount:${locator.document.contentId}" },
+                onLocatorChanged = { events += "unexpected scroll" })
+        } }
+        composeRule.onNodeWithText("Body of first").assertIsDisplayed()
+        composeRule.onNodeWithTag("reader-content-surface").performKeyInput {
+            keyDown(Key.PageDown); keyUp(Key.PageDown)
+            keyDown(Key.PageUp); keyUp(Key.PageUp)
+        }
+        composeRule.runOnIdle {
+            assertEquals(listOf("mount:first", "request:second:false"), events)
+            assertEquals(2, anchor.commands.size)
+            active.value = second
+        }
+        composeRule.onNodeWithText("Body of second").assertIsDisplayed()
+        composeRule.runOnIdle {
+            assertEquals(listOf("mount:first", "request:second:false", "mount:second", "request:first:true"), events)
+            assertEquals(1, anchor.commands.size)
+            active.value = first
+        }
+        composeRule.onNodeWithText("Body of first").assertIsDisplayed()
+        composeRule.runOnIdle {
+            assertEquals(listOf("mount:first", "request:second:false", "mount:second", "request:first:true", "mount:first"), events)
+            assertEquals(0, anchor.commands.size)
+        }
+    }
+
+    @Test
+    fun distantRubyRowsDoNotMaterializeBeforeTheAddressedWindow() {
+        val layered = List(10) { ReaderSpan(0, 1, ReaderInlineKind.Ruby("reading")) }
+        val doc = document((0 until 50).map { index ->
+            if (index == 25) ReaderBlock.Paragraph("plain", "A measured reader line.\n".repeat(160))
+            else if (index % 2 == 0) ReaderBlock.Paragraph("ruby-$index", "字", layered)
+            else ReaderBlock.Table("row-$index", listOf(ReaderTableRow(listOf(ReaderTableCell("字", spans = layered)))))
+        })
+        val measured = AtomicReference<ReaderPageLayout>()
+        composeRule.setContent { ReaderTestTheme {
+            val items = rememberReaderLayoutItems(doc).items
+            val layout = rememberReaderPageLayout(doc, items, emptyMap(), ReaderSettingsUiState(),
+                IntSize(720, 640), false, true)
+            SideEffect { measured.set(layout) }
+        } }
+        composeRule.runOnIdle {
+            val layout = measured.get()
+            val window = requireNotNull(layout.window)
+            val middle = window.resolve(layout.itemIndexFor(25, 100), 100)
+            assertEquals(25, middle.first.startBlockIndex)
+            assertEquals(0, window.preparedRubyCount)
+            val target = window.resolve(layout.itemIndexFor(30, 0), 0)
+            assertEquals(30, target.first.startBlockIndex)
+            assertTrue(target.first.segments.first().projectedItem?.richText?.rubies?.isNotEmpty() == true)
+            assertTrue(window.preparedRubyCount in 1..8)
+            val next = requireNotNull(window.adjacent(target, 1))
+            window.trimMemory()
+            assertEquals(0, window.preparedRubyCount)
+            val previous = requireNotNull(window.adjacent(next, -1))
+            assertEquals(next.start, previous.end)
+            assertTrue(previous.start < previous.end)
+        }
+    }
+
+    @Test
+    fun unmountedImageAtChapterEndCannotReportCompletionUntilPixelsMount() {
+        val image = ReaderBlock.Image("only", ReaderResourceRef.RemoteHttps("https://reader.example/only.png"),
+            "Only illustration", 100, 180)
+        val doc = ReaderDocument(DocumentIdentity(BookIdentity.Remote("org.tsuyomi.fixture", "image-only"), "chapter"),
+            "Only image", listOf(ReaderBlock.Post("post", "9004", authorId = "author", blocks = listOf(image))),
+            kind = org.tsuyomi.shared.sourcecontract.ReaderDocumentKind.CHAPTER)
+        val states = mutableStateOf<Map<String, CoverUiState>>(emptyMap())
+        val completed = mutableListOf<String>()
+        val mounted = mutableListOf<ReaderLocator>()
+        composeRule.setContent { ReaderTestTheme {
+            TestReader(doc, imageStates = states.value, showPostHeaders = false, onChapterCompleted = { completed += it },
+                onMountedLocator = { locator, _ -> mounted += locator },
+                adjacentNavigation = ReaderAdjacentNavigation(false, true) { _, _ -> })
+        } }
+        composeRule.onNodeWithText("下一章").performClick()
+        composeRule.runOnIdle {
+            assertTrue(mounted.isEmpty() && completed.isEmpty())
+            states.value = mapOf(image.blockId to CoverUiState.Failed(CoverFailureReason.DECODE_FAILED, FallbackSpec("Art", null)))
+        }
+        composeRule.onNodeWithText("下一章").performClick()
+        composeRule.runOnIdle {
+            assertTrue(mounted.isEmpty() && completed.isEmpty())
+            states.value = mapOf(image.blockId to CoverUiState.Ready(Bitmap.createBitmap(100, 180, Bitmap.Config.ARGB_8888)))
+        }
+        composeRule.waitUntil { mounted.isNotEmpty() }
+        composeRule.onNodeWithText("下一章").performClick()
+        composeRule.runOnIdle { assertEquals(listOf("chapter"), completed) }
+    }
+
+    @Test
+    fun narrowFailedImageKeepsIndependentRetryAndFullscreenTargets() {
+        val image = ReaderBlock.Image("small", ReaderResourceRef.RemoteHttps("https://reader.example/fail.png"),
+            "Narrow art", 80, 900)
+        val doc = document(listOf(ReaderBlock.Paragraph("intro", "Before"), image))
+        val origin = ReaderDocumentSession(doc, null, ReaderPresentation.PAGED).navigateToBlock(1).locator
+        composeRule.setContent { ReaderTestTheme {
+            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(92.dp, 420.dp))) {
+                TestReader(doc, restoredLocator = origin, imageStates = mapOf("small" to
+                    CoverUiState.Failed(CoverFailureReason.NETWORK, FallbackSpec("Narrow art", null))))
+            }
+        } }
+        val retry = composeRule.onNodeWithContentDescription("重试图片").assertWidthIsAtLeast(48.dp)
+            .assertHeightIsAtLeast(48.dp).assertHasClickAction().fetchSemanticsNode().boundsInRoot
+        val open = composeRule.onNodeWithContentDescription("全屏查看插图 1").assertWidthIsAtLeast(48.dp)
+            .assertHeightIsAtLeast(48.dp).assertHasClickAction().fetchSemanticsNode().boundsInRoot
+        assertTrue(retry.bottom <= open.top)
+    }
+
+    @Test
+    fun shortNarrowImageUsesMarginsBeforeAllowingScrollableOverflow() {
+        val image = ReaderBlock.Image("narrow", ReaderResourceRef.RemoteHttps("https://reader.example/tall.png"),
+            "Tall art", 80, 900)
+        val doc = document(listOf(image, ReaderBlock.Paragraph("after", "Following prose")))
+        val fitted = AtomicReference<ReaderPageLayout>()
+        val tiny = AtomicReference<ReaderPageLayout>()
+        val minimum = AtomicInteger()
+        composeRule.setContent { ReaderTestTheme {
+            val items = rememberReaderLayoutItems(doc).items
+            val density = LocalDensity.current
+            val side = with(density) { 48.dp.roundToPx() }
+            val width = with(density) { 92.dp.roundToPx() }
+            val shortHeight = with(density) { 108.dp.roundToPx() }
+            val settings = ReaderSettingsUiState(verticalMargin = 24f)
+            val shortLayout = rememberReaderPageLayout(doc, items, emptyMap(), settings, IntSize(width, shortHeight), false, true)
+            val tinyLayout = rememberReaderPageLayout(doc, items, emptyMap(), settings, IntSize(width, side), false, true)
+            SideEffect {
+                minimum.set(2 * side + 1)
+                fitted.set(shortLayout)
+                tiny.set(tinyLayout)
+            }
+        } }
+        composeRule.runOnIdle {
+            val fit = fitted.get().pages.first().segments.first()
+            assertTrue(fit.measuredHeightPx >= minimum.get() && !fit.oversized)
+            assertEquals(0.dp, tiny.get().marginVertical)
+            val overflow = tiny.get().pages.first().segments.single()
+            assertTrue(overflow.measuredHeightPx >= minimum.get() && overflow.oversized)
+            assertEquals(1, tiny.get().pages[1].startBlockIndex)
+        }
+    }
+
+    @Test
+    fun incompleteDualSeekCommitsAddressedSecondImageOnlyAfterRetry() {
+        val image = ReaderBlock.Image("second", ReaderResourceRef.RemoteHttps("https://reader.example/second.png"),
+            "Figure ".repeat(90), 100, 1500)
+        val doc = document(listOf(ReaderBlock.Paragraph("first", "First side"), image,
+            ReaderBlock.Paragraph("tail", "unmeasured line\n".repeat(800))))
+        val expected = ReaderDocumentSession(doc, null, ReaderPresentation.DUAL_PAGE).chapterTarget(2)
+        assertEquals(1, expected.first)
+        val states = mutableStateOf<Map<String, CoverUiState>>(emptyMap())
+        val writes = mutableListOf<ReaderLocator>()
+        val retries = mutableListOf<String>()
+        composeRule.mainClock.autoAdvance = false
+        try {
+            composeRule.setContent { ReaderTestTheme {
+                DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(840.dp, 680.dp))) {
+                    TestReader(doc, requestedFlow = "dual", imageStates = states.value,
+                        onLocatorChanged = { writes += it }, onRetryImage = { retries += it.blockId })
+                }
+            } }
+            composeRule.mainClock.advanceTimeBy(160)
+            composeRule.onNodeWithText("First side").assertIsDisplayed()
+            composeRule.onNodeWithTag("reader-chapter-progress-slider")
+                .performSemanticsAction(SemanticsActions.SetProgress) { it(2f) }
+            composeRule.mainClock.advanceTimeBy(64)
+            composeRule.runOnIdle {
+                assertTrue(writes.isEmpty())
+                states.value = mapOf("second" to CoverUiState.Failed(CoverFailureReason.NETWORK, FallbackSpec("image", null)))
+            }
+            composeRule.mainClock.advanceTimeBy(96)
+            composeRule.onNodeWithTag("reader-target-retry").performSemanticsAction(SemanticsActions.OnClick) { it() }
+            composeRule.runOnIdle {
+                assertEquals(listOf("second"), retries)
+                assertTrue(writes.isEmpty())
+                states.value = mapOf("second" to CoverUiState.Ready(Bitmap.createBitmap(100, 1500, Bitmap.Config.ARGB_8888)))
+            }
+            composeRule.mainClock.advanceTimeBy(96)
+            composeRule.runOnIdle {
+                assertEquals("second", writes.single().blockId)
+                assertEquals(expected.second, writes.single().characterOffset)
+            }
+        } finally {
+            composeRule.mainClock.autoAdvance = true
+        }
+    }
+
+    @Test
+    fun adjacentTurnsAreNotAppliedToAnOriginOrPlaceholderAndFailureRetiresOnlyTheTail() {
+        val anchor = ReaderReturnAnchorState()
+        val session = ReaderDocumentSession(document(listOf(ReaderBlock.Paragraph("first", "origin"),
+            ReaderBlock.Paragraph("next", "destination"))), null, ReaderPresentation.PAGED)
+        val origin = session.navigateToBlock(0).locator
+        val destination = session.navigateToBlock(1).locator
+        anchor.commitInternalJump(origin, destination)
+        repeat(2) { anchor.ordinaryAdvance() }
+        var matched = false
+        anchor.beginAdjacent(Any(), true)
+        val staleRetry = requireNotNull(anchor.captureAdjacentRetry { matched })
+        anchor.navigationFailed()
+        staleRetry()
+        anchor.navigationMounted(origin)
+        assertEquals(origin, anchor.anchor)
+        matched = true
+        val source = Any()
+        anchor.beginAdjacent(source, true, anchor.commands.turn(1))
+        anchor.commands.turn(1)
+        anchor.commands.turn(-1)
+        val retry = requireNotNull(anchor.captureAdjacentRetry { matched })
+        anchor.navigationFailed()
+        assertEquals(2, anchor.unfinishedTurns)
+        assertEquals(origin, anchor.anchor)
+        assertEquals(null, anchor.pendingHead)
+        assertEquals(null, anchor.adjacentFrom)
+        retry()
+        assertTrue(anchor.adjacentFrom === source)
+        assertEquals(null, anchor.pendingHead)
+        assertEquals(0, anchor.unfinishedTurns)
+        assertEquals(origin, anchor.anchor)
+        val next = anchor.commands.turn(-1)
+        anchor.navigationMounted(destination)
+        assertEquals(null, anchor.anchor)
+        assertEquals(next, anchor.pendingHead)
+    }
+
+    @Test
+    fun longReplyHeaderIsTraversableButOnlyTheFirstImageAndButtonAreOneCanonicalLanding() {
+        val image = ReaderBlock.Image("nested", ReaderResourceRef.RemoteHttps("https://forum.example/nested.png"),
+            "Inside reply", 60, 1200)
+        val author = "AuthorName ".repeat(80)
+        val doc = document(listOf(ReaderBlock.Post("post", "306", authorName = author, floor = 306, replyToPostId = "305",
+            blocks = listOf(image))))
+        val measured = AtomicReference<ReaderPageLayout>()
+        composeRule.setContent { ReaderTestTheme {
+            val items = rememberReaderLayoutItems(doc).items
+            val viewport = with(LocalDensity.current) { IntSize(320.dp.roundToPx(), 200.dp.roundToPx()) }
+            val layout = rememberReaderPageLayout(doc, items, emptyMap(), ReaderSettingsUiState(), viewport, false, true)
+            SideEffect { measured.set(layout) }
+        } }
+        composeRule.runOnIdle {
+            val layout = measured.get()
+            val window = requireNotNull(layout.window)
+            var spread = window.resolve(layout.itemIndexFor(0, 0, includeLeadingDecoration = true), 0)
+            assertTrue(!spread.first.hasCanonicalContent)
+            val header = StringBuilder()
+            var pictures = 0
+            while (true) {
+                spread.first.segments.forEach { segment ->
+                    val item = layout.items[segment.itemIndex]
+                    if (item.postHeader) header.append(requireNotNull(item.richText).accessibleText(
+                        segment.startCharacterIndex, segment.endCharacterIndex))
+                    if (item.block == image) {
+                        assertTrue(spread.first.hasCanonicalContent)
+                        assertEquals(0, segment.startCodePointOffset)
+                        pictures++
+                    }
+                }
+                if (window.atEnd(spread)) break
+                val next = requireNotNull(window.adjacent(spread, 1))
+                assertEquals(spread.end, next.start)
+                assertTrue(next.end > next.start)
+                spread = next
+            }
+            assertTrue(header.toString().startsWith(author))
+            assertEquals(1, pictures)
+        }
+    }
+
+    @Test
+    fun chapterMiddleWindowStitchesNativeLinesInBothDirectionsWithoutCountingThePrefix() {
+        val text = "𠮷野家に行った。自然な改行を測る。".repeat(200)
+        val doc = document((0..69).map { ReaderBlock.Paragraph("p-$it", if (it == 49) text else "Block $it") })
+        val measured = AtomicReference<ReaderPageLayout>()
+        composeRule.setContent { ReaderTestTheme {
+            val items = rememberReaderLayoutItems(doc).items
+            val layout = rememberReaderPageLayout(doc, items, emptyMap(), ReaderSettingsUiState(),
+                IntSize(800, 680), dual = true, enabled = true)
+            SideEffect { measured.set(layout) }
+        } }
+        composeRule.runOnIdle {
+            val layout = measured.get()
+            val window = requireNotNull(layout.window)
+            val anchor = text.codePointCount(0, text.length) / 2
+            val spread = window.resolve(layout.itemIndexFor(49, anchor), anchor)
+            assertEquals(null, window.number(spread))
+            assertEquals(0, window.count)
+            val before = requireNotNull(window.adjacent(spread, -1))
+            val after = requireNotNull(window.adjacent(spread, 1))
+            assertEquals(spread.start, before.end)
+            assertEquals(spread.end, after.start)
+            val segments = (before.pages + spread.pages + after.pages).flatMap { it.segments }
+            val actual = segments.joinToString("") { segment ->
+                requireNotNull(layout.items[segment.itemIndex].richText)
+                    .accessibleText(segment.startCharacterIndex, segment.endCharacterIndex)
+            }
+            val start = text.offsetByCodePoints(0, segments.first().startCodePointOffset)
+            assertEquals(text.substring(start, start + actual.length), actual)
+            assertTrue(spread.first.startCodePointOffset <= anchor && anchor < after.first.startCodePointOffset)
+            window.pin(before, spread)
+            assertEquals(spread, window.adjacent(before, 1))
+            window.trimMemory()
+            val rebuilt = requireNotNull(window.adjacent(spread, -1))
+            assertEquals(before.start, rebuilt.start)
+            assertEquals(spread.start, rebuilt.end)
+            assertEquals(after.end, requireNotNull(window.adjacent(spread, 1)).end)
+        }
+    }
+
+    @Test
+    fun distantSeekRetainsShortLeadingBlockAcrossTrimInSingleAndDualWindows() {
+        val doc = document((0..39).map { ReaderBlock.Paragraph("prefix-$it", "Prefix") } + listOf(
+            ReaderBlock.Paragraph("b", "B"), ReaderBlock.Paragraph("c", "C"),
+            ReaderBlock.Image("d", ReaderResourceRef.RemoteHttps("https://reader.example/d.png"), "D", 100, 4000),
+            ReaderBlock.Image("e", ReaderResourceRef.RemoteHttps("https://reader.example/e.png"), "E", 100, 4000),
+        ))
+        val windows = AtomicReference<List<ReaderPageLayout>>()
+        composeRule.setContent { ReaderTestTheme {
+            val items = rememberReaderLayoutItems(doc).items
+            val single = rememberReaderPageLayout(doc, items, emptyMap(), ReaderSettingsUiState(),
+                IntSize(800, 900), dual = false, enabled = true)
+            val dual = rememberReaderPageLayout(doc, items, emptyMap(), ReaderSettingsUiState(),
+                IntSize(1600, 900), dual = true, enabled = true)
+            SideEffect { windows.set(listOf(single, dual)) }
+        } }
+        composeRule.runOnIdle {
+            for (layout in windows.get()) {
+                val window = requireNotNull(layout.window)
+                val b = layout.itemIndexFor(40, 0)
+                val c = layout.itemIndexFor(41, 0)
+                assertTrue(window.resolve(b, 0).first.segments.any { it.itemIndex == c })
+                val sought = window.resolve(c, 0)
+                assertEquals(41, sought.first.startBlockIndex)
+                val next = requireNotNull(window.adjacent(sought, 1))
+                window.pin(next, sought)
+                window.trimMemory()
+                window.finish()
+                val rebuilt = requireNotNull(window.adjacent(next, -1))
+                assertEquals(sought.start, rebuilt.start)
+                assertEquals(next.start, rebuilt.end)
+                assertEquals(sought.pages.map { it.startBlockIndex }, rebuilt.pages.map { it.startBlockIndex })
+            }
+        }
+    }
+
+    @Test
+    fun dualMountWaitsForExplicitImageNotReadableNeighbourAndPaintCannotMoveTheSpread() {
+        val art = ReaderBlock.Image("art", ReaderResourceRef.RemoteHttps("https://reader.example/dual.png"),
+            "Dual artwork", 100, 800)
+        val doc = document(listOf(ReaderBlock.Paragraph("first", "Measured neighbour"), art))
+        val origin = ReaderDocumentSession(doc, null, ReaderPresentation.DUAL_PAGE).navigateToBlock(1).locator
+        val images = mutableStateOf<Map<String, CoverUiState>>(emptyMap())
+        val observed = mutableListOf<ReaderLocator>()
+        val writes = mutableListOf<ReaderLocator>()
+        composeRule.setContent { ReaderTestTheme {
+            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(840.dp, 680.dp))) {
+                TestReader(doc, requestedFlow = "dual", restoredLocator = origin, imageStates = images.value,
+                    onMountedLocator = { locator, _ -> observed += locator }, onLocatorChanged = { writes += it })
+            }
+        } }
+        val entry = composeRule.onNodeWithContentDescription("全屏查看插图 1")
+        val slot = entry.assertHeightIsAtLeast(48.dp).fetchSemanticsNode().boundsInRoot
+        composeRule.runOnIdle {
+            assertTrue(observed.isEmpty())
+            images.value = mapOf("art" to CoverUiState.Ready(Bitmap.createBitmap(420, 60, Bitmap.Config.ARGB_8888)))
+        }
+        composeRule.waitUntil { observed.isNotEmpty() }
+        assertEquals(slot, entry.fetchSemanticsNode().boundsInRoot)
+        composeRule.onNodeWithText("Measured neighbour").assertIsDisplayed()
+        composeRule.runOnIdle {
+            assertEquals(origin.bookmarkPositionKey(), observed.single().bookmarkPositionKey())
+            assertTrue(writes.isEmpty())
+        }
+    }
+
     @Test
     fun segmentedFixedAppendKeepsCanonicalLocatorAndDisplaysCrossSpineDualPair() {
         val identity = DocumentIdentity(BookIdentity.Local("00000000-0000-4000-8000-000000000001"), "epub:0:fixed", "fixed-revision")
@@ -268,7 +683,7 @@ class ReaderRichContentInstrumentedTest {
                                 composeRule.mainClock.autoAdvance = false
                                 content.performTouchInput { up() }
                                 composeRule.mainClock.advanceTimeByFrame()
-                                composeRule.runOnIdle { assertEquals(null, committed.get()) }
+                                composeRule.runOnIdle { assertEquals(origin.blockId, committed.get().blockId) }
                             }
                             // Accessibility/keyboard activation interrupts the still-held pointer;
                             // a second injected touch click would reuse pointer 0's active gesture.
@@ -281,14 +696,19 @@ class ReaderRichContentInstrumentedTest {
                         composeRule.waitForIdle()
                         pressBack()
                         composeRule.waitForIdle()
-                        composeRule.onNodeWithContentDescription("Window page 1").assertIsDisplayed()
-                        composeRule.onNodeWithContentDescription("Window page 2").assertDoesNotExist()
+                        val landed = if (released) origin else prefix
+                        composeRule.onNodeWithContentDescription(if (released) "Window page 2" else "Window page 1").assertIsDisplayed()
+                        composeRule.onNodeWithContentDescription(if (released) "Window page 1" else "Window page 2").assertDoesNotExist()
                         val restingColumn = composeRule.onNodeWithTag("reader-page-column-0").fetchSemanticsNode()
                         assertEquals("Dismissed $sheet must not retain a drag offset (released=$released)",
                             content.fetchSemanticsNode().boundsInRoot, restingColumn.boundsInRoot)
-                        composeRule.runOnIdle { assertEquals(null, committed.get()) }
+                        composeRule.runOnIdle { assertEquals(if (released) origin.blockId else null, committed.get()?.blockId) }
                         composeRule.onNodeWithContentDescription("添加书签").performClick()
-                        composeRule.runOnIdle { assertEquals(prefix.blockId, captured.get().blockId) }
+                        composeRule.runOnIdle { assertEquals(landed.blockId, captured.get().blockId) }
+                        if (released) {
+                            content.performTouchInput { click(Offset(width * 0.15f, centerY)) }
+                            composeRule.onNodeWithContentDescription("Window page 1").assertIsDisplayed()
+                        }
                     }
                 }
             }
@@ -347,6 +767,223 @@ class ReaderRichContentInstrumentedTest {
 
 
     @Test
+    fun visibleIllustrationLetterboxAndLoadingSlotPageAtUpButOldImageTapCannotCrossOwners() {
+        val image = ReaderBlock.Image("wide-slot", ReaderResourceRef.RemoteHttps("https://reader.example/square.png"),
+            "Square art", 200, 200)
+        val mixed = ReaderDocument(DocumentIdentity(BookIdentity.Remote("org.tsuyomi.fixture", "gallery-book"), "chapter", "r1"),
+            "A mixed chapter", listOf(image, ReaderBlock.Paragraph("text", "Body after picture. ".repeat(400))))
+        val states = mutableStateOf<Map<String, CoverUiState>>(mapOf(image.blockId to
+            CoverUiState.Ready(Bitmap.createBitmap(200, 200, Bitmap.Config.ARGB_8888))))
+        val generation = mutableStateOf(0L)
+        val writes = mutableListOf<ReaderLocator>()
+        composeRule.setContent { ReaderTestTheme {
+            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(840.dp, 680.dp))) {
+                TestReader(mixed, imageStates = states.value, restorationGeneration = generation.value,
+                    onLocatorChanged = { writes += it })
+            }
+        } }
+        val canvas = composeRule.onNodeWithTag("reader-content-surface")
+        val picture = composeRule.onNodeWithContentDescription("Square art")
+        val bounds = picture.fetchSemanticsNode().boundsInRoot
+        assertTrue(bounds.width > bounds.height)
+        composeRule.mainClock.autoAdvance = false
+        try {
+            picture.performTouchInput { click(Offset(width - 2f, centerY)) }
+            composeRule.runOnIdle { assertEquals("text", writes.single().blockId); generation.value++ }
+            composeRule.mainClock.advanceTimeBy(400)
+            picture.performTouchInput { down(Offset(width * 0.75f, centerY)) }
+            composeRule.runOnIdle { generation.value++ }
+            composeRule.mainClock.advanceTimeBy(400)
+            canvas.performTouchInput { up() }
+            composeRule.runOnIdle { assertEquals(1, writes.size); states.value = emptyMap() }
+            composeRule.mainClock.advanceTimeByFrame()
+            canvas.performTouchInput { click(Offset(width * 0.75f, centerY)) }
+            composeRule.runOnIdle { assertEquals(2, writes.size) }
+        } finally {
+            composeRule.mainClock.autoAdvance = true
+        }
+        composeRule.onNodeWithTag("reader-illustration-gallery").assertDoesNotExist()
+    }
+
+    @Test
+    fun illustrationAndReplyAtUpDoNotArbitrateAcrossPresses() {
+        val image = ReaderBlock.Image("e7", ReaderResourceRef.RemoteHttps("https://reader.example/e7.png"),
+            "Artwork", 100, 400)
+        val post = ReaderBlock.Post("post", "102", authorName = "Author", floor = 2, replyToPostId = "101",
+            blocks = listOf(ReaderBlock.Paragraph("prose", "Body")))
+        val doc = ReaderDocument(DocumentIdentity(BookIdentity.Remote("org.tsuyomi.fixture", "e7"), "chapter"),
+            "E7", listOf(image, post))
+        val generation = mutableStateOf(0L)
+        val onlyReply = mutableStateOf(false)
+        val bitmap = mutableStateOf(Bitmap.createBitmap(100, 400, Bitmap.Config.ARGB_8888))
+        val events = mutableListOf<String>()
+        composeRule.setContent { ReaderTestTheme(environment(DisplayProfile.STANDARD).copy(motionPolicy = MotionPolicy.INSTANT)) {
+            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(420.dp, 720.dp))) {
+                TestReader(if (onlyReply.value) doc.copy(blocks = listOf(post)) else doc,
+                    restorationGeneration = generation.value, imageStates = mapOf("e7" to CoverUiState.Ready(bitmap.value)),
+                    onLocatorChanged = { events += "turn:${it.blockId}" }, onSelectPost = { events += "reply:$it" })
+            }
+        } }
+        val picture = composeRule.onNodeWithContentDescription("Artwork")
+        val reply = composeRule.onNodeWithText("回复 101")
+        picture.performTouchInput { click(center) }
+        composeRule.onNodeWithTag("reader-top-chrome").assertDoesNotExist()
+        repeat(8) { repetition ->
+            val arm = repetition % 4
+            composeRule.runOnIdle { generation.value++; onlyReply.value = arm == 3; events.clear() }
+            composeRule.waitForIdle()
+            composeRule.mainClock.autoAdvance = false
+            try {
+                if (arm != 3) {
+                    // The explicit reference in the next header lies in this same physical strip.
+                    picture.assertHasNoClickAction().performTouchInput { click(Offset(width * 0.85f, 24.dp.toPx())) }
+                    composeRule.runOnIdle {
+                        assertEquals(listOf("turn:102"), events)
+                        if (arm == 1) bitmap.value = Bitmap.createBitmap(100, 400, Bitmap.Config.ARGB_8888)
+                    }
+                    composeRule.mainClock.advanceTimeBy(64)
+                }
+                if (arm >= 2) {
+                    reply.assertHasClickAction().performTouchInput { click(center) }
+                }
+                composeRule.mainClock.advanceTimeBy(400)
+                composeRule.runOnIdle {
+                    assertEquals(when (arm) {
+                        2 -> listOf("turn:102", "reply:101")
+                        3 -> listOf("reply:101")
+                        else -> listOf("turn:102")
+                    }, events)
+                }
+            } finally {
+                composeRule.mainClock.autoAdvance = true
+            }
+        }
+    }
+
+    @Test
+    fun blockedImageTapQueuesReleasedSwipesButNotCancellationAndFailureDropsFollowers() {
+        val images = (0..3).map { ReaderBlock.Image("page-$it",
+            ReaderResourceRef.RemoteHttps("https://reader.example/$it.png"), "Art $it", 100, 400) }
+        val doc = ReaderDocument(DocumentIdentity(BookIdentity.Remote("org.tsuyomi.fixture", "swipes"), "chapter"),
+            "Image chapter", images)
+        val ready = CoverUiState.Ready(Bitmap.createBitmap(100, 400, Bitmap.Config.ARGB_8888))
+        val states = mutableStateOf<Map<String, CoverUiState>>(mapOf("page-0" to ready, "page-2" to ready))
+        val writes = mutableListOf<ReaderLocator>()
+        composeRule.setContent { ReaderTestTheme {
+            TestReader(doc, imageStates = states.value, onLocatorChanged = { writes += it })
+        } }
+        val canvas = composeRule.onNodeWithTag("reader-content-surface")
+        canvas.performTouchInput {
+            click(Offset(width * 0.85f, centerY))
+            down(Offset(width * 0.8f, centerY))
+            moveTo(Offset(width * 0.2f, centerY))
+            cancel()
+            swipeLeft()
+            down(Offset(width * 0.2f, centerY))
+            moveTo(Offset(width * 0.8f, centerY))
+            up()
+        }
+        composeRule.onNodeWithContentDescription("Art 0").assertIsDisplayed()
+        composeRule.runOnIdle { assertTrue(writes.isEmpty()); states.value += "page-1" to ready }
+        composeRule.waitUntil { writes.size == 3 }
+        composeRule.onNodeWithContentDescription("Art 1").assertIsDisplayed()
+        composeRule.runOnIdle { assertEquals(listOf("page-1", "page-2", "page-1"), writes.map { it.blockId }) }
+        canvas.performTouchInput {
+            click(Offset(width * 0.85f, centerY))
+            click(Offset(width * 0.85f, centerY))
+            down(Offset(width * 0.2f, centerY))
+            moveTo(Offset(width * 0.8f, centerY))
+            up()
+        }
+        composeRule.runOnIdle { states.value += "page-3" to CoverUiState.Failed(CoverFailureReason.NETWORK, FallbackSpec("Art 3", null)) }
+        composeRule.onNodeWithContentDescription("Art 2").assertIsDisplayed()
+        composeRule.onNodeWithText("另有 1 次操作未执行").assertIsDisplayed()
+        composeRule.runOnIdle {
+            assertEquals(listOf("page-1", "page-2", "page-1", "page-2"), writes.map { it.blockId })
+            assertEquals(2, ReaderDocumentSession(doc, writes.last(), ReaderPresentation.PAGED).position.blockIndex)
+        }
+    }
+
+    @Test
+    fun imageStopHoldsOriginUntilReadyThenDrainsOrderedTurnsAndRetryDoesNotReplayDependents() {
+        val images = (0..3).map { ReaderBlock.Image("page-$it", ReaderResourceRef.RemoteHttps("https://reader.example/$it.png"),
+            "Art $it", 100, 400) }
+        val doc = ReaderDocument(DocumentIdentity(BookIdentity.Remote("org.tsuyomi.fixture", "ordered"), "chapter"),
+            "Image chapter", images)
+        val ready = CoverUiState.Ready(Bitmap.createBitmap(100, 400, Bitmap.Config.ARGB_8888))
+        val states = mutableStateOf<Map<String, CoverUiState>>(mapOf("page-0" to ready, "page-2" to ready))
+        val writes = mutableListOf<ReaderLocator>()
+        val retries = mutableListOf<String>()
+        composeRule.setContent { ReaderTestTheme {
+            TestReader(doc, imageStates = states.value, onLocatorChanged = { writes += it },
+                onRetryImage = { retries += it.blockId })
+        } }
+        val canvas = composeRule.onNodeWithTag("reader-content-surface")
+        canvas.performTouchInput {
+            doubleClick(Offset(width * 0.85f, centerY))
+            click(Offset(width * 0.15f, centerY))
+        }
+        composeRule.onNodeWithContentDescription("Art 0").assertIsDisplayed()
+        composeRule.runOnIdle { assertTrue(writes.isEmpty()); states.value += "page-1" to ready }
+        composeRule.waitUntil { writes.size == 3 }
+        composeRule.onNodeWithContentDescription("Art 1").assertIsDisplayed()
+        composeRule.runOnIdle { assertEquals(listOf("page-1", "page-2", "page-1"), writes.map { it.blockId }) }
+        val slider = composeRule.onNodeWithTag("reader-chapter-progress-slider")
+        slider.performTouchInput { click(Offset(width - 1f, centerY)) }
+        canvas.performTouchInput { click(Offset(width * 0.15f, centerY)) }
+        composeRule.runOnIdle { states.value += "page-3" to CoverUiState.Failed(CoverFailureReason.NETWORK, FallbackSpec("Art 3", null)) }
+        composeRule.onNodeWithContentDescription("Art 1").assertIsDisplayed()
+        composeRule.onNodeWithText("另有 1 次操作未执行").assertIsDisplayed()
+        composeRule.onNodeWithTag("reader-target-retry").performClick()
+        composeRule.runOnIdle {
+            assertEquals(3, writes.size)
+            assertEquals(listOf("page-3"), retries)
+            states.value += "page-3" to ready
+        }
+        composeRule.waitUntil { writes.size == 4 }
+        composeRule.onNodeWithContentDescription("Art 3").assertIsDisplayed()
+        composeRule.runOnIdle {
+            assertEquals("page-3", writes.last().blockId)
+            val restored = ReaderDocumentSession(doc, writes.last(), ReaderPresentation.PAGED)
+            assertEquals(3, restored.position.blockIndex)
+        }
+    }
+
+    @Test
+    fun seekReleaseWaitsForPixelsAndBackInvalidatesTheWholeDependentSequence() {
+        val art = (0..4).map { ReaderBlock.Image("art-$it", ReaderResourceRef.RemoteHttps("https://reader.example/$it.png"),
+            "Frame $it", 100, 1200) }
+        val doc = ReaderDocument(DocumentIdentity(BookIdentity.Remote("org.tsuyomi.fixture", "barrier"), "image-run"),
+            "Ordered images", art)
+        val ready = CoverUiState.Ready(Bitmap.createBitmap(100, 1200, Bitmap.Config.ARGB_8888))
+        val states = mutableStateOf(mapOf("art-0" to ready, "art-3" to ready))
+        val writes = mutableListOf<String?>()
+        val requests = mutableSetOf<String>()
+        composeRule.setContent { ReaderTestTheme {
+            TestReader(doc, imageStates = states.value, onLocatorChanged = { writes += it.blockId },
+                onImageVisible = { requests += it.blockId })
+        } }
+        val slider = composeRule.onNodeWithTag("reader-chapter-progress-slider")
+        val canvas = composeRule.onNodeWithTag("reader-content-surface")
+        fun releaseAtEnd() {
+            slider.performTouchInput { click(Offset(width - 1f, centerY)) }
+            canvas.performKeyInput { keyDown(Key.PageUp); keyUp(Key.PageUp) }
+            composeRule.onNodeWithContentDescription("Frame 0").assertIsDisplayed()
+            composeRule.runOnIdle { assertTrue("art-4" in requests); assertTrue(writes.isEmpty()) }
+        }
+        releaseAtEnd()
+        pressBack()
+        composeRule.runOnIdle { states.value += "art-4" to ready }
+        composeRule.onNodeWithContentDescription("Frame 0").assertIsDisplayed()
+        composeRule.runOnIdle { states.value -= "art-4" }
+        releaseAtEnd()
+        composeRule.runOnIdle { states.value += "art-4" to ready }
+        composeRule.waitUntil { writes.size == 2 }
+        composeRule.onNodeWithContentDescription("Frame 3").assertIsDisplayed()
+        composeRule.runOnIdle { assertEquals(listOf("art-4", "art-3"), writes) }
+    }
+
+    @Test
     fun mixedRemoteGalleryUsesMeasuredPagedAndDualImagesWithoutReadingNavigation() {
         val images = (1..3).map { index -> ReaderBlock.Image("gallery-$index",
             ReaderResourceRef.RemoteHttps("https://reader.example/$index.png"), "Illustration $index", 240, 240) }
@@ -376,13 +1013,27 @@ class ReaderRichContentInstrumentedTest {
                 val bounds = composeRule.onNodeWithContentDescription("Illustration 2").fetchSemanticsNode().boundsInRoot
                 assertTrue("Square fitted bitmap must leave measured side letterboxing", bounds.width > bounds.height)
                 composeRule.onNodeWithContentDescription("Illustration 2").performTouchInput {
-                    longClick(Offset(1f, centerY))
+                    longClick(center)
                 }
                 composeRule.onNodeWithTag("reader-illustration-gallery").assertDoesNotExist()
             }
             val before = captured.get().bookmarkPositionKey()
             val beforeWrites = writes.get()
-            composeRule.onNodeWithContentDescription("Illustration 2").performTouchInput { doubleClick() }
+            val fullscreen = composeRule.onNodeWithContentDescription("全屏查看插图 2")
+                .assertHasClickAction().assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp)
+            val illustration = composeRule.onNodeWithContentDescription("Illustration 2").assertHasNoClickAction()
+            val controlBounds = fullscreen.fetchSemanticsNode().boundsInRoot
+            assertTrue(controlBounds.top >= illustration.fetchSemanticsNode().boundsInRoot.bottom)
+            // The full-height illustration puts its button behind the expanded command bar.
+            // A long press must not dismiss that overlay. Expose the real hit target by tapping
+            // the canvas, without changing the measured page or invoking a semantics shortcut.
+            val canvas = composeRule.onNodeWithTag("reader-content-surface")
+            val commands = composeRule.onNodeWithTag("reader-bottom-chrome")
+            commands.assertIsDisplayed()
+            canvas.performTouchInput { click(center) }
+            commands.assertDoesNotExist()
+            assertEquals(controlBounds, fullscreen.assertIsDisplayed().fetchSemanticsNode().boundsInRoot)
+            fullscreen.performClick()
             composeRule.onNodeWithText("插图 2 / 3").assertIsDisplayed()
             // Same-document locator/restoration work is not document-content replacement.
             composeRule.runOnIdle { restoration.value += 1L }
@@ -406,6 +1057,8 @@ class ReaderRichContentInstrumentedTest {
             pressBack()
             composeRule.onNodeWithTag("reader-illustration-gallery").assertDoesNotExist()
             composeRule.onNodeWithContentDescription("Illustration 2").assertIsDisplayed()
+            canvas.performTouchInput { click(center) }
+            commands.assertIsDisplayed()
             composeRule.onNodeWithContentDescription("添加书签").performClick()
             composeRule.runOnIdle {
                 assertEquals(before, captured.get().bookmarkPositionKey())
@@ -413,7 +1066,6 @@ class ReaderRichContentInstrumentedTest {
                 assertEquals(0, chapters.get())
             }
             composeRule.onNodeWithTag("reader-content-surface").performTouchInput { click(center) }
-            // Single-tap delivery follows double-tap classification; idle alone need not finish it.
             composeRule.waitUntil(timeoutMillis = 5_000) {
                 composeRule.onAllNodesWithTag("reader-top-chrome").fetchSemanticsNodes().isEmpty()
             }
@@ -494,7 +1146,7 @@ class ReaderRichContentInstrumentedTest {
             assertEquals(null, requested[late.blockId])
             assertEquals(0, writes.get())
         }
-        composeRule.onNodeWithContentDescription(opening.altText!!).performTouchInput { longClick() }
+        composeRule.onNodeWithContentDescription("全屏查看插图 1").performClick()
         composeRule.onNodeWithText("插图 1 / 3").assertIsDisplayed()
         composeRule.onNodeWithText("下一张").performClick()
         composeRule.onNodeWithText("下一张").performClick()
@@ -571,6 +1223,8 @@ class ReaderRichContentInstrumentedTest {
         composeRule.onNodeWithContentDescription("Body illustration 2").assertIsDisplayed()
         val beforeWrites = writes.get()
         composeRule.onNodeWithContentDescription("Body illustration 2").performTouchInput { longClick() }
+        composeRule.onNodeWithTag("reader-illustration-gallery").assertDoesNotExist()
+        composeRule.onNodeWithContentDescription("全屏查看插图 2").performTouchInput { click(center) }
         composeRule.onNodeWithText("插图 2 / 3").assertIsDisplayed()
         composeRule.onNodeWithText("上一张").performClick()
         composeRule.onNodeWithText("插图 1 / 3").assertIsDisplayed()
@@ -586,7 +1240,7 @@ class ReaderRichContentInstrumentedTest {
             SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "缩放 100%"))
         composeRule.onNodeWithText("重试图片").performTouchInput { click(center) }
         composeRule.runOnIdle { assertEquals(1, retries.get()); states.value = readyStates }
-        composeRule.onNodeWithText("关闭插图").performClick()
+        composeRule.onNodeWithContentDescription("退出全屏").performClick()
         composeRule.waitUntil { hidden[images[2].blockId] == 1 }
         composeRule.runOnIdle {
             assertEquals(1, requested[images[0].blockId])
@@ -601,13 +1255,14 @@ class ReaderRichContentInstrumentedTest {
         }
         // Material buttons acquire keyboard focus in keyboard mode, not the preceding touch mode.
         composeRule.runOnIdle { inputModeManager.requestInputMode(InputMode.Keyboard) }
-        composeRule.onNodeWithText("重试图片").performSemanticsAction(SemanticsActions.RequestFocus) { assertTrue(it()) }
-        composeRule.onNodeWithText("重试图片").assertIsFocused()
+        composeRule.onNodeWithContentDescription("重试图片").performSemanticsAction(SemanticsActions.RequestFocus) { assertTrue(it()) }
+        composeRule.onNodeWithContentDescription("重试图片").assertIsFocused()
             .performKeyInput { keyDown(Key.Enter); keyUp(Key.Enter) }
         composeRule.onNodeWithTag("reader-illustration-gallery").assertDoesNotExist()
         composeRule.runOnIdle { assertEquals(2, retries.get()); states.value = readyStates }
         // The labelled semantic action opens the same real image without requiring a gesture.
-        composeRule.onNodeWithContentDescription("Body illustration 2")
+        composeRule.onNodeWithContentDescription("Body illustration 2").assertHasNoClickAction()
+        composeRule.onNodeWithContentDescription("全屏查看插图 2")
             .performSemanticsAction(SemanticsActions.OnClick) { assertTrue(it()) }
         composeRule.onNodeWithText("插图 2 / 3").assertIsDisplayed()
         composeRule.onNodeWithText("下一张").performClick()
@@ -667,6 +1322,66 @@ class ReaderRichContentInstrumentedTest {
             assertEquals(0, writes.get())
             assertEquals("post-stable-pid", forum.blocks.single().blockId)
         }
+    }
+
+    @Test
+    fun mixedForumProjectionKeepsStoryBareAndMakesOnlySuppliedDiscussionPidsActionableCards() {
+        fun post(pid: String, author: String, reference: String? = null) = ReaderBlock.Post("p-$pid", pid,
+            authorId = author, authorName = author, floor = pid.toInt(), replyToPostId = reference,
+            blocks = listOf(ReaderBlock.Paragraph("body-$pid", "Body $pid")))
+        val story = post("101", "Owner")
+        val reader = post("102", "Reader", "101")
+        val continuation = post("103", "Owner")
+        val ownerReply = post("104", "Owner", "102")
+        val forum = ReaderDocument(DocumentIdentity(BookIdentity.Remote("org.tsuyomi.fixture", "forum-book"), "mixed", "r1"),
+            "Mixed discussion", listOf(story, reader, continuation, ownerReply))
+        val cards = setOf(reader.postId, ownerReply.postId)
+        for (ownerHeaders in listOf(false, true)) {
+            val items = readerLayoutItems(forum.blocks, showPostHeaders = ownerHeaders, replyPostIds = cards)
+            assertEquals(listOf(null, "102", null, "104"), items.filter { it.canonical }.map { it.postGroup?.postId })
+            assertEquals(cards, items.filter { it.postGroupEnd }.map { it.postGroup?.postId }.toSet())
+        }
+        val jumps = mutableListOf<String>()
+        val writes = mutableListOf<ReaderLocator>()
+        composeRule.setContent { ReaderTestTheme {
+            TestReader(forum, requestedFlow = "scroll", showPostHeaders = false, replyPostIds = cards,
+                onSelectPost = jumps::add, onLocatorChanged = { writes += it })
+        } }
+        val storyBounds = composeRule.onNodeWithText("Body 101").fetchSemanticsNode().boundsInRoot
+        val cardBounds = composeRule.onNodeWithText("Body 102").fetchSemanticsNode().boundsInRoot
+        assertTrue(cardBounds.left > storyBounds.left && cardBounds.right < storyBounds.right)
+        composeRule.onNodeWithText("Body 103").assertIsDisplayed()
+        composeRule.onNodeWithText("104 楼", substring = true).assertHasNoClickAction()
+        composeRule.onNodeWithText("回复 102", substring = true).assertHasClickAction().assertHeightIsAtLeast(48.dp)
+            .performTouchInput { click(center) }
+        composeRule.runOnIdle {
+            assertEquals("102", writes.single().blockId)
+            assertTrue(jumps.isEmpty())
+        }
+    }
+
+    @Test
+    fun longReplyFragmentsRestoreSupplementaryCharactersWithoutMountingTheWholePost() {
+        val prose = "开头" + "一段很长的讨论𠮷".repeat(3000) + "末尾"
+        val post = ReaderBlock.Post("long-reply", "105", authorName = "Reader",
+            blocks = listOf(ReaderBlock.Paragraph("long-text", prose)))
+        val forum = ReaderDocument(DocumentIdentity(BookIdentity.Remote("org.tsuyomi.fixture", "forum-book"), "page", "r1"),
+            "Discussion", listOf(post))
+        val items = readerLayoutItems(forum.blocks, replyPostIds = setOf(post.postId))
+        val fragments = items.filter { it.canonical }
+        assertEquals(prose, fragments.joinToString("") { requireNotNull(it.richText).displayText.text })
+        assertTrue(fragments.last().postGroupEnd && fragments.dropLast(1).none { it.postGroupEnd })
+        val lastOffset = prose.codePointCount(0, prose.indexOf("末尾"))
+        val last = ReaderDocumentSession(forum, null, ReaderPresentation.SCROLL).navigateToBlock(0, lastOffset).locator
+        val captured = AtomicReference<ReaderLocator>()
+        composeRule.setContent { ReaderTestTheme {
+            TestReader(forum, requestedFlow = "scroll", restoredLocator = last, replyPostIds = setOf(post.postId),
+                onToggleBookmark = captured::set)
+        } }
+        composeRule.onNodeWithText("末尾", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithText("开头", substring = true).assertDoesNotExist()
+        composeRule.onNodeWithContentDescription("添加书签").performClick()
+        assertEquals(last.bookmarkPositionKey(), captured.get().bookmarkPositionKey())
     }
 
     @Test
@@ -794,10 +1509,11 @@ class ReaderRichContentInstrumentedTest {
         val hidden = readerLayoutItems(document.blocks, showPostHeaders = false, postPresentation = listOf(decoration))
         assertEquals("Canonical owner prose", post.canonicalAnchorText())
         assertEquals(1, visible.count { it.canonical })
-        assertTrue(visible.single { it.avatar }.canonical.not())
-        assertEquals(org.tsuyomi.shared.sourcecontract.forumDecorationImageId(post.postId), visible.single { it.avatar }.block.blockId)
+        val header = visible.single { it.postHeader }
+        assertTrue(!header.canonical)
+        assertEquals(org.tsuyomi.shared.sourcecontract.forumDecorationImageId(post.postId), header.avatar?.blockId)
         assertEquals(org.tsuyomi.shared.sourcecontract.forumDecorationImageId(post.postId, "signature-image"),
-            visible.single { it.block is ReaderBlock.Image && !it.avatar }.block.blockId)
+            visible.single { it.signature && it.block is ReaderBlock.Image }.block.blockId)
         assertTrue(hidden.all { it.canonical })
         assertEquals(visible.filter { it.canonical }.map { it.key to it.rootCodePointStart }, hidden.map { it.key to it.rootCodePointStart })
         val headers = mutableStateOf(true)
@@ -1099,7 +1815,8 @@ class ReaderRichContentInstrumentedTest {
                 bounds.top >= 0 && bounds.bottom <= layered.body.size.height)
         }
         val continued = composeRule.runOnIdle { requireNotNull(overflowLayout.get()) }
-        val parts = continued.items.mapNotNull { it.richText }
+        val parts = continued.pages.flatMap { it.segments }.distinctBy { it.itemIndex to it.part }
+            .mapNotNull { (it.projectedItem ?: continued.items[it.itemIndex]).richText }
         val rebuiltReadings = Array(readings.size) { StringBuilder() }
         val readingOrder = ArrayList<Int>()
         parts.forEach { part ->
@@ -1119,7 +1836,7 @@ class ReaderRichContentInstrumentedTest {
         continued.pages.forEach { page -> page.segments.forEach { segment ->
             assertTrue(segment.measuredHeightPx in 1..nativeSize.height)
             val measurement = requireNotNull(segment.measuredText)
-            val part = requireNotNull(continued.items[segment.itemIndex].richText)
+            val part = requireNotNull((segment.projectedItem ?: continued.items[segment.itemIndex]).richText)
             if (part.annotationOnly) {
                 val bounds = requireNotNull(measurement.body.placeholderRects.single())
                 val layer = measurement.rubies.single().annotations.single()
@@ -1307,7 +2024,7 @@ class ReaderRichContentInstrumentedTest {
         assertEquals(1, layout.pageIndexFor(0, 19))
         assertEquals(2, layout.pageIndexFor(0, 20))
         assertEquals(3, layout.pageIndexFor(1, 0))
-        val position = ReaderPosition.fromSeekProgress(100, 5, 2)
+        val position = ReaderPosition.fromPageIndex(4, 5, 2)
         assertEquals(5, position.page)
         assertEquals(null, position.adjacentPage(1))
         assertEquals(3, position.adjacentPage(-1)?.page)
@@ -1599,7 +2316,7 @@ class ReaderRichContentInstrumentedTest {
             states.value = presentation.associate { decoration ->
                 org.tsuyomi.shared.sourcecontract.forumDecorationImageId(decoration.postId) to
                     CoverUiState.Ready(Bitmap.createBitmap(100, 180, Bitmap.Config.ARGB_8888))
-            }
+            } + ("image-0" to CoverUiState.Ready(Bitmap.createBitmap(200, 200, Bitmap.Config.ARGB_8888)))
         }
         assertEquals(heldProgress, slider.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo].current, 0f)
         composeRule.runOnIdle { assertTrue(writes.isEmpty()) }
@@ -1636,7 +2353,7 @@ class ReaderRichContentInstrumentedTest {
     }
 
     @Test
-    fun mediaReflowInvalidatesAnInFlightPagedSeekWithoutCommittingItsOldPage() {
+    fun latePixelsKeepTheHeldMappingAndReleaseTheMeasuredTargetOnce() {
         val image = ReaderBlock.Image("illustration", ReaderResourceRef.RemoteHttps("https://example.test/image.png"), width = 100, height = 100)
         val document = document(listOf(image) + (1..40).map { ReaderBlock.Paragraph("p-$it", "正文".repeat(100)) })
         val states = mutableStateOf<Map<String, CoverUiState>>(emptyMap())
@@ -1647,14 +2364,110 @@ class ReaderRichContentInstrumentedTest {
         } }
         val slider = composeRule.onNodeWithTag("reader-chapter-progress-slider")
         slider.performTouchInput { down(Offset(width * 0.2f, centerY)); moveTo(Offset(width * 0.8f, centerY)) }
+        val held = slider.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo].current
         composeRule.runOnIdle {
             states.value = mapOf(image.blockId to CoverUiState.Ready(Bitmap.createBitmap(100, 500, Bitmap.Config.ARGB_8888)))
         }
         composeRule.waitForIdle()
+        assertEquals(held, slider.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo].current, 0f)
         slider.performTouchInput { up() }
         composeRule.onNodeWithContentDescription("添加书签").performClick()
-        assertEquals(0, writes.get())
-        assertEquals(image.blockId, captured.get().blockId)
+        assertEquals(1, writes.get())
+        assertTrue(requireNotNull(captured.get().chapterProgress) > 0.5)
+    }
+
+    @Test
+    fun offPageImageStateDoesNotRemountMountedPageAndSameSizePreservesSizes() {
+        val store = ReaderImageStore()
+        val offPageImage = ReaderBlock.Image("off-page-image", ReaderResourceRef.RemoteHttps("https://example.test/offpage.png"),
+            width = 100, height = 120)
+        val doc = document(listOf(
+            ReaderBlock.Paragraph("opening", "首页固定正文。".repeat(40)),
+            ReaderBlock.Paragraph("gap", "填充翻页内容。".repeat(120)),
+            offPageImage,
+        ))
+        val initialBitmap = Bitmap.createBitmap(100, 120, Bitmap.Config.ARGB_8888)
+        store.replaceAll(mapOf("off-page-image" to CoverUiState.Loading(FallbackSpec("Off-page", null))))
+        composeRule.setContent { ReaderTestTheme {
+            ReaderSurface(
+                document = doc,
+                auxiliarySheetState = rememberReaderAuxiliarySheetState(doc.identity.book),
+                restoredLocator = null,
+                restorationGeneration = 0L,
+                onLocatorChanged = { _, _ -> },
+                navigationTargets = listOf(ReaderNavigationTarget(doc.identity.contentId, doc.title)),
+                currentContentId = doc.identity.contentId,
+                bookmarks = emptyList(),
+                onToggleBookmark = {},
+                onRemoveBookmark = {},
+                onSelectBookmark = {},
+                requestedFlow = "paged",
+                hasFlowOverride = false,
+                onFlowOverrideChanged = {},
+                onSelectContent = {},
+                onNavigateLink = {},
+                onNavigateUp = {},
+                onReturnToOrigin = {},
+                imageStore = store,
+                preferences = PortableReaderPreferences(flow = "paged"),
+            )
+        } }
+        composeRule.waitForIdle()
+        val columnIdBefore = composeRule.onNodeWithTag("reader-page-column-0").fetchSemanticsNode().id
+        composeRule.runOnIdle {
+            store.replaceAll(mapOf("off-page-image" to CoverUiState.Ready(initialBitmap)))
+        }
+        composeRule.waitForIdle()
+        val sizesAfterFirstReady = store.sizes
+        assertEquals(1, sizesAfterFirstReady.size)
+        assertEquals(columnIdBefore, composeRule.onNodeWithTag("reader-page-column-0").fetchSemanticsNode().id)
+
+        val sameSizeReplacement = Bitmap.createBitmap(100, 120, Bitmap.Config.ARGB_8888)
+        composeRule.runOnIdle {
+            store.replaceAll(mapOf("off-page-image" to CoverUiState.Ready(sameSizeReplacement)))
+        }
+        composeRule.waitForIdle()
+        org.junit.Assert.assertSame(sizesAfterFirstReady, store.sizes)
+        assertEquals(columnIdBefore, composeRule.onNodeWithTag("reader-page-column-0").fetchSemanticsNode().id)
+
+        // O(1) put/remove and clear() reset sizes and slots cleanly.
+        val nextBitmap = Bitmap.createBitmap(140, 180, Bitmap.Config.ARGB_8888)
+        composeRule.runOnIdle {
+            store.clear()
+            assertTrue(store.sizes.isEmpty())
+            assertEquals(null, store["off-page-image"])
+            store.put("off-page-image", CoverUiState.Ready(nextBitmap))
+            assertEquals(IntSize(140, 180), store.sizes["off-page-image"])
+            store.remove("off-page-image")
+            assertEquals(null, store["off-page-image"])
+            assertEquals(IntSize(140, 180), store.sizes["off-page-image"])
+        }
+    }
+
+    @Test
+    fun compatMapImageStatesScopeResetsAcrossDocumentReplacement() {
+        val compatDoc1 = document(listOf(
+            ReaderBlock.Image("shared-img", ReaderResourceRef.RemoteHttps("https://example.test/1.png"), "Compat Art"),
+            ReaderBlock.Paragraph("tail", "尾巴正文紧随其后。"),
+        ))
+        val compatDoc2 = compatDoc1.copy(identity = compatDoc1.identity.copy(contentId = "chapter-2"))
+        val compatDoc = mutableStateOf(compatDoc1)
+        val tallBitmap = Bitmap.createBitmap(200, 1600, Bitmap.Config.ARGB_8888)
+        val compatStates = mutableStateOf<Map<String, CoverUiState>>(mapOf("shared-img" to CoverUiState.Ready(tallBitmap)))
+        composeRule.setContent {
+            ReaderTestTheme {
+                TestReader(compatDoc.value, requestedFlow = "paged", imageStates = compatStates.value)
+            }
+        }
+        composeRule.waitUntil(5_000) {
+            composeRule.onNodeWithTag("reader-reading-info").fetchSemanticsNode()
+                .config[SemanticsProperties.StateDescription].contains("1 / 2 页")
+        }
+        composeRule.runOnIdle {
+            compatDoc.value = compatDoc2
+            compatStates.value = emptyMap()
+        }
+        composeRule.onNodeWithText("尾巴正文紧随其后。").assertIsDisplayed()
     }
     @Test
     fun replacingTheDocumentDuringADragRejectsRetiredReleaseCallbacks() {
@@ -1788,6 +2601,73 @@ class ReaderRichContentInstrumentedTest {
     }
 
     @Test
+    fun sameChapterJumpRetainsImageVisibilityAndRetryCallbacks() {
+        val linkText = "正文 跳转"
+        val linkBlock = ReaderBlock.Paragraph(
+            "origin",
+            linkText,
+            listOf(span(linkText, "跳转", ReaderInlineKind.Link(ReaderLinkTarget.Internal("physical-1", "ending")))),
+        )
+        val img0 = ReaderBlock.Image("img-0", ReaderResourceRef.RemoteHttps("https://reader.example/0.png"), "Art 0", 200, 100)
+        val filler = (1..20).map { ReaderBlock.Paragraph("gap-$it", "翻页间距内容 $it " + "正文".repeat(60)) }
+        val img1 = ReaderBlock.Image("img-1", ReaderResourceRef.RemoteHttps("https://reader.example/1.png"), "Art 1", 200, 100, anchorId = "ending")
+        val doc = ReaderDocument(
+            DocumentIdentity(BookIdentity.Remote("org.tsuyomi.fixture", "jump-img"), "physical-1"),
+            "Same chapter jump image",
+            listOf(linkBlock, img0) + filler + listOf(img1),
+            kind = org.tsuyomi.shared.sourcecontract.ReaderDocumentKind.THREAD_PAGE,
+        )
+        val ready = CoverUiState.Ready(Bitmap.createBitmap(200, 100, Bitmap.Config.ARGB_8888))
+        val states = mutableStateOf<Map<String, CoverUiState>>(mapOf("img-0" to ready, "img-1" to ready))
+        val restoration = mutableStateOf(0L)
+        val restored = mutableStateOf<ReaderLocator?>(null)
+        val visible = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val retried = java.util.concurrent.CopyOnWriteArrayList<String>()
+        composeRule.setContent { ReaderTestTheme {
+            TestReader(
+                doc,
+                restoredLocator = restored.value,
+                restorationGeneration = restoration.value,
+                imageStates = states.value,
+                segmentedContent = true,
+                onImageVisible = { visible += it.blockId },
+                onRetryImage = { retried += it.blockId },
+            )
+        } }
+        composeRule.waitUntil(5_000) { "img-0" in visible }
+        composeRule.waitForIdle()
+        visible.clear()
+        // Same-chapter anchor jump increments internalNavigationGeneration without replacing the key(...) body.
+        activate(linkText, "跳转")
+        composeRule.waitUntil(5_000) { "img-1" in visible }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("reader-content-surface").performTouchInput { click(center) }
+        composeRule.waitUntil(5_000) {
+            composeRule.onAllNodesWithTag("reader-top-chrome").fetchSemanticsNodes().isEmpty() &&
+                composeRule.onAllNodesWithTag("reader-bottom-chrome").fetchSemanticsNodes().isEmpty()
+        }
+        composeRule.runOnIdle {
+            states.value = states.value + ("img-1" to CoverUiState.Failed(CoverFailureReason.NETWORK, FallbackSpec("Art 1", null)))
+        }
+        composeRule.onNodeWithContentDescription("重试图片")
+            .assertIsDisplayed()
+            .assert(androidx.compose.ui.test.isEnabled())
+            .assertHasClickAction()
+            .performClick()
+        composeRule.runOnIdle {
+            assertTrue("Retry callback must still fire after same-chapter jump", "img-1" in retried)
+        }
+        // Also simulate external selectLocator (restorationGeneration++) back to img-0 after leaving it.
+        val originTarget = ReaderDocumentSession(doc, null, ReaderPresentation.PAGED).navigateToBlock(0).locator
+        visible.clear()
+        composeRule.runOnIdle {
+            restored.value = originTarget
+            restoration.value += 1L
+        }
+        composeRule.waitUntil(5_000) { "img-0" in visible }
+    }
+
+    @Test
     fun failedReturnRetainsTheFirstOriginUntilThreeOrdinaryAdvances() {
         val session = ReaderDocumentSession(document(listOf(ReaderBlock.Paragraph("text", "甲😀乙丙丁"))), null, ReaderPresentation.PAGED)
         val first = session.previewPositionAtBlock(0, 1).locator
@@ -1837,11 +2717,15 @@ class ReaderRichContentInstrumentedTest {
         returnAnchorState: ReaderReturnAnchorState? = null,
         navigationTargets: List<ReaderNavigationTarget> = listOf(ReaderNavigationTarget(document.identity.contentId, document.title)),
         onSelectContent: (ReaderNavigationTarget) -> Unit = {},
+        onSelectAdjacentContent: ((ReaderNavigationTarget, Boolean) -> Unit)? = null,
+        onChapterCompleted: (String) -> Unit = {},
         chapterContentComplete: Boolean = true,
         segmentedContent: Boolean = false,
         dualPageLeadingSkip: Int = 0,
         onMountedLocator: ((ReaderLocator, LocatorPrecision) -> Unit)? = null,
         contentPositionLabel: ((ReaderLocator) -> String?)? = null,
+        replyPostIds: Set<String>? = null,
+        onSelectPost: ((String) -> Unit)? = null,
     ) {
         ReaderSurface(
             document = document, auxiliarySheetState = rememberReaderAuxiliarySheetState(document.identity.book),
@@ -1852,10 +2736,14 @@ class ReaderRichContentInstrumentedTest {
             onToggleBookmark = onToggleBookmark, onRemoveBookmark = {}, onSelectBookmark = onSelectBookmark,
             requestedFlow = requestedFlow, hasFlowOverride = false, onFlowOverrideChanged = onFlowOverrideChanged,
             onSelectContent = onSelectContent, onNavigateLink = onNavigateLink, onNavigateUp = {},
+            onSelectAdjacentContent = onSelectAdjacentContent,
+            onChapterCompleted = onChapterCompleted,
             onReturnToOrigin = onReturnToOrigin, imageStates = imageStates,
             returnAnchorState = returnAnchorState,
             preferences = PortableReaderPreferences(flow = requestedFlow),
             showPostHeaders = showPostHeaders,
+            replyPostIds = replyPostIds,
+            onSelectPost = onSelectPost,
             adjacentNavigation = adjacentNavigation,
             chapterNavigationEnabled = chapterNavigationEnabled,
             storyEndLabel = storyEndLabel,

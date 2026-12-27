@@ -19,6 +19,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.runner.RunWith
+import org.tsuyomi.feature.browse.SourceHomeGridGeometry
 import org.tsuyomi.feature.browse.SourceHomeViewState
 import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.sourcecontract.SourceBookSummary
@@ -227,6 +228,203 @@ internal class SourceHomeControllerInstrumentedTest {
             assertEquals(goodNum.queryKey, restoredGoodNum.queryKey)
             assertEquals(5, restoredGoodNum.firstVisibleItemIndex)
             assertEquals(18, restoredGoodNum.firstVisibleItemScrollOffset)
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun parked_append_resumes_last_cursor_and_ignores_departed_job_and_grid() = runBlocking(Dispatchers.Main) {
+        val release = CompletableDeferred<Unit>()
+        var oldJob: kotlinx.coroutines.Job? = null
+        val controller = SourceHomeController()
+        val cursors = mutableListOf<String?>()
+        fun page(id: String, next: String?) = recommendPage("allvote").copy(
+            sections = listOf(SourceHomeSection("catalog", id, listOf(summary(id)))),
+            nextCursor = next, complete = next == null,
+        )
+        val load: suspend (Map<String, String>, String?) -> Result<SourceHomePage> = { _, cursor ->
+            cursors += cursor
+            Result.success(when (cursor) {
+                null -> page("one", "second")
+                "second" -> page("two", "third")
+                else -> {
+                    oldJob = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
+                    withContext(NonCancellable) { release.await() }
+                    page("stale", null)
+                }
+            })
+        }
+        fun visible() = (controller.state as SourceHomeViewState.Content).activePageState!!
+        try {
+            controller.ensureInitial("source-a", "revision-a", load)
+            controller.nextCursorPage(load)
+            val oldKey = visible().queryKey
+            controller.updateScrollPosition("recommend", oldKey, 2, 16)
+            controller.append(load)
+            val saved = requireNotNull(controller.parkHome())
+            assertEquals(5, saved.cost)
+            controller.bindSource("source-b", "revision-b")
+            controller.restoreHome(saved)
+            assertEquals(SourceHomeViewState.Idle, controller.state)
+            controller.bindSource("source-a", "revision-a")
+            controller.restoreHome(saved)
+            controller.ensureInitial("source-a", "revision-a", load)
+            assertEquals(2, visible().cursorPageNumber)
+            assertEquals("two", visible().cursorPage?.sections?.single()?.title)
+            assertTrue(!visible().appending)
+            controller.updateScrollPosition("recommend", visible().queryKey, 2, 25)
+            controller.updateScrollPosition("recommend", oldKey, 0, 0)
+            val finish = CompletableDeferred<Unit>()
+            controller.append { filters, cursor ->
+                cursors += cursor
+                assertEquals("allvote", filters["recommendation"])
+                finish.await()
+                Result.success(page("fresh", null))
+            }
+            release.complete(Unit)
+            withTimeout(5_000) { requireNotNull(oldJob).join() }
+            assertTrue(visible().appending)
+            assertEquals(2, visible().firstVisibleItemIndex)
+            assertEquals(25, visible().firstVisibleItemScrollOffset)
+            finish.complete(Unit)
+            withTimeout(5_000) { while (visible().appending) delay(10) }
+            controller.append(load)
+            assertEquals(listOf(null, "second", "third", "third"), cursors)
+            assertEquals(listOf("one", "two", "fresh"), controller.activePage?.sections?.single()?.items?.map { it.identity.remoteBookId })
+        } finally {
+            release.complete(Unit)
+            controller.close()
+        }
+    }
+
+    @Test
+    fun parked_tab_keeps_the_book_when_an_earlier_section_grows_offscreen() = runBlocking(Dispatchers.Main) {
+        val release = CompletableDeferred<Unit>()
+        val page = primaryPage("recommend").copy(sections = listOf(
+            SourceHomeSection("first", "前列", listOf(summary("1"))),
+            SourceHomeSection("later", "后列", listOf(summary("2"), summary("3"))),
+        ), nextCursor = "more", complete = false)
+        val controller = SourceHomeController()
+        fun visible() = (controller.state as SourceHomeViewState.Content).activePageState!!
+        try {
+            controller.ensureInitial("source-a", "revision-a") { _, _ -> Result.success(page) }
+            controller.updateScrollPosition("recommend", visible().queryKey, 4, 29)
+            var append: kotlinx.coroutines.Job? = null
+            controller.append { _, _ ->
+                append = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
+                release.await()
+                Result.success(primaryPage("recommend").copy(sections = listOf(
+                    SourceHomeSection("first", "前列", listOf(summary("1"), summary("4"), summary("5"))),
+                )))
+            }
+            controller.selectPrimary("category") { _, _ -> Result.success(primaryPage("category")) }
+            release.complete(Unit)
+            withTimeout(5_000) { requireNotNull(append).join() }
+            controller.roundTrip()
+            controller.selectPrimary("recommend") { _, _ -> error("cached tab must not reload") }
+            assertEquals(6, visible().firstVisibleItemIndex)
+            assertEquals(29, visible().firstVisibleItemScrollOffset)
+            assertEquals("3", visible().page!!.sections.last().items.last().identity.remoteBookId)
+            controller.refresh { _, _ -> Result.success(page.copy(sections = page.sections.take(1))) }
+            assertEquals(0, visible().firstVisibleItemScrollOffset)
+        } finally {
+            release.complete(Unit)
+            controller.close()
+        }
+    }
+
+    @Test
+    fun parking_pending_filter_restores_committed_selection_and_independent_positions() = runBlocking(Dispatchers.Main) {
+        val controller = SourceHomeController()
+        val requests = mutableListOf<String?>()
+        val load: suspend (Map<String, String>, String?) -> Result<SourceHomePage> = { filters, _ ->
+            requests += filters["recommendation"]
+            if (filters["recommendation"] == "pending") kotlinx.coroutines.awaitCancellation()
+            Result.success(recommendPage(filters["recommendation"] ?: "allvote"))
+        }
+        fun visible() = (controller.state as SourceHomeViewState.Content).activePageState!!
+        fun select(value: String) = controller.selectFilters(mapOf("view" to "recommend", "recommendation" to value), load)
+        try {
+            controller.ensureInitial("source-a", "revision-a", load)
+            controller.updateScrollPosition("recommend", visible().queryKey, 1, 14)
+            select("goodnum")
+            val geometry = SourceHomeGridGeometry(1080, 3f, 1f, 5f / 7f)
+            controller.updateScrollPosition("recommend", visible().queryKey, 1, 37, geometry)
+            select("pending")
+            controller.roundTrip()
+            assertTrue(!visible().replacing)
+            assertEquals("goodnum", controller.selectedFilters["recommendation"])
+            assertEquals(37, visible().firstVisibleItemScrollOffset)
+            assertEquals(geometry, visible().gridGeometry)
+            select("allvote")
+            assertEquals(14, visible().firstVisibleItemScrollOffset)
+            select("goodnum")
+            assertEquals(37, visible().firstVisibleItemScrollOffset)
+            assertEquals(listOf(null, "goodnum", "pending"), requests)
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun parked_media_repair_uses_original_default_alias_only_once() = runBlocking(Dispatchers.Main) {
+        var online = false
+        val repairs = mutableListOf<Map<String, String>>()
+        val controller = SourceHomeController(
+            canReplayMediaPurpose = { online },
+            replayMediaPurpose = { requested, _ ->
+                repairs += requested
+                Result.failure(IllegalStateException("unavailable"))
+            },
+        )
+        try {
+            val page = recommendPage("allvote")
+            controller.ensureInitial("source-a", "revision-a") { filters, _ ->
+                controller.markCachedMediaPurposeMissing(page, filters)
+                Result.success(page)
+            }
+            controller.roundTrip()
+            assertTrue(controller.activePageMissingMediaPurpose)
+            assertEquals(page.selectedFilters, controller.selectedFilters)
+            online = true
+            controller.replayMissingMediaPurpose()
+            controller.roundTrip()
+            assertEquals(listOf(emptyMap<String, String>()), repairs)
+            assertEquals(page, controller.activePage)
+            assertTrue(controller.activePageMissingMediaPurpose)
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun parking_failed_filter_keeps_explicit_retry_without_appending_the_seed() = runBlocking(Dispatchers.Main) {
+        val controller = SourceHomeController()
+        val requests = mutableListOf<Pair<Map<String, String>, String?>>()
+        val target = mapOf("view" to "recommend", "recommendation" to "goodnum")
+        val load: suspend (Map<String, String>, String?) -> Result<SourceHomePage> = { filters, cursor ->
+            requests += filters to cursor
+            if (filters.isEmpty()) Result.success(recommendPage("allvote").copy(nextCursor = "seed-next", complete = false))
+            else Result.failure(IllegalStateException("failed filter"))
+        }
+        try {
+            controller.ensureInitial("source-a", "revision-a", load)
+            controller.selectFilters(target, load)
+            controller.roundTrip()
+            val restored = (controller.state as SourceHomeViewState.Content).activePageState!!
+            assertNotNull(restored.replacementFailure)
+            assertEquals("推荐 allvote", restored.page?.sections?.single()?.title)
+            assertEquals(target, controller.selectedFilters)
+            controller.append(load)
+            assertEquals(2, requests.size)
+            controller.retryReplacement { filters, cursor ->
+                requests += filters to cursor
+                Result.success(recommendPage("goodnum"))
+            }
+            assertEquals(3, requests.size)
+            assertEquals(target to null, requests.last())
+            assertEquals("推荐 goodnum", controller.activePage?.sections?.single()?.title)
         } finally {
             controller.close()
         }
@@ -488,7 +686,15 @@ internal class SourceHomeControllerInstrumentedTest {
             assertEquals("文库部门 TOP10", featureState.activePage?.sections?.first()?.title)
             assertEquals(2, requests.get())
 
-            withContext(Dispatchers.Main) { assertTrue(controller.navigateBackFromFeature(load)) }
+            withContext(Dispatchers.Main) {
+                controller.updateScrollPosition("recommend", featureState.activePageState!!.queryKey, 2, 13)
+                controller.roundTrip()
+                val resumed = controller.state as SourceHomeViewState.Content
+                assertTrue(resumed.featureOpen)
+                assertEquals(feature.title, resumed.title)
+                assertEquals(13, resumed.activePageState?.firstVisibleItemScrollOffset)
+                assertTrue(controller.navigateBackFromFeature(load))
+            }
             val restored = controller.state as SourceHomeViewState.Content
             assertTrue(!restored.featureOpen)
             assertEquals("7月新番", restored.activePage?.sections?.single()?.title)
@@ -576,6 +782,7 @@ internal class SourceHomeControllerInstrumentedTest {
         try {
             withContext(Dispatchers.Main) { controller.ensureInitial("source-a", "revision-a", oldLoad) }
             oldLoadStarted.await()
+            withContext(Dispatchers.Main) { assertEquals(null, controller.parkHome()) }
 
             withContext(Dispatchers.Main) { controller.ensureInitial("source-b", "revision-b", newLoad) }
             val targetPublished = withTimeoutOrNull(5_000) {
@@ -592,6 +799,13 @@ internal class SourceHomeControllerInstrumentedTest {
         }
     }
 
+
+    private fun SourceHomeController.roundTrip() {
+        val saved = requireNotNull(parkHome())
+        bindSource("source-b", "revision-b")
+        bindSource("source-a", "revision-a")
+        restoreHome(saved)
+    }
 
     private suspend fun awaitContent(controller: SourceHomeController) {
         withTimeout(5_000) {

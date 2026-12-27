@@ -352,7 +352,8 @@ class PublicationMarkupNormalizer {
             if (authoredId != null && allAnchors.none { it.first == authoredId }) allAnchors += authoredId to 0
             val blockId = stableBlockId(authoredId, blockOrdinal++)
             val blockAnchor = allAnchors.firstOrNull { it.second == 0 }?.first?.takeIf { it.length <= MAX_READER_ANCHOR_LENGTH }
-            val spans = (accumulator.spans() + listOfNotNull(forcedKind?.let { ReaderSpan(0, text.codePointCount(0, text.length), it) }))
+            val length = text.codePointCount(0, text.length)
+            val spans = (accumulator.spans(length) + listOfNotNull(forcedKind?.let { ReaderSpan(0, length, it) }))
                 .filter { it.endCodePoint > it.startCodePoint }
                 .sortedWith(compareBy<ReaderSpan> { it.startCodePoint }.thenByDescending { it.endCodePoint })
             val level = name.removePrefix("h").toIntOrNull()
@@ -362,7 +363,7 @@ class PublicationMarkupNormalizer {
                 else -> ReaderBlock.Paragraph(blockId, text, spans, blockAnchor, preformatted = name == "pre")
             }
             blocks += block
-            registerAnchors(allAnchors, blockId, text.codePointCount(0, text.length))
+            registerAnchors(allAnchors, blockId, length)
         }
 
         private fun svgImage(element: PublicationMarkupElement) {
@@ -525,7 +526,7 @@ class PublicationMarkupNormalizer {
                     val accumulator = TextAccumulator()
                     inlineParts(cell.children, emptyList(), accumulator, ArrayList(), false, true, {})
                     val text = accumulator.value()
-                    val spans = accumulator.spans()
+                    val spans = accumulator.spans(text.codePointCount(0, text.length))
                     if (cell.attribute("rowspan")?.toIntOrNull()?.let { it > 1 } == true ||
                         cell.attribute("colspan")?.toIntOrNull()?.let { it > 1 } == true) {
                         issue("TABLE_SPAN_DEGRADED", PublicationCompatibilitySeverity.DEGRADED,
@@ -840,11 +841,10 @@ class PublicationMarkupNormalizer {
             fun codePointLength(): Int = text.codePointCount(0, text.length)
             fun hasText(): Boolean = text.isNotEmpty()
             fun value(): String = text.toString().trimEnd()
-            fun spans(): List<ReaderSpan> {
-                val length = value().codePointCount(0, value().length)
+            fun spans(length: Int): List<ReaderSpan> {
+                if (spans.isEmpty() && activeStyles.isEmpty()) return emptyList()
                 return (spans + activeStyles.mapNotNull { style ->
-                    val end = codePointLength()
-                    if (style.startCodePoint < end) ReaderSpan(style.startCodePoint, end, style.kind) else null
+                    if (style.startCodePoint < length) ReaderSpan(style.startCodePoint, length, style.kind) else null
                 }).mapNotNull { span ->
                     val end = minOf(span.endCodePoint, length)
                     if (span.startCodePoint < end) ReaderSpan(span.startCodePoint, end, span.kind) else null
@@ -906,4 +906,4 @@ class PublicationMarkupNormalizer {
 
 private fun collapse(value: String): String = value.trim().replace(Regex("[\\s　]+"), " ")
 private fun shortHash(value: String): String = java.security.MessageDigest.getInstance("SHA-256")
-    .digest(value.toByteArray(Charsets.UTF_8)).take(12).joinToString("") { "%02x".format(it.toInt() and 0xff) }
+    .digest(value.toByteArray(Charsets.UTF_8)).toHexString(0, 12)

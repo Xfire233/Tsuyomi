@@ -77,8 +77,6 @@ internal class PublicationImportCoordinator(
         private set
     var navigationRequest by mutableLongStateOf(0L)
         private set
-    var catalogGeneration by mutableLongStateOf(0L)
-        private set
     private val queue = ArrayDeque<Uri>()
     private var batchJob: Job? = null
     private var currentBookJob: Job? = null
@@ -289,7 +287,12 @@ internal class PublicationImportCoordinator(
                         val receipt = publications.originals.commit(original, chosenId, parsed.format, currentAssociation?.localPublication?.catalogOriginal())
                         try {
                             val now = Instant.now()
-                            val book = currentAssociation?.copy(localPublication = checkNotNull(currentAssociation.localPublication).copy(originalAvailable = true))
+                            val book = currentAssociation?.copy(
+                                localPublication = checkNotNull(currentAssociation.localPublication).copy(
+                                    originalAvailable = true,
+                                    coverResourceId = cover?.resourceId,
+                                ),
+                            )
                                 ?: LibraryBook(
                                     identity = BookIdentity.Local(chosenId),
                                     title = parsed.metadata.title,
@@ -312,7 +315,6 @@ internal class PublicationImportCoordinator(
                     }
                 }
                 // Report before releasing the deletion mutex: no success action may arrive after pruning.
-                catalogGeneration++
                 addResult(fileName, application.getString(if (association == null) R.string.publication_import_complete else R.string.publication_association_complete), chosenId)
                 resultRecorded = true
             }

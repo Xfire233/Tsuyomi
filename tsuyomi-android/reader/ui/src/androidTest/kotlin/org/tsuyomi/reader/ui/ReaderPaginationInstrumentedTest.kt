@@ -744,7 +744,7 @@ class ReaderPaginationInstrumentedTest {
         val imageTop = composeRule.onNodeWithText("章节插图").fetchSemanticsNode().boundsInRoot.top
         assertTrue(beforeTop < imageTop)
 
-        composeRule.onNodeWithText("重试图片").performClick()
+        composeRule.onNodeWithContentDescription("重试图片").performClick()
         composeRule.waitUntil { retryCount.get() == 1 }
         composeRule.onNodeWithTag("reader-document-scroll").performScrollToNode(hasText(after))
         composeRule.onNodeWithText(after).assertIsDisplayed()
@@ -797,7 +797,7 @@ class ReaderPaginationInstrumentedTest {
         }
 
         composeRule.onNodeWithText("纯插图章节").assertIsDisplayed()
-        composeRule.onNodeWithText("重试图片").assertIsDisplayed()
+        composeRule.onNodeWithContentDescription("重试图片").assertIsDisplayed()
     }
 
     @Test
@@ -1710,6 +1710,147 @@ class ReaderPaginationInstrumentedTest {
         composeRule.runOnIdle { pageCount.value = 1 }
         slider.assertDoesNotExist()
         composeRule.onNodeWithTag("reader-chapter-position").assertIsDisplayed()
+    }
+
+    @Test
+    fun standardDualMidChapterSeekMatchesPreviewAfterBackfillCompletes() {
+        val document = seekDocument("standard-dual-mid-seek")
+        val writes = AtomicInteger()
+        val environment = standardEnvironment()
+        val restored = ReaderLocator(
+            document = document.identity,
+            blockId = "paragraph-45",
+            characterOffset = 0,
+            capturedAt = Instant.EPOCH,
+            chapterProgress = 0.5,
+        )
+        composeRule.mainClock.autoAdvance = false
+        try {
+            composeRule.setContent {
+                DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(840.dp, 680.dp))) {
+                    DisplayEnvironmentProvider(environment) {
+                        TsuyomiTheme(environment) {
+                            ReaderSurface(
+                                document = document,
+                                auxiliarySheetState = rememberReaderAuxiliarySheetState(document.identity.book),
+                                restoredLocator = restored,
+                                restorationGeneration = 0L,
+                                onLocatorChanged = { _, _ -> writes.incrementAndGet() },
+                                navigationTargets = listOf(ReaderNavigationTarget(document.identity.contentId, document.title)),
+                                currentContentId = document.identity.contentId,
+                                bookmarks = emptyList(),
+                                onToggleBookmark = {},
+                                onRemoveBookmark = {},
+                                onSelectBookmark = {},
+                                requestedFlow = "dual",
+                                hasFlowOverride = false,
+                                onFlowOverrideChanged = {},
+                                onSelectContent = {},
+                                onNavigateLink = {},
+                                onNavigateUp = {},
+                                onReturnToOrigin = {},
+                                preferences = PortableReaderPreferences(flow = "dual", fontScale = 1.0),
+                            )
+                        }
+                    }
+                }
+            }
+            repeat(4) { composeRule.mainClock.advanceTimeByFrame() }
+            composeRule.onAllNodes(
+                hasTestTag("reader-page-column-1") and hasAnyAncestor(hasTestTag("reader-content-surface")),
+                useUnmergedTree = true,
+            ).assertCountEquals(1)
+            val opening = readerTextWithin("reader-content-surface")
+            val slider = composeRule.onNodeWithTag("reader-chapter-progress-slider")
+            slider.performTouchInput { down(Offset(width * 0.2f, centerY)); moveTo(Offset(width * 0.78f, centerY)) }
+            repeat(4) { composeRule.mainClock.advanceTimeByFrame() }
+            val previewText = readerTextWithin("reader-content-surface")
+            assertTrue(previewText.isNotEmpty() && previewText != opening)
+            assertEquals(0, writes.get())
+            // Release mid-chapter seek before backfill finishes; landed spread must match previewText.
+            slider.performTouchInput { up() }
+            composeRule.mainClock.autoAdvance = true
+            composeRule.waitUntil(5_000) { writes.get() == 1 }
+            assertEquals(previewText, readerTextWithin("reader-content-surface"))
+            assertEquals(1, writes.get())
+            // Once idle backfill completes, a seek aligns onto even measured dual stops and shows page count.
+            composeRule.waitForIdle()
+            slider.performTouchInput { down(Offset(width * 0.5f, centerY)); moveTo(Offset(width * 0.35f, centerY)) }
+            composeRule.waitForIdle()
+            val alignedPreviewText = readerTextWithin("reader-content-surface")
+            slider.performTouchInput { up() }
+            composeRule.waitUntil(5_000) { writes.get() == 2 }
+            assertEquals(alignedPreviewText, readerTextWithin("reader-content-surface"))
+            val infoDesc = composeRule.onNodeWithTag("reader-reading-info")
+                .fetchSemanticsNode().config[SemanticsProperties.StateDescription]
+            assertTrue("Expected measured page count after aligned dual seek, got: $infoDesc", infoDesc.contains("页"))
+            // Subsequent seek in discrete measured mode uses lossless integer stop indices matching preview.
+            val range = slider.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo]
+            assertEquals(0f, range.range.start, 0.001f)
+            assertTrue(range.range.endInclusive >= 1f)
+            assertEquals((range.range.endInclusive.toInt() - 1).coerceAtLeast(0), range.steps)
+            slider.performTouchInput { down(Offset(width * 0.35f, centerY)); moveTo(Offset(width * 0.65f, centerY)) }
+            composeRule.waitForIdle()
+            val discretePreviewText = readerTextWithin("reader-content-surface")
+            slider.performTouchInput { up() }
+            composeRule.waitUntil(5_000) { writes.get() == 3 }
+            assertEquals(discretePreviewText, readerTextWithin("reader-content-surface"))
+        } finally {
+            composeRule.mainClock.autoAdvance = true
+        }
+    }
+
+    @Test
+    fun standardDiscreteBottomChromeSliderUsesExactStopIndices() {
+        val environment = standardEnvironment()
+        val preview = AtomicInteger(-1)
+        val committed = AtomicInteger(-1)
+        val finishes = AtomicInteger()
+        val pageCount = mutableStateOf(257)
+        composeRule.setContent {
+            DisplayEnvironmentProvider(environment) {
+                TsuyomiTheme(environment) {
+                    ReaderBottomChrome(
+                        chapterIndex = 0,
+                        chapterCount = 1,
+                        chapterProgress = 0,
+                        position = ReaderPosition.fromPageIndex(0, pageCount.value, 2),
+                        eInk = false,
+                        canPreviousPage = false,
+                        canNextPage = pageCount.value > 1,
+                        onPreviousPage = {},
+                        onNextPage = {},
+                        continuousSeek = false,
+                        seekPreview = null,
+                        onSeekPreview = { preview.set(it) },
+                        onSeekCommit = { committed.set(it); finishes.incrementAndGet() },
+                        onSeekCancel = {},
+                        onPreviousChapter = {},
+                        onOpenContents = {},
+                        onOpenSettings = {},
+                        onNextChapter = {},
+                    )
+                }
+            }
+        }
+        val slider = composeRule.onNodeWithTag("reader-chapter-progress-slider")
+        val wideRange = slider.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo]
+        assertEquals(0f..128f, wideRange.range)
+        assertEquals(127, wideRange.steps)
+        slider.performSemanticsAction(SemanticsActions.SetProgress) { it(93f) }
+        assertEquals(186, preview.get())
+        assertEquals(186, committed.get())
+        assertEquals(1, finishes.get())
+
+        composeRule.runOnIdle { pageCount.value = 4 }
+        composeRule.waitForIdle()
+        val twoSpreadRange = slider.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo]
+        assertEquals(0f..1f, twoSpreadRange.range)
+        assertEquals(0, twoSpreadRange.steps)
+        slider.performSemanticsAction(SemanticsActions.SetProgress) { it(1f) }
+        assertEquals(2, preview.get())
+        assertEquals(2, committed.get())
+        assertEquals(2, finishes.get())
     }
 
     private fun seekDocument(bookId: String) = ReaderDocument(

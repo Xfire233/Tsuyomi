@@ -15,6 +15,65 @@ import org.tsuyomi.shared.sourcecontract.ReaderDocument
 import org.tsuyomi.shared.model.BookIdentity
 class ReaderDocumentSessionTest {
     @Test
+    fun orderedTurnsOnlyApplyTheirHeadOnceAndFailureDropsDependentWork() {
+        val commands = ReaderSessionCoordinator()
+        val first = commands.turn(1)
+        val second = commands.turn(1)
+        val third = commands.turn(-1)
+        assertEquals(first, commands.head)
+        assertEquals(false, commands.apply(second))
+        assertEquals(true, commands.apply(first))
+        assertEquals(false, commands.apply(first))
+        assertEquals(second, commands.head)
+        assertEquals(true, commands.apply(second))
+        assertEquals(third, commands.head)
+        commands.cancel()
+        val seek = commands.seek(87)
+        commands.turn(-1)
+        assertEquals(false, commands.apply(third))
+        assertEquals(1, commands.fail(seek))
+        assertEquals(null, commands.head)
+        val retry = commands.seek(87)
+        assertEquals(false, commands.apply(seek))
+        assertEquals(true, commands.apply(retry))
+        assertEquals(null, commands.head)
+    }
+
+    @Test
+    fun measuredPrefixCannotInventAnOrdinalAndRetiresOnlyAffectedSuffix() {
+        val index = ReaderPageIndex(ReaderBoundary(4))
+        index.append(ReaderBoundary(1, 7))
+        assertEquals(0, index.pageAt(ReaderBoundary(1, 6)))
+        assertEquals(null, index.pageAt(ReaderBoundary(3)))
+        index.append(ReaderBoundary(2))
+        index.append(ReaderBoundary(4))
+        assertEquals(true, index.complete)
+        index.invalidateFrom(2)
+        assertEquals(false, index.complete)
+        assertEquals(ReaderBoundary(1, 7), index.next)
+        assertEquals(null, index.pageAt(ReaderBoundary(2)))
+        index.append(ReaderBoundary(2))
+        assertEquals(false, index.complete) // The changed image itself has not been measured yet.
+        index.append(ReaderBoundary(3))
+        index.append(ReaderBoundary(4))
+        assertEquals(4, index.size)
+        index.invalidateFrom(1)
+        index.append(ReaderBoundary(2))
+        assertEquals(true, index.complete) // Same exclusive boundary; reuse the unchanged measured suffix.
+        assertEquals(3, index.size)
+    }
+
+    @Test
+    fun chapterTargetsUseCanonicalCodePointsAndNeverMutateTheSession() {
+        val doc = document().copy(blocks = listOf(ReaderBlock.Paragraph("p", "甲𠮷"),
+            ReaderBlock.Post("node", "pid", authorName = "Long author", blocks = listOf(ReaderBlock.Paragraph("body", "乙丙丁戊")))))
+        val session = ReaderDocumentSession(doc, null, ReaderPresentation.PAGED)
+        assertEquals(1 to 1, session.chapterTarget(50))
+        assertEquals(1 to 4, session.chapterTarget(100))
+        assertEquals(0, session.position.blockIndex)
+    }
+
+    @Test
     fun canonicalBodyDigestDistinguishesPublicAndSourceAuthenticatedMediaAtTheSameUrl() {
         val url = "https://images.example.org/illustration.png"
         val publicImage = ReaderBlock.Image("image", org.tsuyomi.shared.sourcecontract.ReaderResourceRef.RemoteHttps(

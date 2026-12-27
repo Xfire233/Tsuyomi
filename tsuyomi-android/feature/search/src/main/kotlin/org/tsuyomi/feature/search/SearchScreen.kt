@@ -11,12 +11,15 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Icon
@@ -286,9 +289,11 @@ fun SearchScreen(
         // when large type or a narrow window rules out a compact toolbar.
         val compactForm = maxWidth >= 320.dp && density.fontScale <= 1.2f
         val defaultScope = state.draft.selectedSourceIds == null
-        val scopeLabel = stringResource(
-            if (defaultScope) R.string.search_sources_default else R.string.search_sources_count, selected.size,
-        )
+        val scopeLabel = when {
+            state.draft.selectedSourceIds != null -> stringResource(R.string.search_sources_count, state.draft.selectedSourceIds.size)
+            state.sourcesLoading -> stringResource(R.string.search_sources)
+            else -> stringResource(R.string.search_sources_default, selected.size)
+        }
         val conditionLabel = stringResource(R.string.search_conditions)
         val historyLabel = stringResource(R.string.search_history)
         val formTrigger: @Composable (SearchSheet, String, Modifier) -> Unit = { target, label, triggerModifier ->
@@ -346,7 +351,10 @@ fun SearchScreen(
                 restoreFocus = restoreBodyFocus && returnFocus == SearchSheet.STATUS, onRestored = { returnFocus = null })
         }
         val onOpenStatus = { openSheet(SearchSheet.STATUS) }
-        addSearchStatusControls(controls, state, onAction, statusModifier, onOpenStatus, eInk)
+        // Once books are actionable, keep the entire changing status group out of their
+        // scroll geometry. Empty states and the measured E-ink pager still own their controls.
+        val resultStatus = if (!eInk && state.items.isNotEmpty() && statusVisible) mutableListOf<SearchControl>() else null
+        addSearchStatusControls(resultStatus ?: controls, state, onAction, statusModifier, onOpenStatus, eInk, compactForm)
         val resultRows = (state.items.size + columns - 1) / columns
         val footer = mutableListOf<SearchControl>()
         if (state.canLoadMore) footer += SearchControl("load-more") {
@@ -425,6 +433,7 @@ fun SearchScreen(
                 else -> Column(Modifier.fillMaxWidth().padding(TsuyomiSpacing.Md)) { footer[index - controls.size - resultRows].content() }
             }
         }
+        val bodyHeight = maxHeight - with(density) { if (inlineQuery) 0.dp else queryHeight.toDp() }
         Column(Modifier.fillMaxSize()) {
             if (!inlineQuery) SearchQuery(state, onAction, queryValue, editQuery, queryFocus, { queryFocused = it }, Modifier.onSizeChanged { queryHeight = it.height },
                 restoreFocus = restoreQueryFocus || (restoreBodyFocus && restoreModalFocusToQuery),
@@ -437,6 +446,21 @@ fun SearchScreen(
             } else {
                 LazyColumn(state = listState, modifier = Modifier.weight(1f).fillMaxWidth().testTag("search-results-scroll")) {
                     items(count = count, key = itemKey) { itemContent(it) }
+                }
+                if (resultStatus != null) {
+                    val scroll = rememberScrollState()
+                    val failures = remember(state.statuses) { state.statuses.filter { it.failureReason != null } }
+                    LaunchedEffect(failures, returnFocus) {
+                        if (failures.isNotEmpty() || returnFocus == SearchSheet.STATUS) scroll.scrollTo(0)
+                    }
+                    // Budget one readable book row for summary and feedback, never more
+                    // than half the available body. Long reasons and actions scroll in full.
+                    val statusHeight = (searchListCoverHeight() + TsuyomiSpacing.Sm * 2)
+                        .coerceAtMost((bodyHeight / 2).coerceAtLeast(0.dp))
+                    Column(Modifier.fillMaxWidth().height(statusHeight).verticalScroll(scroll)
+                        .padding(horizontal = TsuyomiSpacing.Md)) {
+                        resultStatus.forEach { control -> key(control.key) { control.content() } }
+                    }
                 }
             }
         }
@@ -590,6 +614,10 @@ private fun searchSheetControls(
     val controls = mutableListOf<SearchControl>()
     fun text(key: String, content: String, error: Boolean = false) {
         controls += SearchControl(key) { SearchText(content, error = error) }
+    }
+    if (state.sourcesLoading && (sheet == SearchSheet.SOURCES || sheet == SearchSheet.CONDITIONS)) {
+        text("discovery", SearchSubmitReason.DISCOVERING.message)
+        return controls
     }
     when (sheet) {
         SearchSheet.SOURCES -> {

@@ -904,6 +904,7 @@ class BrowseScreenInstrumentedTest {
         )
         val catalogActions = mutableListOf<BrowseCatalogAction>()
         var pickerRequests = 0
+        var inventoryRetries = 0
         var failureDismissals = 0
         var state by mutableStateOf<BrowseUiState>(
             BrowseUiState.Failure(BrowseInstallFailure.DOWNLOAD_NETWORK, action),
@@ -914,6 +915,8 @@ class BrowseScreenInstrumentedTest {
                     BrowseScreen(
                         managementRevision = 0L,
                         state = state,
+                        inventoryReady = (state as? BrowseUiState.Failure)?.inventory != true,
+                        onRetryInventory = { inventoryRetries++ },
                         installedSources = emptyList(),
                         catalog = BrowseCatalogState(),
                         onRequestImport = { pickerRequests += 1 },
@@ -940,6 +943,15 @@ class BrowseScreenInstrumentedTest {
         composeRule.onNodeWithText("返回目录").performClick()
         assertEquals(0, pickerRequests)
         assertEquals(1, failureDismissals)
+
+        composeRule.runOnIdle {
+            state = BrowseUiState.Failure(BrowseInstallFailure.STORAGE, inventory = true)
+        }
+        composeRule.onNodeWithText("尚无可用内容源").assertDoesNotExist()
+        composeRule.onNodeWithText("刷新来源列表").performClick()
+        assertEquals(1, inventoryRetries)
+        assertEquals(0, pickerRequests)
+        assertEquals(listOf(action), catalogActions)
     }
 
     @Test

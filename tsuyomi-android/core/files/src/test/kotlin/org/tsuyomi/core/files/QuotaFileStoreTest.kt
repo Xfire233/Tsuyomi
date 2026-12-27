@@ -38,6 +38,105 @@ class QuotaFileStoreTest {
     }
 
     @Test
+    fun durableSetStaysOldThroughVerificationAndFailedCommit() = runBlocking {
+        fun open() = QuotaFileStore(roots, StorageRoot.NO_BACKUP, "chapters", StorageQuota(12, 4), recoverable = true)
+        val store = open()
+        val old = byteArrayOf(1, 2)
+        store.write("page/one", old)
+        val replacement = mapOf("page/one" to byteArrayOf(3, 4), "index" to byteArrayOf(5))
+        fun assertOld() {
+            assertArrayEquals(old, open().read("page/one"))
+            assertEquals(null, open().read("index"))
+        }
+        assertFalse(store.replaceVerified(replacement, verify = {
+            assertOld()
+            open().write("unrelated", byteArrayOf(7))
+            false
+        }) { error("Failed readback cannot reach publication") })
+        assertOld()
+        assertFalse(store.replaceVerified(replacement, verify = {
+            File(store.directory(), "page/one").writeBytes(byteArrayOf(4, 3))
+            true
+        }) { error("Corrupt durable body must not publish") })
+        assertOld()
+        val denied = runCatching { store.replaceVerified(mapOf("page/one" to ByteArray(12)), { true }) { it() } }
+        assertTrue(denied.exceptionOrNull() is StorageException)
+        assertOld()
+        val entered = CompletableDeferred<Unit>()
+        val job = async { store.replaceVerified(replacement, { true }) {
+            entered.complete(Unit)
+            kotlinx.coroutines.awaitCancellation()
+        } }
+        entered.await()
+        assertOld()
+        job.cancelAndJoin()
+        assertOld()
+        assertTrue(store.replaceVerified(replacement, { true }) { publish -> assertOld(); publish() })
+        replacement.forEach { (path, value) -> assertArrayEquals(value, open().read(path)) }
+        assertArrayEquals(byteArrayOf(7), open().read("unrelated"))
+    }
+
+    @Test
+    fun reopeningInterruptedPublicationRestoresOnlyPendingTargets() {
+        for (committed in listOf(false, true)) {
+            val name = "restart-$committed"
+            val dir = File(roots.directory(StorageRoot.NO_BACKUP), name)
+            val journal = File(dir, if (committed) ".replacement-committed" else ".replacement-pending")
+            fun seed(path: String, value: String) {
+                val file = File(dir, path)
+                file.parentFile!!.mkdirs()
+                file.writeText(value)
+            }
+            seed("page/one", "new")
+            seed("page/two", "sibling")
+            seed("index", "partial")
+            seed("${journal.name}/old/page/one", "old")
+            seed("${journal.name}/absent/index", "")
+            val store = QuotaFileStore(roots, StorageRoot.NO_BACKUP, name, StorageQuota(128, 3), recoverable = true)
+            assertEquals(if (committed) "new" else "old", store.read("page/one")?.decodeToString())
+            assertEquals(if (committed) "partial" else null, store.read("index")?.decodeToString())
+            assertEquals("sibling", store.read("page/two")?.decodeToString())
+            assertFalse(journal.exists())
+        }
+    }
+
+    @Test
+    fun interruptedDownloadReclaimsOnlyFilesOutsideCommittedSet() = runBlocking {
+        for (committed in listOf(false, true)) {
+            val name = "reclaim-$committed"
+            val dir = File(roots.noBackupDirectory, name)
+            val images = QuotaFileStore(roots, StorageRoot.NO_BACKUP, "images-$committed", StorageQuota(3, 3))
+            for (path in listOf("prior", "unrelated", "new")) images.write(path, byteArrayOf(1))
+            fun marker(path: String) {
+                val file = File(dir, path)
+                file.parentFile!!.mkdirs()
+                check(file.createNewFile())
+            }
+            val stale = File(images.directory(), ".second.image.1c4c968a-4946-4d92-b717-2d9a489bdd29.tmp")
+            stale.writeBytes(byteArrayOf(7))
+            marker(".replacement-unclaimed/media/new")
+            marker(".replacement-unclaimed/media/unrelated")
+            val state = if (committed) "committed" else "pending"
+            marker(".replacement-$state/accepted/media/new")
+            val store = QuotaFileStore(roots, StorageRoot.NO_BACKUP, name, StorageQuota(1, 1), recoverable = true,
+                reclaim = { group, path -> assertEquals("media", group); images.delete(path) })
+            assertEquals(committed, images.read("new") != null)
+            assertEquals(null, images.read("unrelated"))
+            assertArrayEquals(byteArrayOf(1), images.read("prior"))
+            val claim = store.claim("media", "next")
+            images.write("next", byteArrayOf(2))
+            assertTrue(store.replaceVerified(mapOf("chapter" to byteArrayOf(1)), { true }, listOf(claim)) { it() })
+            assertFalse(File(dir, ".replacement-unclaimed/media/next").exists())
+            assertArrayEquals(byteArrayOf(2), images.read("next"))
+            assertFalse(stale.exists())
+            val reused = store.claim("media", "retained")
+            assertTrue(store.replaceVerified(emptyMap(), { true }, listOf(reused)) { it() })
+            assertFalse(File(dir, ".replacement-unclaimed/media/retained").exists())
+            assertArrayEquals(byteArrayOf(1), store.read("chapter"))
+        }
+    }
+
+    @Test
     fun quotaReservationPrecedesFinalAuthorityAndDenialKeepsTarget() = runBlocking {
         var evicted = false
         val store = QuotaFileStore(roots, StorageRoot.CACHE, "guard-final-move", StorageQuota(6, 2),
@@ -133,6 +232,24 @@ class QuotaFileStoreTest {
             assertArrayEquals(concurrent, store.read("concurrent"))
             assertEquals(2, store.directory().walkTopDown().count { it.isFile })
         } finally { release.complete(Unit); write.cancelAndJoin() }
+    }
+
+    @Test
+    fun overlappingStoresRespectReplacementDeleteAndRelocationDuringAuthorityWait() = runBlocking {
+        val quota = StorageQuota(6, 2)
+        val first = QuotaFileStore(roots, StorageRoot.NO_BACKUP, "overlap", quota)
+        val second = QuotaFileStore(roots, StorageRoot.NO_BACKUP, "overlap", quota)
+        first.write("old", ByteArray(4))
+        first.writeSuspending("saved", ByteArray(5)) { replace ->
+            assertTrue(second.relocate("old", "moved"))
+            assertTrue(second.delete("moved"))
+            second.writeSuspending("other", byteArrayOf(7)) { it() }
+            replace()
+        }
+        assertArrayEquals(ByteArray(5), second.read("saved"))
+        assertArrayEquals(byteArrayOf(7), first.read("other"))
+        assertStorageFailure { second.write("other", byteArrayOf(8, 9)) }
+        assertArrayEquals(byteArrayOf(7), first.read("other"))
     }
 
     @Test
@@ -303,6 +420,48 @@ class QuotaFileStoreTest {
 
         assertTrue(store.directory().canonicalPath.startsWith(roots.noBackupDirectory.canonicalPath))
         assertFalse(store.directory().canonicalPath.startsWith(roots.cacheDirectory.canonicalPath))
+    }
+
+    @Test
+    fun persistentIncrementalInventoryTracksWritesDeletesRelocatesAcrossOperations() = runBlocking {
+        val durable = QuotaFileStore(roots, StorageRoot.NO_BACKUP, "incremental-durable", StorageQuota(10, 3),
+            incrementalIndex = true)
+        durable.write("a", byteArrayOf(1, 2, 3, 4))
+        durable.write("b", byteArrayOf(5, 6, 7, 8))
+        assertTrue(durable.relocate("b", "b2"))
+        assertTrue(durable.delete("a"))
+        durable.writeSuspending("c", byteArrayOf(9, 10, 11, 12, 13, 14)) { it() }
+        assertStorageFailure { durable.write("d", byteArrayOf(1)) }
+        assertEquals(listOf("b2", "c"), durable.entries().map(StoredFile::relativePath))
+
+        val cache = QuotaFileStore(roots, StorageRoot.CACHE, "incremental-cache", StorageQuota(8, 2),
+            clockMillis = { 20L }, incrementalIndex = true)
+        cache.write("x", byteArrayOf(1, 2, 3, 4))
+        cache.write("y", byteArrayOf(5, 6, 7, 8))
+        assertArrayEquals(byteArrayOf(1, 2, 3, 4), cache.read("x"))
+        cache.write("z", byteArrayOf(9, 10, 11, 12))
+        assertEquals(listOf("x", "z"), cache.entries().map(StoredFile::relativePath))
+        // Appending under quota pressure via writeSuspending evicts cleanly inside commit without rescanning.
+        cache.writeSuspending("w", byteArrayOf(1, 2, 3, 4)) { commit -> commit() }
+        assertEquals(listOf("w", "z"), cache.entries().map(StoredFile::relativePath))
+    }
+
+    @Test
+    fun nonIncrementalStoreNeverRetainsInventoryAfterQuotaRejection() {
+        val store = QuotaFileStore(roots, StorageRoot.NO_BACKUP, "non-inc-quota", StorageQuota(64, 2), incrementalIndex = false)
+        val dir = store.directory()
+        val ext1 = File(dir, "ext1").apply { writeText("1") }
+        val ext2 = File(dir, "ext2").apply { writeText("2") }
+        assertStorageFailure { store.write("candidate", byteArrayOf(9)) }
+        ext1.delete()
+        ext2.delete()
+        store.write("a", byteArrayOf(1))
+        val ext3 = File(dir, "ext3").apply { writeText("3") }
+        // Even with a subsequent external file filling quota back to 2 entries, non-incremental write detects it on disk.
+        assertStorageFailure { store.write("b", byteArrayOf(2)) }
+        ext3.delete()
+        store.write("b", byteArrayOf(2))
+        assertEquals(listOf("a", "b"), store.entries().map(StoredFile::relativePath))
     }
 
     private fun assertInvalidPath(action: () -> Unit) {

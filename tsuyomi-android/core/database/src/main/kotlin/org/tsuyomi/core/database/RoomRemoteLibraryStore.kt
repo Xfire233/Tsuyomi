@@ -6,9 +6,12 @@
 package org.tsuyomi.core.database
 
 import androidx.room.withTransaction
+import androidx.sqlite.db.SimpleSQLiteQuery
 import org.json.JSONObject
 import java.time.Instant
 import java.util.UUID
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import org.tsuyomi.core.database.room.LibraryDao
 import org.tsuyomi.core.database.room.RemoteLibraryReconciliationEntity
 import org.tsuyomi.core.database.room.SourceAvailabilityEntity
@@ -75,15 +78,18 @@ internal class RoomRemoteLibraryStore(
     private val catalog: RoomLibraryCatalogStore,
 ) {
     suspend fun setSourceAvailability(sourceId: String, version: String?, available: Boolean, generation: Long) {
-        dao.upsertSourceAvailability(SourceAvailabilityEntity(sourceId, version, available, generation))
+        database.withTransaction {
+            dao.upsertSourceAvailability(SourceAvailabilityEntity(sourceId, version, available, generation))
+        }
     }
 
     suspend fun sourceAvailability(sourceId: String): SourceAvailability? = dao.sourceAvailability(sourceId)?.let {
         SourceAvailability(it.sourceId, it.verifiedVersion, it.available, it.generation)
     }
 
-    suspend fun markMissingSourcesUnavailable(installedSourceIds: List<String>): Int =
+    suspend fun markMissingSourcesUnavailable(installedSourceIds: List<String>): Int = database.withTransaction {
         dao.markMissingSourcesUnavailable(installedSourceIds)
+    }
 
     suspend fun sourceRemotePolicy(sourceId: String): SourceRemotePolicy? = dao.sourceRemotePolicy(sourceId)?.toPolicy()
 
@@ -223,9 +229,35 @@ internal class RoomRemoteLibraryStore(
 
     suspend fun remoteMirrorBindings(owners: Map<String, ReadableMirrorOwner>): List<RemoteMirrorBinding> =
         database.withTransaction {
-            owners.toSortedMap().mapNotNull { (sourceId, owner) ->
-                alignedBinding(sourceId, owner.durableOwner, owner.mirrorAlignment)?.toDomain()
+            val requested = owners.asSequence().filter { isQueryableMirrorOwner(it.value.durableOwner) }
+            val context = currentCoroutineContext()
+            val db = database.openHelper.writableDatabase
+            val bindings = ArrayList<RemoteMirrorBinding>()
+            for (batch in requested.chunked(LIBRARY_BIND_LIMIT / 3)) {
+                context.ensureActive()
+                val args = ArrayList<Any?>(batch.size * 3)
+                val values = batch.joinToString { (sourceId, owner) ->
+                    args += sourceId
+                    args += owner.durableOwner
+                    args += owner.mirrorAlignment
+                    "(?, ?, ?)"
+                }
+                val query = SimpleSQLiteQuery("""
+                    WITH requested(source_id, durable_owner, alignment) AS (VALUES $values)
+                    SELECT b.source_id, b.display_name, b.frozen, b.updated_at_epoch_second
+                    FROM requested r CROSS JOIN remote_mirror_bindings b
+                      ON b.source_id = r.source_id AND b.durable_owner = r.durable_owner
+                    WHERE b.frozen = 0 AND b.mirror_alignment IS r.alignment
+                """.trimIndent(), args.toTypedArray())
+                db.query(query).use { cursor ->
+                    while (cursor.moveToNext()) {
+                        context.ensureActive()
+                        bindings += RemoteMirrorBinding(cursor.getString(0), cursor.getString(1), cursor.getInt(2) != 0, cursor.getLong(3))
+                    }
+                }
             }
+            bindings.sortBy { it.sourceId }
+            bindings
         }
 
     suspend fun mirrorSnapshotUpdatedAt(sourceId: String, durableOwner: String): Instant? =
@@ -274,7 +306,9 @@ internal class RoomRemoteLibraryStore(
         RemoteMirrorBinding(sourceId, displayName, frozen, updatedAtEpochSecond)
 
     suspend fun updateRemoteMirrorBookTarget(identity: BookIdentity.Remote, targetId: String?, durableOwner: String, now: Instant): Boolean =
-        dao.updateRemoteMirrorBookTarget(identity.sourceId, durableOwner, identity.remoteBookId, targetId, now.epochSecond) == 1
+        database.withTransaction {
+            dao.updateRemoteMirrorBookTarget(identity.sourceId, durableOwner, identity.remoteBookId, targetId, now.epochSecond) == 1
+        }
 
     suspend fun upsertRemoteMirrorBook(book: LibraryBook, targetId: String?, durableOwner: String, now: Instant) = database.withTransaction {
         val identity = book.identity.requireRemoteIdentity()
@@ -294,7 +328,9 @@ internal class RoomRemoteLibraryStore(
     }
 
     suspend fun removeRemoteMirrorBook(identity: BookIdentity.Remote, durableOwner: String): Boolean =
-        dao.deleteRemoteMirrorBook(identity.sourceId, durableOwner, identity.remoteBookId) == 1
+        database.withTransaction {
+            dao.deleteRemoteMirrorBook(identity.sourceId, durableOwner, identity.remoteBookId) == 1
+        }
 
     suspend fun saveSourceRemotePolicy(policy: SourceRemotePolicy) = database.withTransaction {
         val current = dao.sourceRemotePolicy(policy.sourceId)
@@ -340,7 +376,9 @@ internal class RoomRemoteLibraryStore(
         val book = request.book
         val identity = book.identity.requireRemoteIdentity()
         val isAdd = request.operation.equals("ADD", ignoreCase = true)
-        if (request.credentialAuthority != null || isAdd) saveRemoteBook(book)
+        // A legacy intent carries only a summary; it must not replace a retained detail or its clock.
+        if (request.credentialAuthority != null) saveRemoteBook(book)
+        else if (isAdd && dao.bookByIdentityKey(identity.storageKey) == null) catalog.saveBook(book)
         val active = dao.activeReconciliation(identity.sourceId, identity.remoteBookId, request.durableOwner)
         if (retryingUnresolvedId == null) {
             check(active == null) { "Remote operation already active or unresolved for this book" }
@@ -422,7 +460,6 @@ internal class RoomRemoteLibraryStore(
         now: Instant,
         displayAuthority: ProtectedSourceAuthority,
         mirrorAlignment: String?,
-        pinLocalBook: Boolean = false,
         admission: suspend () -> Unit,
     ): Boolean = database.withTransaction {
         admission()
@@ -447,11 +484,16 @@ internal class RoomRemoteLibraryStore(
         dao.upsertProtectedObservation(pointer)
         // An exact result is not a complete snapshot and may not align a stale binding.
         if (alignedBinding(sourceId, owner, mirrorAlignment) != null) {
-            if (operation.equals("REMOVE", true)) dao.deleteRemoteMirrorBook(sourceId, owner, bookId)
-            else if (catalog.book(identity) != null) upsertMirrorMember(identity, owner, targetId = null, now = now)
-        }
-        if (pinLocalBook && operation.equals("ADD", true)) {
-            catalog.ensurePinnedEntry(identity, now)
+            if (operation.equals("REMOVE", true)) {
+                dao.deleteRemoteMirrorBook(sourceId, owner, bookId)
+            } else if (catalog.book(identity) != null) {
+                val prior = dao.remoteMirrorItem(identity.sourceId, owner, identity.remoteBookId)
+                dao.upsertRemoteMirrorItems(listOf(RemoteMirrorItemEntity(
+                    sourceId = identity.sourceId, durableOwner = owner, remoteBookId = identity.remoteBookId,
+                    targetId = null, updatedAtEpochSecond = now.epochSecond,
+                    firstObservedAtEpochSecond = if (prior == null) now.epochSecond else prior.firstObservedAtEpochSecond,
+                )))
+            }
         }
         admission()
         true
@@ -461,8 +503,24 @@ internal class RoomRemoteLibraryStore(
         if (!isQueryableMirrorOwner(owner)) emptyList() else dao.unresolvedReconciliationsForSource(sourceId, owner).map { it.toDomain() }
 
     suspend fun bookReconciliation(sourceId: String, remoteBookId: String, owner: String): RemoteReconciliationRecord? =
-        if (!isQueryableMirrorOwner(owner)) null else
-            (dao.activeReconciliation(sourceId, remoteBookId, owner) ?: dao.latestReconciliation(sourceId, remoteBookId, owner))?.toDomain()
+        if (!isQueryableMirrorOwner(owner)) null else dao.bookReconciliations(sourceId, listOf(remoteBookId), owner).singleOrNull()?.toDomain()
+
+    suspend fun bookReconciliations(
+        sourceId: String,
+        remoteBookIds: Set<String>,
+        durableOwner: String,
+    ): Map<String, RemoteReconciliationRecord> {
+        if (remoteBookIds.isEmpty() || !isQueryableMirrorOwner(durableOwner)) return emptyMap()
+        return database.withTransaction {
+            buildMap {
+                // Two binds belong to source and durable actor. Never combine different actor snapshots.
+                for (ids in remoteBookIds.asSequence().chunked(LIBRARY_BIND_LIMIT - 2)) {
+                    currentCoroutineContext().ensureActive()
+                    for (row in dao.bookReconciliations(sourceId, ids, durableOwner)) put(row.remoteBookId, row.toDomain())
+                }
+            }
+        }
+    }
 
     /** The caller captures this exact unresolved record before beginning its current-state read. */
     suspend fun observeRemoteMutation(record: RemoteReconciliationRecord, now: Instant, admission: suspend () -> Unit): Boolean = database.withTransaction {

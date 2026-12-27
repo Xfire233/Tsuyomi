@@ -69,6 +69,7 @@ class TransferCoordinator(
     val state: TransferUiState get() = presentation.state
     val recoveryReady: Boolean get() = presentation.recoveryReady
     val isolationReady: Boolean get() = presentation.isolationReady
+    val isolationMutated: Boolean get() = presentation.isolationMutated
     private var recoveryJob: Job? = null
 
     /** The application owns this job; leaving a route only stops observing its presentation. */
@@ -76,6 +77,10 @@ class TransferCoordinator(
     fun startRecovery(scope: CoroutineScope): Job? {
         if (recoveryJob?.isActive == true || recoveryReady) return recoveryJob
         return scope.launch { recoverPendingImport() }.also { recoveryJob = it }
+    }
+
+    suspend fun awaitStartupIsolation() {
+        presentation.startupGate.await()
     }
 
     suspend fun awaitIsolation(): Set<String>? {
@@ -87,8 +92,8 @@ class TransferCoordinator(
 
     suspend fun recoverPendingImport(): Set<String>? = recoveryMutex.withLock {
         if (!presentation.recoveryReady) {
-            withContext(Dispatchers.IO) { exportPreflightStore.sweepOrphans() }
             importOwner.recoverPendingImport()
+            withContext(Dispatchers.IO) { exportPreflightStore.sweepOrphans() }
         }
         importOwner.pendingPreparedPublicationIds()
     }

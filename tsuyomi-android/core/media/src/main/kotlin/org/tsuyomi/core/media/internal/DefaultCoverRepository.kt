@@ -8,6 +8,8 @@ import android.content.Context
 import java.security.MessageDigest
 import java.util.concurrent.CancellationException
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import org.tsuyomi.core.media.api.CoverFailureReason
@@ -29,7 +31,7 @@ internal class DefaultCoverRepository(
     private val mediaFetcher: CoverMediaFetcher?,
     durableOwner: String? = null,
 ) : CoverRepository {
-    private val cacheNamespace = "cover-${if (durableOwner == null) partitionHash(sourceId, packageRevision, credentialRevision) else ownerHash(sourceId, durableOwner)}"
+    val cacheNamespace = "cover-${if (durableOwner == null) partitionHash(sourceId, packageRevision, credentialRevision) else ownerHash(sourceId, durableOwner)}"
     private val loader = HostCoverLoader(
         context = context,
         policy = MediaOriginPolicy(origins),
@@ -40,6 +42,15 @@ internal class DefaultCoverRepository(
         memoryKeyPrefix = "$sourceId\u0000$cacheNamespace\u0000",
     )
     private val closed = AtomicBoolean(false)
+
+    override fun canDisplay(): Boolean = try {
+        if (closed.get()) false else {
+            mediaFetcher?.checkCurrent()
+            true
+        }
+    } catch (_: CancellationException) {
+        false
+    }
 
     override fun cached(request: CoverRequest): CoverUiState.Ready? = try {
         cachedOwned(request, mediaFetcher?.prepare(request))
@@ -69,14 +80,12 @@ internal class DefaultCoverRepository(
     override suspend fun cacheForOffline(request: CoverRequest, commit: suspend (suspend () -> Unit) -> Unit): OfflineMediaReadback {
         requirePartition(request)
         val fetcher = mediaFetcher?.prepare(request)
-        fetcher?.admit()
         val readback = loader.cacheForOffline(request.transportUrl, request.referrerUrl, request.targetWidthPx, request.targetHeightPx,
             sourceFetcher = fetcher, purpose = request.purpose) { action ->
             requirePartition(request)
             commit { requirePartition(request); action() }
         }
         requirePartition(request)
-        fetcher?.admit()
         return OfflineMediaReadback { readbacks, admission ->
             readback.verify(readbacks) {
                 requirePartition(request)
@@ -85,28 +94,35 @@ internal class DefaultCoverRepository(
         }
     }
 
-    override suspend fun readOffline(request: CoverRequest, admission: () -> Unit): CoverUiState.Ready? =
-        withOfflineAdmission(request, admission) { fetcher ->
+    override suspend fun readOffline(request: CoverRequest, admission: () -> Unit): CoverUiState? =
+        withOfflineAdmission(request, admission, rejected = { CoverUiState.Failed(it.toPublicReason(), request.fallback) }) { fetcher ->
             loader.readOffline(request.transportUrl, request.targetWidthPx, request.targetHeightPx, request.mediaKind, fetcher, request.purpose)
                 ?.let(CoverUiState::Ready)
         }
 
     override suspend fun verifyOffline(request: CoverRequest, readbacks: OfflineMediaReadbacks?, admission: () -> Unit): Boolean =
-        withOfflineAdmission(request, admission) { fetcher ->
-            val proof = readbacks?.let { loader.verifyOffline(request.transportUrl, request.purpose, it, fetcher) }
+        withOfflineAdmission(request, admission, rejected = { false }) { fetcher ->
+            val proof = loader.verifyOffline(request.transportUrl, request.purpose, readbacks, fetcher)
             proof ?: (loader.readOffline(request.transportUrl, request.targetWidthPx, request.targetHeightPx, request.mediaKind, fetcher, request.purpose) != null)
         }
 
     private suspend inline fun <T> withOfflineAdmission(request: CoverRequest, admission: () -> Unit,
-        read: (CoverMediaFetcher?) -> T): T {
+        rejected: (MediaFailure) -> T, read: (CoverMediaFetcher?) -> T): T {
         requirePartition(request)
         val fetcher = mediaFetcher?.prepare(request)
         fetcher?.admit()
         admission()
-        val result = read(fetcher)
+        // Even a rejected decode must pass the final owner checks before reaching the Reader.
+        val result = try {
+            read(fetcher)
+        } catch (error: MediaLoadException) {
+            reportCoverFailure("offline", request.transportUrl, error.failure.name)
+            rejected(error.failure)
+        }
         requirePartition(request)
         admission()
         fetcher?.admit()
+        currentCoroutineContext().ensureActive()
         return result
     }
 
@@ -193,14 +209,12 @@ internal class DefaultCoverRepository(
         MediaFailure.DECODE_FAILED -> CoverFailureReason.DECODE_FAILED
     }
 
-    private companion object {
+    companion object {
         fun ownerHash(sourceId: String, owner: String): String = MessageDigest.getInstance("SHA-256")
-            .digest("$sourceId\u0000owner:$owner".encodeToByteArray()).take(12)
-            .joinToString("") { "%02x".format(it.toInt() and 255) }
+            .digest("$sourceId\u0000owner:$owner".encodeToByteArray()).toHexString().take(24)
         fun partitionHash(sourceId: String, packageRevision: String, credentialRevision: String): String =
             MessageDigest.getInstance("SHA-256")
                 .digest("$sourceId\u0000$packageRevision\u0000$credentialRevision".toByteArray(Charsets.UTF_8))
-                .take(12)
-                .joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
+                .toHexString().take(24)
     }
 }

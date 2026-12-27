@@ -7,6 +7,23 @@ package org.tsuyomi.android
 import android.net.Uri
 import android.os.Bundle
 import android.os.Parcel
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.remember
+import androidx.compose.ui.test.*
+import androidx.compose.ui.test.v2.runComposeUiTest
+import androidx.lifecycle.ViewModelStore
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.rememberNavController
+import org.tsuyomi.core.display.DisplayDecisionReason
+import org.tsuyomi.core.display.DisplayEnvironment
+import org.tsuyomi.core.display.DisplayEnvironmentProvider
+import org.tsuyomi.core.display.DisplayProfile
+import org.tsuyomi.core.display.MotionPolicy
+import org.tsuyomi.core.preferences.DisplayPreference
+import org.tsuyomi.core.preferences.DisplayPreferences
+import org.tsuyomi.core.ui.layout.TsuyomiWindowSize
+import org.tsuyomi.core.ui.theme.TsuyomiTheme
+import org.tsuyomi.shared.backup.PortableReaderPreferences
 import org.tsuyomi.core.security.SourceCredentialPartition
 import org.tsuyomi.core.security.CredentialStorageError
 import org.tsuyomi.core.security.CredentialStorageException
@@ -63,6 +80,114 @@ internal class AggregateSearchRouteOwnerInstrumentedTest : SourceFlowInstrumente
             check(installer.state is BrowseUiState.Installed)
             return requireNotNull(installer.activePackage)
         } finally { archive.delete() }
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test fun search_detail_back_keeps_the_same_book_and_query_in_all_standard_layouts() {
+        val pkg = runBlocking { withTimeout(15_000) { installFixture().also { fixtureInstaller.restoreInstalled() } } }
+        val sourceId = pkg.manifest.sourceId.value
+        val books = List(36) { index ->
+            val id = (8100 + index).toString()
+            summary(sourceId, id, "检索样本$id")
+        }
+        val anchor = books[12]
+        val pages = AggregateSearchTestProvider(listOf(pkg)) { request ->
+            SourceSearchPage(request.sourceId, request.requestId, books)
+        }
+        val application = context.applicationContext as TsuyomiApplication
+        val models = ViewModelStore()
+        val covers = SourceCoverCache(context, library = library)
+        val libraryFlow = LibraryFlowController(library, application.libraryPreferencesRepository)
+        val environment = DisplayEnvironment(
+            preferences = DisplayPreferences(displayPreference = DisplayPreference.STANDARD),
+            effectiveProfile = DisplayProfile.STANDARD, decisionReason = DisplayDecisionReason.MANUAL_STANDARD,
+            detectedDeviceLabel = null, dynamicColorEligible = false, dynamicColorEffective = false,
+            effectiveDarkTheme = false, motionPolicy = MotionPolicy.STANDARD, redrawEpoch = 0L,
+        )
+        controller {
+            FakeSession(detail = {
+                check(it.identity == anchor.identity)
+                SourceBookDetail(anchor, "检索详情简介", listOf("样本"), "连载")
+            }, directoryResult = { id ->
+                check(id == anchor.identity.remoteBookId)
+                SourceDirectory(anchor.identity, listOf(SourceChapter("1", "第一章", "https://www.wenku8.net/novel/8/$id/1.htm")))
+            })
+        }.use { flow ->
+            try {
+                runComposeUiTest {
+                    val localBook = runOnUiThread { LocalBookFlow(application, SavedStateHandle()).also { models.put("local", it) } }
+                    val imports = runOnUiThread { PublicationImportCoordinator(application, SavedStateHandle()).also { models.put("imports", it) } }
+                    lateinit var nav: NavHostController
+                    lateinit var routes: SourceRouteOwner
+                    setContent {
+                        DisplayEnvironmentProvider(environment) { TsuyomiTheme(environment) {
+                            nav = rememberNavController()
+                            routes = remember(nav) { SourceRouteOwner(fixtureInstaller, flow, covers, nav, {}, library, {}, pages) }
+                            CompositionLocalProvider(LocalDestinationScaffold provides DestinationScaffold(
+                                TsuyomiWindowSize(412, 892), { _, _ -> }, { _, _, _ -> })) {
+                                NavHost(nav, startDestination = Routes.Search,
+                                    enterTransition = { org.tsuyomi.core.ui.components.TsuyomiNavigationEnter },
+                                    exitTransition = { org.tsuyomi.core.ui.components.TsuyomiNavigationExit },
+                                    popEnterTransition = { androidx.compose.animation.EnterTransition.None },
+                                    popExitTransition = { androidx.compose.animation.ExitTransition.None }) {
+                                    sourceRoutes(nav, routes, libraryFlow, PortableReaderPreferences(flow = "scroll"), {},
+                                        { _, _, _, _, _ -> }, { _, _, _ -> }, {}, localBook, imports, sourceHomeList = { false })
+                                }
+                            }
+                        } }
+                    }
+                    val entry = runOnIdle { requireNotNull(nav.currentBackStackEntry) }
+                    val search = runOnUiThread { sourceSearchRouteOwner(entry, routes) }
+                    val resultId = runBlocking(Dispatchers.Main) {
+                        withTimeout(10_000) {
+                            search.initialize()
+                            search.handle(SearchAction.SetLayout(SearchLayout.GRID))
+                            search.handle(SearchAction.EditQuery("检索样本"))
+                            search.submit()
+                            requireNotNull(search.uiState.resultSetId)
+                        }
+                    }
+                    for (layout in listOf(SearchLayout.GRID, SearchLayout.LIST, SearchLayout.COMPACT)) {
+                        if (layout != SearchLayout.GRID) runBlocking(Dispatchers.Main) { search.handle(SearchAction.SetLayout(layout)) }
+                        waitForIdle()
+                        val results = onNodeWithTag("search-results-scroll")
+                        if (layout == SearchLayout.GRID) results.performScrollToKey("$sourceId:${anchor.identity.remoteBookId}")
+                        val target = onNode(hasContentDescription(anchor.title, substring = true) and hasClickAction())
+                        fun awaitResults() {
+                            waitUntil(timeoutMillis = 10_000) {
+                                runOnUiThread {
+                                    nav.currentBackStackEntry === entry && search.uiState.phase == SearchPhase.COMPLETE && search.layout.value == layout
+                                } && target.isDisplayed()
+                            }
+                            waitForIdle()
+                            results.assertIsDisplayed()
+                            target.assertIsDisplayed().assertIsEnabled()
+                            runOnUiThread {
+                                assertSame(search, sourceSearchRouteOwner(entry, routes))
+                                assertEquals(resultId, search.uiState.resultSetId)
+                                assertEquals(books, search.uiState.items)
+                                assertEquals(1, pages.requests.size)
+                            }
+                        }
+                        awaitResults()
+                        val bounds = target.fetchSemanticsNode().boundsInRoot
+                        target.performTouchInput { click() }
+                        waitUntil(timeoutMillis = 10_000) {
+                            runOnUiThread {
+                                nav.currentDestination?.route == Routes.Detail && flow.selectedBook?.identity == anchor.identity
+                            } && onNodeWithTag("detail-identity-module").isDisplayed() &&
+                                onNodeWithTag("detail-chapter-1").isDisplayed()
+                        }
+                        waitForIdle()
+                        androidx.test.espresso.Espresso.pressBack()
+                        awaitResults()
+                        assertEquals(bounds, target.fetchSemanticsNode().boundsInRoot)
+                    }
+                }
+            } finally {
+                runBlocking(Dispatchers.Main.immediate) { models.clear(); covers.clear() }
+            }
+        }
     }
 
     @Test fun installed_search_captures_source_revision_before_waiting_for_global_job_slot() = runBlocking(Dispatchers.Main) {
@@ -424,7 +549,9 @@ internal class AggregateSearchRouteOwnerInstrumentedTest : SourceFlowInstrumente
         assertEquals("anonymous", SourceGatewayFactory.searchCredentialAuthority(context, pkg))
 
         sessions.put(partition, VerifiedBrowserSession("fixture_session=account-b", "search-fixture-agent"))
-        assertNotEquals(authority, SourceGatewayFactory.searchCredentialAuthority(context, pkg))
+        val replacement = SourceGatewayFactory.searchCredentialAuthority(context, pkg)
+        assertNotEquals("anonymous", replacement)
+        assertNotEquals(authority, replacement)
         assertTrue(sessions.delete(partition))
         assertEquals("anonymous", SourceGatewayFactory.searchCredentialAuthority(context, pkg))
     }
@@ -660,6 +787,22 @@ internal class AggregateSearchRouteOwnerInstrumentedTest : SourceFlowInstrumente
             provider.installed().map { it.manifest.sourceId.value }.toSet())
         assertEquals(second.packageSha256, recreated.activePackage?.packageSha256)
         assertEquals(first.packageSha256, retained.activePackage?.packageSha256)
+    }
+
+    @Test fun scoped_search_reports_a_missing_source_only_after_discovery() = runBlocking(Dispatchers.Main) {
+        val pkg = installFixture()
+        val provider = AggregateSearchTestProvider(listOf(pkg)) { page(it) }
+        for (sourceId in listOf(pkg.manifest.sourceId.value, "org.tsuyomi.removed")) {
+            owner(provider).use { search ->
+                search.enterSource(sourceId)
+                assertTrue(search.uiState.sources.none { it.unavailableReason != null })
+                search.initialize()
+                val option = search.uiState.sources.single { it.sourceId == sourceId }
+                assertEquals(sourceId != pkg.manifest.sourceId.value, option.unavailableReason != null)
+                assertEquals(setOf(sourceId), search.uiState.draft.selectedSourceIds)
+            }
+        }
+        assertTrue(provider.requests.isEmpty())
     }
 
     @Test fun search_draft_is_route_scoped_and_never_queries_before_explicit_submit() = runBlocking(Dispatchers.Main) {
@@ -1562,5 +1705,172 @@ internal class AggregateSearchRouteOwnerInstrumentedTest : SourceFlowInstrumente
                     provider.requests.groupingBy { it.sourceId }.eachCount())
             }
         } finally { releaseFailures.complete(Unit); viewModels.clear() }
+    }
+
+    @Test fun submit_history_clear_ordering_and_prewarm_revision_mismatch_are_enforced() = runBlocking(Dispatchers.Main) {
+        val installer = SourceInstallController(context, library)
+        val pkg = installSearchFixture(installer)
+        val sourceId = pkg.manifest.sourceId.value
+        val installed = InstalledSourceSearchSessionProvider(context, library, installer)
+        val store = SourceSearchStore(context)
+        val openedCount = AtomicInteger()
+        val closedCount = AtomicInteger()
+        val pageEntered = CompletableDeferred<Unit>()
+        val releasePage = CompletableDeferred<Unit>()
+        var blockFirstPage = true
+        val provider = object : SourceSearchSessionProvider by installed {
+            override suspend fun installed() = listOf(pkg)
+            override suspend fun open(source: UpdateSource, admission: suspend (SourceSearchRequest) -> Unit): SourceSearchSession {
+                openedCount.incrementAndGet()
+                val session = installed.open(source, admission)
+                return object : SourceSearchSession by session {
+                    override suspend fun page(request: SourceSearchRequest): SourceSearchPage {
+                        if (blockFirstPage) {
+                            pageEntered.complete(Unit)
+                            withContext(NonCancellable) { releasePage.await() }
+                        }
+                        return session.page(request)
+                    }
+                    override fun close() {
+                        closedCount.incrementAndGet()
+                        session.close()
+                    }
+                    override suspend fun closeAndAwait() {
+                        closedCount.incrementAndGet()
+                        session.closeAndAwait()
+                    }
+                }
+            }
+        }
+        owner(provider).use { search ->
+            try {
+                search.initialize()
+                withTimeout(5_000) { while (openedCount.get() < 1) yield() }
+                // Mutate sourceEnabledRevision after prewarm captured the earlier revision.
+                library.setSourceEnabled(sourceId, false)
+                library.setSourceEnabled(sourceId, true)
+
+                search.handle(SearchAction.EditQuery("ordered-clear"))
+                val pendingSubmit = async { search.submit() }
+                withTimeout(5_000) { pageEntered.await() }
+                // Trigger ClearHistory while submit is in flight; cleared entry must never resurrect.
+                val pendingClear = async { search.handle(SearchAction.ClearHistory) }
+                releasePage.complete(Unit)
+                withTimeout(10_000) {
+                    pendingSubmit.await()
+                    pendingClear.await()
+                }
+                assertTrue("Cleared history must stay empty after concurrent submit", search.uiState.history.isEmpty())
+                assertEquals(emptyList<SearchHistoryEntry>(), withContext(Dispatchers.IO) { store.readHistory() })
+                assertTrue("Stale prewarmed session with mismatched sourceEnabledRevision must be rejected and closed", closedCount.get() >= 1)
+                assertTrue("Search must open a fresh session with current revision", openedCount.get() >= 2)
+                assertTrue(search.uiState.items.isNotEmpty())
+                blockFirstPage = false
+            } finally {
+                releasePage.complete(Unit)
+            }
+        }
+    }
+
+    @Test
+    fun cancelled_claim_of_prewarmed_session_closes_exact_opened_session_in_both_windows() = runBlocking(Dispatchers.Main) {
+        val installer = SourceInstallController(context, library)
+        val pkg = installSearchFixture(installer)
+        val installed = InstalledSourceSearchSessionProvider(context, library, installer)
+        val openSessions = java.util.Collections.synchronizedSet(mutableSetOf<SourceSearchSession>())
+        var descriptorEntered = CompletableDeferred<Unit>()
+        var releaseDescriptor = CompletableDeferred<Unit>()
+        var gateDescriptor = false
+        var trackSubmitIsCurrent = false
+        var submitValidIsCurrentDone = CompletableDeferred<Unit>()
+        var gateIsCurrentInClaim = false
+        var isCurrentInClaimEntered = CompletableDeferred<Unit>()
+        var releaseIsCurrentInClaim = CompletableDeferred<Unit>()
+
+        fun trackSession(delegate: SourceSearchSession): SourceSearchSession = object : SourceSearchSession by delegate {
+            override suspend fun descriptor(): SourceSearchDescriptor? {
+                if (gateDescriptor) {
+                    descriptorEntered.complete(Unit)
+                    withContext(NonCancellable) { releaseDescriptor.await() }
+                }
+                return delegate.descriptor()
+            }
+            override fun close() {
+                openSessions.remove(this)
+                delegate.close()
+            }
+            override suspend fun closeAndAwait() {
+                openSessions.remove(this)
+                delegate.closeAndAwait()
+            }
+        }.also { openSessions += it }
+
+        val provider = object : SourceSearchSessionProvider by installed {
+            override suspend fun installed() = listOf(pkg)
+            override suspend fun open(source: UpdateSource, admission: suspend (SourceSearchRequest) -> Unit): SourceSearchSession =
+                trackSession(installed.open(source, admission))
+            override suspend fun isCurrent(source: UpdateSource): Boolean {
+                val result = installed.isCurrent(source)
+                if (trackSubmitIsCurrent) {
+                    if (!submitValidIsCurrentDone.isCompleted) {
+                        submitValidIsCurrentDone.complete(Unit)
+                    } else if (gateIsCurrentInClaim && !isCurrentInClaimEntered.isCompleted) {
+                        isCurrentInClaimEntered.complete(Unit)
+                        withContext(NonCancellable) { releaseIsCurrentInClaim.await() }
+                    }
+                }
+                return result
+            }
+        }
+
+        // Window 1: cancelled while suspended in slot.task.await() inside claimPrewarmedSession.
+        owner(provider).use { search ->
+            try {
+                search.initialize()
+                withTimeout(5_000) { while (openSessions.isEmpty()) yield() }
+                gateDescriptor = true
+                search.handle(SearchAction.ToggleSource(pkg.manifest.sourceId.value))
+                search.handle(SearchAction.ToggleSource(pkg.manifest.sourceId.value))
+                withTimeout(5_000) { descriptorEntered.await() }
+
+                search.handle(SearchAction.EditQuery("cancel-await-window"))
+                trackSubmitIsCurrent = true
+                val submitJob = launch { search.submit() }
+                withTimeout(5_000) { while (search.uiState.statuses.none { it.actionPending }) yield() }
+                withTimeout(5_000) { submitValidIsCurrentDone.await() }
+                yield()
+                submitJob.cancelAndJoin()
+                releaseDescriptor.complete(Unit)
+                withTimeout(5_000) { while (openSessions.isNotEmpty()) yield() }
+                assertTrue("Exact prewarmed session cancelled during slot.task.await() must be closed", openSessions.isEmpty())
+            } finally {
+                trackSubmitIsCurrent = false
+                releaseDescriptor.complete(Unit)
+            }
+        }
+
+        // Window 2: prewarm completed, cancelled while suspended in provider.isCurrent() inside claimPrewarmedSession.
+        gateDescriptor = false
+        submitValidIsCurrentDone = CompletableDeferred()
+        owner(provider).use { search ->
+            try {
+                search.initialize()
+                withTimeout(5_000) { while (openSessions.isEmpty()) yield() }
+                search.handle(SearchAction.EditQuery("cancel-iscurrent-window"))
+                gateIsCurrentInClaim = true
+                trackSubmitIsCurrent = true
+                val submitJob = launch { search.submit() }
+                withTimeout(5_000) { isCurrentInClaimEntered.await() }
+                submitJob.cancel()
+                releaseIsCurrentInClaim.complete(Unit)
+                submitJob.join()
+                withTimeout(5_000) { while (openSessions.isNotEmpty()) yield() }
+                assertTrue("Exact prewarmed session cancelled during provider.isCurrent() must be closed", openSessions.isEmpty())
+            } finally {
+                trackSubmitIsCurrent = false
+                gateIsCurrentInClaim = false
+                releaseIsCurrentInClaim.complete(Unit)
+            }
+        }
     }
 }

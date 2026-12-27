@@ -10,7 +10,6 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -44,14 +43,8 @@ import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.layout.IntrinsicMeasurable
-import androidx.compose.ui.layout.IntrinsicMeasureScope
-import androidx.compose.ui.layout.Layout
-import androidx.compose.ui.layout.Measurable
-import androidx.compose.ui.layout.MeasurePolicy
-import androidx.compose.ui.layout.MeasureResult
-import androidx.compose.ui.layout.MeasureScope
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.foundation.text.BasicText
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -59,17 +52,18 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.text
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.Constraints
-import androidx.compose.ui.unit.constrainHeight
-import androidx.compose.ui.unit.constrainWidth
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import org.tsuyomi.core.display.DisplayProfile
 import org.tsuyomi.core.display.LocalDisplayEnvironment
+import org.tsuyomi.core.media.api.CoverPresentationKey
 import org.tsuyomi.core.media.api.CoverUiState
 import org.tsuyomi.core.media.api.FallbackSpec
 import org.tsuyomi.core.ui.R
@@ -208,6 +202,9 @@ val EInkGrayscaleColorFilter = ColorFilter.colorMatrix(
     ColorMatrix().apply { setToSaturation(0f) },
 )
 
+// UI-thread history spans route mounts, but cannot keep a retired reference alive.
+internal val LocalPaintedJackets = androidx.compose.runtime.staticCompositionLocalOf<java.util.WeakHashMap<CoverPresentationKey, Unit>?> { null }
+
 /** Pure renderer: no repository reference, request construction, transport, or cache ownership. */
 @Composable
 fun CoverImage(
@@ -224,16 +221,23 @@ fun CoverImage(
         is CoverUiState.StaleReady -> state.bitmap
         else -> null
     }
-    val loadingKey = if (!eInk && state is CoverUiState.Loading) state.fallback else null
-    var showLoadingFallback by remember(loadingKey) { mutableStateOf(loadingKey == null) }
-    LaunchedEffect(loadingKey) {
-        if (loadingKey != null) {
-            delay(ColdCoverFallbackDelayMillis)
-            showLoadingFallback = true
-        }
-    }
     val contentScale = if (eInk) ContentScale.Crop else ContentScale.Fit
     val fallbackSpec = if (bitmap == null) state.fallbackSpec() else null
+    // First placement can subscribe after a jacket has already been drawn. Only a reference
+    // that starts in Loading gets a cold phase; revalidation must not remove visible ink.
+    val loading = state is CoverUiState.Loading && !state.retryingJacket
+    val presentation = fallbackSpec?.presentationKey
+    val lifetime = presentation ?: fallbackSpec
+    val painted = LocalPaintedJackets.current
+    val coldLoading = remember(lifetime) { loading } && loading &&
+        (presentation == null || painted?.containsKey(presentation) != true)
+    var delayJacket by remember(lifetime, eInk) { mutableStateOf(coldLoading && !eInk) }
+    if (delayJacket && coldLoading) {
+        LaunchedEffect(lifetime) {
+            delay(ColdCoverFallbackDelayMillis)
+            delayJacket = false
+        }
+    }
     val swatch = fallbackSpec?.let { jacketSwatchFor(it, eInk = eInk, dark = dark) }
     val border = when {
         swatch == null -> null
@@ -262,42 +266,35 @@ fun CoverImage(
             } else {
                 val spec = checkNotNull(fallbackSpec)
                 val resolvedSwatch = checkNotNull(swatch)
-                val loading = state is CoverUiState.Loading
-                if (loading && !showLoadingFallback) {
+                if (delayJacket && coldLoading) {
                     Box(modifier = Modifier.fillMaxSize().background(resolvedSwatch.background))
                 } else {
-                    // Fallback jackets adapt strictly to incoming constraints via BoxWithConstraints
-                    // (SubcomposeLayout), so shield them from parent intrinsic queries such as ListItem.
-                    Layout(
-                        modifier = Modifier.fillMaxSize(),
-                        measurePolicy = ZeroIntrinsicsMeasurePolicy,
-                        content = {
-                        if (editorialSlot != null) {
-                            val effectiveSlot = if (unresolvedBadge) {
-                                editorialSlot.copy(topOverlayInset = maxOf(editorialSlot.topOverlayInset, 26.dp))
-                            } else {
-                                editorialSlot
-                            }
-                            EditorialFallbackCover(
-                                slot = effectiveSlot,
-                                swatch = resolvedSwatch,
-                                loading = loading,
-                                eInk = eInk,
-                                dark = dark,
-                                modifier = Modifier.fillMaxSize(),
-                            )
+                    if (editorialSlot != null) {
+                        val effectiveSlot = if (unresolvedBadge) {
+                            editorialSlot.copy(topOverlayInset = maxOf(editorialSlot.topOverlayInset, 26.dp))
                         } else {
-                            CompactFallbackCover(
-                                title = spec.title,
-                                swatch = resolvedSwatch,
-                                loading = loading,
-                                eInk = eInk,
-                                dark = dark,
-                                modifier = Modifier.fillMaxSize(),
-                            )
+                            editorialSlot
                         }
-                        },
-                    )
+                        EditorialFallbackCover(
+                            slot = effectiveSlot,
+                            presentation = presentation,
+                            swatch = resolvedSwatch,
+                            loading = coldLoading,
+                            eInk = eInk,
+                            dark = dark,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    } else {
+                        CompactFallbackCover(
+                            title = spec.title,
+                            presentation = presentation,
+                            swatch = resolvedSwatch,
+                            loading = coldLoading,
+                            eInk = eInk,
+                            dark = dark,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
                 }
             }
             if (unresolvedBadge) {
@@ -326,38 +323,9 @@ fun CoverImage(
 }
 
 @Composable
-private fun JacketBackdrop(
-    swatch: CoverJacketSwatch,
-    bandWidth: Dp,
-    grooveFromEnd: Dp,
-    eInk: Boolean,
-    dark: Boolean,
-    modifier: Modifier = Modifier,
-) {
-    val grooveColor = if (eInk) TsuyomiEInkPalette.N50 else swatch.ink.copy(alpha = if (dark) 0.18f else 0.12f)
-    Canvas(modifier) {
-        drawRect(swatch.background)
-        val bandPx = bandWidth.toPx()
-        drawRect(
-            color = swatch.band,
-            topLeft = Offset(size.width - bandPx, 0f),
-            size = Size(bandPx, size.height),
-        )
-        val groovePx = grooveFromEnd.toPx()
-        val strokePx = 1.dp.toPx()
-        val grooveX = (size.width - groovePx).coerceAtLeast(0f)
-        drawLine(
-            color = grooveColor,
-            start = Offset(grooveX, 0f),
-            end = Offset(grooveX, size.height),
-            strokeWidth = strokePx,
-        )
-    }
-}
-
-@Composable
 private fun EditorialFallbackCover(
     slot: EditorialCoverSlot,
+    presentation: CoverPresentationKey?,
     swatch: CoverJacketSwatch,
     loading: Boolean,
     eInk: Boolean,
@@ -365,126 +333,123 @@ private fun EditorialFallbackCover(
     modifier: Modifier = Modifier,
 ) {
     val split = splitCoverTitleBrackets(slot.title)
-    val density = LocalDensity.current
     // Compose API 28+ routes exact FontWeight.Bold (700) to Typeface.DEFAULT_BOLD, which maps to
     // wght=500 on OriginOS (thinner than SemiBold 600); ExtraBold/SemiBold resolve via Typeface.create.
     val titleStyle = MaterialTheme.typography.coverCardTitle.copy(
         fontWeight = if (dark) FontWeight.SemiBold else FontWeight.ExtraBold,
         lineBreak = LineBreak.Simple,
     )
-    val prefixStyle = MaterialTheme.typography.labelSmall.copy(
-        fontSize = 10.sp,
-        lineHeight = 14.sp,
-        fontWeight = if (dark) MaterialTheme.typography.labelSmall.fontWeight else FontWeight.SemiBold,
-    )
-    BoxWithConstraints(modifier) {
-        val bandWidth = (maxWidth * 0.036f).coerceIn(4.dp, 5.dp)
-        val grooveFromEnd = bandWidth + 5.dp
-        val contentEndPadding = grooveFromEnd + 6.dp
-        JacketBackdrop(
-            swatch = swatch,
-            bandWidth = bandWidth,
-            grooveFromEnd = grooveFromEnd,
-            eInk = eInk,
-            dark = dark,
-            modifier = Modifier.fillMaxSize(),
+    val painted = LocalPaintedJackets.current
+    val textMeasurer = LocalCoverGlyphs.current ?: rememberTextMeasurer()
+    val watermarkGlyph = if (!loading && !eInk) coverAnchorGlyph(slot.title) else null
+    val watermarkColor = swatch.band.copy(alpha = if (dark) 0.11f else 0.085f)
+    val supporting = slot.supportingText?.takeIf(String::isNotBlank)
+    val decorated = modifier.drawBehind {
+        if (presentation != null) painted?.put(presentation, Unit)
+        drawRect(swatch.background)
+        val bandPx = (size.width * 0.036f).coerceIn(4.dp.toPx(), 5.dp.toPx())
+        drawRect(
+            color = swatch.band,
+            topLeft = Offset(size.width - bandPx, 0f),
+            size = Size(bandPx, size.height),
         )
-        if (!loading && !eInk) {
-            // Keep the decorative glyph fully inset inside the open field to the left of the binding groove.
-            val insetStart = 12.dp
-            val insetEnd = grooveFromEnd + 12.dp
-            val insetTop = 34.dp + slot.topOverlayInset
-            val insetBottom = 22.dp
-            val fieldWidth = (maxWidth - insetStart - insetEnd).coerceAtLeast(24.dp)
-            val fieldHeight = (maxHeight - insetTop - insetBottom).coerceAtLeast(24.dp)
-            val watermarkSize = with(density) { (minOf(fieldWidth, fieldHeight) * 0.60f).toSp() }
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(start = insetStart, top = insetTop, end = insetEnd, bottom = insetBottom)
-                    .clearAndSetSemantics {},
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = coverAnchorGlyph(slot.title),
+        val groovePx = bandPx + 5.dp.toPx()
+        val strokePx = 1.dp.toPx()
+        val grooveX = (size.width - groovePx).coerceAtLeast(0f)
+        val grooveColor = if (eInk) TsuyomiEInkPalette.N50 else swatch.ink.copy(alpha = if (dark) 0.18f else 0.12f)
+        drawRect(
+            color = grooveColor,
+            topLeft = Offset((grooveX - strokePx * 0.5f).coerceAtLeast(0f), 0f),
+            size = Size(strokePx, size.height),
+        )
+        if (watermarkGlyph != null && size.width >= 1f && size.height >= 1f) {
+            val insetStart = 12.dp.toPx()
+            val insetEnd = groovePx + 12.dp.toPx()
+            val insetTop = (34.dp + slot.topOverlayInset).toPx()
+            val insetBottom = 22.dp.toPx()
+            val fieldWidth = (size.width - insetStart - insetEnd).coerceAtLeast(24.dp.toPx())
+            val fieldHeight = (size.height - insetTop - insetBottom).coerceAtLeast(24.dp.toPx())
+            val watermarkSize = (minOf(fieldWidth, fieldHeight) * 0.60f).toSp()
+            val measured = textMeasurer.measure(
+                text = watermarkGlyph,
+                style = TextStyle(
                     fontSize = watermarkSize,
                     lineHeight = watermarkSize,
                     fontWeight = FontWeight.Bold,
-                    color = swatch.band.copy(alpha = if (dark) 0.11f else 0.085f),
-                    maxLines = 1,
-                    softWrap = false,
-                )
-            }
-        }
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(start = 9.dp, top = 9.dp + slot.topOverlayInset, end = contentEndPadding, bottom = 7.dp)
-                .then(slot.metadataModifier),
-        ) {
-            split.prefix?.let { prefix ->
-                Text(
-                    text = prefix,
-                    modifier = Modifier.clearAndSetSemantics {},
-                    style = prefixStyle,
-                    color = if (eInk) TsuyomiEInkPalette.Ink else swatch.ink.copy(alpha = 0.66f),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Spacer(Modifier.height(4.dp))
-            }
-            Box(
-                modifier = Modifier
-                    .width(18.dp)
-                    .height(1.5.dp)
-                    .background(if (eInk) TsuyomiEInkPalette.Ink else swatch.band.copy(alpha = 0.48f)),
+                    color = watermarkColor,
+                ),
+                maxLines = 1,
+                softWrap = false,
             )
-            Spacer(Modifier.height(5.dp))
-            BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
-                val lineHeightDp = with(density) { titleStyle.lineHeight.toDp() }
-                val maxLines = if (lineHeightDp > 0.dp) {
-                    (maxHeight / lineHeightDp).toInt().coerceIn(1, 5)
+            val centerX = insetStart + (size.width - insetStart - insetEnd) * 0.5f
+            val centerY = insetTop + (size.height - insetTop - insetBottom) * 0.5f
+            drawText(
+                textLayoutResult = measured,
+                color = watermarkColor,
+                topLeft = Offset(
+                    centerX - measured.size.width * 0.5f,
+                    centerY - measured.size.height * 0.5f,
+                ),
+            )
+        }
+    }
+    Column(
+        decorated.padding(start = 9.dp, top = 9.dp + slot.topOverlayInset, end = 16.dp, bottom = 7.dp)
+            .then(slot.metadataModifier),
+    ) {
+        split.prefix?.let { prefix ->
+            val prefixStyle = MaterialTheme.typography.labelSmall.copy(
+                fontSize = 10.sp,
+                lineHeight = 14.sp,
+                fontWeight = if (dark) MaterialTheme.typography.labelSmall.fontWeight else FontWeight.SemiBold,
+            )
+            BasicText(
+                text = prefix,
+                modifier = Modifier.clearAndSetSemantics {},
+                style = prefixStyle.copy(color = if (eInk) TsuyomiEInkPalette.Ink else swatch.ink.copy(alpha = 0.66f)),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(4.dp))
+        }
+        Spacer(Modifier.width(18.dp).height(1.5.dp).background(if (eInk) TsuyomiEInkPalette.Ink else swatch.band.copy(alpha = 0.48f)))
+        Spacer(Modifier.height(5.dp))
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            BasicText(
+                text = split.core,
+                modifier = if (split.prefix != null || split.core != slot.title) {
+                    Modifier.semantics { this.text = AnnotatedString(slot.title) }
                 } else {
-                    4
-                }
+                    Modifier
+                },
+                style = titleStyle.copy(color = swatch.ink),
+                maxLines = 5,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.Bottom,
+        ) {
+            if (supporting != null) {
                 Text(
-                    text = split.core,
-                    modifier = if (split.prefix != null || split.core != slot.title) {
-                        Modifier.semantics { this.text = AnnotatedString(slot.title) }
-                    } else {
-                        Modifier
-                    },
-                    style = titleStyle,
-                    color = swatch.ink,
-                    maxLines = maxLines,
+                    text = supporting,
+                    modifier = Modifier.weight(1f).padding(end = 6.dp),
+                    style = if (dark) MaterialTheme.typography.labelMedium else MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = if (eInk) TsuyomiEInkPalette.Ink else swatch.ink.copy(alpha = 0.72f),
+                    maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+            } else {
+                Spacer(Modifier.weight(1f))
             }
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.Bottom,
-            ) {
-                val supporting = slot.supportingText?.takeIf(String::isNotBlank)
-                if (supporting != null) {
-                    Text(
-                        text = supporting,
-                        modifier = Modifier.weight(1f).padding(end = 6.dp),
-                        style = if (dark) MaterialTheme.typography.labelMedium else MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                        color = if (eInk) TsuyomiEInkPalette.Ink else swatch.ink.copy(alpha = 0.72f),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                } else {
-                    Spacer(Modifier.weight(1f))
-                }
-                if (!loading) {
-                    TsuyomiFrontMark(
-                        color = if (eInk) TsuyomiEInkPalette.Ink else swatch.ink.copy(alpha = 0.34f),
-                        eInk = eInk,
-                        modifier = Modifier.size(width = 16.dp, height = 12.dp),
-                    )
-                }
+            if (!loading) {
+                TsuyomiFrontMark(
+                    color = if (eInk) TsuyomiEInkPalette.Ink else swatch.ink.copy(alpha = 0.34f),
+                    eInk = eInk,
+                    modifier = Modifier.size(width = 16.dp, height = 12.dp),
+                )
             }
         }
     }
@@ -493,44 +458,60 @@ private fun EditorialFallbackCover(
 @Composable
 private fun CompactFallbackCover(
     title: String,
+    presentation: CoverPresentationKey?,
     swatch: CoverJacketSwatch,
     loading: Boolean,
     eInk: Boolean,
     dark: Boolean,
     modifier: Modifier = Modifier,
 ) {
-    val density = LocalDensity.current
-    BoxWithConstraints(modifier) {
-        val bandWidth = (maxWidth * 0.06f).coerceIn(3.dp, 6.dp)
-        val grooveFromEnd = bandWidth + (maxWidth * 0.055f).coerceIn(3.dp, 7.dp)
-        JacketBackdrop(
-            swatch = swatch,
-            bandWidth = bandWidth,
-            grooveFromEnd = grooveFromEnd,
-            eInk = eInk,
-            dark = dark,
-            modifier = Modifier.fillMaxSize(),
+    val painted = LocalPaintedJackets.current
+    val textMeasurer = LocalCoverGlyphs.current ?: rememberTextMeasurer()
+    val glyph = if (!loading) coverAnchorGlyph(title) else null
+    val glyphColor = if (eInk) TsuyomiEInkPalette.Ink else swatch.ink.copy(alpha = 0.80f)
+    val glyphWeight = if (dark) FontWeight.SemiBold else FontWeight.ExtraBold
+    Canvas(modifier) {
+        drawRect(swatch.background)
+        val bandPx = (size.width * 0.06f).coerceIn(3.dp.toPx(), 6.dp.toPx())
+        drawRect(
+            color = swatch.band,
+            topLeft = Offset(size.width - bandPx, 0f),
+            size = Size(bandPx, size.height),
         )
-        if (!loading) {
-            val fieldWidth = (maxWidth - grooveFromEnd - 8.dp).coerceAtLeast(16.dp)
-            val glyphSize = with(density) { (minOf(fieldWidth, maxHeight * 0.45f) * 0.56f).toSp() }
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(end = grooveFromEnd)
-                    .clearAndSetSemantics {},
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = coverAnchorGlyph(title),
+        val groovePx = bandPx + (size.width * 0.055f).coerceIn(3.dp.toPx(), 7.dp.toPx())
+        val strokePx = 1.dp.toPx()
+        val grooveX = (size.width - groovePx).coerceAtLeast(0f)
+        val grooveColor = if (eInk) TsuyomiEInkPalette.N50 else swatch.ink.copy(alpha = if (dark) 0.18f else 0.12f)
+        drawRect(
+            color = grooveColor,
+            topLeft = Offset((grooveX - strokePx * 0.5f).coerceAtLeast(0f), 0f),
+            size = Size(strokePx, size.height),
+        )
+        if (glyph != null && size.width >= 1f && size.height >= 1f) {
+            if (presentation != null) painted?.put(presentation, Unit)
+            val fieldWidth = (size.width - groovePx - 8.dp.toPx()).coerceAtLeast(16.dp.toPx())
+            val glyphSize = (minOf(fieldWidth, size.height * 0.45f) * 0.56f).toSp()
+            val measured = textMeasurer.measure(
+                text = glyph,
+                style = TextStyle(
                     fontSize = glyphSize,
                     lineHeight = glyphSize,
-                    fontWeight = if (dark) FontWeight.SemiBold else FontWeight.ExtraBold,
-                    color = if (eInk) TsuyomiEInkPalette.Ink else swatch.ink.copy(alpha = 0.80f),
-                    maxLines = 1,
-                    softWrap = false,
-                )
-            }
+                    fontWeight = glyphWeight,
+                    color = glyphColor,
+                ),
+                maxLines = 1,
+                softWrap = false,
+            )
+            val centerX = (size.width - groovePx) * 0.5f
+            val centerY = size.height * 0.5f
+            drawText(
+                textLayoutResult = measured,
+                color = glyphColor,
+                topLeft = Offset(
+                    centerX - measured.size.width * 0.5f,
+                    centerY - measured.size.height * 0.5f,
+                ),
+            )
         }
     }
 }
@@ -556,19 +537,6 @@ private fun TsuyomiFrontMark(
             )
         }
     }
-}
-private val ZeroIntrinsicsMeasurePolicy = object : MeasurePolicy {
-    override fun MeasureScope.measure(measurables: List<Measurable>, constraints: Constraints): MeasureResult {
-        val placeables = measurables.map { it.measure(constraints) }
-        val width = constraints.constrainWidth(placeables.maxOfOrNull { it.width } ?: 0)
-        val height = constraints.constrainHeight(placeables.maxOfOrNull { it.height } ?: 0)
-        return layout(width, height) { placeables.forEach { it.placeRelative(0, 0) } }
-    }
-
-    override fun IntrinsicMeasureScope.minIntrinsicWidth(measurables: List<IntrinsicMeasurable>, height: Int): Int = 0
-    override fun IntrinsicMeasureScope.maxIntrinsicWidth(measurables: List<IntrinsicMeasurable>, height: Int): Int = 0
-    override fun IntrinsicMeasureScope.minIntrinsicHeight(measurables: List<IntrinsicMeasurable>, width: Int): Int = 0
-    override fun IntrinsicMeasureScope.maxIntrinsicHeight(measurables: List<IntrinsicMeasurable>, width: Int): Int = 0
 }
 
 private fun CoverUiState.fallbackSpec(): FallbackSpec = when (this) {

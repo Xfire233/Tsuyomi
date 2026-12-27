@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.TopAppBarScrollBehavior
 import androidx.compose.material3.TopAppBarState
-import androidx.compose.material3.rememberTopAppBarState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -44,9 +43,19 @@ import org.tsuyomi.core.ui.theme.instantMotion
 import org.tsuyomi.core.ui.theme.rememberSystemReducedMotion
 import kotlin.math.roundToInt
 
+/** The source owns the menu position, never a mounted scroll connection, coroutine or callback. */
+class TsuyomiChromePosition private constructor(internal val bar: TopAppBarState) {
+    constructor() : this(TopAppBarState(-Float.MAX_VALUE, 0f, 0f))
+
+    fun snapshot() = TsuyomiChromePosition(TopAppBarState(bar.heightOffsetLimit, bar.heightOffset, bar.contentOffset))
+
+    fun reveal() { bar.heightOffset = 0f }
+}
+
 /** Remembers Material's enter-always scroll behavior for a coordinated, collapsible header. */
 @Composable
 fun rememberTsuyomiEnterAlwaysChromeState(
+    position: TsuyomiChromePosition,
     canScroll: () -> Boolean,
 ): TsuyomiEnterAlwaysChromeState {
     val environment = LocalDisplayEnvironment.current
@@ -54,7 +63,7 @@ fun rememberTsuyomiEnterAlwaysChromeState(
     val canScrollGate = remember {
         { currentCanScroll.value() }
     }
-    val materialState = rememberTopAppBarState()
+    val materialState = position.bar
     val staticMotion = LocalDisplayEnvironment.current.instantMotion || rememberSystemReducedMotion()
     val scrollBehavior = if (staticMotion) {
         TopAppBarDefaults.enterAlwaysScrollBehavior(
@@ -198,7 +207,7 @@ class TsuyomiEnterAlwaysChromeState internal constructor(
     fun updateExpandedHeight(height: Int) {
         if (height <= 0 || height == expandedHeightPx) return
 
-        val fraction = if (expandedHeightPx > 0) collapsedFraction else 0f
+        val fraction = collapsedFraction
         expandedHeightPx = height
         materialState.heightOffsetLimit = -height.toFloat()
         materialState.heightOffset = -height.toFloat() * fraction

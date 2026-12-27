@@ -204,6 +204,8 @@ internal object SourceSearchJsonCodec {
         return built.copy(cache = NetworkCacheMode.NETWORK_ONLY, semanticCacheKey = null)
     }
 
+    class OriginNotGranted : IllegalArgumentException("Search URL origin not granted")
+
     fun admitUrl(value: String, origins: Set<HttpsOrigin>) {
         require(value.length in 1..4096) { "Invalid search URL length" }
         val uri = URI(value)
@@ -211,7 +213,7 @@ internal object SourceSearchJsonCodec {
             "Unsafe search URL"
         }
         val origin = HttpsOrigin("https://${uri.host}${if (uri.port == -1) "" else ":${uri.port}"}")
-        require(origins.any { it.canonical == origin.canonical }) { "Search URL origin not granted" }
+        if (origins.none { it.canonical == origin.canonical }) throw OriginNotGranted()
     }
 
     fun JsonObject.exact(vararg keys: String) = shape(keys.toSet(), emptySet())

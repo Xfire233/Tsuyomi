@@ -119,6 +119,7 @@ sealed interface BrowseUiState {
         val repositoryInstall: BrowseCatalogAction.Install? = null,
         val removedSourceId: String? = null,
         val staleUninstallSourceId: String? = null,
+        val inventory: Boolean = false,
     ) : BrowseUiState
 }
 
@@ -236,14 +237,14 @@ private enum class BrowseSection {
 /** Atlas-root action grammar backed by real source install and navigation callbacks. */
 @Composable
 fun BrowseTopBar(
-    installedSourceCount: Int,
+    installedSourceCount: Int?,
     onSearch: () -> Unit,
     onImport: () -> Unit,
     onRefreshSources: () -> Unit,
 ) {
     TsuyomiTopBar(
         title = stringResource(R.string.browse_topbar_title),
-        subtitle = stringResource(R.string.browse_topbar_installed_count, installedSourceCount),
+        subtitle = installedSourceCount?.let { stringResource(R.string.browse_topbar_installed_count, it) },
         actions = listOf(
             TsuyomiTopBarAction(
                 icon = TsuyomiIcons.Search,
@@ -285,11 +286,15 @@ fun BrowseScreen(
     onDismissPublisherKey: () -> Unit = {},
     onSourceOptionChange: (sourceId: String, enabled: Boolean, favoritesPull: Boolean) -> Unit = { _, _, _ -> },
     onSessionChoice: (BrowseSessionChoice) -> Unit = {},
+    inventoryReady: Boolean = true,
+    onRetryInventory: () -> Unit = {},
 ) {
 
     BrowseScreenContent(
         state = state,
         installedSources = installedSources,
+        onRetryInventory = onRetryInventory,
+        inventoryReady = inventoryReady,
         unavailableSourceIds = unavailableSourceIds,
         managementRevision = managementRevision,
         catalog = catalog,
@@ -312,6 +317,8 @@ fun BrowseScreen(
 private fun BrowseScreenContent(
     state: BrowseUiState,
     installedSources: List<BrowseInstalledSource>,
+    inventoryReady: Boolean,
+    onRetryInventory: () -> Unit,
     unavailableSourceIds: List<String>,
     managementRevision: Long,
     catalog: BrowseCatalogState,
@@ -352,7 +359,7 @@ private fun BrowseScreenContent(
     }
 
     Column(modifier.fillMaxSize()) {
-        InstallMutationBanner(state, onRequestImport, onCatalogAction, onDismissFailure)
+        InstallMutationBanner(state, onRequestImport, onCatalogAction, onDismissFailure, onRetryInventory)
         TsuyomiTabRow(
             options = listOf(
                 TsuyomiTabOption(BrowseSection.INSTALLED.name, stringResource(R.string.browse_section_installed)),
@@ -377,6 +384,7 @@ private fun BrowseScreenContent(
                 BrowseSection.INSTALLED -> InstalledSourcesContent(
                     state = state,
                     installedSources = installedSources,
+                    inventoryReady = inventoryReady,
                     unavailableSourceIds = unavailableSourceIds,
                     onRequestImport = onRequestImport,
                     onSourceAction = onSourceAction,
@@ -467,6 +475,7 @@ private fun BrowseScreenContent(
 private fun InstalledSourcesContent(
     state: BrowseUiState,
     installedSources: List<BrowseInstalledSource>,
+    inventoryReady: Boolean,
     unavailableSourceIds: List<String>,
     onRequestImport: () -> Unit,
     onSourceAction: (BrowseSourceAction) -> Unit,
@@ -483,6 +492,15 @@ private fun InstalledSourcesContent(
                 kind = TsuyomiStateKind.LOADING,
                 title = stringResource(R.string.browse_preparing_title),
                 message = stringResource(R.string.browse_preparing_message, state.fileName),
+                modifier = modifier,
+            )
+        } else if (!inventoryReady && state is BrowseUiState.Failure && state.inventory) {
+            // The failure banner owns the recovery action; there is no empty-list proof.
+            return
+        } else if (!inventoryReady) {
+            StateView(
+                kind = TsuyomiStateKind.LOADING,
+                title = stringResource(R.string.browse_preparing_title),
                 modifier = modifier,
             )
         } else {
@@ -552,10 +570,12 @@ private fun InstallMutationBanner(
     onRequestImport: () -> Unit,
     onCatalogAction: (BrowseCatalogAction) -> Unit,
     onDismissFailure: () -> Unit,
+    onRetryInventory: () -> Unit,
 ) {
     val text = when (state) {
         is BrowseUiState.Preparing -> stringResource(R.string.browse_install_progress, state.fileName)
         is BrowseUiState.Failure -> when {
+            state.inventory -> stringResource(R.string.browse_inventory_failure)
             state.staleUninstallSourceId != null -> stringResource(R.string.browse_source_uninstall_stale, state.staleUninstallSourceId)
             state.removedSourceId != null -> stringResource(R.string.browse_source_removed_cleanup_failed, state.removedSourceId)
             else -> stringResource(R.string.browse_install_failure_banner, installFailureMessage(state.reason))
@@ -576,6 +596,11 @@ private fun InstallMutationBanner(
             failure?.let { failed ->
                 val repositoryInstall = failed.repositoryInstall
                 when {
+                    failed.inventory -> TsuyomiButton(
+                        text = stringResource(R.string.browse_topbar_refresh),
+                        onClick = onRetryInventory,
+                        style = TsuyomiButtonStyle.TEXT,
+                    )
                     failed.removedSourceId != null || failed.staleUninstallSourceId != null -> TsuyomiButton(
                         text = stringResource(R.string.browse_dismiss_failure_action),
                         onClick = onDismissFailure,

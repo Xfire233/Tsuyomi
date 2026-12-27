@@ -98,7 +98,7 @@ class QuickJsRuntimeLane(
     }
 
     suspend fun callJson(functionName: String, argumentsJson: String, requireOwnFunction: Boolean = false): String = withContext(Dispatchers.Default) {
-        require(functionName.matches(Regex("^[A-Za-z_$][A-Za-z0-9_$]{0,127}$"))) { "Invalid function name" }
+        require(FUNCTION_NAME.matches(functionName)) { "Invalid function name" }
         val encodedArguments = argumentsJson.encodeToByteArray()
         if (encodedArguments.size > 8 * 1024 * 1024) throw QuickJsArgumentLimitException()
         val encodedFunction = functionName.encodeToByteArray()
@@ -111,7 +111,7 @@ class QuickJsRuntimeLane(
     /** Inspect own data-property functions without executing extension functions/accessors. */
     suspend fun requireFunctions(names: Set<String>) {
         // The complete authenticated SourcePolicyV1 union contains 23 distinct exports; keep JNI in sync.
-        require(names.size in 1..23 && names.all { it.matches(Regex("^[A-Za-z_$][A-Za-z0-9_$]{0,127}$")) })
+        require(names.size in 1..23 && names.all { FUNCTION_NAME.matches(it) })
         submit { handle -> QuickJsNative.requireFunctions(handle, names.toTypedArray()) }
     }
 
@@ -268,6 +268,8 @@ class QuickJsRuntimeLane(
     )
 
     private companion object {
+        val FUNCTION_NAME = Regex("^[A-Za-z_$][A-Za-z0-9_$]{0,127}$")
+
         fun invalidatesContext(error: QuickJsRuntimeError): Boolean = when (error) {
             QuickJsRuntimeError.MISSING_FUNCTION,
             QuickJsRuntimeError.INVALID_FUNCTION_DECLARATION,

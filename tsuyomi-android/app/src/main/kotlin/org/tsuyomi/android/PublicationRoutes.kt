@@ -152,15 +152,25 @@ internal fun LocalBookDetailRoute(
     var tagEditor by rememberSaveable(id) { mutableStateOf(false) }
     var tagDraft by rememberSaveable(id) { mutableStateOf("") }
     var destinations by rememberSaveable(id) { mutableStateOf(false) }
-    var selectedCollections by remember(id) { mutableStateOf<Set<String>>(emptySet()) }
+    var selectedCollections by remember(id) { mutableStateOf<Set<String>?>(null) }
     var pendingDelete by rememberSaveable(id) { mutableStateOf<Boolean?>(null) }
     var working by remember(id) { mutableStateOf(false) }
     var result by rememberSaveable(id) { mutableStateOf<String?>(null) }
-    LaunchedEffect(id, flow.catalogGeneration) {
-        flow.identity?.let { selectedCollections = application.libraryRepository.manualCollectionIds(it) }
+    LaunchedEffect(id, flow.catalogGeneration, library.collections) {
+        flow.identity?.let { targetIdentity ->
+            selectedCollections = application.libraryRepository.manualCollectionIds(targetIdentity)
+        }
     }
     fun open(contentId: String, fragment: String? = null, sectionStart: Boolean = false) {
-        id?.let { navController.openLocalBook(it, reader = true, contentId = contentId, fragment = fragment, sectionStart = sectionStart) }
+        id?.let {
+            if (flow.publication?.publicationId == it) {
+                flow.read(contentId, fragment = fragment, sectionStart = sectionStart, owner = owner, clearMountedBeforeLoad = true)
+            }
+            navController.openLocalBook(it, reader = true, contentId = contentId, fragment = fragment, sectionStart = sectionStart)
+            navController.currentBackStackEntry?.let { entry ->
+                flow.admitActiveRoute(entry.id, it)
+            }
+        }
     }
     Column(Modifier.fillMaxSize()) {
         TsuyomiTopBar(
@@ -202,10 +212,48 @@ internal fun LocalBookDetailRoute(
             BookScreenState.Content(BookDirectory(book!!.identity, flow.navigationTargets, authoredNavigation = parsed.tableOfContents.isNotEmpty()))
         } else if (flow.loading) BookScreenState.Loading else BookScreenState.Failure(flow.failure, offlineCacheAvailable = false, retryLabel = retryLabel)
         val destinationCollections = remember(library.collections, selectedCollections) {
+            val selected = selectedCollections ?: return@remember emptyList<DetailCollectionDestination>()
             library.collections.filter { it.kind == CollectionKind.MANUAL }.map {
-                DetailCollectionDestination(it.collectionId, it.title, it.collectionId in selectedCollections)
+                DetailCollectionDestination(it.collectionId, it.title, it.collectionId in selected)
             }
         }
+        val createCollection = BookDestinationMenu.rememberCreateAction(book?.identity?.storageKey.orEmpty(), book?.title.orEmpty()) { title, draftId ->
+            val target = book ?: return@rememberCreateAction false
+            val request = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job] ?: return@rememberCreateAction false
+            var committed = false
+            val operation = flow.runMutation(DetailMutationOperation.ADD_TO_LIBRARY, owner) { current ->
+                check(current.identity == target.identity && navController.currentBackStackEntry?.id == flow.admittedRouteEntryId)
+                committed = library.createManualCollection(title, setOf(current.identity),
+                    resources.getString(R.string.library_read_failure_safe), draftId, admission = {
+                        if (!request.isActive || owner?.valid != true) throw CancellationException("Publication detail retired")
+                    })
+                check(committed)
+            } ?: return@rememberCreateAction false
+            operation.join()
+            committed
+        }
+        val menu = BookDestinationMenu(
+            readLater = flow.localState.readLater,
+            collections = destinationCollections,
+            onToggleReadLater = { flow.toggleReadLater(owner) },
+            onToggleCollection = { collection ->
+                val selected = selectedCollections?.contains(collection) == true
+                flow.runMutation(DetailMutationOperation.ADD_TO_LIBRARY, owner) { current ->
+                    val repository = application.libraryRepository
+                    repository.commitShelfWrite<Boolean>({
+                        if (selected) repository.removeManualMembership(collection, current.identity)
+                        else repository.addManualMembership(collection, current.identity)
+                    }) { changed ->
+                        if (changed) {
+                            val change = if (selected) ShelfChange.Manual(removed = setOf(collection))
+                                else ShelfChange.Manual(added = setOf(collection))
+                            library.bookChanged(current.identity, change)
+                        }
+                    }
+                }
+            },
+            onCreateCollection = createCollection,
+        )
         BookDetailScreen(
             state = state, directoryState = directory, localState = flow.localState,
             mutation = flow.mutation, coverState = flow.coverState, unreadOnly = unread, descending = descending,
@@ -227,24 +275,9 @@ internal fun LocalBookDetailRoute(
             },
             onOpenDestinations = { destinations = true }, destinationMenuExpanded = destinations,
             onDestinationMenuExpandedChange = { destinations = it },
-            destinationMenuItemCount = bookDestinationMenuItemCount(destinationCollections, emptyList(), false, false, false),
-            destinationMenuItemKey = { index -> bookDestinationMenuItemKey(index, destinationCollections, emptyList(), false, false, false) },
-            destinationMenuItemContent = { index, dismiss ->
-                BookDestinationMenu(
-                    itemIndex = index,
-                    readLater = flow.localState.readLater,
-                    collections = destinationCollections,
-                    remoteTargets = emptyList(), selectedRemoteTargetId = null, loadingRemoteTargets = false, websiteGroupingEnabled = false,
-                    onToggleReadLater = { flow.toggleReadLater(owner) },
-                    onToggleCollection = { collection ->
-                        flow.mutate(DetailMutationOperation.ADD_TO_LIBRARY, owner) { book ->
-                            if (collection in selectedCollections) application.libraryRepository.removeManualMembership(collection, book.identity)
-                            else application.libraryRepository.addManualMembership(collection, book.identity)
-                        }
-                    },
-                    onApplyWebsite = null, onDismiss = dismiss,
-                )
-            },
+            destinationMenuItemCount = bookDestinationMenuItemCount(menu),
+            destinationMenuItemKey = { bookDestinationMenuItemKey(it, menu) },
+            destinationMenuItemContent = { index, dismiss -> menu.Item(index, dismiss) },
             onKeepDefaultLibrary = { result = null },
             modifier = Modifier.weight(1f),
         )
@@ -314,7 +347,7 @@ internal fun LocalBookReaderRoute(
         val hasRequestedTarget = requestedContent != null || requestedFragment != null || requestedSectionStart
         // Consuming the entry must not replay older progress or cancel an in-flight mounted selection.
         if (flow.publication?.publicationId == id && (hasRequestedTarget || flow.document == null)) {
-            val request = flow.read(requestedContent, fragment = requestedFragment, sectionStart = requestedSectionStart, owner = owner)
+            val request = flow.read(requestedContent, fragment = requestedFragment, sectionStart = requestedSectionStart, owner = owner, clearMountedBeforeLoad = hasRequestedTarget)
             request?.join()
             val document = flow.document
             if (hasRequestedTarget && request?.isCancelled != true && owner?.valid == true && owner.job.isActive &&
@@ -333,14 +366,15 @@ internal fun LocalBookReaderRoute(
         identity?.let { application.readerPreferencesRepository.requestedFlow(it, preferences) }
             ?: flowOf(RequestedReaderFlow(preferences.flow ?: "scroll", false))
     }
-    val requestedFlow by requestedFlowState.collectAsStateWithLifecycle(initialValue = null)
-    val epoch = flow.documentGeneration
-    val mountedDocument = flow.document
-    val imageEpoch = flow.imageGeneration
-    LaunchedEffect(owner, flow.document, epoch, requestedFlow != null, flow.loading) {
-        if (flow.document != null && !flow.loading && flow.failure == null && requestedFlow != null) flow.mounted(epoch, owner)
+    val initialRequestedFlow = remember(identity, preferences.flow) {
+        identity?.let { application.readerPreferencesRepository.cachedRequestedFlow(it, preferences) }
+            ?: if (identity == null) RequestedReaderFlow(preferences.flow ?: "scroll", false) else null
     }
-    if (flow.failure != null && !flow.loading && flow.document == null) {
+    val requestedFlow by requestedFlowState.collectAsStateWithLifecycle(initialValue = initialRequestedFlow)
+    val epoch = flow.documentGeneration
+    val mountedDocument = flow.document?.takeIf { requestedContent == null || it.identity.contentId == requestedContent }
+    val imageEpoch = flow.imageGeneration
+    if (flow.failure != null && !flow.loading && mountedDocument == null) {
         val originalMissing = flow.book?.localPublication?.originalAvailable == false
         StateView(
             kind = TsuyomiStateKind.ERROR, title = stringResource(R.string.publication_unknown_file), message = flow.failure,
@@ -352,9 +386,9 @@ internal fun LocalBookReaderRoute(
             onSecondaryAction = if (originalMissing) null else imports::show,
         )
     } else ReaderScreen(
-        document = flow.document, bookIdentity = identity, loading = flow.loading || flow.document == null || requestedFlow == null,
-        failure = null, restoredLocator = flow.restoredLocator, restorationGeneration = flow.restorationGeneration,
-        navigationTargets = flow.navigationTargets, currentContentId = flow.document?.identity?.contentId.orEmpty(),
+        document = mountedDocument, bookIdentity = identity, loading = flow.loading || mountedDocument == null || requestedFlow == null,
+        failure = null, restoredLocator = if (mountedDocument != null) flow.restoredLocator else null, restorationGeneration = flow.restorationGeneration,
+        navigationTargets = flow.navigationTargets, currentContentId = mountedDocument?.identity?.contentId.orEmpty(),
         bookmarks = flow.bookmarks, onToggleBookmark = { scope.launch { flow.toggleBookmark(it, owner, epoch) } },
         onSelectBookmark = { flow.read(it.document.contentId, it, owner = owner) }, onReturnToOrigin = { flow.read(it.document.contentId, it, owner = owner) },
         onRemoveBookmark = { scope.launch { flow.removeBookmark(it, owner, epoch) } },
@@ -363,6 +397,7 @@ internal fun LocalBookReaderRoute(
         onSelectContent = { selected -> flow.read(selected.contentId, fragment = selected.fragment, sectionStart = true, owner = owner) },
         onSelectAdjacentContent = { selected, end -> flow.read(selected.contentId, fragment = if (end) null else selected.fragment,
             sectionStart = !end, sectionEnd = end, adjacentBoundary = true, owner = owner) },
+        onCancelAdjacent = { flow.cancelAdjacent(owner) },
         onNavigateLink = { target -> when (target) {
             is ReaderLinkTarget.Internal -> flow.read(target.contentId, fragment = target.fragment, sectionStart = true, owner = owner)
             is ReaderLinkTarget.ExternalHttps -> try { uriHandler.openUri(target.url) }
@@ -377,8 +412,7 @@ internal fun LocalBookReaderRoute(
         dualPageLeadingSkip = flow.dualPageLeadingSkip,
         contentPositionLabel = if (flow.segmentedContent) ({ locator -> flow.contentPositionLabel(locator, owner, mountedDocument) }) else null,
         onMountedLocator = { locator, precision -> scope.launch {
-            flow.saveProgress(locator, precision, epoch, owner)
-            flow.observeSegment(locator, owner, mountedDocument)
+            if (flow.mounted(locator, precision, epoch, owner)) flow.observeSegment(locator, owner, mountedDocument)
         } },
         onImageVisible = { flow.loadImage(it, expectedGeneration = imageEpoch, owner = owner) },
         onImageHidden = { flow.releaseImage(it, imageEpoch) },
@@ -392,7 +426,7 @@ internal fun LocalBookReaderRoute(
         onChapterCompleted = { scope.launch { flow.complete(it, epoch, owner) } }, preferences = preferences, onPreferencesChanged = onPreferencesChanged,
         onRetry = { flow.read(requestedContent, fragment = requestedFragment, sectionStart = requestedSectionStart, owner = owner) }, onUseOfflineCache = { flow.read(requestedContent, fragment = requestedFragment, sectionStart = requestedSectionStart, owner = owner) }, onOpenVerification = imports::show,
     )
-    if (flow.failure != null && !flow.loading && flow.document != null) {
+    if (flow.failure != null && !flow.loading && mountedDocument != null) {
         TsuyomiDialog(
             title = stringResource(R.string.publication_unknown_file),
             text = flow.failure,

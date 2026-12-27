@@ -47,6 +47,7 @@ fun TsuyomiMenuItem(
     enabled: Boolean = true,
     selected: Boolean = false,
     leadingIcon: ImageVector? = null,
+    maxLines: Int = 2,
 ) {
     if (LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK) {
         val interactionSource = remember { MutableInteractionSource() }
@@ -89,7 +90,7 @@ fun TsuyomiMenuItem(
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelLarge,
-                maxLines = 2,
+                maxLines = maxLines,
                 overflow = TextOverflow.Ellipsis,
             )
         },

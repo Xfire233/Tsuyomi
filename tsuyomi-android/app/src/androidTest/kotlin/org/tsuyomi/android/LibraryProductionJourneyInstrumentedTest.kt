@@ -5,6 +5,12 @@
 package org.tsuyomi.android
 
 import android.graphics.Bitmap
+import android.net.Uri
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toPixelMap
+import androidx.compose.ui.test.captureToImage
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.lifecycle.SavedStateHandle
 import androidx.compose.ui.test.junit4.v2.createAndroidComposeRule
 import androidx.compose.ui.geometry.Offset
@@ -42,7 +48,11 @@ import androidx.test.espresso.Espresso.closeSoftKeyboard
 import androidx.test.espresso.Espresso.pressBack
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.first
 import java.time.Instant
 import kotlinx.coroutines.runBlocking
@@ -72,10 +82,13 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.tsuyomi.shared.librarydomain.LibraryBook
+import org.tsuyomi.shared.librarydomain.LocalPublicationFormat
+import org.tsuyomi.shared.librarydomain.LocalPublicationMetadata
 import org.tsuyomi.shared.librarydomain.CollectionKind
 import org.tsuyomi.shared.librarydomain.LibraryCollection
 import org.tsuyomi.shared.librarydomain.LibraryEntry
 import org.tsuyomi.shared.librarydomain.ReadingProgress
+import org.tsuyomi.core.media.api.CoverFailureReason
 import org.tsuyomi.core.media.api.CoverRepository
 import org.tsuyomi.core.media.api.CoverRequest
 import org.tsuyomi.core.media.api.CoverUiState
@@ -83,6 +96,15 @@ import org.tsuyomi.shared.locator.DocumentIdentity
 import org.tsuyomi.shared.locator.ReaderLocator
 import org.tsuyomi.core.preferences.DisplayPreference
 import org.tsuyomi.shared.model.BookIdentity
+import org.tsuyomi.core.security.SourceCredentialPartition
+import org.tsuyomi.core.security.VerifiedBrowserSession
+import org.tsuyomi.core.security.VerifiedBrowserSessionStore
+import org.tsuyomi.feature.browse.BrowseUiState
+import org.tsuyomi.shared.sourcecontract.HttpsOrigin
+import org.tsuyomi.shared.sourcecontract.SourceBookDetail
+import org.tsuyomi.shared.sourcecontract.SourceBookSummary
+import org.tsuyomi.shared.sourcecontract.SourceChapter
+import org.tsuyomi.shared.sourcecontract.SourceDirectory
 import org.tsuyomi.feature.library.projectedEntries
 import org.tsuyomi.feature.library.libraryCollectionRootId
 import org.tsuyomi.feature.library.SmartDraftNode
@@ -115,6 +137,9 @@ class LibraryProductionJourneyInstrumentedTest {
     @get:Rule
     val journeyRules: TestRule = RuleChain.outerRule(TestRule { base, description ->
         when (description.methodName) {
+            "shelf_artwork_survives_cross_source_detail_and_back" -> object : Statement() {
+                override fun evaluate() = withShelfArtwork { base.evaluate() }
+            }
             "einkBrowseSectionAndQueryDraftRestoreAfterRootSwitch",
             "standardBrowseSectionAndQueryDraftRestoreAfterRootSwitch" -> object : Statement() {
                 override fun evaluate() {
@@ -373,6 +398,113 @@ class LibraryProductionJourneyInstrumentedTest {
         }
     }
 
+    private val shelfIdentity = BookIdentity.Remote("org.tsuyomi.test.wenku8.shelf", "1234")
+
+    private fun withShelfArtwork(test: () -> Unit) {
+        val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as TsuyomiApplication
+        check(app.packageName == "org.tsuyomi.android.fixture")
+        Phase2SourceGateway.clearLiveValidationMode(app)
+        val repository = app.libraryRepository
+        val installer = SourceInstallController(app, repository)
+        val source = shelfIdentity.sourceId
+        val sibling = "$source.sibling"
+        val activeSourceKey = stringPreferencesKey("source.active-id")
+        val previousSource = runBlocking { app.preferencesDataStore.data.first()[activeSourceKey] }
+        val credentials = VerifiedBrowserSessionStore(app)
+        val partition = SourceCredentialPartition(source, HttpsOrigin("https://www.wenku8.net"))
+        val previous = runBlocking { app.displayController.preferences.first().displayPreference }
+        val preferences = app.libraryPreferencesRepository
+        val tab = runBlocking { preferences.preferences.first().tabPresentations["STANDARD:ALL"] }
+        val summary = SourceBookSummary(shelfIdentity, "000 书架封面", "测试作者",
+            "https://www.wenku8.net/files/article/image/12/1234/1234s.jpg", "https://www.wenku8.net/book/1234.htm")
+        val png = java.io.ByteArrayOutputStream().use { output ->
+            val bitmap = Bitmap.createBitmap(20, 28, Bitmap.Config.ARGB_8888)
+            bitmap.eraseColor(android.graphics.Color.MAGENTA)
+            check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output))
+            bitmap.recycle()
+            output.toByteArray()
+        }
+        Phase2SourceGateway.useCredentialCoverFixture(png)
+        try {
+            runBlocking {
+                app.displayController.setDisplayPreference(DisplayPreference.STANDARD)
+                preferences.updateTabPresentation("STANDARD:ALL", LibraryTabPresentationPreferences("GRID", "TITLE", false))
+                // Leave a different source active before MainActivity obtains the installation snapshot.
+                for (id in listOf(source, sibling)) {
+                    val archive = AggregateSearchFixtureArchive.assemble(app, id)
+                    try {
+                        withContext(Dispatchers.Main) {
+                            installer.prepare(Uri.fromFile(archive), app.contentResolver)
+                            check(installer.state is BrowseUiState.Approval)
+                            installer.approve(allowDowngrade = false, allowUnsignedRisk = true)
+                            check(installer.activePackage?.manifest?.sourceId?.value == id)
+                        }
+                    } finally {
+                        archive.delete()
+                    }
+                }
+                credentials.put(partition, VerifiedBrowserSession("fixture_session=accepted", "fixture-webview-agent/1"),
+                    renewCachePartition = true)
+                val pkg = requireNotNull(installer.trustedInstalledPackage(source))
+                val owner = SourceGatewayFactory.durableOwner(app, pkg)
+                val store = NormalizedSourceStore(app)
+                store.writeDetail(SourceBookDetail(summary, "书架封面简介", emptyList(), null), owner, pkg.packageSha256)
+                val chapter = SourceChapter("91", "第一章", "https://www.wenku8.net/novel/1/1234/91.htm")
+                store.writeDirectory(SourceDirectory(shelfIdentity, listOf(chapter)), owner)
+                repository.addToLibrary(book(shelfIdentity, summary.title).copy(author = summary.author,
+                    coverUrl = summary.coverUrl, canonicalUrl = summary.canonicalUrl))
+            }
+            test()
+        } finally {
+            Phase2SourceGateway.clearCredentialCoverFixture()
+            runBlocking {
+                try {
+                    credentials.delete(partition)
+                    repository.removeFromLibrary(shelfIdentity)
+                    preferences.updateTabPresentation("STANDARD:ALL", tab ?: LibraryTabPresentationPreferences())
+                    app.displayController.setDisplayPreference(previous)
+                    withContext(Dispatchers.Main) {
+                        installer.refreshInstalled()
+                        for (id in listOf(sibling, source)) {
+                            if (installer.installedPackages.any { it.manifest.sourceId.value == id }) {
+                                check(installer.uninstall(id, installer.managementRevision))
+                            }
+                        }
+                    }
+                } finally {
+                    app.preferencesDataStore.edit { prefs ->
+                        if (previousSource == null) prefs.remove(activeSourceKey) else prefs[activeSourceKey] = previousSource
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun shelf_artwork_survives_cross_source_detail_and_back() {
+        val card = composeRule.onNodeWithTag("library-book-${shelfIdentity.storageKey}")
+        val detail = composeRule.onNodeWithTag("detail-cover", useUnmergedTree = true)
+        fun expectArtwork(node: SemanticsNodeInteraction) {
+            composeRule.waitUntil(10_000) { node.isDisplayed() }
+            composeRule.waitUntil(5_000) {
+                val pixels = node.captureToImage().toPixelMap()
+                pixels[pixels.width / 4, pixels.height / 4] == Color.Magenta
+            }
+        }
+        expectArtwork(card)
+        val position = card.fetchSemanticsNode().positionInRoot
+        val transfers = Phase2SourceGateway.acceptedCredentialCoverCount()
+        repeat(2) {
+            card.performClick()
+            expectArtwork(detail)
+            composeRule.waitUntil(5_000) { composeRule.onNodeWithContentDescription("缓存章节").isDisplayed() }
+            pressBack()
+            expectArtwork(card)
+            assertEquals(position, card.fetchSemanticsNode().positionInRoot)
+            assertEquals(transfers, Phase2SourceGateway.acceptedCredentialCoverCount())
+        }
+    }
+
     @Test
     fun standard_library_promotes_atlas_surface_over_interim_ui() {
         val application = composeRule.activity.application as TsuyomiApplication
@@ -433,7 +565,12 @@ class LibraryProductionJourneyInstrumentedTest {
             composeRule.onNodeWithText("选择书籍（已选 0 本）").assertIsDisplayed()
             composeRule.onNode(hasSetTextAction() and hasText("收藏夹名称")).performTextReplacement(title)
             composeRule.onNodeWithText("选择书籍（已选 0 本）").performClick()
+            waitForText("待选书")
+            composeRule.activityRule.scenario.recreate()
+            waitForText("待选书")
             composeRule.onNodeWithText("待选书").performClick()
+            composeRule.activityRule.scenario.recreate()
+            waitForText("待选书")
             composeRule.onNodeWithContentDescription("完成选择").performClick()
             waitForText(title)
             composeRule.onNodeWithText("选择书籍（已选 1 本）").assertIsDisplayed()
@@ -1406,6 +1543,39 @@ class LibraryProductionJourneyInstrumentedTest {
     }
 
     @Test
+    fun manual_collection_drop_before_first_book_skips_child_folder() = withControllerPreferences { preferences ->
+        val repository = (composeRule.activity.application as TsuyomiApplication).libraryRepository
+        val folder = LibraryCollection(
+            collectionId = behaviorCollectionId,
+            kind = CollectionKind.MANUAL,
+            title = "手动顺序",
+            parentCollectionId = null,
+            displayOrder = Long.MAX_VALUE,
+        )
+        repository.createCollection(folder)
+        repository.createCollection(
+            folder.copy(collectionId = searchCollectionId, title = "子收藏夹", parentCollectionId = behaviorCollectionId),
+        )
+        val books = listOf(behaviorNewer, behaviorOlder, behaviorUnstarted)
+        books.forEachIndexed { index, identity ->
+            repository.addToLibrary(book(identity, "顺序 $index"))
+            assertTrue(repository.addManualMembership(behaviorCollectionId, identity))
+        }
+        val controller = LibraryFlowController(repository, preferences)
+        controller.selectCollection(behaviorCollectionId)
+        controller.reload("failed")
+        controller.selectSort(org.tsuyomi.feature.library.LibrarySortMode.CUSTOM)
+        controller.selectSortDirection(true)
+        assertEquals(books, controller.state.entries.map { it.book.identity })
+
+        // The visual slots are [child, A, B, C]. Slot 1 is before A.
+        assertTrue(controller.reorderBooks(setOf(behaviorUnstarted), 1, "failed"))
+        val expected = listOf(behaviorUnstarted, behaviorNewer, behaviorOlder)
+        assertEquals(expected, repository.collectionEntries(behaviorCollectionId).map { it.book.identity })
+        assertEquals(expected, controller.state.entries.map { it.book.identity })
+    }
+
+    @Test
     fun library_controller_bulk_actions_are_local_atomic_and_scope_aware() = runBlocking {
         val repository = (composeRule.activity.application as TsuyomiApplication).libraryRepository
         repository.collections().filter { it.title == selectionCollectionTitle }.forEach {
@@ -1712,16 +1882,13 @@ class LibraryProductionJourneyInstrumentedTest {
         assertTrue(controller.state.projectedEntries().isEmpty())
         controller.primaryTabStates().let { pages ->
             assertTrue(pages.getValue(org.tsuyomi.feature.library.SystemLibraryFilter.ALL).projectedEntries().isEmpty())
-            assertEquals(
-                listOf(behaviorNewer),
-                pages.getValue(org.tsuyomi.feature.library.SystemLibraryFilter.READ_LATER)
-                    .projectedEntries()
-                    .map { it.book.identity },
-            )
+            assertTrue(pages.getValue(org.tsuyomi.feature.library.SystemLibraryFilter.READ_LATER).loading)
         }
 
         controller.selectTab(org.tsuyomi.feature.library.SystemLibraryFilter.READ_LATER)
         assertEquals(listOf(behaviorNewer), controller.state.projectedEntries().map { it.book.identity })
+        assertEquals(listOf(behaviorNewer), controller.primaryTabStates().getValue(
+            org.tsuyomi.feature.library.SystemLibraryFilter.READ_LATER).projectedEntries().map { it.book.identity })
         assertEquals(org.tsuyomi.feature.library.LibraryUpdateFilter.UPDATES_ONLY, controller.state.updateFilter)
 
         controller.selectTab(org.tsuyomi.feature.library.SystemLibraryFilter.ALL)
@@ -1793,6 +1960,16 @@ class LibraryProductionJourneyInstrumentedTest {
             controller.reload("failed")
             controller.selectTab(org.tsuyomi.feature.library.SystemLibraryFilter.CONTINUE)
             controller.setUpdateFilter(org.tsuyomi.feature.library.LibraryUpdateFilter.UPDATES_ONLY)
+            kotlinx.coroutines.coroutineScope {
+                val tags = launch { controller.observe(Routes.LibraryTagBooks, null, "failed") { true } }
+                try {
+                    withTimeout(10_000) {
+                        while (controller.searchableEntries.none { it.book.identity == behaviorOlder }) yield()
+                    }
+                } finally {
+                    tags.cancelAndJoin()
+                }
+            }
             val rootBeforeTag = controller.state
 
             val tagState = controller.tagProjection(
@@ -1864,10 +2041,95 @@ class LibraryProductionJourneyInstrumentedTest {
     }
 
     @Test
+    fun local_cover_survives_unrelated_catalog_changes_but_reloads_replaced_artwork_and_retires_on_removal() = runBlocking {
+        val application = composeRule.activity.application as TsuyomiApplication
+        val repository = application.libraryRepository
+        val publications = application.localPublications
+        val originals = publications.originals
+        val controller = LibraryFlowController(repository, libraryPreferences)
+        val local = BookIdentity.Local(UUID.randomUUID().toString())
+        val first = UUID.randomUUID().toString()
+        val second = UUID.randomUUID().toString()
+        fun png(color: Int) = java.io.ByteArrayOutputStream().use { output ->
+            val bitmap = Bitmap.createBitmap(8, 12, Bitmap.Config.ARGB_8888)
+            bitmap.eraseColor(color)
+            check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output))
+            bitmap.recycle()
+            output.toByteArray()
+        }
+        suspend fun ready(book: LibraryBook) = withTimeout(5_000) {
+            while (controller.coverState(book) !is CoverUiState.Ready) yield()
+            (controller.coverState(book) as CoverUiState.Ready).bitmap
+        }
+        try {
+            val format = LocalPublicationFormat.EPUB
+            val original = "local-cover-${local.publicationId}".toByteArray()
+            val book = originals.stage(original.inputStream()).use { staged ->
+                staged.addResource(first, "image/png", png(android.graphics.Color.RED).inputStream())
+                staged.addResource(second, "image/png", png(android.graphics.Color.BLUE).inputStream())
+                val metadata = LocalPublicationMetadata(format, staged.sha256, staged.sizeBytes, true, coverResourceId = first)
+                val entry = LibraryBook(local, "本地封面", Instant.EPOCH, Instant.EPOCH, localPublication = metadata)
+                val receipt = originals.commit(staged, local.publicationId, format)
+                try {
+                    assertTrue(repository.addToLibrary(entry))
+                } catch (error: Throwable) {
+                    receipt.rollbackUncatalogued()
+                    throw error
+                }
+                assertTrue(receipt.confirmCatalogCommit())
+                entry
+            }
+            controller.configureCoverRepositories({ error("Local artwork must not acquire a remote lease") }, this, publications)
+            controller.setCoverVisible(book, true)
+            val red = ready(book)
+            assertEquals(android.graphics.Color.RED, red.getPixel(0, 0))
+            controller.bookChanged(BookIdentity.Local(UUID.randomUUID().toString()), ShelfChange.Delete)
+            controller.bookChanged(local, ShelfChange.Reader(Instant.now(), null))
+            controller.setCoverVisible(book, false)
+            controller.setCoverVisible(book, true)
+            assertSame(red, (controller.coverState(book) as CoverUiState.Ready).bitmap)
+            val metadata = checkNotNull(book.localPublication)
+            assertTrue(repository.compareAndSetLocalCoverResourceId(local, format, metadata.originalSha256,
+                metadata.originalSizeBytes, first, second))
+            val replacement = checkNotNull(repository.book(local))
+            assertTrue(controller.coverState(replacement) is CoverUiState.Fallback)
+            controller.setCoverVisible(replacement, true)
+            controller.setCoverVisible(book, false)
+            val blue = ready(replacement)
+            assertEquals(android.graphics.Color.BLUE, blue.getPixel(0, 0))
+            publications.deletePublication(local, originalOnly = true, onCatalogCommit = {
+                controller.bookChanged(local, ShelfChange.OriginalRemoved)
+            })
+            assertTrue(controller.coverState(replacement) is CoverUiState.Fallback)
+            val missing = checkNotNull(repository.book(local))
+            assertTrue(controller.coverState(missing) is CoverUiState.Absent)
+            controller.setCoverVisible(replacement, false)
+            controller.setCoverVisible(missing, true)
+            originals.stage(original.inputStream()).use { staged ->
+                staged.addResource(second, "image/png", png(android.graphics.Color.BLUE).inputStream())
+                val receipt = originals.commit(staged, local.publicationId, format, checkNotNull(missing.localPublication).catalogOriginal())
+                assertTrue(repository.setLocalOriginalAvailable(local, true))
+                assertTrue(receipt.confirmCatalogCommit())
+            }
+            val restored = checkNotNull(repository.book(local))
+            controller.setCoverVisible(missing, false)
+            controller.setCoverVisible(restored, true)
+            val reloaded = ready(restored)
+            assertTrue(reloaded !== blue)
+            assertEquals(android.graphics.Color.BLUE, reloaded.getPixel(0, 0))
+        } finally {
+            controller.closeCoverRepositories()
+            publications.deletePublication(local, originalOnly = false)
+        }
+    }
+
+    @Test
     fun library_controller_retains_recent_cover_state_across_visibility_gap() = runBlocking {
         val repository = (composeRule.activity.application as TsuyomiApplication).libraryRepository
         val controller = LibraryFlowController(repository, libraryPreferences)
         val bitmap = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888)
+        var checks = 0
+        var admitted = true
         try {
             controller.configureCoverRepositories(
                 provider = { sourceId -> LibraryCoverLease(SourceCoverCacheState(
@@ -1876,7 +2138,11 @@ class LibraryProductionJourneyInstrumentedTest {
                         throw AssertionError("Cover-only journey must not download Reader resources")
                     override suspend fun readOffline(request: CoverRequest, admission: () -> Unit): CoverUiState.Ready? =
                         throw AssertionError("Cover-only journey must not read Reader offline resources")
-                    override fun cached(request: CoverRequest) = CoverUiState.Ready(bitmap)
+                    override fun canDisplay(): Boolean {
+                        checks++
+                        return admitted
+                    }
+                    override fun cached(request: CoverRequest) = if (canDisplay()) CoverUiState.Ready(bitmap) else null
                     override fun observe(request: CoverRequest) = flowOf(CoverUiState.Ready(bitmap))
                     },
                     sourceId = sourceId,
@@ -1885,7 +2151,6 @@ class LibraryProductionJourneyInstrumentedTest {
                 ), {}) },
                 scope = this,
                 localPublications = null,
-                publicationGeneration = 0L,
             )
             val entries = (0 until 33).map { index ->
                 LibraryEntry(
@@ -1905,9 +2170,18 @@ class LibraryProductionJourneyInstrumentedTest {
                 yield()
                 controller.setCoverVisible(entry, false)
             }
+            // The oldest card has left the retained set, but still hits repository memory.
+            checks = 0
+            assertSame(bitmap, (controller.coverState(entries.first()) as CoverUiState.Ready).bitmap)
+            assertEquals(1, checks)
+            admitted = false
+            assertTrue(controller.coverState(entries.first()) is CoverUiState.Fallback)
+            assertTrue(controller.coverState(entries.last()) is CoverUiState.Fallback)
+            admitted = true
             assertTrue(controller.coverState(entries.last()) is CoverUiState.Ready)
             assertTrue(controller.coverStates.size <= 32)
         } finally {
+            controller.closeCoverRepositories()
             bitmap.recycle()
         }
     }
@@ -1920,7 +2194,9 @@ class LibraryProductionJourneyInstrumentedTest {
         val secondObservationStarted = CompletableDeferred<Unit>()
         var observations = 0
         val requests = mutableListOf<CoverRequest>()
+        var admitted = true
         val coverRepository = object : CoverRepository {
+            override fun canDisplay() = admitted
             override suspend fun cacheForOffline(request: CoverRequest, commit: suspend (suspend () -> Unit) -> Unit) =
                 throw AssertionError("Cover-only journey must not download Reader resources")
             override suspend fun readOffline(request: CoverRequest, admission: () -> Unit): CoverUiState.Ready? =
@@ -1960,12 +2236,14 @@ class LibraryProductionJourneyInstrumentedTest {
                 ), {}) },
                 scope = this,
                 localPublications = null,
-                publicationGeneration = 0L,
             )
             controller.setCoverVisible(entry, true)
             withTimeout(5_000) {
                 while (controller.coverState(entry) !is CoverUiState.Ready) yield()
             }
+            admitted = false
+            assertTrue(controller.coverState(entry) is CoverUiState.Fallback)
+            admitted = true
             controller.setCoverVisible(entry, false)
             controller.setCoverVisible(entry, true)
             withTimeout(5_000) { secondObservationStarted.await() }
@@ -1973,6 +2251,9 @@ class LibraryProductionJourneyInstrumentedTest {
             val retained = controller.coverState(entry)
             assertTrue(retained is CoverUiState.StaleReady)
             assertSame(bitmap, (retained as CoverUiState.StaleReady).bitmap)
+            admitted = false
+            assertTrue(controller.coverState(entry) is CoverUiState.Fallback)
+            admitted = true
 
             val replacement = entry.copy(book = entry.book.copy(
                 coverUrl = "https://example.com/replacement.png",
@@ -1981,11 +2262,135 @@ class LibraryProductionJourneyInstrumentedTest {
             controller.setCoverVisible(replacement, true)
             yield()
             assertTrue(controller.coverState(replacement) is CoverUiState.Loading)
+            val renamed = replacement.copy(book = replacement.book.copy(title = "修订书名"))
+            assertEquals(renamed.book.title, (controller.coverState(renamed) as CoverUiState.Loading).fallback.title)
             assertEquals(replacement.book.coverUrl, requests.last().transportUrl)
             assertEquals(replacement.book.canonicalUrl, requests.last().referrerUrl)
+            val original = (controller.coverState(replacement) as CoverUiState.Loading).fallback
+            controller.setCoverVisible(replacement, false)
+            assertEquals(original, (controller.coverState(replacement) as CoverUiState.Fallback).spec)
+            controller.setCoverVisible(replacement, true)
+            yield()
+            assertEquals(original, (controller.coverState(replacement) as CoverUiState.Loading).fallback)
+            admitted = false
+            controller.refreshCoverAuthority()
+            assertTrue(controller.coverState(replacement) is CoverUiState.Fallback)
+            admitted = true
+            controller.refreshCoverAuthority()
+            yield()
+            val rebound = (controller.coverState(replacement) as CoverUiState.Loading).fallback
+            assertTrue(original.presentationKey != rebound.presentationKey)
         } finally {
             controller.closeCoverRepositories()
             bitmap.recycle()
+        }
+    }
+
+    @Test
+    fun placement_before_notification_rebinds_visible_siblings_without_reusing_retired_artwork() = runBlocking {
+        val controller = LibraryFlowController((composeRule.activity.application as TsuyomiApplication).libraryRepository,
+            libraryPreferences)
+        val source = "fixture.cover.switch"
+        fun entry(id: String, owner: String = source) = book(BookIdentity.Remote(owner, id), id).copy(
+            coverUrl = "https://example.com/$id.png", canonicalUrl = "https://example.com/book/$id")
+        val a = entry("a")
+        val b = entry("b")
+        val other = entry("other", "fixture.cover.independent")
+        val old = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888)
+        val fresh = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888)
+        val late = CompletableDeferred<Unit>()
+        val retired = CompletableDeferred<Unit>()
+        val finish = CompletableDeferred<Unit>()
+        var account: Int? = null
+        var admitted = true
+        val requests = mutableListOf<Pair<Int, String>>()
+        val closed = mutableListOf<Int>()
+        fun lease(id: String): LibraryCoverLease? {
+            val owner = if (id == source) account ?: return null else 0
+            val repository = object : CoverRepository {
+                override fun canDisplay() = owner == 0 || (admitted && owner == account)
+                override fun cached(request: CoverRequest): CoverUiState.Ready? = null
+                override suspend fun cacheForOffline(request: CoverRequest, commit: suspend (suspend () -> Unit) -> Unit) =
+                    error("No offline writes on placement")
+                override suspend fun readOffline(request: CoverRequest, admission: () -> Unit): CoverUiState.Ready? =
+                    error("No Reader lookup on placement")
+                override fun observe(request: CoverRequest): Flow<CoverUiState> = flow {
+                    val title = request.fallback.title
+                    requests += owner to title
+                    when (owner) {
+                        2 -> {
+                            emit(CoverUiState.Loading(request.fallback))
+                            finish.await()
+                            emit(if (title == a.title) CoverUiState.Failed(CoverFailureReason.NETWORK, request.fallback)
+                                else CoverUiState.Ready(fresh))
+                        }
+                        else -> {
+                            emit(CoverUiState.Ready(old))
+                            if (owner == 1 && title == b.title) {
+                                try {
+                                    withContext(NonCancellable) { late.await() }
+                                    emit(CoverUiState.Ready(old))
+                                } finally {
+                                    retired.complete(Unit)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return LibraryCoverLease(SourceCoverCacheState(repository, id, "package", "user-$owner")) { closed += owner }
+        }
+        fun reenterA() {
+            controller.setCoverVisible(a, false)
+            controller.setCoverVisible(a, true)
+        }
+        try {
+            controller.configureCoverRepositories(::lease, this, null)
+            listOf(a, b, other).forEach { controller.setCoverVisible(it, true) }
+            yield()
+            assertTrue(controller.coverState(b) is CoverUiState.Fallback)
+            account = 1
+            reenterA()
+            yield()
+            for (book in listOf(a, b)) assertSame(old, (controller.coverState(book) as CoverUiState.Ready).bitmap)
+            account = 2
+            reenterA()
+            for (book in listOf(a, b)) assertTrue(controller.coverState(book) is CoverUiState.Fallback)
+            yield()
+            for (book in listOf(a, b)) assertTrue(controller.coverState(book) is CoverUiState.Loading)
+            late.complete(Unit)
+            withTimeout(5_000) { retired.await() }
+            controller.refreshCoverAuthority()
+            assertTrue(controller.coverState(b) is CoverUiState.Loading)
+            finish.complete(Unit)
+            withTimeout(5_000) {
+                while (controller.coverState(b) !is CoverUiState.Ready || controller.coverState(a) !is CoverUiState.Failed) yield()
+            }
+            assertSame(fresh, (controller.coverState(b) as CoverUiState.Ready).bitmap)
+            admitted = false
+            reenterA()
+            assertEquals(listOf(1, 2, 2), closed)
+            assertTrue(controller.coverState(b) is CoverUiState.Fallback)
+            assertEquals(setOf(0 to "other", 1 to "b", 1 to "a", 2 to "b", 2 to "a"), requests.toSet())
+            assertEquals(5, requests.size)
+            admitted = true
+            controller.refreshCoverAuthority()
+            yield()
+            assertSame(fresh, (controller.coverState(b) as CoverUiState.Ready).bitmap)
+            account = null
+            controller.retireSourceDisplay(setOf(source))
+            controller.refreshCoverAuthority()
+            assertEquals(listOf(1, 2, 2, 2), closed)
+            assertTrue(controller.coverState(a) is CoverUiState.Fallback)
+            assertTrue(controller.coverState(b) is CoverUiState.Fallback)
+            assertSame(old, (controller.coverState(other) as CoverUiState.Ready).bitmap)
+            assertEquals(7, requests.size)
+        } finally {
+            late.complete(Unit)
+            finish.complete(Unit)
+            controller.closeCoverRepositories()
+            old.recycle()
+            fresh.recycle()
         }
     }
 
@@ -2024,7 +2429,8 @@ class LibraryProductionJourneyInstrumentedTest {
             coverUrl = "https://example.com/b.png", canonicalUrl = "https://example.com/book/b")
         val absent = book(BookIdentity.Remote("fixture.cover.absent", "none"), "无实际封面")
         try {
-            controller.configureCoverRepositories(::lease, this, null, 0L)
+            val provider = ::lease
+            controller.configureCoverRepositories(provider, this, null)
             controller.setCoverVisible(first, true)
             controller.setCoverVisible(first, true)
             controller.setCoverVisible(second, true)
@@ -2045,6 +2451,10 @@ class LibraryProductionJourneyInstrumentedTest {
                 assertTrue(controller.coverState(book) is CoverUiState.Ready)
             }
             assertTrue(controller.coverState(absent) is CoverUiState.Absent)
+            controller.bookChanged(BookIdentity.Local(UUID.randomUUID().toString()), ShelfChange.Membership)
+            yield()
+            assertTrue("Local import must not tear down remote media", closed.isEmpty())
+            assertEquals(2, requests.size)
             controller.setCoverVisible(first, false)
             assertTrue(closed.isEmpty())
             controller.setCoverVisible(first, false)
@@ -2054,7 +2464,7 @@ class LibraryProductionJourneyInstrumentedTest {
             assertTrue(controller.coverState(second) is CoverUiState.Ready)
 
             enabled.remove("fixture.cover.b")
-            controller.configureCoverRepositories({ lease(it) }, this, null, 0L)
+            controller.configureCoverRepositories({ lease(it) }, this, null)
             yield()
             assertEquals(setOf("fixture.cover.a", "fixture.cover.b"), closed.toSet())
             assertEquals(listOf("fixture.cover.a", "fixture.cover.b"), cancelled)

@@ -11,14 +11,24 @@ import android.content.pm.ApplicationInfo
 import android.util.Log
 import org.tsuyomi.core.network.SourceReadTrace
 import androidx.annotation.VisibleForTesting
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.room.Room
+import androidx.work.Configuration
 import androidx.work.WorkManager
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.tsuyomi.core.database.MIGRATION_1_2
@@ -46,6 +56,7 @@ import org.tsuyomi.core.database.RoomTransferRepository
 import org.tsuyomi.core.database.TsuyomiDatabase
 import org.tsuyomi.core.preferences.DataStoreDisplayPreferencesRepository
 import org.tsuyomi.core.display.DisplayController
+import org.tsuyomi.core.preferences.DisplayPreferences
 import org.tsuyomi.core.display.LocalDeviceClassifier
 import org.tsuyomi.core.library.UpdateCoordinator
 import org.tsuyomi.shared.librarydomain.UpdateAccess
@@ -55,8 +66,14 @@ import org.tsuyomi.core.preferences.LibraryPreferencesRepository
 import org.tsuyomi.core.preferences.PortableReaderPreferencesRepository
 import org.tsuyomi.core.preferences.createAppPreferencesDataStore
 
-class TsuyomiApplication : Application() {
+class TsuyomiApplication : Application(), Configuration.Provider {
+    // The update runtime restores work on its application scope. Let that first
+    // consumer initialize WorkManager rather than the main-thread startup provider.
+    override val workManagerConfiguration: Configuration
+        get() = Configuration.Builder().build()
+
     internal val extensionMutationMutex = kotlinx.coroutines.sync.Mutex()
+    internal val installedExtensions by lazy { SourceInstallController.createStore(this) }
     internal val sourceCredentials by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         org.tsuyomi.core.security.SourceCredentialStore(this)
     }
@@ -88,6 +105,28 @@ class TsuyomiApplication : Application() {
             classifier = LocalDeviceClassifier(),
         )
     }
+    @Volatile
+    internal var initialDisplayPreferences: DisplayPreferences? = null
+
+    internal class StartupSeedOwner(deferred: Deferred<LibraryFlowController.StartupLibrarySeed?>) {
+        private val unclaimed = AtomicReference<Deferred<LibraryFlowController.StartupLibrarySeed?>?>(deferred)
+
+        class Claim(
+            val initial: LibraryFlowController.StartupLibrarySeed? = null,
+            val pending: Deferred<LibraryFlowController.StartupLibrarySeed?>? = null,
+        )
+
+        @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+        fun claim(): Claim? {
+            val task = unclaimed.getAndSet(null) ?: return null
+            if (!task.isCompleted) return Claim(pending = task)
+            if (task.isCancelled) return null
+            return task.getCompleted()?.let { Claim(initial = it) }
+        }
+    }
+
+    internal lateinit var startupSeedOwner: StartupSeedOwner
+        private set
 
     private val database: TsuyomiDatabase by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         Room.databaseBuilder(applicationContext, TsuyomiDatabase::class.java, "tsuyomi.db")
@@ -116,8 +155,13 @@ class TsuyomiApplication : Application() {
             .addCallback(object : androidx.room.RoomDatabase.Callback() {
                 override fun onOpen(db: androidx.sqlite.db.SupportSQLiteDatabase) {
                     // Both SDK and native accepted writes lose live ownership on process death; never replay.
-                    db.execSQL("UPDATE remote_library_reconciliation SET state='UNRESOLVED',revision=revision+1 WHERE state='IN_FLIGHT'")
-                    db.execSQL("UPDATE remote_library_reconciliation SET state='CANCELLED',revision=revision+1 WHERE state='PENDING_USER_ACTION'")
+                    val hasPending = db.query(
+                        "SELECT 1 FROM remote_library_reconciliation WHERE state IN ('IN_FLIGHT','PENDING_USER_ACTION') LIMIT 1",
+                    ).use { it.moveToFirst() }
+                    if (hasPending) {
+                        db.execSQL("UPDATE remote_library_reconciliation SET state='UNRESOLVED',revision=revision+1 WHERE state='IN_FLIGHT'")
+                        db.execSQL("UPDATE remote_library_reconciliation SET state='CANCELLED',revision=revision+1 WHERE state='PENDING_USER_ACTION'")
+                    }
                 }
             })
             .build()
@@ -196,18 +240,77 @@ class TsuyomiApplication : Application() {
                     "exception=${event.exceptionClass} frames=${event.frames.joinToString(",")}")
             }
         }
+        // Warm Room, DataStore, and transfer isolation concurrently off Main without blocking BootLoading on the full shelf seed.
+        // Do not read Room until startup isolation finishes so recovery/isolation never races pre-startup reads.
         transferCoordinator.startRecovery(importRecoveryScope)
-        updateScope.launch { updateRuntime.restore() }
+        startupSeedOwner = StartupSeedOwner(updateScope.async(Dispatchers.IO) {
+            try {
+                val displayTask = async { displayController.preferences.first().also { initialDisplayPreferences = it } }
+                transferCoordinator.awaitStartupIsolation()
+                if (transferCoordinator.isolationReady &&
+                    transferCoordinator.state == org.tsuyomi.feature.backup.TransferUiState.Idle
+                ) {
+                    val prefs = displayTask.await()
+                    val resolved = org.tsuyomi.core.display.DisplayEnvironmentResolver().resolve(
+                        preferences = prefs,
+                        classification = displayController.classification,
+                        system = org.tsuyomi.core.display.DisplaySystemState(
+                            apiLevel = android.os.Build.VERSION.SDK_INT,
+                            systemDark = false,
+                            reducedMotion = false,
+                            redrawEpoch = 0L,
+                        ),
+                    )
+                    LibraryFlowController.readStartupSeed(
+                        libraryRepository,
+                        libraryPreferencesRepository,
+                        resolved.effectiveProfile.name,
+                    )
+                } else {
+                    displayTask.await()
+                    null
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: java.io.IOException) {
+                null
+            } catch (_: android.database.sqlite.SQLiteException) {
+                null
+            } catch (_: org.tsuyomi.core.files.StorageException) {
+                null
+            } catch (_: org.tsuyomi.core.security.CredentialStorageException) {
+                null
+            }
+        })
+        updateScope.launch {
+            delay(2000L)
+            try {
+                updateRuntime.restore()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: android.database.sqlite.SQLiteException) {
+            } catch (_: java.io.IOException) {
+            } catch (_: java.util.concurrent.ExecutionException) {
+            }
+        }
     }
 
+    internal val sourceRuntimes = mutableSetOf<SourceFlowController>()
+
+    @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         org.tsuyomi.core.media.api.CoverRepositoryFactory.trimMemory(level)
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND ||
+            level == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) {
+            sourceRuntimes.forEach { it.trimParkedHomes() }
+        }
     }
 
     @Suppress("DEPRECATION")
     override fun onLowMemory() {
         super.onLowMemory()
+        sourceRuntimes.forEach { it.trimParkedHomes() }
         org.tsuyomi.core.media.api.CoverRepositoryFactory.evictAllMemory()
     }
 

@@ -61,7 +61,7 @@ internal fun publicationContentRevision(format: LocalPublicationFormat, sha: Str
     val input = if (format == LocalPublicationFormat.EPUB) "$sha|epub|$EPUB_NORMALIZER_REVISION"
         else "publication-core\u0000${format.name}\u0000$sha\u0000$MOBI_PARSER_REVISION\u0000$MOBI_NORMALIZER_REVISION"
     return MessageDigest.getInstance("SHA-256").digest(input.toByteArray(StandardCharsets.UTF_8))
-        .joinToString("") { "%02x".format(it) }
+        .toHexString()
 }
 
 /** Independent of the unchanged 4096-byte original/resource/journal record decoder. */

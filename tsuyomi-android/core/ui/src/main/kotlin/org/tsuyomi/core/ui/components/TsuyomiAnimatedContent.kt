@@ -115,11 +115,27 @@ suspend fun animateTsuyomiPageTurn(
     to: Float,
     onFrame: (Float) -> Unit,
 ) {
-    animate(
-        initialValue = from,
-        targetValue = to,
-        animationSpec = tween(TsuyomiMotion.PAGE_TURN_DURATION_MS, easing = TsuyomiMotion.Easing),
-    ) { value, _ -> onFrame(value) }
+    val scale = kotlin.coroutines.coroutineContext[androidx.compose.ui.MotionDurationScale]?.scaleFactor ?: 1f
+    val durationNanos = if (scale <= 0f) 0L else (TsuyomiMotion.PAGE_TURN_DURATION_MS * 1_000_000L * scale).toLong()
+    if (durationNanos <= 0L || from == to) {
+        onFrame(to)
+        return
+    }
+    // Tap/key turns begin from rest; evaluate the first frame one nominal frame interval into the curve
+    // so the very first animated frame already shows visible displacement.
+    val leadNanos = if (from == 0f) 8_333_333L.coerceAtMost(durationNanos) else 0L
+    var startNanos = Long.MIN_VALUE
+    while (true) {
+        val finished = androidx.compose.runtime.withFrameNanos { frameNanos ->
+            if (startNanos == Long.MIN_VALUE) startNanos = frameNanos - leadNanos
+            val elapsed = (frameNanos - startNanos).coerceAtLeast(0L)
+            val fraction = (elapsed.toFloat() / durationNanos.toFloat()).coerceIn(0f, 1f)
+            val eased = TsuyomiMotion.Easing.transform(fraction)
+            onFrame(from + (to - from) * eased)
+            elapsed >= durationNanos
+        }
+        if (finished) break
+    }
 }
 
 

@@ -165,6 +165,24 @@ class SourceCredentialStoreInstrumentedTest {
     }
 
     @Test
+    fun revisionProbeCannotRecreateAuthenticationAndMissingOriginsMustStayMissing() {
+        val credentials = VerifiedBrowserSessionStore(store)
+        credentials.put(first, VerifiedBrowserSession("session=original", "fixture-agent"))
+        val generation = store.handoverState(first.sourceId).generation
+        val origins = setOf(first.origin, second.origin)
+        val versions = requireNotNull(credentials.readySnapshots(first.sourceId, generation, origins)).mapValues { it.value?.storageRevision }
+        assertTrue(store.matchesReadySnapshots(first.sourceId, generation, versions))
+        store.invalidateMemoryCache(first)
+        assertEquals(versions[first.origin], store.recordRevision(first))
+        assertFalse(store.matchesReadySnapshots(first.sourceId, generation, versions))
+        requireNotNull(credentials.readySnapshots(first.sourceId, generation, origins))
+        assertTrue(store.matchesReadySnapshots(first.sourceId, generation, versions))
+        assertFalse(SourceCredentialStore(context, FaultInjectingAead()).matchesReadySnapshots(first.sourceId, generation, versions))
+        credentials.put(second, VerifiedBrowserSession("session=second", "fixture-agent"))
+        assertFalse(store.matchesReadySnapshots(first.sourceId, generation, versions))
+    }
+
+    @Test
     fun a_different_aead_cannot_borrow_an_authenticated_snapshot() {
         store.put(first, "session=original".encodeToByteArray())
         requireNotNull(store.getSnapshot(first))

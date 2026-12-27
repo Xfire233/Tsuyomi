@@ -230,6 +230,10 @@ class HxpRemoteContractVerificationTest {
             ),
         )
 
+        val ordered = decodeRemoteTargets(
+            root(listOf(target("other", "其他分组"), target("main", "默认书架"))), "org.tsuyomi.wenku8",
+        ).targets
+        assertEquals(listOf("other" to "其他分组", "main" to "默认书架"), ordered.map { it.targetId to it.displayName })
         assertEquals(
             listOf("default", "favorites"),
             decodeRemoteTargets(

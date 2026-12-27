@@ -191,7 +191,7 @@ interface UpdateProbe {
 }
 
 /** Opaque, short-lived, durable compare-and-set token returned after acknowledgement. */
-data class UpdateUndo(val id: String)
+data class UpdateUndo(val id: String, val identity: BookIdentity.Remote)
 
 /** A fenced durable lease owned by one coordinator invocation. */
 data class UpdateSessionLease(
@@ -267,14 +267,15 @@ interface UpdateStore {
     suspend fun relinquishLease(lease: UpdateSessionLease, now: Long): Boolean
     /** Atomically cancels only the running or queued session with the advertised identifier. */
     suspend fun cancelSession(expectedSessionId: String, now: Long): Boolean
-    suspend fun ignore(update: UnresolvedUpdate): UpdateUndo?
-    suspend fun undo(token: UpdateUndo): Boolean
+    suspend fun ignore(update: UnresolvedUpdate, admit: () -> Unit = {}): UpdateUndo?
+    suspend fun undo(token: UpdateUndo, admit: () -> Unit = {}): Boolean
+    /** True only if this acknowledgement removed the final pending chapter. */
     suspend fun reconcileCompleted(
         identity: BookIdentity.Remote,
         chapterIds: Set<String>,
         authority: UpdateReadAuthority,
         isCurrent: () -> Boolean = { true },
-    )
+    ): Boolean
 
     suspend fun setPolicy(policy: UpdatePolicy)
     suspend fun excludeBook(identity: BookIdentity.Remote, excluded: Boolean)

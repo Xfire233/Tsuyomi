@@ -4,6 +4,8 @@
  */
 package org.tsuyomi.android
 
+import android.util.JsonReader
+import android.util.JsonToken
 import java.time.Instant
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -11,6 +13,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withTimeout
+import org.tsuyomi.core.files.StorageException
 import org.tsuyomi.core.media.api.CoverRequest
 import org.tsuyomi.core.media.api.CoverRepository
 import org.tsuyomi.core.media.api.FallbackSpec
@@ -29,34 +32,139 @@ internal class NormalizedForumReaderStore(
     private val media: SourceCoverCacheState?,
     private val referrerUrl: String,
     private val completedMedia: OfflineMediaReadbacks? = null,
+    private val staged: MutableMap<String, ByteArray>? = null,
+    private val epoch: NormalizedSourceStore.ExpectedExplicitWriteEpoch =
+        records.forumWriteEpoch(ForumCacheCodec.initialKey(source.book, source.fingerprint)),
 ) : ForumReaderStore {
+    private val stagedPostIds = staged?.let { mutableMapOf<String, JsonArray>() }
     private fun key(lease: ForumSourceLease, suffix: String) = ForumCacheCodec.key(lease, suffix)
     private val initialKey = ForumCacheCodec.initialKey(source.book, source.fingerprint)
+
+    suspend fun reusablePage(lease: ForumSourceLease, page: Int): ForumPageResult? = withContext(Dispatchers.IO) {
+        readPage(lease, page)?.takeIf { source.acceptsCachedPage(lease, it, page) }
+    }
+
+    fun replacement(refresh: Boolean, saved: ForumPageResult?): ForumPhysicalReplacement {
+        val entries = linkedMapOf<String, ByteArray>()
+        val candidate = NormalizedForumReaderStore(records, source, media, referrerUrl, completedMedia, entries, epoch)
+        return object : ForumPhysicalReplacement, ForumReaderStore by candidate {
+            override suspend fun readPage(lease: ForumSourceLease, page: Int): ForumPageResult? =
+                if (refresh || key(lease, "page:$page") in entries) candidate.readPage(lease, page)
+                else reusablePage(lease, page)
+            override suspend fun writePage(lease: ForumSourceLease, page: ForumPageResult, fence: ForumCacheWriteFence) {
+                if (page !== saved) candidate.writePage(lease, page, fence)
+            }
+            override suspend fun publishPhysicalReplacement(lease: ForumSourceLease, route: ForumNavigationEntry,
+                fence: ForumCacheWriteFence, verifyMedia: suspend () -> Unit) {
+                val accepted = withContext(Dispatchers.IO) {
+                    records.replaceForumRecords(entries, epoch,
+                        compatible = {
+                            try {
+                                val compatible = if (refresh) compatibleReplacement(candidate, lease, route)
+                                    else compatibleFill(candidate, lease, route, entries)
+                                val delta = requireNotNull(candidate.stagedPostIds)
+                                if (compatible && delta.isNotEmpty()) entries[key(lease, "post-index")] = mergedIndex(lease, delta)
+                                compatible
+                            } catch (error: StorageException) { throw java.io.IOException("forum-private-storage", error) }
+                            catch (cancelled: CancellationException) { throw cancelled }
+                            catch (_: NoSuchElementException) { false }
+                            catch (_: IllegalArgumentException) { false }
+                            catch (_: IllegalStateException) { false }
+                        },
+                        verify = { verifyMedia(); true },
+                        commit = { publish -> commit(fence, publish) })
+                }
+                if (!accepted) throw java.io.IOException("forum-shared-dependency-changed")
+            }
+        }
+    }
+
+    // Recheck under the book write lock. Reader lookups would turn an unreadable dependency into a miss.
+    private fun compatibleFill(candidate: NormalizedForumReaderStore, lease: ForumSourceLease,
+        route: ForumNavigationEntry, entries: Map<String, ByteArray>): Boolean {
+        if (!source.isCurrent(lease)) throw CancellationException("Forum cache read retired")
+        if (initialKey in entries && decodeInitialLease()?.let { it != lease } == true) return false
+        if (key(lease, "story-boundary") in entries &&
+            decodeRecord(lease, "story-boundary") { ForumCacheCodec.decodeBoundary(it, lease) } != null) return false
+        fun compatible(page: Int): Boolean {
+            val suffix = "page:$page"
+            if (key(lease, suffix) !in entries) return true
+            val previous = decodeRecord(lease, suffix) { ForumCacheCodec.decodePage(it, lease) } ?: return true
+            // Cancellation may have left the page without the initial lease or PID index.
+            return !source.acceptsCachedPage(lease, previous, page) ||
+                previous == candidate.decodeRecord(lease, suffix) { ForumCacheCodec.decodePage(it, lease) }
+        }
+        return compatible(1) && (route.physicalPage == 1 || compatible(route.physicalPage))
+    }
+
+    /** Reject a replacement that would silently change another physical row or a saved author span. */
+    private suspend fun compatibleReplacement(candidate: NormalizedForumReaderStore, lease: ForumSourceLease,
+        route: ForumNavigationEntry): Boolean {
+        if (readInitialLease() != lease) return false
+        val end = readBoundary(lease) ?: return false
+        val nextEnd = candidate.readBoundary(lease) ?: return false
+        // A changed end on the selected page need not change any other saved physical page.
+        if (end != nextEnd && (end.physicalPage != route.physicalPage || nextEnd.physicalPage != route.physicalPage)) return false
+        val original = readPage(lease, 1) ?: return false
+        val first = candidate.readPage(lease, 1) ?: return false
+        if (original.navigation.entry(route.entryId) != route) return false
+        if (original.navigation != first.navigation) {
+            // A refreshed opening may add direct aliases without changing any existing route.
+            val prior = original.navigation.catalogueEntries
+            val next = first.navigation.catalogueEntries
+            if (route.physicalPage != 1 || next.size <= prior.size || next.subList(0, prior.size) != prior ||
+                next.subList(prior.size, next.size).any { it.selectionRole != ForumSelectionRole.ALIAS || it.physicalPage != 1 }) return false
+        }
+        if (route.physicalPage != 1 && forumPageDependency(original) != forumPageDependency(first)) return false
+        val old = if (route.physicalPage == 1) original else readPage(lease, route.physicalPage) ?: return false
+        val updated = candidate.readPage(lease, route.physicalPage) ?: return false
+        val dependency = forumPageDependency(old)
+        if (end == nextEnd && dependency == forumPageDependency(updated)) return true
+        // Missing is not unreadable. Never interpret a failed dependency read as permission to replace.
+        val catalogue = decodeRecord(lease, "catalogue") { ForumCacheCodec.decodeCatalogue(it, lease) } ?: return true
+        if (dependency in catalogue.dependencies) return false
+        for (entry in catalogue.entries) {
+            val span = decodeSpanRecord(lease, catalogue.fingerprint, entry.candidate.entryId) ?: continue
+            if (dependency in span.dependencies) return false
+            // A nominated translator may continue beyond LAST_OWNER, but not an explicit end.
+            if (end.kind != nextEnd.kind && nextEnd.kind == ForumStoryBoundaryKind.EXPLICIT_END &&
+                span.dependencies.any { it.physicalPage > nextEnd.physicalPage }) return false
+        }
+        return true
+    }
+
+    private fun record(id: String): ByteArray? = staged?.get(id) ?: records.readForumRecord(id)
+
+    private suspend fun save(id: String, bytes: ByteArray, fence: ForumCacheWriteFence) {
+        require(bytes.size <= 16 * 1024 * 1024)
+        if (staged == null) records.writeForumRecord(id, bytes, source.writeEpoch(fence.acquisition) ?: epoch) { publish -> commit(fence, publish) }
+        else {
+            if (!fence.isCurrent()) throw CancellationException("Forum replacement retired")
+            staged[id] = bytes
+        }
+    }
     override suspend fun readInitialLease(): ForumSourceLease? = withContext(Dispatchers.IO) {
         if (!source.isCurrent()) throw CancellationException("Forum offline owner retired")
-        runCatching {
-            records.readForumRecord(initialKey)?.let {
-                require(it.size <= 8192)
-                ForumCacheCodec.decodeLease(Json.parseToJsonElement(it.decodeToString()).jsonObject)
-                    .let(source::rebindCachedLease)
-            }
-        }.getOrNull()
+        runCatching { decodeInitialLease() }.getOrNull()
+    }
+    private fun decodeInitialLease(): ForumSourceLease? = record(initialKey)?.let {
+        require(it.size <= 8192)
+        source.rebindCachedLease(ForumCacheCodec.decodeLease(Json.parseToJsonElement(it.decodeToString()).jsonObject))
     }
     private suspend fun <T> read(lease: ForumSourceLease, suffix: String, decode: (JsonObject) -> T): T? = withContext(Dispatchers.IO) {
         if (!source.isCurrent(lease)) throw CancellationException("Forum cache read retired")
-        runCatching {
-            val bytes = records.readForumRecord(key(lease, suffix)) ?: if (lease.verifierVersion == 3 && !suffix.startsWith("span:")) {
-                records.readForumRecord(key(lease.copy(verifierVersion = 2), suffix))
-            } else null
-            bytes?.let {
-                require(it.size <= 16 * 1024 * 1024)
-                val stored = Json.parseToJsonElement(it.decodeToString()).jsonObject
-                require(stored.int("schema") == 1 && source.rebindCachedLease(ForumCacheCodec.decodeLease(stored.obj("lease"))) == lease)
-                // Rebind durable semantic compatibility only; live package/credential fences stay current.
-                decode(if (stored.text("kind") == "catalogue") stored
-                    else JsonObject(stored + ("lease" to ForumCacheCodec.lease(lease))))
-            }
-        }.getOrNull()
+        runCatching { decodeRecord(lease, suffix, decode) }.getOrNull()
+    }
+    private fun <T> decodeRecord(lease: ForumSourceLease, suffix: String, decode: (JsonObject) -> T): T? {
+        val bytes = record(key(lease, suffix)) ?: if (!suffix.startsWith("span:")) {
+            ForumCacheCodec.compatibleV2(lease)?.let { record(key(it, suffix)) }
+        } else null
+        bytes ?: return null
+        require(bytes.size <= 16 * 1024 * 1024)
+        val stored = Json.parseToJsonElement(bytes.decodeToString()).jsonObject
+        require(stored.int("schema") == 1 && source.rebindCachedLease(ForumCacheCodec.decodeLease(stored.obj("lease"))) == lease)
+        // Catalogue fingerprints must be checked against the original lease first.
+        return decode(if (suffix == "catalogue") stored else JsonObject(stored + ("lease" to ForumCacheCodec.lease(lease))))
     }
     private suspend fun commit(fence: ForumCacheWriteFence, action: () -> Unit) = withContext(Dispatchers.Main.immediate) {
         fence.commit { source.commit(fence, action) }
@@ -70,10 +178,7 @@ internal class NormalizedForumReaderStore(
         require(fence.lease == lease)
         withContext(Dispatchers.IO) {
             val bytes = encode().toString().encodeToByteArray()
-            records.writeForumRecord(key(lease, suffix), bytes) { move ->
-                // Stage bytes first; preserve the captured logical operation through the tiny atomic move.
-                commit(fence, move)
-            }
+            save(key(lease, suffix), bytes, fence)
         }
     }
     override suspend fun readPage(lease: ForumSourceLease, page: Int): ForumPageResult? =
@@ -81,22 +186,35 @@ internal class NormalizedForumReaderStore(
     override suspend fun readPostPage(lease: ForumSourceLease, pid: String): Int? = read(lease, "post-index") { index ->
         index.obj("pages").entries.singleOrNull { (_, pids) -> pids.jsonArray.any { it.jsonPrimitive.content == pid } }?.key?.toInt()
     }
+    /** Called only under the book write lock, never from an index snapshot taken before transport. */
+    private fun mergedIndex(lease: ForumSourceLease, changes: Map<String, JsonArray>): ByteArray {
+        // Malformed index data can be rebuilt. An I/O failure must not erase unrelated mappings.
+        val previous = try {
+            decodeRecord(lease, "post-index") { it.obj("pages") }
+        } catch (_: NoSuchElementException) { null }
+        catch (_: IllegalArgumentException) { null }
+        catch (_: IllegalStateException) { null }
+        return buildJsonObject {
+            put("schema", 1); put("kind", "post-index"); put("lease", ForumCacheCodec.lease(lease))
+            put("pages", JsonObject(previous.orEmpty() + changes))
+        }.toString().encodeToByteArray().also { require(it.size <= 16 * 1024 * 1024) }
+    }
     override suspend fun writePage(lease: ForumSourceLease, page: ForumPageResult, fence: ForumCacheWriteFence) {
         withContext(Dispatchers.IO) {
-            write(lease, "page:${page.physicalPage}", fence) { ForumCacheCodec.page(lease, page) }
-            val previous = read(lease, "post-index") { it.obj("pages") }.orEmpty()
-            if (!fence.isCurrent()) throw CancellationException("Forum PID index retired")
-            write(lease, "post-index", fence) {
-                buildJsonObject {
-                    put("schema", 1); put("kind", "post-index"); put("lease", ForumCacheCodec.lease(lease))
-                    put("pages", JsonObject(previous + (page.physicalPage.toString() to JsonArray(page.document.blocks.map { JsonPrimitive((it as ReaderBlock.Post).postId) }))))
-                }
-            }
-            if (page.physicalPage == 1) {
-                records.writeForumRecord(initialKey, ForumCacheCodec.lease(lease).toString().encodeToByteArray()) { move ->
-                    commit(fence, move)
-                }
-            }
+            require(fence.lease == lease)
+            val number = page.physicalPage.toString()
+            val pids = JsonArray(page.document.blocks.map { JsonPrimitive((it as ReaderBlock.Post).postId) })
+            val bytes = ForumCacheCodec.page(lease, page).toString().encodeToByteArray()
+            require(bytes.size <= 16 * 1024 * 1024)
+            val entries = staged ?: linkedMapOf()
+            if (!fence.isCurrent()) throw CancellationException("Forum page retired")
+            entries[key(lease, "page:$number")] = bytes
+            if (page.physicalPage == 1) entries[initialKey] = ForumCacheCodec.lease(lease).toString().encodeToByteArray()
+            if (stagedPostIds != null) stagedPostIds[number] = pids
+            else records.writeForumPage(source.writeEpoch(fence.acquisition) ?: epoch, {
+                entries[key(lease, "post-index")] = mergedIndex(lease, mapOf(number to pids))
+                entries
+            }) { publish -> commit(fence, publish) }
         }
     }
     override suspend fun readCatalogue(lease: ForumSourceLease): VerifiedForumCatalogue? =
@@ -106,7 +224,12 @@ internal class NormalizedForumReaderStore(
         write(lease, "catalogue", fence) { ForumCacheCodec.catalogue(catalogue) }
     }
     override suspend fun readSpan(lease: ForumSourceLease, catalogueFingerprint: String, entryId: String): VerifiedForumSpan? =
-        read(lease, "span:$catalogueFingerprint:$entryId") {
+        withContext(Dispatchers.IO) {
+            if (!source.isCurrent(lease)) throw CancellationException("Forum cache read retired")
+            runCatching { decodeSpanRecord(lease, catalogueFingerprint, entryId) }.getOrNull()
+        }
+    private fun decodeSpanRecord(lease: ForumSourceLease, catalogueFingerprint: String, entryId: String) =
+        decodeRecord(lease, "span:$catalogueFingerprint:$entryId") {
             ForumCacheCodec.decodeSpan(it, lease).also { span ->
                 require(span.catalogueFingerprint == catalogueFingerprint && span.entryId == entryId)
             }
@@ -121,6 +244,23 @@ internal class NormalizedForumReaderStore(
     override suspend fun writeBoundary(lease: ForumSourceLease, boundary: ForumStoryBoundary, fence: ForumCacheWriteFence) {
         require(boundary.lease == lease)
         write(lease, "story-boundary", fence) { ForumCacheCodec.boundary(boundary) }
+    }
+    override suspend fun findStorySpan(catalogue: VerifiedForumCatalogue, endPid: String, before: Int): ForumStorySpan? = withContext(Dispatchers.IO) {
+        if (!source.isCurrent(catalogue.lease)) throw CancellationException("Forum cache read retired")
+        for (index in before - 1 downTo 0) {
+            val entry = catalogue.chronologicalEntries[index].candidate
+            val record = key(catalogue.lease, "span:${catalogue.fingerprint}:${entry.entryId}")
+            val dependencies = records.readForumHeader(record) { input ->
+                try {
+                    ForumCacheCodec.storyDependencies(JsonReader(input.reader()), catalogue, entry, endPid, source::rebindCachedLease)
+                } catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: IllegalArgumentException) { null }
+                catch (_: IllegalStateException) { null }
+                catch (_: NoSuchElementException) { null }
+            } ?: continue
+            return@withContext ForumStorySpan(index, dependencies)
+        }
+        null
     }
     override suspend fun cacheResources(lease: ForumSourceLease, images: List<ReaderBlock.Image>, remainingMillis: Long, fence: ForumCacheWriteFence): ForumResourceReadback {
         require(fence.lease == lease)
@@ -207,6 +347,7 @@ internal class NormalizedForumReaderStore(
 
 /** Closed host-cache encoding; SDK response envelope/request IDs and all transport state are discarded. */
 internal object ForumCacheCodec {
+    fun compatibleV2(lease: ForumSourceLease) = if (lease.verifierVersion == 3) lease.copy(verifierVersion = 2) else null
     fun key(lease: ForumSourceLease, suffix: String) = SourceSearchStore.digest(
         "forum-v2\u0000${lease.book.storageKey}\u0000${lease.sourceFingerprint}\u0000${lease.navigationRevision}\u0000${lease.ownerId}\u0000${lease.verifierVersion}\u0000$suffix")
     fun initialKey(book: BookIdentity.Remote, fingerprint: String) = SourceSearchStore.digest("forum-initial\u0000${book.storageKey}\u0000$fingerprint")
@@ -239,9 +380,8 @@ internal object ForumCacheCodec {
     private fun dependencies(values: List<ForumPageDependency>) = JsonArray(values.map { v -> buildJsonObject {
         put("page", v.physicalPage); put("content", v.contentId); put("revision", v.revision); put("digest", v.digest)
     } })
-    private fun decodeDependencies(v: JsonObject) = v.array("dependencies").map { it.jsonObject.let { d ->
-        ForumPageDependency(d.int("page"), d.text("content"), d.text("revision"), d.text("digest"))
-    } }
+    private fun dependency(d: JsonObject) = ForumPageDependency(d.int("page"), d.text("content"), d.text("revision"), d.text("digest"))
+    private fun decodeDependencies(v: JsonObject) = v.array("dependencies").map { dependency(it.jsonObject) }
     private fun document(v: JsonObject, key: String = "document") = ReaderDocumentJsonCodec.decodeHost(v.obj(key).toString())
     fun page(lease: ForumSourceLease, v: ForumPageResult): JsonObject {
         require(v.book == lease.book && v.threadId == lease.threadId && v.ownerId == lease.ownerId)
@@ -342,6 +482,43 @@ internal object ForumCacheCodec {
             org.tsuyomi.reader.engine.forumCatalogueFingerprint(lease, entries, dependencies) else v.text("fingerprint")
         return VerifiedForumCatalogue(lease, fingerprint, Instant.parse(v.text("verifiedAt")), entries, dependencies)
     }
+    /** Both legacy and current host spans put these fields before the document. Stop before its payload. */
+    fun storyDependencies(reader: JsonReader, catalogue: VerifiedForumCatalogue, entry: ForumCatalogueCandidate,
+        endPid: String, rebind: (ForumSourceLease) -> ForumSourceLease?): List<ForumPageDependency>? {
+        fun fields() = buildJsonObject {
+            reader.beginObject()
+            while (reader.hasNext()) put(reader.nextName(), reader.nextString())
+            reader.endObject()
+        }
+        reader.beginObject()
+        if (reader.nextName() != "schema" || reader.nextInt() != 1 || reader.nextName() != "kind" || reader.nextString() != "span" ||
+            reader.nextName() != "lease" || rebind(decodeLease(fields())) != catalogue.lease ||
+            reader.nextName() != "fingerprint" || reader.nextString() != catalogue.fingerprint ||
+            reader.nextName() != "entry" || reader.nextString() != entry.entryId ||
+            reader.nextName() != "start" || reader.nextString() != entry.startPid ||
+            reader.nextName() != "end" || reader.peek() != JsonToken.NULL) return null
+        reader.nextNull()
+        if (reader.nextName() != "pids") return null
+        reader.beginArray()
+        var last: String? = null
+        var count = 0
+        while (reader.hasNext()) {
+            if (++count > 2000) return null
+            last = reader.nextString()
+            if (count == 1 && last != entry.startPid) return null
+        }
+        reader.endArray()
+        if (last != endPid || reader.nextName() != "dependencies") return null
+        val result = ArrayList<ForumPageDependency>()
+        reader.beginArray()
+        while (reader.hasNext()) {
+            if (result.size >= 128) return null
+            result += dependency(fields())
+        }
+        reader.endArray()
+        return result.takeIf { it.isNotEmpty() && reader.nextName() == "document" }
+    }
+
     fun span(v: VerifiedForumSpan) = record(v.lease, "span") {
         put("fingerprint", v.catalogueFingerprint); put("entry", v.entryId); put("start", v.startPid)
         put("end", v.endPidExclusive?.let(::JsonPrimitive) ?: JsonNull)

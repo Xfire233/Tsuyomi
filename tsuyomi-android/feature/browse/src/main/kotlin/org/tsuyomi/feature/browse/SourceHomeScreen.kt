@@ -19,6 +19,7 @@ import org.tsuyomi.core.display.DisplayProfile
 import org.tsuyomi.core.display.LocalDisplayEnvironment
 import org.tsuyomi.core.media.api.CoverUiState
 import org.tsuyomi.core.ui.components.StateView
+import org.tsuyomi.core.ui.components.TsuyomiChromePosition
 import org.tsuyomi.core.ui.components.TsuyomiStateKind
 import org.tsuyomi.core.ui.components.TsuyomiTabOption
 import org.tsuyomi.core.ui.components.TsuyomiTextTabRow
@@ -35,6 +36,13 @@ data class SourceHomeFailure(
     val safeCode: String,
 )
 
+data class SourceHomeGridGeometry(
+    val widthPx: Int,
+    val density: Float,
+    val fontScale: Float,
+    val coverAspectRatio: Float,
+)
+
 data class SourceHomePageViewState(
     val queryKey: String,
     val selectedFilters: Map<String, String>,
@@ -45,6 +53,7 @@ data class SourceHomePageViewState(
     val appendFailure: SourceHomeFailure? = null,
     val firstVisibleItemIndex: Int = 0,
     val firstVisibleItemScrollOffset: Int = 0,
+    val gridGeometry: SourceHomeGridGeometry? = null,
     val cursorPage: SourceHomePage? = null,
     val cursorPageNumber: Int = 1,
     val cursorPreviousAvailable: Boolean = false,
@@ -60,6 +69,7 @@ sealed interface SourceHomeViewState {
         val selectedPrimary: String,
         val pages: Map<String, SourceHomePageViewState>,
         val featureOpen: Boolean = false,
+        val menuPosition: TsuyomiChromePosition = TsuyomiChromePosition(),
     ) : SourceHomeViewState {
         val activePageState: SourceHomePageViewState?
             get() = pages[selectedPrimary]
@@ -86,7 +96,7 @@ fun SourceHomeScreen(
     onOpenBook: (SourceBookSummary) -> Unit,
     onOpenFeature: (SourceHomeFeature) -> Unit,
     onOpenVerification: () -> Unit,
-    onScrollPositionChanged: (primary: String, queryKey: String, index: Int, offset: Int) -> Unit,
+    onScrollPositionChanged: (primary: String, queryKey: String, index: Int, offset: Int, geometry: SourceHomeGridGeometry) -> Unit,
     coverState: @Composable (SourceBookSummary) -> CoverUiState,
     modifier: Modifier = Modifier,
     onCoverVisibility: (SourceBookSummary, Boolean) -> Unit = { _, _ -> },

@@ -116,41 +116,11 @@ class RepositorySubscriptionRegistry(
     @Volatile
     private var snapshot = SubscriptionSnapshot.empty()
 
-    @Volatile
-    private var retainedResolvers: List<PublisherKeyResolver> = emptyList()
-
     /**
      * Resolver for all active, disabled and removed roots' authenticated cached trust. Tombstones
      * deliberately participate in revocation checks but cannot be selected through [client].
      */
-    val publisherKeys: PublisherKeyResolver = object : PublisherKeyResolver {
-        override fun resolve(keyId: String): PublisherKey? {
-            val resolvers = retainedResolvers
-            return if (resolvers.isEmpty()) null else CompositePublisherKeyResolver(resolvers).resolve(keyId)
-        }
-
-        override fun isRevokedFingerprint(fingerprint: String): Boolean =
-            retainedResolvers.any { it.isRevokedFingerprint(fingerprint) }
-
-        override fun isRevokedPackage(packageSha256: String): Boolean =
-            retainedResolvers.any { it.isRevokedPackage(packageSha256) }
-
-        override fun isRevokedPublisher(keyId: String, fingerprint: String): Boolean =
-            resolversFor(keyId, fingerprint).any { it.isRevokedPublisher(keyId, fingerprint) }
-
-        override fun isRevokedPackage(packageSha256: String, keyId: String, fingerprint: String): Boolean =
-            resolversFor(keyId, fingerprint).any { it.isRevokedPackage(packageSha256, keyId, fingerprint) }
-
-        /**
-         * Only roots that authenticated this exact publisher participate. When identical user
-         * material originates from multiple roots, its origin is unknowable at this interface, so
-         * [any] keeps revocation conservative.
-         */
-        private fun resolversFor(keyId: String, fingerprint: String): List<PublisherKeyResolver> =
-            retainedResolvers.filter { resolver ->
-                resolver.resolve(keyId)?.fingerprint == fingerprint
-            }
-    }
+    val publisherKeys: PublisherKeyResolver = CompositePublisherKeyResolver { snapshot.resolvers }
 
     init {
         val created = !directory.isDirectory
@@ -193,12 +163,7 @@ class RepositorySubscriptionRegistry(
     fun add(link: String): RepositorySubscription = confirm(inspect(link))
 
     /** Lists current subscriptions; removed tombstones remain private durable state. */
-    fun subscriptions(): List<RepositorySubscription> = snapshot.records
-        .asSequence()
-        .filterNot(StoredSubscription::removed)
-        .map(StoredSubscription::toSubscription)
-        .sortedBy(RepositorySubscription::repositoryId)
-        .toList()
+    fun subscriptions(): List<RepositorySubscription> = snapshot.visible
 
     /** Enables or disables a current subscription without discarding its authenticated cache. */
     fun setEnabled(repositoryId: String, enabled: Boolean): RepositorySubscription {
@@ -253,14 +218,14 @@ class RepositorySubscriptionRegistry(
     }
 
     private fun publish(state: SubscriptionState) {
-        snapshot = SubscriptionSnapshot(state.records)
-        retainedResolvers = state.records.map { record ->
+        val resolvers = state.records.map { record ->
             val client = clientFor(record)
             // Cache loading is local-only. A corrupt retained cache makes that client's resolver
             // deny all, preserving revocation safety without making unrelated roots unavailable.
             runCatching { client.cached() }
             client.publisherKeys
         }
+        snapshot = SubscriptionSnapshot(state.records, resolvers)
     }
 
     private fun clientFor(record: StoredSubscription): OfficialRepositoryClient = clients.computeIfAbsent(record.repositoryId) {
@@ -329,9 +294,12 @@ class RepositorySubscriptionRegistry(
         }
     }
 
-    private data class SubscriptionSnapshot(val records: List<StoredSubscription>) {
+    private class SubscriptionSnapshot(val records: List<StoredSubscription>, val resolvers: List<PublisherKeyResolver>) {
+        val visible: List<RepositorySubscription> = java.util.Collections.unmodifiableList(
+            records.filterNot(StoredSubscription::removed).map(StoredSubscription::toSubscription),
+        )
         companion object {
-            fun empty() = SubscriptionSnapshot(emptyList())
+            fun empty() = SubscriptionSnapshot(emptyList(), emptyList())
         }
     }
 

@@ -45,6 +45,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -59,17 +62,18 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.flow.distinctUntilChanged
 import org.tsuyomi.core.media.api.CoverUiState
 import org.tsuyomi.core.ui.components.CoverImage
 import org.tsuyomi.core.ui.components.PaginationBar
@@ -77,7 +81,6 @@ import org.tsuyomi.core.ui.components.StateView
 import org.tsuyomi.core.ui.components.TsuyomiAdaptiveListFab
 import org.tsuyomi.core.ui.components.TsuyomiButton
 import org.tsuyomi.core.ui.components.TsuyomiButtonStyle
-import org.tsuyomi.core.ui.components.TsuyomiCheckboxRow
 import org.tsuyomi.core.ui.components.TsuyomiExtendedFab
 import org.tsuyomi.core.ui.components.TsuyomiIconButton
 import org.tsuyomi.core.ui.components.TsuyomiMeasuredPager
@@ -103,7 +106,7 @@ data class DetailLocalState(
     val rating: Int? = null,
     val localTags: List<String> = emptyList(),
     val localTagsEditable: Boolean = false,
-    val readLater: Boolean = false,
+    val readLater: Boolean? = null,
     val progressChapterId: String? = null,
     val progressChapterFraction: Double? = null,
     val completedChapterIds: Set<String> = emptySet(),
@@ -114,6 +117,8 @@ data class DetailLocalState(
     val remoteMoveEnabled: Boolean = false,
     val progressFragment: String? = null,
     val reconciliationReadOnly: Boolean = false,
+    val progressKnown: Boolean = true,
+    val completedChaptersKnown: Boolean = true,
 )
 
 enum class DetailMutationOperation {
@@ -173,7 +178,6 @@ data class DetailChapterItem(
     val current: Boolean = false,
     val read: Boolean? = null,
     val updated: Boolean = false,
-    val downloaded: Boolean = false,
     val navigationOrdinal: Int = 0,
     val authoredOccurrence: Boolean = false,
 )
@@ -186,17 +190,53 @@ enum class DetailChapterCachePhase {
     CANCELLED,
 }
 
+enum class DetailCacheMode {
+    MISSING, REDOWNLOAD;
+
+    internal fun accepts(downloaded: Boolean): Boolean = downloaded == (this == REDOWNLOAD)
+}
+
 @Immutable
 data class DetailCacheState(
     val selecting: Boolean = false,
     val selectedChapterIds: Set<String> = emptySet(),
     val chapters: Map<String, DetailChapterCachePhase> = emptyMap(),
+    val cachedChapterIds: Set<String> = emptySet(),
+    val mode: DetailCacheMode = DetailCacheMode.MISSING,
+    private val otherSelection: Set<String> = emptySet(),
+    val remaining: Int = 0,
 ) {
-    val working: Boolean
-        get() = chapters.values.any { it == DetailChapterCachePhase.QUEUED || it == DetailChapterCachePhase.CACHING }
+    val working: Boolean get() = remaining != 0
+
+    fun eligible(id: String): Boolean = mode.accepts(id in cachedChapterIds)
+
+    fun switchTo(target: DetailCacheMode): DetailCacheState = if (target == mode || working) this else copy(
+        mode = target, selectedChapterIds = otherSelection, otherSelection = selectedChapterIds,
+    )
+
+    fun toggle(ids: Set<String>): DetailCacheState = if (working || ids.isEmpty()) this else copy(
+        selectedChapterIds = if (selectedChapterIds.containsAll(ids)) selectedChapterIds - ids else selectedChapterIds + ids,
+    )
+
+    // A failed or cancelled replacement can coexist with a complete offline copy.
+    fun reconcile(cached: Set<String>): DetailCacheState {
+        if (cachedChapterIds == cached) return this
+        fun retained(ids: Set<String>, active: Boolean) = if (ids.isEmpty()) ids else
+            ids.filterTo(linkedSetOf()) { mode.accepts(it in cached) == active }
+        return copy(
+            cachedChapterIds = cached,
+            selectedChapterIds = retained(selectedChapterIds, active = true),
+            otherSelection = retained(otherSelection, active = false),
+            chapters = buildMap {
+                for (id in cached) put(id, DetailChapterCachePhase.CACHED)
+                for ((id, phase) in chapters) if (phase != DetailChapterCachePhase.CACHED) put(id, phase)
+            },
+        )
+    }
 }
 
 sealed interface DetailCacheAction {
+    data class SetMode(val mode: DetailCacheMode) : DetailCacheAction
     data class Toggle(val chapterId: String) : DetailCacheAction
     data class ToggleAll(val chapterIds: Set<String>) : DetailCacheAction
     data object Start : DetailCacheAction
@@ -237,6 +277,7 @@ internal fun StandardBookDetailScreen(
     onUseOfflineCache: () -> Unit,
     onOpenVerification: () -> Unit,
     modifier: Modifier = Modifier,
+    onVisibleChapters: ((Set<String>) -> Unit)? = null,
     tagEditorOpen: Boolean = false,
     tagDraft: String = "",
     onOpenTagEditor: () -> Unit = {},
@@ -271,7 +312,7 @@ internal fun StandardBookDetailScreen(
     val detailStateHolder = rememberSaveableStateHolder()
     val loadedDetail = (state as? BookScreenState.Content)?.value
     val readyDirectory = (directoryState as? BookScreenState.Content)?.value
-    val directoryWithoutMetadata = selectedSummary != null && readyDirectory?.identity == selectedSummary.identity
+    val summaryReady = selectedSummary != null && (state == BookScreenState.Loading || readyDirectory?.identity == selectedSummary.identity)
     val detailIdentity = (loadedDetail?.identity ?: selectedSummary?.identity)?.storageKey ?: "status"
     val unresolvedMutation = mutation?.operation == DetailMutationOperation.ADD_TO_REMOTE ||
         mutation?.operation == DetailMutationOperation.REMOVE_FROM_REMOTE ||
@@ -302,7 +343,7 @@ internal fun StandardBookDetailScreen(
         // Each profile has a different composition tree; neither may replace the other's saved page/volume state.
         detailStateHolder.SaveableStateProvider("detail:$detailIdentity:${if (einkPagination) "EINK" else "STANDARD"}") {
         when {
-            loadedDetail != null || directoryWithoutMetadata -> DetailContent(
+            loadedDetail != null || summaryReady -> DetailContent(
                 detail = loadedDetail,
                 selectedSummary = selectedSummary,
                 metadataState = state,
@@ -316,10 +357,11 @@ internal fun StandardBookDetailScreen(
                 descending = descending,
                 selectedChapterId = selectedChapterId,
                 cacheState = cacheState,
+                onVisibleChapters = onVisibleChapters,
                 onCacheAction = onCacheAction,
                 onSetRating = onSetRating,
-                onSearchAuthor = onSearchAuthor,
-                onSearchTag = onSearchTag,
+                onSearchAuthor = onSearchAuthor.takeUnless { cacheState.working },
+                onSearchTag = onSearchTag.takeUnless { cacheState.working },
                 tagEditorOpen = tagEditorOpen,
                 tagDraft = tagDraft,
                 onOpenTagEditor = onOpenTagEditor,
@@ -370,7 +412,7 @@ internal fun StandardBookDetailScreen(
         }
         }
     }
-    val inlineInList = !einkPagination && (loadedDetail != null || directoryWithoutMetadata)
+    val inlineInList = !einkPagination && (loadedDetail != null || summaryReady)
     Column(modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom))) {
         if (!inlineInList) {
             headerBanners()
@@ -461,6 +503,7 @@ private fun DetailContent(
     descending: Boolean,
     selectedChapterId: String?,
     cacheState: DetailCacheState,
+    onVisibleChapters: ((Set<String>) -> Unit)?,
     onCacheAction: (DetailCacheAction) -> Unit,
     onSetRating: (Int?) -> Unit,
     onSearchAuthor: ((String) -> Unit)?,
@@ -554,7 +597,7 @@ private fun DetailContent(
     }
     val listState = rememberLazyListState()
     val cacheSelectionFocusRequester = remember { FocusRequester() }
-    val metadataItemCount = if (detail == null) 3 else 4
+    val metadataItemCount = 2 // banners and the single, naturally sized metadata block
     val atDirectory by remember(listState, metadataItemCount) {
         derivedStateOf { listState.firstVisibleItemIndex >= metadataItemCount }
     }
@@ -566,7 +609,44 @@ private fun DetailContent(
             directoryState
         }
     }
-    val directoryRecoveryVisible = directoryAvailable && resolvedDirectoryState is BookScreenState.Content && directoryRefreshFailure != null
+    // Both independently delivered statuses belong above the anchored directory header.
+    // Take one snapshot of the old layout per transition, never following subsequent scrolls.
+    val recovery = directoryRefreshFailure?.takeIf { directoryAvailable && resolvedDirectoryState is BookScreenState.Content }
+    val headerState = remember(metadataState, recovery) { metadataState to recovery }
+    // Mode changes own positioning and focus. Once settled, checkbox rows need the
+    // same protection against independent header updates as ordinary chapter rows.
+    val previousHeader = remember(listState, identity, cacheState.selecting) { mutableStateOf(headerState) }
+    val startedWithReadyDirectory = remember(listState, identity, cacheState.selecting) {
+        directoryAvailable && resolvedDirectoryState is BookScreenState.Content
+    }
+    val density = LocalDensity.current
+    val anchor = remember(previousHeader, headerState, density) {
+        Snapshot.withoutReadObservation {
+            val shouldAnchor = startedWithReadyDirectory ||
+                previousHeader.value.first !is BookScreenState.Loading ||
+                previousHeader.value.second != headerState.second ||
+                listState.firstVisibleItemIndex > 0 ||
+                listState.firstVisibleItemScrollOffset > 0
+            if (!shouldAnchor || previousHeader.value == headerState || !directoryAvailable ||
+                resolvedDirectoryState !is BookScreenState.Content ||
+                focusChapterId != null || listState.isScrollInProgress
+            ) return@withoutReadObservation null
+            val layout = listState.layoutInfo
+            val header = layout.visibleItemsInfo.firstOrNull { it.key == "directory-header" && it.offset > 0 }
+                ?: return@withoutReadObservation null
+            // If the whole tail fits, preserve exactly its existing unused space as scroll
+            // range. Otherwise the list clamps a short directory back down to the new end.
+            val last = layout.visibleItemsInfo.last()
+            val slack = if (last.index == layout.totalItemsCount - 1) layout.viewportEndOffset - last.offset - last.size else 0
+            header.offset to with(density) { maxOf(96.dp, slack.toDp()) }
+        }
+    }
+    SideEffect {
+        if (previousHeader.value != headerState) {
+            previousHeader.value = headerState
+            if (anchor != null) listState.requestScrollToItem(metadataItemCount, -anchor.first)
+        }
+    }
     val allChapters = if (directoryAvailable) {
         (resolvedDirectoryState as? BookScreenState.Content)?.value?.navigationTargets.orEmpty()
     } else emptyList()
@@ -575,6 +655,44 @@ private fun DetailContent(
     val visibleChapters = rememberDetailChapterItems(allChapters, authoredNavigation, currentChapterId,
         localState, unreadOnly, descending)
     val cacheSelectableChapterIds = rememberDetailCacheSelectableIds(visibleChapters, cacheState)
+    if (onVisibleChapters != null) {
+        LaunchedEffect(listState, visibleChapters, authoredNavigation, onVisibleChapters) {
+            // Physical directories already use the content ID as their lazy key. Only
+            // authored/fragment occurrences need a reverse lookup to prioritize cache reads.
+            val occurrences = if (authoredNavigation || visibleChapters.any { it.chapter.fragment != null }) {
+                visibleChapters.associate { detailChapterOccurrenceKey(it) to it.chapter.contentId }
+            } else null
+            // Pixel offsets change on every scroll frame. Rebuild the priority set only
+            // when the chapter keys change, including replacements at the same indices.
+            var previous: List<String>? = null
+            snapshotFlow {
+                Triple(
+                    listState.firstVisibleItemIndex,
+                    listState.firstVisibleItemScrollOffset ushr 4,
+                    listState.layoutInfo.visibleItemsInfo.size,
+                )
+            }.distinctUntilChanged().collect {
+                val rows = listState.layoutInfo.visibleItemsInfo
+                val old = previous
+                var matched = 0
+                if (old != null) {
+                    for (index in rows.indices) {
+                        val row = rows[index]
+                        if (row.contentType != ChapterContentType || row.key !is String) continue
+                        if (matched == old.size || old[matched] != row.key) {
+                            matched = -1
+                            break
+                        }
+                        matched++
+                    }
+                    if (matched == old.size) return@collect
+                }
+                val keys = rows.mapNotNull { if (it.contentType == ChapterContentType) it.key as? String else null }
+                previous = keys
+                onVisibleChapters(if (occurrences == null) keys.toSet() else keys.mapNotNullTo(linkedSetOf(), occurrences::get))
+            }
+        }
+    }
     val unnamedVolume = stringResource(R.string.book_ungrouped_volume)
     val volumeGroups = remember(visibleChapters, unnamedVolume) {
         detailVolumeGroups(visibleChapters, unnamedVolume)
@@ -585,9 +703,15 @@ private fun DetailContent(
         mutableStateOf(listOfNotNull(initialVolumeKey))
     }
     val volumeKeys = remember(volumeGroups) { volumeGroups.map { it.key } }
-    LaunchedEffect(volumeKeys) {
+    var awaitingProgress by rememberSaveable(identity.storageKey) { mutableStateOf(!localState.progressKnown) }
+    LaunchedEffect(volumeKeys, localState.progressKnown) {
         if (volumeGroups.isNotEmpty() && expandedVolumeKeys.none { key -> volumeGroups.any { it.key == key } }) {
-            expandedVolumeKeys = listOf(volumeGroups.first().key)
+            expandedVolumeKeys = listOf((volumeGroups.firstOrNull { volume -> volume.items.any { it.current } } ?: volumeGroups.first()).key)
+        }
+        if (awaitingProgress && localState.progressKnown && volumeGroups.isNotEmpty()) {
+            awaitingProgress = false
+            val current = volumeGroups.firstOrNull { volume -> volume.items.any { it.current } }
+            if (current != null && current.key !in expandedVolumeKeys) expandedVolumeKeys = expandedVolumeKeys + current.key
         }
     }
     LaunchedEffect(cacheState.selecting, resolvedDirectoryState, directoryAvailable, metadataItemCount) {
@@ -607,7 +731,7 @@ private fun DetailContent(
             expandedVolumeKeys = expandedVolumeKeys + focusVolumeKey
         }
     }
-    val focusItemIndex = remember(focusChapterId, pageVolumeGroups, expandedVolumeKeys, cacheState.selecting, metadataItemCount, directoryRecoveryVisible) {
+    val focusItemIndex = remember(focusChapterId, pageVolumeGroups, expandedVolumeKeys, cacheState.selecting, metadataItemCount) {
         focusChapterId?.let { chapterId ->
             val volumeIndex = pageVolumeGroups.indexOfFirst { volume ->
                 volume.items.any { item -> item.chapter.contentId == chapterId }
@@ -618,7 +742,7 @@ private fun DetailContent(
                 val chapterIndex = pageVolumeGroups[volumeIndex].items.indexOfFirst { item ->
                     item.chapter.contentId == chapterId
                 }
-                metadataItemCount + 1 + (if (directoryRecoveryVisible) 1 else 0) + (if (cacheState.selecting) 1 else 0) + pageVolumeGroups.take(volumeIndex).sumOf { volume ->
+                metadataItemCount + 1 + (if (cacheState.selecting) 1 else 0) + pageVolumeGroups.take(volumeIndex).sumOf { volume ->
                     1 + if (volume.key in expandedVolumeKeys) volume.items.size else 0
                 } + 1 + chapterIndex
             }
@@ -636,12 +760,14 @@ private fun DetailContent(
         }
     }
     val readingChapter = savedProgressChapter ?: allChapters.firstOrNull()
+    val chapterStatusLabels = rememberDetailChapterStatusLabels()
+    val chapterTextStyles = rememberDetailChapterTextStyles()
     Column(modifier) {
         Box(Modifier.weight(1f)) {
         LazyColumn(
             state = listState,
             modifier = Modifier.fillMaxSize().testTag("book-detail-scroll"),
-            contentPadding = PaddingValues(bottom = 96.dp),
+            contentPadding = PaddingValues(bottom = anchor?.second ?: 96.dp),
         ) {
             item(key = "banners") {
                 Column(Modifier.fillMaxWidth()) {
@@ -649,45 +775,51 @@ private fun DetailContent(
                 }
             }
             item(key = "identity") {
-                if (detail != null) DetailIdentityModule(
-                    detail = detail,
-                    coverState = coverState,
-                    localState = localState,
-                    onSetRating = onSetRating,
-                    onSearchAuthor = onSearchAuthor,
-                    onAddToLibrary = onAddToLibrary,
-                    onRequestRemoveFromLibrary = onRequestRemoveFromLibrary,
-                    primaryActionEnabled = primaryActionEnabled,
-                    onOpenDestinations = onOpenDestinations,
-                    destinationMenuExpanded = destinationMenuExpanded,
-                    onDestinationMenuExpandedChange = onDestinationMenuExpandedChange,
-                    destinationMenuItemCount = destinationMenuItemCount,
-                    destinationMenuItemKey = destinationMenuItemKey,
-                    destinationMenuItemContent = destinationMenuItemContent,
-                )
-                else DetailSummaryIdentity(requireNotNull(selectedSummary), coverState)
-            }
-            if (detail != null) {
-            item(key = "tags") {
-                DetailTagActionsModule(
-                    tags = (localState.localTags + detail.tags).distinct(),
-                    enabled = localState.localTagsEditable,
-                    mutation = tagMutation,
-                    tagEditorOpen = tagEditorOpen,
-                    tagDraft = tagDraft,
-                    onOpenTagEditor = onOpenTagEditor,
-                    onTagDraftChange = onTagDraftChange,
-                    onDismissTagEditor = onDismissTagEditor,
-                    onConfirmTag = onConfirmTag,
-                    sourceSearchTags = detail.tags.toSet(),
-                    onSearchTag = onSearchTag,
-                )
-            }
-            item(key = "introduction") {
-                DetailIntroductionModule(description = detail.description.orEmpty())
-            }
-            } else item(key = "metadata-status") {
-                DetailMetadataStatus(metadataState, onRetryMetadata, onUseOfflineCache, onOpenMetadataVerification, Modifier.fillMaxWidth())
+                // The inverse transition (e.g. failure to retry) can shrink the block.
+                // Keep the measured top boundary without constraining longer information.
+                val minimum = with(density) { (anchor?.first ?: 0).toDp() }
+                Column(Modifier.fillMaxWidth().heightIn(min = minimum)) {
+                    if (detail != null) {
+                        DetailIdentityModule(
+                            detail = detail,
+                            coverState = coverState,
+                            localState = localState,
+                            onSetRating = onSetRating,
+                            onSearchAuthor = onSearchAuthor,
+                            onAddToLibrary = onAddToLibrary,
+                            onRequestRemoveFromLibrary = onRequestRemoveFromLibrary,
+                            primaryActionEnabled = primaryActionEnabled,
+                            onOpenDestinations = onOpenDestinations,
+                            destinationMenuExpanded = destinationMenuExpanded,
+                            onDestinationMenuExpandedChange = onDestinationMenuExpandedChange,
+                            destinationMenuItemCount = destinationMenuItemCount,
+                            destinationMenuItemKey = destinationMenuItemKey,
+                            destinationMenuItemContent = destinationMenuItemContent,
+                        )
+                        DetailTagActionsModule(
+                            tags = (localState.localTags + detail.tags).distinct(),
+                            enabled = localState.localTagsEditable,
+                            mutation = tagMutation,
+                            tagEditorOpen = tagEditorOpen,
+                            tagDraft = tagDraft,
+                            onOpenTagEditor = onOpenTagEditor,
+                            onTagDraftChange = onTagDraftChange,
+                            onDismissTagEditor = onDismissTagEditor,
+                            onConfirmTag = onConfirmTag,
+                            sourceSearchTags = detail.tags.toSet(),
+                            onSearchTag = onSearchTag,
+                        )
+                        DetailIntroductionModule(description = detail.description.orEmpty())
+                    } else {
+                        DetailSummaryIdentity(requireNotNull(selectedSummary), coverState)
+                        DetailMetadataStatus(metadataState, onRetryMetadata, onUseOfflineCache,
+                            onOpenMetadataVerification, Modifier.fillMaxWidth())
+                    }
+                    if (recovery != null) {
+                        DetailFailure(recovery, onRetryDirectory, onUseOfflineCache,
+                            onOpenVerification, Modifier.fillMaxWidth())
+                    }
+                }
             }
             if (directoryAvailable) when (resolvedDirectoryState) {
                 BookScreenState.Loading -> item(key = "directory-loading") {
@@ -711,7 +843,7 @@ private fun DetailContent(
                         DetailDirectoryHeader(
                             totalChapters = resolvedDirectoryState.value.navigationTargets.size,
                             unreadOnly = unreadOnly,
-                            unreadFilterAvailable = allChapters.isNotEmpty(),
+                            unreadFilterAvailable = allChapters.isNotEmpty() && localState.completedChaptersKnown,
                             descending = descending,
                             onToggleUnreadOnly = onToggleUnreadOnly,
                             onToggleOrder = onToggleOrder,
@@ -719,10 +851,6 @@ private fun DetailContent(
                         )
                         DetailDirectoryCompletenessNote(resolvedDirectoryState.value.complete)
                         DetailUnavailableChapters(resolvedDirectoryState.value)
-                    }
-                    if (directoryRecoveryVisible) item(key = "directory-refresh-failure") {
-                        DetailFailure(requireNotNull(directoryRefreshFailure), onRetryDirectory, onUseOfflineCache,
-                            onOpenVerification, Modifier.fillMaxWidth())
                     }
                     if (cacheState.selecting) {
                         item(key = "cache-selection") {
@@ -743,6 +871,7 @@ private fun DetailContent(
                                 chapterCount = volume.totalChapterCount,
                                 expanded = expanded,
                                 onToggle = {
+                                    awaitingProgress = false
                                     expandedVolumeKeys = if (expanded) {
                                         expandedVolumeKeys - volume.key
                                     } else {
@@ -753,7 +882,7 @@ private fun DetailContent(
                             )
                         }
                         if (expanded) {
-                            items(volume.items, key = { detailChapterOccurrenceKey(it) }) { chapter ->
+                            items(volume.items, key = ::detailChapterOccurrenceKey, contentType = { ChapterContentType }) { chapter ->
                                 if (cacheState.selecting) {
                                     DetailCacheChapterRow(
                                         item = chapter,
@@ -761,7 +890,13 @@ private fun DetailContent(
                                         onCacheAction = onCacheAction,
                                     )
                                 } else {
-                                    DetailChapterRow(chapter, onSelectChapter, cacheState)
+                                    DetailChapterRow(
+                                        item = chapter,
+                                        onSelectChapter = onSelectChapter,
+                                        downloaded = chapter.chapter.contentId in cacheState.cachedChapterIds,
+                                        statusLabels = chapterStatusLabels,
+                                        textStyles = chapterTextStyles,
+                                    )
                                 }
                             }
                         }
@@ -774,7 +909,7 @@ private fun DetailContent(
             horizontalAlignment = Alignment.End,
             verticalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Sm),
         ) {
-            if (!directoryAvailable && onReadSource != null) {
+            if (!directoryAvailable && onReadSource != null && localState.progressKnown) {
                 val readingLabel = stringResource(if (localState.progressChapterId == null)
                     R.string.book_start_reading else R.string.book_continue_reading)
                 TsuyomiExtendedFab(text = readingLabel, imageVector = TsuyomiIcons.ContinueReading,
@@ -789,7 +924,7 @@ private fun DetailContent(
                         endLabel = stringResource(R.string.book_quick_to_bottom),
                         hideWhileScrolling = true,
                     )
-                } else {
+                } else if (localState.progressKnown) {
                     val readingLabel = stringResource(
                         if (savedProgressChapter == null) R.string.book_start_reading else R.string.book_continue_reading,
                     )
@@ -873,6 +1008,7 @@ private fun UnresolvedReconciliationBanner(
 
 private fun detailPagerItemKey(identity: BookIdentity, part: String) = "${identity.storageKey}:$part"
 private fun detailChapterPagerItemKey(identity: BookIdentity, chapterId: String) = detailPagerItemKey(identity, "chapter:$chapterId")
+private const val ChapterContentType = "detail-chapter"
 private fun detailChapterOccurrenceKey(item: DetailChapterItem): String =
     if (!item.authoredOccurrence && item.chapter.fragment == null) item.chapter.contentId
     else "${item.navigationOrdinal}:${item.chapter.contentId}:${item.chapter.fragment}"
@@ -887,14 +1023,14 @@ private fun rememberDetailChapterItems(
     descending: Boolean,
 ): List<DetailChapterItem> {
     val rows = remember(chapters, authoredNavigation, currentChapterId, localState.progressFragment,
-        localState.completedChapterIds, localState.updatedChapterIds) {
+        localState.completedChaptersKnown, localState.completedChapterIds, localState.updatedChapterIds) {
         Trace.beginSection("Tsuyomi.Detail.chapterRows")
         try {
             chapters.mapIndexed { ordinal, chapter ->
                 DetailChapterItem(
                     chapter = chapter,
                     current = chapter.contentId == currentChapterId && chapter.fragment == localState.progressFragment,
-                    read = chapter.contentId in localState.completedChapterIds,
+                    read = if (localState.completedChaptersKnown) chapter.contentId in localState.completedChapterIds else null,
                     updated = chapter.contentId in localState.updatedChapterIds,
                     navigationOrdinal = ordinal,
                     authoredOccurrence = authoredNavigation,
@@ -905,7 +1041,7 @@ private fun rememberDetailChapterItems(
         }
     }
     val visible = remember(rows, unreadOnly) {
-        if (unreadOnly) rows.filterNot { it.read == true } else rows
+        if (unreadOnly && localState.completedChaptersKnown) rows.filter { it.read == false } else rows
     }
     return if (descending) remember(visible) { visible.asReversed() } else visible
 }
@@ -916,14 +1052,14 @@ private fun rememberDetailCacheSelectableIds(
     cacheState: DetailCacheState,
 ): Set<String> {
     if (!cacheState.selecting) return emptySet()
-    val phases = cacheState.chapters
-    return remember(visible, phases) {
+    if (cacheState.working) return emptySet()
+    return remember(visible, cacheState.cachedChapterIds, cacheState.mode) {
         Trace.beginSection("Tsuyomi.Detail.cacheSelectable")
         try {
             buildSet {
                 for (item in visible) {
                     val contentId = item.chapter.contentId
-                    if (phases[contentId] != DetailChapterCachePhase.CACHED) add(contentId)
+                    if (cacheState.eligible(contentId)) add(contentId)
                 }
             }
         } finally {
@@ -1058,7 +1194,7 @@ private fun EinkBookDetailContent(
                 metadataKeys.getOrNull(index) == "directory-refresh-failure" -> DetailFailure(requireNotNull(directoryRefreshFailure), onRetryDirectory,
                     onUseOfflineCache, onOpenVerification, Modifier.fillMaxWidth())
                 metadataKeys.getOrNull(index) == "directory" -> Column {
-                    DetailDirectoryHeader(chapters.size, unreadOnly, chapters.isNotEmpty(), descending,
+                    DetailDirectoryHeader(chapters.size, unreadOnly, chapters.isNotEmpty() && localState.completedChaptersKnown, descending,
                         onToggleUnreadOnly, onToggleOrder, unit = requireNotNull(directory).unit)
                     DetailDirectoryCompletenessNote(requireNotNull(directory).complete)
                     DetailUnavailableChapters(requireNotNull(directory))
@@ -1080,39 +1216,21 @@ private fun EinkBookDetailContent(
                             expandedVolumes = if (volume.key in expandedVolumes) expandedVolumes - volume.key else expandedVolumes + volume.key
                         }, unit = requireNotNull(directory).unit)
                     else {
-                        val chapter = chapterItem.chapter
-                        val cachePhaseLabel = when (cacheState.chapters[chapter.contentId]) {
-                            DetailChapterCachePhase.QUEUED -> stringResource(R.string.book_cache_queued)
-                            DetailChapterCachePhase.CACHING -> stringResource(R.string.book_cache_caching)
-                            DetailChapterCachePhase.CACHED -> stringResource(R.string.book_chapter_downloaded)
-                            DetailChapterCachePhase.FAILED -> stringResource(R.string.book_cache_failed)
-                            DetailChapterCachePhase.CANCELLED -> stringResource(R.string.book_cache_cancelled)
-                            null -> null
-                        }
-                        val chapterModifier = Modifier.testTag("detail-chapter-${chapter.contentId}").semantics {
-                            stateDescription = listOfNotNull(cachePhaseLabel,
-                                if (chapter.contentId in localState.completedChapterIds) "已读" else "未读",
-                                "当前阅读".takeIf { chapterItem.current },
-                                "有更新".takeIf { chapter.contentId in localState.updatedChapterIds }).joinToString("，")
-                        }
-                        if (cacheState.selecting) TsuyomiCheckboxRow(label = chapter.title,
-                            checked = chapter.contentId in cacheState.selectedChapterIds,
-                            onCheckedChange = { onCacheAction(DetailCacheAction.Toggle(chapter.contentId)) },
-                            enabled = !cacheState.working && cacheState.chapters[chapter.contentId] != DetailChapterCachePhase.CACHED,
-                            modifier = chapterModifier.testTag("detail-cache-chapter-${chapter.contentId}"))
-                        else DetailChapterRow(chapterItem, onSelectChapter, cacheState)
+                        if (cacheState.selecting) DetailCacheChapterRow(chapterItem, cacheState, onCacheAction)
+                        else DetailChapterRow(chapterItem, onSelectChapter, chapterItem.chapter.contentId in cacheState.cachedChapterIds)
                     }
                 }
             } },
         )
-        if (!directoryAvailable && onReadSource != null) {
+        if (!directoryAvailable && onReadSource != null && localState.progressKnown) {
             TsuyomiButton(stringResource(if (localState.progressChapterId == null)
                 R.string.book_start_reading else R.string.book_continue_reading), onReadSource,
                 modifier = Modifier.padding(vertical = TsuyomiSpacing.Sm).testTag("detail-reading-fab"))
         }
-        if (directoryAvailable && !cacheState.selecting) {
-            val readingChapter = chapters.firstOrNull { it.contentId == localState.progressChapterId } ?: chapters.firstOrNull()
-            if (readingChapter != null) TsuyomiButton(stringResource(if (localState.progressChapterId == null) R.string.book_start_reading else R.string.book_continue_reading),
+        if (directoryAvailable && !cacheState.selecting && localState.progressKnown) {
+            val savedChapter = chapters.firstOrNull { it.contentId == localState.progressChapterId }
+            val readingChapter = savedChapter ?: chapters.firstOrNull()
+            if (readingChapter != null) TsuyomiButton(stringResource(if (savedChapter == null) R.string.book_start_reading else R.string.book_continue_reading),
                 { onContinueReading(readingChapter) }, modifier = Modifier.padding(vertical = TsuyomiSpacing.Sm).testTag("detail-reading-fab"))
         }
     }

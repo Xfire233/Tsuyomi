@@ -53,8 +53,6 @@ import org.tsuyomi.feature.library.LibraryScreen
 import org.tsuyomi.feature.library.LibrarySearchScreen
 import org.tsuyomi.feature.library.LibraryDragPayload
 import org.tsuyomi.feature.library.LibraryDropDestination
-import org.tsuyomi.feature.library.LibrarySelectionKind
-import org.tsuyomi.feature.library.LibraryUpdateFilter
 import org.tsuyomi.feature.library.LibrarySelectionDialog
 import org.tsuyomi.feature.library.LibraryTagsScreen
 import org.tsuyomi.feature.library.LibraryTagOwnership
@@ -120,14 +118,14 @@ private fun NavGraphBuilder.libraryHomeRoute(
     batchUnfavoriteEligibility: ((LibraryUiState, String?) -> BatchUnfavoriteEligibility?) = { _, _ -> null },
     onRemoveSelectionWithRemote: ((alsoUnfavoriteRemote: Boolean, failureMessage: String, changedMessage: String, forceRootScope: Boolean, onRemoved: () -> Unit) -> Unit)? = null,
 ) {
-    appDestination(Routes.Library, instantPopEnter = true) { backStackEntry ->
+    appDestination(Routes.Library) { backStackEntry ->
         LibrarySelectionBackHandler(navController, backStackEntry, controller)
         val scope = rememberCoroutineScope()
         val failureMessage = stringResource(R.string.library_read_failure_safe)
         val changedMessage = stringResource(R.string.collection_delete_changed)
-        LaunchedEffect(Unit) {
-            controller.restoreLibraryHome()
-            controller.reload(failureMessage)
+        BackHandler(enabled = navController.currentBackStackEntryAsState().value === backStackEntry &&
+            controller.state.selectionKind == null && controller.state.filter != SystemLibraryFilter.ALL) {
+            scope.launch { controller.selectTab(SystemLibraryFilter.ALL) }
         }
         val rootState = controller.rootScreenState()
         val primaryTabStates = controller.primaryTabStates()
@@ -166,14 +164,10 @@ private fun NavGraphBuilder.libraryHomeRoute(
                     controller.setUpdateFilter(org.tsuyomi.feature.library.LibraryUpdateFilter.ALL)
                 } },
                 onOpenBook = { entry ->
-                    controller.openOrToggleEntry(entry)
-                    scope.launch(Dispatchers.Main.immediate) {
-                        if (controller.state.filter == SystemLibraryFilter.CONTINUE && entry.sourceAvailable) {
-                            if (!resumeReading(entry) && navController.currentBackStackEntry === backStackEntry) openBookDetail(entry)
-                        } else {
-                            openBookDetail(entry)
-                        }
-                    }
+                    controller.openFromShelf(scope, entry, {
+                        navController.currentBackStackEntry === backStackEntry &&
+                            backStackEntry.lifecycle.currentState == Lifecycle.State.RESUMED
+                    }, resumeReading, openBookDetail)
                 },
                 onRetry = { scope.launch { controller.reload(failureMessage) } },
                 onIgnoreUpdate = onIgnoreUpdate,
@@ -186,9 +180,13 @@ private fun NavGraphBuilder.libraryHomeRoute(
                     handleLibraryDrop(controller, scope, failureMessage, true, payload, destination, prepareRemoteDestination)
                 },
                 onViewportChanged = { viewport ->
-                    controller.updateViewport(viewport.firstVisibleIndex, viewport.firstVisibleOffset)
+                    if (controller.selectedCollectionId == null && controller.state.filter == rootState.filter)
+                        controller.recordLiveViewport(viewport.firstVisibleIndex, viewport.firstVisibleOffset)
                 },
-                onViewportSettled = { index, offset -> controller.persistViewport(index, offset) },
+                onViewportSettled = { index, offset ->
+                    if (controller.selectedCollectionId == null && controller.state.filter == rootState.filter)
+                        controller.persistViewport(index, offset)
+                },
                 reorderEnabled = controller.state.sortMode == org.tsuyomi.feature.library.LibrarySortMode.CUSTOM &&
                     controller.state.filter == SystemLibraryFilter.ALL &&
                     controller.state.updateFilter == org.tsuyomi.feature.library.LibraryUpdateFilter.ALL,
@@ -276,8 +274,8 @@ private fun NavGraphBuilder.librarySearchRoute(
                 navController.navigate(Routes.libraryCollection(collection.collectionId))
             },
             onOpenBook = { book ->
-                controller.openOrToggleEntry(book)
-                scope.launch(Dispatchers.Main.immediate) { openBookDetail(book) }
+                controller.openFromShelf(scope, book, { navController.currentBackStackEntry === entry },
+                    { false }, openBookDetail)
             },
             coverState = coverState,
             onCoverVisibility = onCoverVisibility,
@@ -317,10 +315,10 @@ private fun NavGraphBuilder.libraryNodeRoutes(
             }
         }
     }
-    appDestination(Routes.LibraryCollection, instantPopExit = true) { backStackEntry ->
+    appDestination(Routes.LibraryCollection) { backStackEntry ->
         LibrarySelectionBackHandler(navController, backStackEntry, controller)
         // Keep an outgoing destination's own projection until NavHost removes its whole layer.
-        var childState by remember(backStackEntry.id) { mutableStateOf(controller.state) }
+        var childState by remember(backStackEntry.id, controller.sourceDisplayRevision) { mutableStateOf(controller.state) }
         if (navController.currentBackStackEntryAsState().value?.id == backStackEntry.id) {
             childState = controller.state
         }
@@ -328,12 +326,6 @@ private fun NavGraphBuilder.libraryNodeRoutes(
         val failureMessage = stringResource(R.string.library_read_failure_safe)
         val changedMessage = stringResource(R.string.collection_delete_changed)
         val collectionId = backStackEntry.arguments?.getString("collectionId")
-        LaunchedEffect(collectionId) {
-            if (!collectionId.isNullOrBlank()) {
-                controller.selectCollection(collectionId)
-                controller.reload(failureMessage)
-            }
-        }
         Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
             chrome(Routes.LibraryCollection, backStackEntry, childState)
             LibraryScreen(
@@ -351,8 +343,8 @@ private fun NavGraphBuilder.libraryNodeRoutes(
                 coverState = coverState,
                 onCoverVisibility = onCoverVisibility,
                 onOpenBook = { entry ->
-                    controller.openOrToggleEntry(entry)
-                    scope.launch(Dispatchers.Main.immediate) { openBookDetail(entry) }
+                    controller.openFromShelf(scope, entry, { navController.currentBackStackEntry === backStackEntry },
+                        { false }, openBookDetail)
                 },
                 onRetry = { scope.launch { controller.reload(failureMessage) } },
                 onLongPressBook = controller::longPressBook,
@@ -361,6 +353,10 @@ private fun NavGraphBuilder.libraryNodeRoutes(
                 onToggleCollectionSelection = controller::toggleCollectionSelection,
                 onDropBooks = { payload, destination ->
                     handleLibraryDrop(controller, scope, failureMessage, true, payload, destination, prepareRemoteDestination)
+                },
+                onViewportChanged = { viewport ->
+                    if (controller.selectedCollectionId == collectionId)
+                        controller.recordLiveViewport(viewport.firstVisibleIndex, viewport.firstVisibleOffset)
                 },
                 reorderEnabled = childState.sortMode == org.tsuyomi.feature.library.LibrarySortMode.CUSTOM &&
                     childState.filter == SystemLibraryFilter.ALL &&
@@ -452,8 +448,8 @@ private fun NavGraphBuilder.libraryTagsRoutes(
                 showNavigationNodes = false,
                 onOpenCollection = {},
                 onOpenBook = { entry ->
-                    controller.openOrToggleEntry(entry)
-                    scope.launch(Dispatchers.Main.immediate) { openBookDetail(entry) }
+                    controller.openFromShelf(scope, entry, { navController.currentBackStackEntry === backStackEntry },
+                        { false }, openBookDetail)
                 },
                 onRetry = { scope.launch { controller.reload(failureMessage) } },
                 onLongPressBook = controller::longPressBook,
@@ -541,7 +537,7 @@ internal fun LibraryFlowController.tagSourceLabels(): Map<String, String> =
         .associate { it.sourceId to it.label } + sourceTagLabels
 
 private fun LibraryFlowController.fullLocalEntries(): List<LibraryEntry> =
-    searchableEntries.distinctBy { it.book.identity }
+    searchableEntries
 private fun handleLibraryDrop(
     controller: LibraryFlowController,
     scope: CoroutineScope,
@@ -552,6 +548,9 @@ private fun handleLibraryDrop(
     prepareRemoteDestination: (LibraryEntry, LibraryDropDestination.RemoteMirror) -> (suspend () -> String?),
     forceRootScope: Boolean = false,
 ) {
+    // Back, account retirement or another command may have ended selection before recomposition.
+    if (payload is LibraryDragPayload.Books && controller.profileName == "STANDARD" &&
+        controller.state.selectedBookIds != payload.identities) return
     when (payload) {
         is LibraryDragPayload.Books -> when (destination) {
             LibraryDropDestination.CreateCollection -> {
@@ -575,7 +574,8 @@ private fun handleLibraryDrop(
             }
             is LibraryDropDestination.RemoteMirror -> {
                 val identity = payload.identities.singleOrNull()
-                val entry = controller.fullLocalEntries().firstOrNull { it.book.identity == identity }
+                val entry = controller.state.entries.firstOrNull { it.book.identity == identity }
+                    ?: controller.fullLocalEntries().firstOrNull { it.book.identity == identity }
                 if (entry == null) controller.reportRemoteDestinationFailure(failureMessage)
                 else {
                     val open = try { prepareRemoteDestination(entry, destination) }
@@ -685,16 +685,9 @@ private fun NavGraphBuilder.collectionBookPickerRoute(
                 failureMessage)
             return@appDestination
         }
-        val root = controller.primaryTabStates().getValue(SystemLibraryFilter.ALL)
+        PersistDraftOnPause(entry, owner)
         LibraryScreen(
-            state = root.copy(
-                entries = root.entries.filter { it.localMembership },
-                isRootProjection = false,
-                updateFilter = LibraryUpdateFilter.ALL,
-                selectionKind = LibrarySelectionKind.BOOK,
-                selectedBookIds = draft.selectedBooks,
-                updates = emptyMap(),
-            ),
+            state = controller.collectionBookPickerState(draft.selectedBooks),
             collections = emptyList(),
             showNavigationNodes = false,
             onDropRejected = controller::reportRemoteDestinationFailure,
@@ -731,6 +724,17 @@ private fun NavGraphBuilder.collectionRuleRoutes(navController: NavHostControlle
 }
 
 @Composable
+private fun PersistDraftOnPause(entry: NavBackStackEntry, owner: CollectionRuleDraftOwner) {
+    DisposableEffect(entry, owner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) owner.flushOnPause()
+        }
+        entry.lifecycle.addObserver(observer)
+        onDispose { entry.lifecycle.removeObserver(observer) }
+    }
+}
+
+@Composable
 private fun CollectionRuleRoute(
     navController: NavHostController,
     controller: LibraryFlowController,
@@ -743,13 +747,7 @@ private fun CollectionRuleRoute(
     val saved = entry.savedStateHandle
     val context = LocalContext.current
     val owner = remember(entry) { collectionRuleDraftOwner(entry, context) }
-    DisposableEffect(entry, owner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) owner.flushOnPause()
-        }
-        entry.lifecycle.addObserver(observer)
-        onDispose { entry.lifecycle.removeObserver(observer) }
-    }
+    PersistDraftOnPause(entry, owner)
     val draft = owner.draft
     val upRequested by saved.getStateFlow(RuleUpKey, false).collectAsStateWithLifecycle()
     var showDiscard by remember { mutableStateOf(false) }
@@ -758,7 +756,6 @@ private fun CollectionRuleRoute(
 
     LaunchedEffect(owner, collectionId) {
         owner.open(collectionId) {
-            if (collectionId != null) controller.reload(failureMessage)
             if (collectionId == null) CollectionRuleDraft("",
                 SmartDraftNode.Group(true, listOf(SmartDraftNode.Condition(SmartConditionDraft(
                     field = SmartField.TAG, value = "",

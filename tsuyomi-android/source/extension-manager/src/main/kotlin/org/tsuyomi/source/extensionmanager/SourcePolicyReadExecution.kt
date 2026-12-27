@@ -13,6 +13,7 @@ import java.nio.charset.CodingErrorAction
 import org.tsuyomi.core.network.ProtectedSourceReadRule
 import org.tsuyomi.core.network.ProtectedSourceRequestContext
 import org.tsuyomi.core.network.ProtectedSourceSurface
+import org.tsuyomi.shared.sourcecontract.HttpsOrigin
 import org.tsuyomi.shared.sourcecontract.NetworkCacheMode
 import org.tsuyomi.shared.sourcecontract.NetworkMethod
 import org.tsuyomi.shared.sourcecontract.SourceNetworkRequest
@@ -35,6 +36,8 @@ internal class SourcePolicyReadExecution(policy: SourcePolicyV1?) {
     private val native = policy?.nativeReads?.routes.orEmpty().map {
         it to it.read.rule(it.operation.wireValue, observeRedirect = it.operation == SourcePolicyNativeReadOperation.FORUM_RESOLVE)
     }
+    private val chapterOrigins = native.filter { it.first.operation == SourcePolicyNativeReadOperation.CHAPTER }
+        .map { it.first.read.destination.origin }.toSet()
 
     val homeFilterDefaults: Map<String, String> = java.util.Collections.unmodifiableMap(buildMap {
         native.filter { it.first.operation == SourcePolicyNativeReadOperation.HOME }.forEach { (route, _) ->
@@ -186,9 +189,29 @@ internal class SourcePolicyReadExecution(policy: SourcePolicyV1?) {
         traversal.admission(traversal.lease); traversal.admission(lease)
     }
 
+    /** Retain exact admitted same-book members from a host-verified persistent directory proof bound to [lease]. */
+    suspend fun admitPersistedDirectoryProof(bookId: String, directory: SourceDirectory, lease: SourceReadLease,
+        grantedOrigins: Set<HttpsOrigin> = chapterOrigins,
+        admission: suspend (SourceReadLease) -> Unit): SourcePolicyDirectoryEvidence {
+        admission(lease)
+        require(lease.sourceId == sourceId && directory.bookIdentity == BookIdentity.Remote(requireNotNull(sourceId), bookId))
+        require(directory.chapters.size <= 20_000)
+        val allowed = chapterOrigins.filterTo(mutableSetOf()) { routeOrigin ->
+            grantedOrigins.any { it.canonical == routeOrigin.canonical }
+        }
+        val chapters = LinkedHashMap<String, String>(directory.chapters.size)
+        for (chapter in directory.chapters) {
+            SourceSearchJsonCodec.admitUrl(chapter.url, allowed)
+            require(chapters.put(chapter.chapterId, chapter.url) == null)
+        }
+        admission(lease)
+        return SourcePolicyDirectoryEvidence(this, bookId, java.util.Collections.unmodifiableMap(chapters), directory.complete, lease, admission, liveNetwork = false)
+    }
+
     /** Retain exact admitted same-book members for reading and the parser's completeness for History. */
     suspend fun admitDirectory(bookId: String, directory: SourceDirectory, context: ProtectedSourceRequestContext,
         response: SourceNetworkResponse, lease: SourceReadLease,
+        grantedOrigins: Set<HttpsOrigin> = chapterOrigins,
         admission: suspend (SourceReadLease) -> Unit): SourcePolicyDirectoryEvidence {
         admission(lease)
         require(lease.sourceId == sourceId && directory.bookIdentity == BookIdentity.Remote(requireNotNull(sourceId), bookId))
@@ -197,14 +220,17 @@ internal class SourcePolicyReadExecution(policy: SourcePolicyV1?) {
         require(response.cacheState == org.tsuyomi.shared.sourcecontract.NetworkCacheState.BYPASSED && response.status in 200..299 && response.status != 206 &&
             response.finalUrl == (context.redirects.lastOrNull() ?: context.request.url))
         require(directory.chapters.size <= 20_000)
-        val chapterOrigins = native.filter { it.first.operation == SourcePolicyNativeReadOperation.CHAPTER }.map { it.first.read.destination.origin }.toSet()
-        val chapters = directory.chapters.associate { chapter ->
-            SourceSearchJsonCodec.admitUrl(chapter.url, chapterOrigins)
-            chapter.chapterId to chapter.url
+        // Parse each URL once against the intersection of the grant and signed routes.
+        val allowed = chapterOrigins.filterTo(mutableSetOf()) { routeOrigin ->
+            grantedOrigins.any { it.canonical == routeOrigin.canonical }
         }
-        require(chapters.size == directory.chapters.size)
+        val chapters = LinkedHashMap<String, String>(directory.chapters.size)
+        for (chapter in directory.chapters) {
+            SourceSearchJsonCodec.admitUrl(chapter.url, allowed)
+            require(chapters.put(chapter.chapterId, chapter.url) == null)
+        }
         admission(lease)
-        return SourcePolicyDirectoryEvidence(this, bookId, java.util.Collections.unmodifiableMap(chapters), directory.complete, lease, admission)
+        return SourcePolicyDirectoryEvidence(this, bookId, java.util.Collections.unmodifiableMap(chapters), directory.complete, lease, admission, liveNetwork = true)
     }
 
     /** History identifies content; only the retained original-book member supplies its transport URL. */
@@ -237,6 +263,7 @@ internal class SourcePolicyReadExecution(policy: SourcePolicyV1?) {
 
     private suspend fun admitHistoryDirectory(evidence: SourcePolicyDirectoryEvidence, lease: SourceReadLease) {
         admitDirectoryChapter(evidence, lease)
+        if (!evidence.liveNetwork) throw SourceProjectionException(SourceFailureCodeV1.INCOMPLETE)
         // A range-only directory is presentable, but does not prove exact-ID absence for import.
         if (!evidence.complete || evidence.chapters.isEmpty()) throw SourceProjectionException(SourceFailureCodeV1.INCOMPLETE)
     }
@@ -394,6 +421,7 @@ internal class SourcePolicyDirectoryEvidence internal constructor(
     internal val complete: Boolean,
     internal val lease: SourceReadLease,
     internal val admission: suspend (SourceReadLease) -> Unit,
+    internal val liveNetwork: Boolean = true,
     internal val contexts: MutableMap<String, ProtectedSourceRequestContext> = mutableMapOf(),
 ) { override fun toString(): String = "SourcePolicyDirectoryEvidence(redacted)" }
 

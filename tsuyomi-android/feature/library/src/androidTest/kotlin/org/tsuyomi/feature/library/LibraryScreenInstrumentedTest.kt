@@ -34,6 +34,7 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipe
@@ -168,6 +169,33 @@ class LibraryScreenInstrumentedTest {
         }
         composeRule.onNode(hasText("首页") and controls).performClick()
         composeRule.runOnIdle { assertEquals(firstPage, activeCovers); assertEquals(firstPage + lastPage, activatedCovers) }
+    }
+
+    @Test
+    fun placedBookKeepsItsJacketWhenTheFirstCoverReadStarts() {
+        composeRule.mainClock.autoAdvance = false
+        val book = entry("delayed-cover", "海边旧书")
+        val spec = org.tsuyomi.core.media.api.FallbackSpec(book.book.title, "fixture.library.pager")
+        var reading by mutableStateOf(false)
+        composeRule.setContent {
+            DisplayEnvironmentProvider(environment) {
+                TsuyomiTheme(environment) {
+                    LibraryScreen(
+                        state = state(SystemLibraryFilter.ALL, listOf(book)).copy(layout = LibraryLayout.GRID),
+                        collections = emptyList(), showNavigationNodes = false,
+                        onSelectTab = {}, onOpenCollection = {}, onOpenBook = {}, onRetry = {},
+                        coverState = { if (reading) org.tsuyomi.core.media.api.CoverUiState.Loading(spec)
+                            else org.tsuyomi.core.media.api.CoverUiState.Fallback(spec) },
+                        onCoverVisibility = { _, visible -> reading = visible },
+                    )
+                }
+            }
+        }
+        composeRule.mainClock.advanceTimeByFrame()
+        composeRule.onNodeWithText(spec.title, useUnmergedTree = true).assertIsDisplayed()
+        composeRule.mainClock.advanceTimeBy(64)
+        assertTrue(reading)
+        composeRule.onNodeWithText(spec.title, useUnmergedTree = true).assertIsDisplayed()
     }
 
     @Test
@@ -684,6 +712,48 @@ class LibraryScreenInstrumentedTest {
         } finally {
             composeRule.mainClock.autoAdvance = true
         }
+    }
+
+    @Test
+    fun heldBookAtRailEdgeHighlightsAndDropsOnInitiallyOffscreenFolder() {
+        val book = entry("rail-book", "拖动书籍")
+        val folders = (1..6).map { LibraryCollection("folder-$it", CollectionKind.MANUAL, "目标收藏夹$it", null, it.toLong()) }
+        val library = state(SystemLibraryFilter.ALL, listOf(book)).copy(
+            layout = LibraryLayout.LIST,
+            sortMode = LibrarySortMode.CUSTOM,
+            rootNodePlacements = folders.reversed().map { LibraryRootNodePlacement(libraryCollectionRootId(it.collectionId), 1) },
+        )
+        val drops = mutableListOf<LibraryDropDestination>()
+        composeRule.setContent {
+            DisplayEnvironmentProvider(environment) {
+                TsuyomiTheme(environment) {
+                    LibraryScreen(
+                        state = library, collections = folders, showNavigationNodes = true,
+                        primaryTabStates = SystemLibraryFilter.primaryTabs.associateWith {
+                            if (it == SystemLibraryFilter.ALL) library else state(it, emptyList())
+                        },
+                        onOpenCollection = {}, onOpenBook = {}, onRetry = {},
+                        onDropBooks = { _, destination -> drops += destination },
+                    )
+                }
+            }
+        }
+        composeRule.onNodeWithTag(libraryBookTestTag(book.book.identity)).performTouchInput {
+            down(center)
+            advanceEventTime(1_000)
+            moveBy(Offset(0f, 80f), delayMillis = 120)
+        }
+        val railTag = "library-drag-destination-rail"
+        val rail = composeRule.onNodeWithTag(railTag)
+        val bounds = rail.fetchSemanticsNode().boundsInRoot
+        val lastChip = hasText(folders.last().title) and hasAnyAncestor(hasTestTag(railTag))
+        assertTrue(!composeRule.onNode(lastChip).isDisplayed())
+        composeRule.onRoot().performTouchInput { moveTo(Offset(bounds.right - 20.dp.toPx(), bounds.center.y)) }
+        val current = SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "当前拖放目标")
+        composeRule.waitUntil(5_000) { composeRule.onNode(lastChip and current).isDisplayed() }
+        composeRule.onRoot().performTouchInput { up() }
+        rail.assertDoesNotExist()
+        assertEquals(listOf(LibraryDropDestination.Collection(folders.last().collectionId)), drops)
     }
 
     @Test

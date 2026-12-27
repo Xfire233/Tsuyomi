@@ -153,9 +153,12 @@ class HostNetworkGatewayPolicyTest {
     @Test
     fun network_only_never_reads_or_writes_raw_cache() = runBlocking {
         val cache = object : HostNetworkCache {
+            override fun beginRefresh(key: HostNetworkCacheKey) = error("Raw cache refresh")
             override fun get(key: HostNetworkCacheKey): org.tsuyomi.shared.sourcecontract.SourceNetworkResponse? = error("Raw cache read")
             override fun put(key: HostNetworkCacheKey, response: org.tsuyomi.shared.sourcecontract.SourceNetworkResponse) = error("Raw cache write")
             override fun remove(key: HostNetworkCacheKey) = error("Raw cache removal")
+            override fun removeIfSame(key: HostNetworkCacheKey, response: org.tsuyomi.shared.sourcecontract.SourceNetworkResponse) = error("Raw cache removal")
+            override fun putIfAbsent(key: HostNetworkCacheKey, response: org.tsuyomi.shared.sourcecontract.SourceNetworkResponse) = error("Raw cache write")
         }
         val transport = RecordingTransport()
         val gateway = HostNetworkGateway(transport, cache)
@@ -462,16 +465,18 @@ class HostNetworkGatewayPolicyTest {
         val transport = RecordingTransport()
         val gateway = HostNetworkGateway(transport)
         val live = request(cache = NetworkCacheMode.NETWORK_ONLY, semanticCacheKey = "home:ranking")
-        val challenge = gateway.request(grant, live)
-        val miss = assertHostFailure {
-            gateway.request(grant, live.copy(cache = NetworkCacheMode.OFFLINE_ONLY))
+        gateway.beginRefresh(grant, live).use { refresh ->
+            val challenge = gateway.request(grant, live)
+            val miss = assertHostFailure {
+                gateway.request(grant, live.copy(cache = NetworkCacheMode.OFFLINE_ONLY))
+            }
+            assertEquals(HostNetworkError.OFFLINE_MISS, miss.error)
+            gateway.rememberLastGood(grant, live, challenge, refresh)
         }
-        assertEquals(HostNetworkError.OFFLINE_MISS, miss.error)
-        gateway.rememberLastGood(grant, live, challenge)
         val offline = gateway.request(grant, live.copy(cache = NetworkCacheMode.OFFLINE_ONLY))
         assertEquals("fixture", offline.text)
         assertEquals(NetworkCacheState.STALE_OFFLINE, offline.cacheState)
-        gateway.forgetLastGood(grant, live)
+        gateway.forgetLastGood(grant, live, offline)
         val forgotten = assertHostFailure {
             gateway.request(grant, live.copy(cache = NetworkCacheMode.OFFLINE_ONLY))
         }

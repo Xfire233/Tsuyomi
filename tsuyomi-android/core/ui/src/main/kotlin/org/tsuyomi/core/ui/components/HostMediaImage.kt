@@ -6,6 +6,7 @@ package org.tsuyomi.core.ui.components
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -39,12 +40,25 @@ fun HostMediaImage(
     onRetry: () -> Unit,
     modifier: Modifier = Modifier,
     imageModifier: Modifier = Modifier,
+    retryEnabled: Boolean = true,
+    clipToRoundedShape: Boolean = true,
 ) {
     val eInk = LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK
     val bitmap = when (state) {
         is CoverUiState.Ready -> state.bitmap
         is CoverUiState.StaleReady -> state.bitmap
         else -> null
+    }
+    if (!clipToRoundedShape && bitmap != null && !eInk) {
+        Box(modifier.background(MaterialTheme.colorScheme.surfaceVariant)) {
+            Image(
+                bitmap = remember(bitmap) { bitmap.asImageBitmap() },
+                contentDescription = altText,
+                modifier = Modifier.fillMaxSize().then(imageModifier),
+                contentScale = ContentScale.Fit,
+            )
+        }
+        return
     }
     Surface(
         modifier = modifier,
@@ -73,6 +87,7 @@ fun HostMediaImage(
                     text = stringResource(R.string.coreui_retry_image),
                     onClick = onRetry,
                     modifier = Modifier.padding(top = TsuyomiSpacing.Sm),
+                    enabled = retryEnabled,
                     style = TsuyomiButtonStyle.SECONDARY,
                 )
             }

@@ -25,7 +25,8 @@ class SourceSessionLifetimeTest {
         override fun close() { closes++ }
         override suspend fun detail(remoteBookId: String, offlineOnly: Boolean, admission: (suspend () -> Unit)?): Nothing = error("Unexpected HTTP action")
         override suspend fun directory(remoteBookId: String, offlineOnly: Boolean, admission: (suspend () -> Unit)?): Nothing = error("Unexpected HTTP action")
-        override suspend fun chapter(chapter: SourceChapter, remoteBookId: String, offlineOnly: Boolean, admission: (suspend () -> Unit)?): Nothing = error("Unexpected HTTP action")
+        override suspend fun chapter(chapter: SourceChapter, remoteBookId: String, offlineOnly: Boolean,
+            admission: (suspend () -> Unit)?, onSubmitted: (() -> Unit)?): Nothing = error("Unexpected HTTP action")
         override suspend fun listRemoteLibrary(cursor: String?, admission: (suspend () -> Unit)?): Nothing = error("Unexpected HTTP action")
         override suspend fun addRemoteLibrary(remoteBookId: String, directActionToken: String): Nothing = error("Unexpected website write")
         override suspend fun removeRemoteLibrary(remoteBookId: String, directActionToken: String): Nothing = error("Unexpected website write")
@@ -113,6 +114,65 @@ class SourceSessionLifetimeTest {
         owner.close()
         assertEquals(1, staged.closes)
         assertEquals(1, unconsumed.closes)
+    }
+
+    @Test
+    fun borrowed_preparation_never_owns_the_parked_or_reactivated_client() = runBlocking {
+        val opened = mutableListOf<Session>()
+        val first = pkg()
+        val other = pkg("org.tsuyomi.other", 'b')
+        SourceSessionOwner(DirectActionTokenRegistry(), { Session().also(opened::add) }, { true }).use { owner ->
+            owner.open(first)
+            val original = requireNotNull(owner.active())
+            val client = opened.single()
+            assertTrue(owner.commitPrepared(requireNotNull(owner.prepare(other)), ParkedSourceHome()))
+            assertNull(owner.clientFor(original))
+            val cancelled = requireNotNull(owner.prepare(first) { true })
+            owner.discardPrepared(cancelled)
+            val chosen = requireNotNull(owner.prepare(first) { true })
+            val stale = requireNotNull(owner.prepare(first) { true })
+            assertTrue(owner.commitPrepared(chosen))
+            assertFalse(owner.commitPrepared(stale))
+            owner.discardPrepared(stale)
+            val current = requireNotNull(owner.active())
+            assertNull(owner.clientFor(original))
+            assertEquals(original.readGeneration, current.readGeneration)
+            assertTrue(owner.clientFor(current) === client)
+            assertEquals(0, client.closes)
+            assertTrue(owner.commitPrepared(requireNotNull(owner.prepare(other)), ParkedSourceHome()))
+            val evicted = requireNotNull(owner.prepare(first) { true })
+            owner.trimParkedHomes()
+            assertFalse(owner.commitPrepared(evicted))
+            owner.discardPrepared(evicted)
+            assertEquals(1, client.closes)
+            assertEquals(other, owner.active()?.packageInfo)
+        }
+        assertEquals(listOf(1, 1, 1), opened.map { it.closes })
+    }
+
+    @Test
+    fun replacing_a_parked_installation_with_identical_bytes_retires_only_the_old_client() = runBlocking {
+        val first = pkg()
+        val replacement = pkg()
+        val other = pkg("org.tsuyomi.other", 'b')
+        var installed = first
+        val opened = mutableListOf<Session>()
+        SourceSessionOwner(DirectActionTokenRegistry(), { Session().also(opened::add) }, { it === installed || it === other }).use { owner ->
+            owner.open(first)
+            val original = opened.single()
+            assertTrue(owner.commitPrepared(requireNotNull(owner.prepare(other)), ParkedSourceHome()))
+            val borrowed = requireNotNull(owner.prepare(first) { true })
+            installed = replacement
+            owner.discardUntrusted()
+            assertFalse(owner.commitPrepared(borrowed))
+            assertEquals(1, original.closes)
+            assertEquals(0, opened.last().closes)
+            val fresh = requireNotNull(owner.prepare(replacement) { true })
+            assertTrue(fresh.client !== original)
+            assertTrue(owner.commitPrepared(fresh))
+            assertTrue(owner.active()?.packageInfo === replacement)
+        }
+        assertEquals(listOf(1, 1, 1), opened.map { it.closes })
     }
 
     @Test
