@@ -33,6 +33,7 @@ import androidx.compose.ui.test.isDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.ComposeTimeoutException
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
@@ -1865,21 +1866,26 @@ class ManualVerificationHandoffInstrumentedTest {
         composeRule.onNodeWithTag("source-home-feature-sugoi-2026").assertIsDisplayed()
         assertEquals(2, Phase2SourceGateway.homeRequestCount())
 
-
+        // The transport counter advances while the old grid can still be visible. This
+        // two-book page exposes its next-page action only once it accepts a forward drag.
+        val category = composeRule.onNode(hasTestTag("source-home-book-grid-category") and
+            SemanticsMatcher.keyIsDefined(SemanticsActions.CustomActions))
+        fun swipeForNextPage(firstPageRequests: Int) {
+            composeRule.waitUntil(timeoutMillis = 15_000) { category.isDisplayed() }
+            assertEquals(firstPageRequests, Phase2SourceGateway.homeRequestCount())
+            category.performTouchInput { swipeUp() }
+            composeRule.waitUntil(timeoutMillis = 15_000) { Phase2SourceGateway.homeRequestCount() == firstPageRequests + 1 }
+        }
 
         composeRule.onNodeWithText("分类").performClick()
         waitForText("按更新")
-        val category = composeRule.onNodeWithTag("source-home-book-grid-category")
-        category.performTouchInput { swipeUp() }
-        composeRule.waitUntil(timeoutMillis = 15_000) { Phase2SourceGateway.homeRequestCount() == 4 }
+        swipeForNextPage(firstPageRequests = 3)
         val pager = composeRule.onNodeWithTag("source-home-pager")
         pager.performSemanticsAction(SemanticsActions.Expand)
         composeRule.onNodeWithContentDescription("题材，展开选项").assertIsDisplayed().performClick()
         waitForText("奇幻")
         composeRule.onNode(hasText("奇幻") and hasAnyAncestor(hasTestTag("source-home-filter-panel"))).performClick()
-        composeRule.waitUntil(timeoutMillis = 15_000) { Phase2SourceGateway.homeRequestCount() == 5 }
-        category.performTouchInput { swipeUp() }
-        composeRule.waitUntil(timeoutMillis = 15_000) { Phase2SourceGateway.homeRequestCount() == 6 }
+        swipeForNextPage(firstPageRequests = 5)
         pager.performSemanticsAction(SemanticsActions.Expand)
         composeRule.onNodeWithText("推荐").performClick()
         composeRule.onNodeWithTag("source-home-book-grid-recommend").assertIsDisplayed()
