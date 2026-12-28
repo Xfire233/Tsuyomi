@@ -32,18 +32,13 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CollectionInfo
@@ -228,7 +223,7 @@ fun <T> SegmentedSelector(
                             trackWidthPx.toDp()
                         }) else Modifier.fillMaxWidth())
                         .then(if (eInk) Modifier else Modifier.background(MaterialTheme.colorScheme.surfaceVariant, shape))
-                        .then(if (overflowing) Modifier.clip(shape) else Modifier),
+                        .clip(shape),
                 ) {
                     if (!eInk && selectedIndex >= 0) {
                         Box(Modifier.matchParentSize()) {
@@ -240,15 +235,7 @@ fun <T> SegmentedSelector(
                                     .fillMaxWidth(1f / options.size)
                                     .fillMaxHeight()
                                     .padding(3.dp)
-                                    .drawBehind {
-                                        val r = 9.dp.toPx()
-                                        drawRoundRect(
-                                            color = Color.Black.copy(alpha = 0.08f),
-                                            topLeft = Offset(0f, 1.dp.toPx()),
-                                            size = size,
-                                            cornerRadius = CornerRadius(r, r),
-                                        )
-                                    }
+                                    .shadow(1.dp, RoundedCornerShape(9.dp))
                                     .background(selectedSurface, RoundedCornerShape(9.dp)),
                             )
                         }

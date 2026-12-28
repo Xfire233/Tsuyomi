@@ -397,8 +397,7 @@ class HostCoverLoaderInstrumentedTest {
             assertTrue(readback.verify {})
 
             disk.write(path, encoded.copyOf(8)) // PNG signature alone is not a decodable image.
-            val rejected = runCatching { loader.cacheForOffline(url, null, 4, 6) { it() } }.exceptionOrNull()
-            assertTrue(rejected is MediaLoadException)
+            assertFalse(readback.verify {})
             val failed = repository.readOffline(request) {}
             assertEquals(CoverUiState.Failed(CoverFailureReason.DECODE_FAILED, request.fallback), failed)
             assertFalse(repository.verifyOffline(request, null) {})
@@ -409,7 +408,11 @@ class HostCoverLoaderInstrumentedTest {
                 repository.readOffline(request) { if (++admissions == 2) throw retired }
             }.exceptionOrNull()
             assertSame(retired, cancellation)
-            disk.write(path, encoded)
+
+            // Only an explicit download may fetch a replacement for the corrupt offline copy.
+            val repaired = loader.cacheForOffline(url, null, 4, 6) { it() }
+            assertTrue(repaired.verify {})
+            assertTrue(readback.verify {})
             assertTrue(repository.readOffline(request) {} is CoverUiState.Ready)
         } finally {
             repository.close()

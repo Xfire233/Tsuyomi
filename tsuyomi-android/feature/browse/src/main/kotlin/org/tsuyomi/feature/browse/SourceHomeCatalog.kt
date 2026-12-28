@@ -36,6 +36,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -168,6 +169,7 @@ internal fun SourceHomeStandardContent(
     }
     val initialPage = primaryValues.indexOf(state.selectedPrimary).coerceAtLeast(0)
     val pagerState = rememberPagerState(initialPage = initialPage, pageCount = primaryValues::size)
+    val pageAligned by remember(pagerState) { derivedStateOf { pagerState.currentPageOffsetFraction == 0f } }
     val instantMotion = LocalDisplayEnvironment.current.instantMotion || rememberSystemReducedMotion()
     var primarySelectionRevision by remember { mutableIntStateOf(0) }
     var primaryTransitionPending by remember { mutableStateOf(false) }
@@ -270,7 +272,7 @@ internal fun SourceHomeStandardContent(
             SourceHomeCatalogPage(
                 primary = primary,
                 active = pageIndex == pagerState.settledPage,
-                appendActive = primary == state.selectedPrimary && pagerState.currentPageOffsetFraction == 0f,
+                appendActive = primary == state.selectedPrimary && pageAligned,
                 pageState = pageState,
                 onSelectFilters = onSelectFilters,
                 onRefresh = onRefresh,

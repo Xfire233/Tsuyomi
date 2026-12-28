@@ -161,8 +161,8 @@ class LocalPublicationProductionJourneyInstrumentedTest {
         waitFor("书架")
     }
 
-    private fun awaitMain(block: suspend () -> Unit) {
-        runBlocking {
+    private fun <T> awaitMain(block: suspend () -> T): T {
+        return runBlocking {
             val operation = async(Dispatchers.Main) { block() }
             // Main work can await a live composition caller; keep its scheduler progressing.
             try {
@@ -282,7 +282,7 @@ class LocalPublicationProductionJourneyInstrumentedTest {
         val repository = application.libraryRepository
         val target = BookIdentity.Remote(SOURCE_FLOW_TEST_SOURCE_ID, "8128")
         val installer = SourceInstallController(application, repository)
-        val existing = runBlocking { installer.resolveInstalledSource(target.sourceId) }
+        val existing = awaitMain { installer.resolveInstalledSource(target.sourceId) }
         if (existing == null) {
             val fixture = File(application.cacheDir, "${UUID.randomUUID()}-wenku8.hxp")
             inputs += fixture

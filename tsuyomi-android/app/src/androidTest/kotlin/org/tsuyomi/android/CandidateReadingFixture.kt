@@ -21,7 +21,8 @@ import org.junit.After
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import org.junit.Before
-import org.junit.BeforeClass
+import org.junit.Rule
+import org.junit.rules.ExternalResource
 import org.tsuyomi.core.database.RoomLibraryRepository
 import org.tsuyomi.core.database.TsuyomiDatabase
 import org.tsuyomi.core.media.api.*
@@ -37,17 +38,18 @@ import org.tsuyomi.source.extensionmanager.*
 
 /** External test-only publisher. No compiled extension, key or site response is an app asset. */
 internal abstract class CandidateReadingFixture : SourceFlowInstrumentedTestFixture() {
-    companion object {
-        @BeforeClass @JvmStatic fun requireCandidateInputs() {
-            val args = InstrumentationRegistry.getArguments()
+    private val args = InstrumentationRegistry.getArguments()
+    private lateinit var root: File
+
+    // Report a skip for each discovered method before the inherited storage setup runs.
+    @get:Rule
+    val candidateInputs: ExternalResource = object : ExternalResource() {
+        override fun before() {
             assumeTrue("Requires frozen reading candidate", args.keySet().any { it.startsWith("candidate") })
-            requireNotNull(args.getString("candidateRoot"))
+            root = File(requireNotNull(args.getString("candidateRoot")))
             requireNotNull(args.getString("candidateIndexSha256"))
         }
     }
-
-    private val args = InstrumentationRegistry.getArguments()
-    private val root = File(requireNotNull(args.getString("candidateRoot")))
     protected val index by lazy {
         val data = File(root, "index.json").readBytes()
         assertEquals(args.getString("candidateIndexSha256"), sha(data))

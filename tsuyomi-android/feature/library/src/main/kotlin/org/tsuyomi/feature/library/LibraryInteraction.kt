@@ -499,9 +499,8 @@ internal fun Modifier.libraryShelfDropTarget(coordinator: LibraryDragCoordinator
     onGloballyPositioned { coordinator.registerRail(it.boundsInWindow()) }
 }
 
-internal fun Modifier.libraryDragOverlayHost(coordinator: LibraryDragCoordinator): Modifier = composed {
+internal fun Modifier.libraryDragOverlayHost(coordinator: LibraryDragCoordinator): Modifier =
     onGloballyPositioned { coordinator.registerHost(it.localToWindow(Offset.Zero)) }
-}
 
 internal fun Modifier.libraryShortcutDropTarget(
     coordinator: LibraryDragCoordinator,

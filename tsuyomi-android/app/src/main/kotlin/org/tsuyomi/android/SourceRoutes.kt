@@ -2102,10 +2102,15 @@ private fun NavGraphBuilder.readerRoute(
             entry.savedStateHandle.get<String>(NativeReadSessionOnlyKey) != packageInfo.packageSha256 &&
             verifiedChapterSequence == 0L && reader.failure == null && !reader.loading &&
             (reader.document == null || reader.pendingChapter != null)
-        LaunchedEffect(reader.sourceReady, reader.loadTargetChapter?.chapterId, reader.chapterSelectionGeneration,
-            requestedPackage.first, packageInfo?.packageSha256, verifiedChapterSequence, renewalPending) {
-            if (canLoadChapter()) {
-                reader.load()
+        // Restore can finish before effects from the previous composition run. Don't start a
+        // read under an unresolved key that the ready composition is about to cancel.
+        val targetId = reader.loadTargetChapter?.chapterId
+        val selection = reader.chapterSelectionGeneration
+        if (reader.sourceReady && requestedPackage.first && packageInfo != null && targetId != null &&
+            verifiedChapterSequence == 0L && !renewalPending) {
+            LaunchedEffect(reader, targetId, selection, packageInfo.packageSha256) {
+                if (reader.chapterSelectionGeneration == selection && reader.loadTargetChapter?.chapterId == targetId &&
+                    canLoadChapter()) reader.load()
             }
         }
         val document = reader.document.takeIf { reader.sourceReady && requestedPackage.first && packageInfo != null }

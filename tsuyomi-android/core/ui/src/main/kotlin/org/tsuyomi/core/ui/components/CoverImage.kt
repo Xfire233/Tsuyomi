@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -43,6 +44,7 @@ import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.ui.platform.testTag
@@ -59,7 +61,9 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.offset
 import androidx.compose.ui.unit.sp
 import org.tsuyomi.core.display.DisplayProfile
 import org.tsuyomi.core.display.LocalDisplayEnvironment
@@ -322,6 +326,8 @@ fun CoverImage(
     }
 }
 
+private fun editorialBandWidth(width: Dp): Dp = (width * 0.036f).coerceIn(4.dp, 5.dp)
+
 @Composable
 private fun EditorialFallbackCover(
     slot: EditorialCoverSlot,
@@ -343,19 +349,21 @@ private fun EditorialFallbackCover(
     val textMeasurer = LocalCoverGlyphs.current ?: rememberTextMeasurer()
     val watermarkGlyph = if (!loading && !eInk) coverAnchorGlyph(slot.title) else null
     val watermarkColor = swatch.band.copy(alpha = if (dark) 0.11f else 0.085f)
+    val watermarkStyle = LocalTextStyle.current
     val supporting = slot.supportingText?.takeIf(String::isNotBlank)
     val decorated = modifier.drawBehind {
         if (presentation != null) painted?.put(presentation, Unit)
         drawRect(swatch.background)
-        val bandPx = (size.width * 0.036f).coerceIn(4.dp.toPx(), 5.dp.toPx())
+        val bandWidth = editorialBandWidth(size.width.toDp())
+        val bandPx = bandWidth.toPx()
         drawRect(
             color = swatch.band,
             topLeft = Offset(size.width - bandPx, 0f),
             size = Size(bandPx, size.height),
         )
-        val groovePx = bandPx + 5.dp.toPx()
+        val grooveFromEnd = bandWidth + 5.dp
         val strokePx = 1.dp.toPx()
-        val grooveX = (size.width - groovePx).coerceAtLeast(0f)
+        val grooveX = (size.width - grooveFromEnd.toPx()).coerceAtLeast(0f)
         val grooveColor = if (eInk) TsuyomiEInkPalette.N50 else swatch.ink.copy(alpha = if (dark) 0.18f else 0.12f)
         drawRect(
             color = grooveColor,
@@ -363,16 +371,16 @@ private fun EditorialFallbackCover(
             size = Size(strokePx, size.height),
         )
         if (watermarkGlyph != null && size.width >= 1f && size.height >= 1f) {
-            val insetStart = 12.dp.toPx()
-            val insetEnd = groovePx + 12.dp.toPx()
-            val insetTop = (34.dp + slot.topOverlayInset).toPx()
-            val insetBottom = 22.dp.toPx()
-            val fieldWidth = (size.width - insetStart - insetEnd).coerceAtLeast(24.dp.toPx())
-            val fieldHeight = (size.height - insetTop - insetBottom).coerceAtLeast(24.dp.toPx())
+            val insetStart = 12.dp
+            val insetEnd = grooveFromEnd + 12.dp
+            val insetTop = 34.dp + slot.topOverlayInset
+            val insetBottom = 22.dp
+            val fieldWidth = (size.width.toDp() - insetStart - insetEnd).coerceAtLeast(24.dp)
+            val fieldHeight = (size.height.toDp() - insetTop - insetBottom).coerceAtLeast(24.dp)
             val watermarkSize = (minOf(fieldWidth, fieldHeight) * 0.60f).toSp()
             val measured = textMeasurer.measure(
                 text = watermarkGlyph,
-                style = TextStyle(
+                style = watermarkStyle.copy(
                     fontSize = watermarkSize,
                     lineHeight = watermarkSize,
                     fontWeight = FontWeight.Bold,
@@ -381,20 +389,29 @@ private fun EditorialFallbackCover(
                 maxLines = 1,
                 softWrap = false,
             )
-            val centerX = insetStart + (size.width - insetStart - insetEnd) * 0.5f
-            val centerY = insetTop + (size.height - insetTop - insetBottom) * 0.5f
+            // Match the separately rounded padding and centered placement of a padded Box.
+            val left = insetStart.roundToPx()
+            val top = insetTop.roundToPx()
+            val field = IntSize(
+                size.width.toInt() - left - insetEnd.roundToPx(),
+                size.height.toInt() - top - insetBottom.roundToPx(),
+            )
+            val origin = Alignment.Center.align(measured.size, field, layoutDirection)
             drawText(
                 textLayoutResult = measured,
                 color = watermarkColor,
-                topLeft = Offset(
-                    centerX - measured.size.width * 0.5f,
-                    centerY - measured.size.height * 0.5f,
-                ),
+                topLeft = Offset((left + origin.x).toFloat(), (top + origin.y).toFloat()),
             )
         }
     }
     Column(
-        decorated.padding(start = 9.dp, top = 9.dp + slot.topOverlayInset, end = 16.dp, bottom = 7.dp)
+        decorated.layout { measurable, constraints ->
+            val end = (editorialBandWidth(constraints.maxWidth.toDp()) + 5.dp + 6.dp).roundToPx()
+            val content = measurable.measure(constraints.offset(horizontal = -end))
+            layout((content.width + end).coerceAtMost(constraints.maxWidth), content.height) {
+                content.placeRelative(0, 0)
+            }
+        }.padding(start = 9.dp, top = 9.dp + slot.topOverlayInset, bottom = 7.dp)
             .then(slot.metadataModifier),
     ) {
         split.prefix?.let { prefix ->

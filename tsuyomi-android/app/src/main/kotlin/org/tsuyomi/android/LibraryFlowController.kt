@@ -2966,7 +2966,7 @@ internal fun rememberLibraryFlowController(
     initialSeed: LibraryFlowController.StartupLibrarySeed? = null,
     startupSeedDeferred: kotlinx.coroutines.Deferred<LibraryFlowController.StartupLibrarySeed?>? = null,
 ): LibraryFlowController {
-    val saver = remember(repository, preferencesRepository, profileName, initialSeed) {
+    val saver = remember(repository, preferencesRepository, profileName, initialSeed, startupSeedDeferred) {
         listSaver<LibraryFlowController, String>(
             save = {
                 listOf(
@@ -2998,15 +2998,12 @@ internal fun rememberLibraryFlowController(
                     it.getOrElse(8) { LibraryTagLayout.CHIPS.name },
                     it.getOrElse(9) { "" },
                     initialSeed = initialSeed,
-                )
+                ).also { controller -> controller.attachStartupSeed(startupSeedDeferred) }
             },
         )
     }
     return rememberSaveable(profileName, saver = saver) {
         LibraryFlowController.create(repository, preferencesRepository, profileName, initialSeed)
-    }.also { controller ->
-        remember(controller, startupSeedDeferred) {
-            controller.attachStartupSeed(startupSeedDeferred)
-        }
+            .also { it.attachStartupSeed(startupSeedDeferred) }
     }
 }

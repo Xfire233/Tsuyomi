@@ -2084,22 +2084,12 @@ class SourceExtensionClient private constructor(
         arguments: Array<out Any?>,
         stage: String,
         offlineOnly: Boolean,
-    ): SourceNetworkRequest = try {
+    ): SourceNetworkRequest = malformedResponse("$stage-request", "invalid-request-dto") {
         val root = call(function, arguments, "$stage-request").jsonObject
         (if (sourcePolicy?.nativeReads != null && function in NATIVE_READ_BUILD_EXPORTS) SourceSearchJsonCodec.admitNativeRead(root, grant.origins)
         else parseRequest(root)).let { built ->
             if (offlineOnly) built.copy(cache = NetworkCacheMode.OFFLINE_ONLY) else built
         }
-    } catch (error: CancellationException) {
-        throw error
-    } catch (error: SourceException) {
-        throw error
-    } catch (error: SecurityException) {
-        throw error
-    } catch (error: Error) {
-        throw error
-    } catch (_: Throwable) {
-        fail(SourceErrorCode.MALFORMED_SOURCE_RESPONSE, "$stage-request", "invalid-request-dto")
     }
 
     private suspend fun <T> malformedResponse(

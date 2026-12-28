@@ -1289,6 +1289,7 @@ class ManualVerificationHandoffInstrumentedTest {
     @Test
     fun source_search_remains_usable_after_activity_recreation() {
         cleanSessionState()
+        Phase2SourceGateway.resetOperationCounts()
         runBlocking {
             (composeRule.activity.application as TsuyomiApplication).displayController
                 .setDisplayPreference(DisplayPreference.STANDARD)
@@ -1299,15 +1300,16 @@ class ManualVerificationHandoffInstrumentedTest {
         performPlatformClick("聚合搜索")
         waitForText("输入查询后搜索")
         waitForText("全部可用来源（1）")
-        waitForQuickJsLaneCount(0)
+        assertSingleSourcePrewarmedWithoutSearch()
 
         composeRule.activityRule.scenario.recreate()
 
         waitForText("输入查询后搜索")
         waitForText("全部可用来源（1）")
-        waitForQuickJsLaneCount(0)
+        assertSingleSourcePrewarmedWithoutSearch()
         submitSearchQuery("fixture")
         waitForText("雾港纪事")
+        assertEquals(1, Phase2SourceGateway.searchRequestCount())
     }
 
 
@@ -2602,10 +2604,9 @@ class ManualVerificationHandoffInstrumentedTest {
         }
     }
 
-    private fun waitForQuickJsLaneCount(expected: Int) {
-        composeRule.waitUntil(timeoutMillis = 15_000) {
-            quickJsLaneCount() == expected
-        }
+    private fun assertSingleSourcePrewarmedWithoutSearch() {
+        composeRule.waitUntil(timeoutMillis = 15_000) { quickJsLaneCount() == 1 }
+        assertEquals(0, Phase2SourceGateway.searchRequestCount())
     }
 
     private fun quickJsLaneCount(): Int = Thread.getAllStackTraces().keys.count { thread ->
