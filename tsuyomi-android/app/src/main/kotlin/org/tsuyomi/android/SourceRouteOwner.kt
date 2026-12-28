@@ -637,16 +637,15 @@ internal class SourceRouteOwner(
     }
 
     suspend fun openHomeBook(packageInfo: VerifiedHxpPackage, book: SourceBookSummary, origin: androidx.navigation.NavBackStackEntry): Boolean {
-        if (navController.currentBackStackEntry !== origin || origin.destination.route == Routes.Detail) return false
+        fun ownsOrigin() = navController.currentBackStackEntry === origin &&
+            origin.destination.route != Routes.Detail && installer.isCurrentInstallation(packageInfo) &&
+            (origin.destination.route != Routes.SourceHome || isStillOnSourceHome(packageInfo, origin.id))
+        if (book.identity.sourceId != packageInfo.manifest.sourceId.value || !ownsOrigin()) return false
         kotlinx.coroutines.currentCoroutineContext().ensureActive()
         val request = ++openingRequest
         flow.beginSummarySelection(book, packageInfo, null)
-        flow.seedCachedDetailForNavigation(book, packageInfo) {
-            request == openingRequest && navController.currentBackStackEntry === origin &&
-                origin.destination.route != Routes.Detail && installer.isCurrentInstallation(packageInfo)
-        }
-        if (request != openingRequest || navController.currentBackStackEntry !== origin ||
-            origin.destination.route == Routes.Detail || !installer.isCurrentInstallation(packageInfo)) return false
+        flow.seedCachedDetailForNavigation(book, packageInfo) { request == openingRequest && ownsOrigin() }
+        if (request != openingRequest || !ownsOrigin()) return false
         return navigateDetail(packageInfo, book, fromCatalog = true, selectionAlreadyBegun = true)
     }
 
@@ -887,6 +886,8 @@ internal class SourceRouteOwner(
                     candidate.effectiveGrantFingerprint == stagedPackage.effectiveGrantFingerprint &&
                     flow.commitPreparedSourceSession(prepared)
             } ?: return@withLock SourceHomeSwitchResult.UNAVAILABLE
+            // SourceHome reuses its entry, even across an A → B → A switch.
+            openingRequest++
             if (selected.hasSourceHome) {
                 SourceHomeSwitchResult.OPENED_HOME
             } else {

@@ -2100,7 +2100,7 @@ private fun NavGraphBuilder.readerRoute(
         fun canLoadChapter() = reader.sourceReady && requestedPackage.first && packageInfo != null &&
             reader.loadTargetChapter != null && !renewalPending &&
             entry.savedStateHandle.get<String>(NativeReadSessionOnlyKey) != packageInfo.packageSha256 &&
-            verifiedChapterSequence == 0L && reader.failure == null && !reader.loading &&
+            verifiedChapterSequence == 0L && reader.failure == null && !reader.chapterLoadInFlight &&
             (reader.document == null || reader.pendingChapter != null)
         // Restore can finish before effects from the previous composition run. Don't start a
         // read under an unresolved key that the ready composition is about to cancel.
@@ -2163,6 +2163,7 @@ private fun NavGraphBuilder.readerRoute(
                 (packageInfo != null && !reader.sourceReady && reader.failure == null) ||
                 (identity != null && (bookmarks == null || requestedFlow == null)),
             failure = reader.failure,
+            chapterLoadInFlight = reader.chapterLoadInFlight,
             verificationAvailable = packageInfo?.sourcePolicy == null || reader.failure?.code == SourceErrorCode.SESSION_REQUIRED ||
                 reader.failure?.nativeReadVerification() != null,
             restoredLocator = reader.restoredLocator.takeIf { document != null },

@@ -2457,8 +2457,10 @@ private fun ReaderSurfaceContent(
                     seekOwner = seekCallbackLifetime,
                     chapterIndex = currentContentIndex,
                     chapterCount = navigationTargets.size,
-                    canPreviousChapter = adjacentNavigation?.previousAvailable ?: (currentContentIndex > 0),
-                    canNextChapter = adjacentNavigation?.nextAvailable ?: (currentContentIndex in 0 until navigationTargets.lastIndex),
+                    canPreviousChapter = chapterNavigationEnabled &&
+                        (adjacentNavigation?.previousAvailable ?: (currentContentIndex > 0)),
+                    canNextChapter = chapterNavigationEnabled &&
+                        (adjacentNavigation?.nextAvailable ?: (currentContentIndex in 0 until navigationTargets.lastIndex)),
                     chapterProgress = if (eInk || !semanticRange) renderedPageIndex else readerPosition.progress,
                     modifier = Modifier.testTag("reader-bottom-chrome"),
                     position = readerPosition,

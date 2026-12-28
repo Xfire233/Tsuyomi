@@ -84,6 +84,7 @@ internal class LocalBookFlow(
         private set
     var entry by mutableStateOf<LibraryEntry?>(null)
         private set
+    private var catalogLoaded by mutableStateOf(false)
     var publication by mutableStateOf<ParsedPublication?>(null)
         private set
     var document by mutableStateOf<ReaderDocument?>(null)
@@ -236,7 +237,7 @@ internal class LocalBookFlow(
             rating = entry?.rating,
             localTags = entry?.localTags?.toList().orEmpty(),
             localTagsEditable = entry != null,
-            readLater = entry?.readLater == true,
+            readLater = if (catalogLoaded) entry?.readLater == true else null,
             progressChapterId = entry?.progress?.locator?.document?.contentId,
             progressChapterFraction = entry?.progress?.locator?.chapterProgress,
             progressFragment = navigationFragment,
@@ -300,6 +301,7 @@ internal class LocalBookFlow(
         identity = target
         book = null
         entry = null
+        catalogLoaded = false
         clearReader()
         restoredLocator = null
         mountedBoundaryLocator = null
@@ -333,23 +335,18 @@ internal class LocalBookFlow(
                 if (token != generation) return@launch
                 book = stored
                 if (!metadata.originalAvailable) {
-                    refreshCatalog(target)
-                    failure = application.getString(R.string.publication_original_missing)
+                    refreshCatalog(target, registered)
+                    if (token == generation) failure = application.getString(R.string.publication_original_missing)
                     return@launch
                 }
                 val context = currentCoroutineContext()
-                val catalogDeferred = scope.async { fetchCatalogSnapshot(target) }
+                // Detail can use the local catalogue while the original is opening, even if parsing fails.
+                val catalog = scope.async { refreshCatalog(target, registered) }
                 try {
                     pending = publications.openPublication(stored)
                     context.ensureActive()
-                    val snapshot = catalogDeferred.await()
-                    if (token == generation && identity == target) {
-                        entry = snapshot.entry
-                        bookmarks = snapshot.bookmarks
-                        completedContentIds = snapshot.completed
-                    }
                 } finally {
-                    catalogDeferred.cancel()
+                    catalog.await()
                 }
                 val parsed = (checkNotNull(pending).result as? PublicationParseResult.Ready)?.publication
                     ?: throw IOException("Saved text normalization is unavailable")
@@ -771,7 +768,7 @@ internal class LocalBookFlow(
             try {
                 val applied = withOwner(owner) { current ->
                     action(current)
-                    refreshCatalog(current.identity as BookIdentity.Local)
+                    refreshCatalog(current.identity as BookIdentity.Local, owner)
                     true
                 }
                 if (isCurrentOwner(owner)) {
@@ -789,8 +786,8 @@ internal class LocalBookFlow(
     fun removeFromLibrary(owner: LocalPublicationManager.LocalOwner? = lifecycleOwner) = mutate(DetailMutationOperation.REMOVE_FROM_LIBRARY, owner) { repository.removeFromLibrary(it.identity) }
     fun rate(rating: Int?, owner: LocalPublicationManager.LocalOwner? = lifecycleOwner) = mutate(DetailMutationOperation.SET_RATING, owner) { repository.setRating(it.identity, rating) }
     fun tags(tags: Collection<String>, owner: LocalPublicationManager.LocalOwner? = lifecycleOwner) = mutate(DetailMutationOperation.ADD_TAG, owner) { repository.setLocalTags(it.identity, tags) }
-    fun toggleReadLater(owner: LocalPublicationManager.LocalOwner? = lifecycleOwner) = mutate(DetailMutationOperation.TOGGLE_READ_LATER, owner) {
-        repository.setReadLater(it.identity, repository.libraryEntry(it.identity)?.readLater != true)
+    fun setReadLater(enabled: Boolean, owner: LocalPublicationManager.LocalOwner? = lifecycleOwner) = mutate(DetailMutationOperation.TOGGLE_READ_LATER, owner) {
+        repository.setReadLater(it.identity, enabled)
     }
 
 
@@ -833,6 +830,7 @@ internal class LocalBookFlow(
         val previous = work
         val previousHandle = handle
         lifecycleOwner = null
+        catalogLoaded = false
         sessionScope = null
         work = null
         handle = null
@@ -866,6 +864,7 @@ internal class LocalBookFlow(
         identity = null
         book = null
         entry = null
+        catalogLoaded = false
         failure = null
         restoredLocator = null
         bookmarks = emptyList()
@@ -909,12 +908,14 @@ internal class LocalBookFlow(
         }
     }
 
-    private suspend fun refreshCatalog(target: BookIdentity.Local, admit: () -> Boolean = { identity == target }) {
+    private suspend fun refreshCatalog(target: BookIdentity.Local, owner: LocalPublicationManager.LocalOwner?) {
+        val revision = catalogGeneration
         val snapshot = fetchCatalogSnapshot(target)
-        if (identity != target || !admit()) return
-        this.entry = snapshot.entry
-        this.bookmarks = snapshot.bookmarks
+        if (!isCurrentOwner(owner) || revision != catalogGeneration) return
+        entry = snapshot.entry
+        bookmarks = snapshot.bookmarks
         completedContentIds = snapshot.completed
+        catalogLoaded = true
     }
 
     override fun onCleared() {

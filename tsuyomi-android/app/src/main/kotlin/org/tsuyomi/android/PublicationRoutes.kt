@@ -235,7 +235,7 @@ internal fun LocalBookDetailRoute(
         val menu = BookDestinationMenu(
             readLater = flow.localState.readLater,
             collections = destinationCollections,
-            onToggleReadLater = { flow.toggleReadLater(owner) },
+            onToggleReadLater = { enabled -> flow.setReadLater(enabled, owner) },
             onToggleCollection = { collection ->
                 val selected = selectedCollections?.contains(collection) == true
                 flow.runMutation(DetailMutationOperation.ADD_TO_LIBRARY, owner) { current ->

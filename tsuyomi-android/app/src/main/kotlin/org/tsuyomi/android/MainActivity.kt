@@ -358,7 +358,8 @@ internal fun TsuyomiApp(
         }
     }
     val previousHandoverGenerations = remember(sourceOwner) { mutableMapOf<String, String?>() }
-    val completeInventory = needsSourceList && installer.installedLoaded
+    val inventoryReady = installer.installedLoaded
+    val completeInventory = needsSourceList && inventoryReady
     SideEffect {
         val watched = if (completeInventory) handoverGenerations.keys + previousHandoverGenerations.keys
             else if (needsSourceList) handoverGenerations.keys
@@ -412,7 +413,7 @@ internal fun TsuyomiApp(
             } catch (_: org.tsuyomi.core.security.CredentialStorageException) { null }
         }
     }
-    SideEffect { libraryFlow.configureMirrorSummaries(ownedMirrorProvider) }
+    SideEffect { libraryFlow.configureMirrorSummaries(inventoryReady, ownedMirrorProvider) }
     val ledgerOwnerProvider = remember<suspend (String) -> String?>(sourceOwner, application) {
         { sourceId ->
             installer.trustedInstalledPackage(sourceId)?.takeIf { installer.isSourceEnabled(sourceId) }?.let { installed ->
@@ -1319,8 +1320,7 @@ private fun LibraryProjectionHost(
     val failure = stringResource(R.string.library_read_failure_safe)
     val installer = owner.installer
     val handover by application.sourceCredentials.handoverChanges.collectAsStateWithLifecycle()
-    // Empty inventory discovery also advances managementRevision, but cannot
-    // change a package-backed owner. Removal still changes the packages key.
+    // configureMirrorSummaries handles empty discovery; removal still changes the packages key.
     val revision = if (installer.installedPackages.isEmpty()) null else installer.managementRevision
     val generation = owner.credentialGeneration
     val packages = installer.installedPackages

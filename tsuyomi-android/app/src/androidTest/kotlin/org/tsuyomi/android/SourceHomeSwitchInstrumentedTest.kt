@@ -411,6 +411,52 @@ internal class SourceHomeSwitchInstrumentedTest : SourceFlowInstrumentedTestFixt
     }
 
     @Test
+    fun switching_home_retires_an_open_even_after_returning_to_the_same_source() = runBlocking(Dispatchers.Main) {
+        val first = installFixture()
+        val target = installSignedSwitchOverlay(fixtureInstaller, "source-switch-home")
+        val source = first.manifest.sourceId.value
+        checkNotNull(fixtureInstaller.activateInstalledSource(source))
+        val book = summary(source, "late-open", "Late open")
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val store = object : NormalizedSourceStore(context) {
+            override fun readDetailForRestore(identity: org.tsuyomi.shared.model.BookIdentity.Remote, authority: String?,
+                expectedPackageRevision: String?, requirePackageRevision: Boolean): DetailForRestore? {
+                if (identity == book.identity && entered.complete(Unit)) runBlocking { withTimeout(15_000) { release.await() } }
+                return super.readDetailForRestore(identity, authority, expectedPackageRevision, requirePackageRevision)
+            }
+        }
+        val snapshots = SourceFlowSnapshotStore((context.applicationContext as TsuyomiApplication).preferencesDataStore)
+        SourceFlowController(context, library, snapshots, fixtureInstaller::remoteCapabilitySetFingerprint,
+            normalizedStore = store, directActionTokens = directActionTokens, openSession = { FakeSession() }).use { flow ->
+            flow.open(first)
+            val nav = navigationController()
+            nav.navigate(Routes.SourceHome)
+            val origin = requireNotNull(nav.currentBackStackEntry)
+            val owner = routeOwner(fixtureInstaller, flow, nav)
+            val opening = async { owner.openHomeBook(first, book, origin) }
+            try {
+                withTimeout(10_000) { entered.await() }
+                assertEquals(SourceHomeSwitchResult.OPENED_HOME, owner.switchSourceHome(target.manifest.sourceId.value))
+                assertEquals(SourceHomeSwitchResult.OPENED_HOME, owner.switchSourceHome(source))
+                release.complete(Unit)
+                assertEquals(false, opening.await())
+                assertTrue(nav.currentBackStackEntry === origin)
+                assertTrue(owner.openHomeBook(first, book, origin))
+                assertEquals(Routes.Detail, nav.currentDestination?.route)
+                assertTrue(nav.popBackStack())
+                assertTrue(nav.currentBackStackEntry === origin)
+                assertEquals(SourceHomeSwitchResult.OPENED_HOME, owner.switchSourceHome(target.manifest.sourceId.value))
+                assertEquals(false, owner.openHomeBook(first, book, origin))
+                assertTrue(nav.currentBackStackEntry === origin)
+            } finally {
+                release.complete(Unit)
+                opening.cancelAndJoin()
+            }
+        }
+    }
+
+    @Test
     fun home_switch_activates_signed_target_current_choice_is_noop_and_back_has_no_old_source_entry() = runBlocking(Dispatchers.Main) {
         val first = installFixture()
         val installer = SourceInstallController(context, library)
@@ -1025,6 +1071,7 @@ internal class SourceHomeSwitchInstrumentedTest : SourceFlowInstrumentedTestFixt
             composable(Routes.Library) {}
             composable(Routes.SourceHome) {}
             composable(Routes.Search) {}
+            composable(Routes.Detail) {}
         }
     }
 }

@@ -3461,6 +3461,72 @@ class ForumReaderControllerTest {
         assertNull(f.controller.state.failure)
     }
 
+    private fun ownerAnswerGap(f: Fixture = Fixture(verifierVersion = 3)): Fixture {
+        val gap = f.pages.getValue(2)
+        val answer = (gap.document.blocks.first() as ReaderBlock.Post).copy(replyToPostId = "reply-middle")
+        // The reader precedes the answer in source chronology, not in display order.
+        f.pages[2] = gap.copy(document = gap.document.copy(blocks = listOf(answer, gap.document.blocks.last())),
+            postOrder = listOf("reply-middle", "middle-a"))
+        f.open()
+        return f
+    }
+
+    @Test fun hiddenOwnerAnswerGapCannotJumpPastStoryBoundaryIntoTail() {
+        val f = Fixture(limits = ForumReaderLimits(spanPages = 1), verifierVersion = 3)
+        val routes = f.navigation.copy(catalogueEntries = f.navigation.catalogueEntries +
+            ForumNavigationEntry("page-4", "Physical 4", "physical-4", 4, 4, ForumSelectionRole.CANONICAL))
+        for (number in f.pages.keys) f.pages[number] = f.pages.getValue(number).copy(navigation = routes)
+        f.pages[2] = f.pages.getValue(2).copy(nextPhysicalPage = 4)
+        val third = f.pages.getValue(3)
+        f.pages[3] = third.copy(nextPhysicalPage = 4, threadEnd = false)
+        f.pages[4] = third.copy(physicalPage = 4, postOrder = listOf("tail"), document = third.document.copy(
+            identity = DocumentIdentity(f.book, "physical-4", "revision-4"),
+            blocks = listOf(ReaderBlock.Post("tail", "tail", "reader", blocks = listOf(
+                ReaderBlock.Paragraph("tail-body", "Discussion after the story"))))))
+        ownerAnswerGap(f)
+        val origin = f.controller.state
+        runImmediate { f.controller.navigatePhysical(true) }
+        assertEquals(listOf(ForumPageTarget.PhysicalPage(2)), f.source.requests)
+        assertEquals(ForumFailureKind.INCOMPLETE, f.controller.state.failure?.kind)
+        assertEquals(origin.unit, f.controller.state.unit)
+        assertEquals(origin.document, f.controller.state.document)
+        assertEquals(origin.locator, f.controller.state.locator)
+    }
+
+    @Test fun nextSkipsHiddenOwnerAnswerAndStopsAtStoryBoundary() {
+        val f = ownerAnswerGap()
+        runImmediate { f.controller.navigatePhysical(true) }
+        assertNull(f.controller.state.failure)
+        assertEquals(ForumReadingUnit.Physical(3, "page-3"), f.controller.state.unit)
+        assertEquals(listOf("start-b"), f.controller.state.document!!.blocks.pids())
+        assertTrue(f.controller.state.storyEnded)
+        assertEquals(listOf(ForumPageTarget.PhysicalPage(2), ForumPageTarget.PhysicalPage(3)), f.source.requests)
+    }
+
+    @Test fun previousSkipsHiddenOwnerAnswerAndLandsOnLastVisiblePost() {
+        val f = ownerAnswerGap()
+        runImmediate { f.controller.loadPhysical(physicalPage = 3) }
+        assertEquals(ForumReadingUnit.Physical(3, "page-3"), f.controller.state.unit)
+        runImmediate { f.controller.navigatePhysical(false, landAtEnd = true) }
+        assertNull(f.controller.state.failure)
+        assertEquals(ForumReadingUnit.Physical(1, "page-1"), f.controller.state.unit)
+        assertEquals("start-a", f.controller.state.locator!!.blockId)
+    }
+
+    @Test fun offlineTraversalSkipsHiddenOwnerAnswerWithoutRedirectingDirectSelection() {
+        val f = ownerAnswerGap()
+        f.store.pages[f.lease to 2] = f.pages.getValue(2)
+        f.store.pages[f.lease to 3] = f.pages.getValue(3)
+        val reader = f.newController()
+        runImmediate { reader.loadPhysical(offlineOnly = true); reader.navigatePhysical(true, offlineOnly = true) }
+        assertNull(reader.state.failure)
+        assertEquals(ForumReadingUnit.Physical(3, "page-3"), reader.state.unit)
+        runImmediate { reader.loadPhysical(entryId = "page-2", offlineOnly = true) }
+        assertEquals("owner-body-empty", reader.state.failure?.reason)
+        assertEquals(ForumReadingUnit.Physical(3, "page-3"), reader.state.unit)
+        assertTrue(f.source.requests.isEmpty())
+    }
+
     @Test fun discussionGapTraversalHonorsPageCapBeforeFetchingAnotherBody() {
         val f = Fixture(limits = ForumReaderLimits(spanPages = 1))
         val gap = f.pages.getValue(2)

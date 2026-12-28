@@ -2890,8 +2890,8 @@ internal class SourceFlowController(
         val context = currentCoroutineContext()
         fun admitLocal() {
             context.ensureActive()
-            requireCurrentSourceSessionMemory(lease)
-            if (!matchesSelection(book, generation) || modern.readRetirement != retirement || readerMedia != media ||
+            if (!hasCurrentSourceSessionMemory(lease) || !matchesSelection(book, generation) ||
+                modern.readRetirement != retirement || readerMedia != media ||
                 directory != null && (directoryState as? SourceBookState.Content)?.value !== directory)
                 throw CancellationException("Chapter download owner retired")
         }

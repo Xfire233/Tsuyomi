@@ -1408,7 +1408,8 @@ internal class SourceReaderRouteOwner(
         private set
     private var requestGeneration = 0L
     private var directoryJob: Job? = null
-    private var boundaryRequest: Job? = null
+    private var chapterRequest by mutableStateOf<Job?>(null)
+    val chapterLoadInFlight: Boolean get() = chapterRequest?.isActive == true
     var documentGeneration: Long by mutableLongStateOf(0L)
         private set
     private var recordedMountedDocumentGeneration = -1L
@@ -1613,6 +1614,7 @@ internal class SourceReaderRouteOwner(
 
     suspend fun load(offlineOnly: Boolean = mountedDocumentOfflineOnly, refresh: Boolean = false): Unit = coroutineScope {
         if (!admitReaderRoute()) return@coroutineScope
+        if (!refresh && chapterLoadInFlight && offlineOnly == pendingOfflineOnly) return@coroutineScope
         val book = flow.selectedBook ?: return@coroutineScope
         val chapter = pendingChapter ?: currentChapter ?: flow.selectedChapter ?: return@coroutineScope
         if (pendingChapterEnd == null && flow.selectedChapter != chapter) return@coroutineScope
@@ -1628,7 +1630,7 @@ internal class SourceReaderRouteOwner(
         val cacheChecked = if (initialResumeLoad) preparedResumeCacheChecked else false
         val generation = beginRequest(handoff)
         pendingOfflineOnly = offlineOnly
-        if (pendingChapterEnd != null) boundaryRequest = coroutineContext[Job]
+        chapterRequest = coroutineContext[Job]
         handoff?.awaited = true
         val selection = flow.selectionGeneration
         fun current() = isCurrent(generation, book, chapter) && flow.selectionGeneration == selection
@@ -1673,8 +1675,8 @@ internal class SourceReaderRouteOwner(
             }
 
             if (handoff != null && handedOffChapter === handoff) retireChapterHandoff()
-            if (result.failure != null) prefetchedResponses.removeAll { it.second === prefetched }
             if (!current()) return@coroutineScope
+            if (result.failure != null) prefetchedResponses.removeAll { it.second === prefetched }
             applyLoadResult(result, book, chapter, ::current, layoutPrepared = result.document === prefetched?.document)
             if (!isCurrent(generation, book, chapter) || failure != null || result.document == null ||
                 document !== result.document || flow.selectedChapter != chapter || !result.sourceOwner()) return@coroutineScope
@@ -1682,18 +1684,18 @@ internal class SourceReaderRouteOwner(
             hydrateDirectory(book, chapter, offlineOnly, generation, result.sourceOwner)
         } catch (cancelled: CancellationException) {
             inFlight?.cancel()
-            // Reject this attempt without replay, but let a later explicit read acquire fresh authority.
-            prefetchedResponses.removeAll { it.second === prefetched }
+            // A retired job must not evict a response already claimed by its replacement.
+            if (generation == requestGeneration) prefetchedResponses.removeAll { it.second === prefetched }
             // An aborted acquisition still needs a terminal state for the mounted Reader. Explicit
             // cancel, replacement and disposal already advanced the request and must stay silent.
-            if (current() && failure == null && pendingChapter != null && document != null) {
+            if (coroutineContext[Job]?.isActive == true && current() && failure == null && pendingChapter != null && document != null) {
                 failure = retiredReaderPublication()
             }
             throw cancelled
         } finally {
             inFlight?.cancel()
             if (handoff != null && handedOffChapter === handoff) retireChapterHandoff()
-            if (boundaryRequest === coroutineContext[Job]) boundaryRequest = null
+            if (chapterRequest === coroutineContext[Job]) chapterRequest = null
             if (generation == requestGeneration) loading = false
         }
     }
@@ -1795,6 +1797,8 @@ internal class SourceReaderRouteOwner(
 
 
     suspend fun selectChapter(chapter: SourceChapter) {
+        if (pendingChapter == chapter && pendingChapterEnd == null && chapterLoadInFlight &&
+            pendingFragment == null && pendingLocator == null && savedState.get<String>(PendingBookmarkKey) == null) return
         selectChapter(chapter, fragment = null)
     }
 
@@ -1812,7 +1816,7 @@ internal class SourceReaderRouteOwner(
     }
 
     suspend fun selectAdjacentChapter(chapter: SourceChapter, end: Boolean) {
-        if (pendingChapter == chapter && pendingChapterEnd == end && loading) return
+        if (pendingChapter == chapter && pendingChapterEnd == end && chapterLoadInFlight) return
         selectChapter(chapter, fragment = null, adjacentEnd = end)
         if (pendingChapter == chapter) load()
         else if (failure == null && currentChapter != chapter) failure = bookmarkUnavailable()
@@ -2077,7 +2081,8 @@ internal class SourceReaderRouteOwner(
             if (!current()) throw CancellationException("Reader request retired")
             if ((result.document != null || result.publication != null) && !result.sourceOwner())
                 throw CancellationException("Reader result owner retired")
-            if (requiredImage != null && landingMedia != flow.readerMediaState) {
+            if (requiredImage != null && (landingMedia != flow.readerMediaState ||
+                    pixels != null && landingMedia?.repository?.canDisplay() != true)) {
                 throw CancellationException("Reader landing media replaced")
             }
             if (mediaFailure != null) {
@@ -2145,7 +2150,16 @@ internal class SourceReaderRouteOwner(
         admit()
         val request = sourceReaderImageRequest(image, requireNotNull(result.document), chapter, revision, credentials,
             admission = ::admit)
-        val pixels = if (result.offlineOnly || chapter.url.isBlank()) repository.readOffline(request, ::admit)
+        val offline = result.offlineOnly || chapter.url.isBlank()
+        // Only the exact, admitted online request can skip observation. Offline still needs its
+        // durable readback, and a prepared body alone does not make the landing ready.
+        if (!offline) {
+            val cached = repository.cached(request)
+            admit()
+            if (cached != null) return cached
+        }
+        loading = true
+        val pixels = if (offline) repository.readOffline(request, ::admit)
             else repository.observe(request).firstOrNull { it is CoverUiState.Ready || it is CoverUiState.Failed }
         admit()
         if (pixels is CoverUiState.Failed) throw landingImageFailure(pixels.reason)
@@ -2569,8 +2583,9 @@ internal class SourceReaderRouteOwner(
         preparedInFlightChapter = null
         preparedResumeCacheChecked = false
         pendingOfflineOnly = false
-        boundaryRequest?.cancel()
-        boundaryRequest = null
+        val previous = chapterRequest
+        chapterRequest = null
+        if (pendingChapterEnd != null) previous?.cancel()
         if (handedOffChapter !== keepHandoff) retireChapterHandoff()
         directoryJob?.cancel()
         directoryJob = null

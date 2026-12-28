@@ -801,14 +801,18 @@ class ForumReaderController(
                 }
                 if (operation.distinctPages.size >= operation.pageLimit) reject(ForumFailureKind.CAPPED, "operation-budget")
                 val page = fetch(operation, ForumPageTarget.PhysicalPage(nextRoute.physicalPage), offlineOnly)
-                if (!state.repliesEnabled && state.storyBoundary?.let { page.physicalPage < it.physicalPage } == true &&
-                    page.document.blocks.none { (it as ReaderBlock.Post).authorId == lease.ownerId && hasBody(it) }) {
+                val document = projectReadable(page, state.repliesEnabled)
+                if (document == null) {
+                    val boundary = state.storyBoundary
+                    if (state.repliesEnabled || boundary == null || page.physicalPage >= boundary.physicalPage)
+                        reject(ForumFailureKind.INCOMPLETE, "owner-body-empty")
                     nextRoute = (if (forward) page.nextPhysicalPage?.let { page.navigation.canonical(it) }
                         else page.navigation.adjacent(nextRoute.entryId, false))
                         ?: reject(ForumFailureKind.INCOMPLETE, "owner-body-empty")
+                    if (nextRoute.physicalPage > boundary.physicalPage)
+                        reject(ForumFailureKind.INCOMPLETE, "outside-story-target")
                     continue
                 }
-                val document = project(page, state.repliesEnabled)
                 val locator = if (landAtEnd) locatorAtEnd(document) else null
                 mount(operation, document, locator, ForumReadingUnit.Physical(page.physicalPage, nextRoute.entryId), page.navigation, page.coverEvidence, page.postPresentation)
                 return@execute
@@ -1953,7 +1957,10 @@ class ForumReaderController(
         }
     }
 
-    private fun project(page: ForumPageResult, replies: Boolean): ReaderDocument {
+    private fun project(page: ForumPageResult, replies: Boolean): ReaderDocument =
+        projectReadable(page, replies) ?: reject(ForumFailureKind.INCOMPLETE, "owner-body-empty")
+
+    private fun projectReadable(page: ForumPageResult, replies: Boolean): ReaderDocument? {
         if (if (replies) !state.capabilities.repliesMode else !state.capabilities.ownerMode) {
             reject(ForumFailureKind.STRUCTURAL, "content-mode-not-granted")
         }
@@ -1968,7 +1975,7 @@ class ForumReaderController(
             val hidden = if (state.capabilities.repliesMode) physicalReplyIds(page) else emptySet()
             story.filter { (it as ReaderBlock.Post).authorId == lease.ownerId && it.postId !in hidden }
         }
-        if (blocks.isEmpty() || blocks.none(::hasBody)) reject(ForumFailureKind.INCOMPLETE, "owner-body-empty")
+        if (blocks.none(::hasBody)) return null
         val retainedIds = HashSet<String>()
         blocks.forEach { block -> block.nestedBlocks().forEach { retainedIds += it.blockId } }
         val atEnd = boundary != null && page.physicalPage == boundary.physicalPage

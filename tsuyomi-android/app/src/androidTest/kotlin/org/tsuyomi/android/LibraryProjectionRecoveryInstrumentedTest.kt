@@ -17,6 +17,9 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
@@ -278,6 +281,57 @@ internal class LibraryProjectionRecoveryInstrumentedTest : SourceFlowInstrumente
         card(pin).assertDoesNotExist()
         card(peer).performClick()
         assertEquals(peer.identity, opened)
+    }
+
+    @Test
+    fun startupDefersSmartCountsUntilMirrorOwnersAreResolved() = runBlocking {
+        val owner = "private:fixture"
+        val mirror = pin.copy(identity = BookIdentity.Remote("fixture.b", "mirror"), title = "仅网站收藏")
+        library.addToLibrary(pin)
+        library.createManualCollectionWithMemberships(
+            LibraryCollection("manual", CollectionKind.MANUAL, "本地", null, 0), setOf(pin.identity))
+        library.saveRemoteMirrorSnapshot(RemoteMirrorReplaceRequest("fixture.b", "fixture.b",
+            listOf(RemoteMirrorBookSnapshot(mirror, null)), emptyList(), Instant.EPOCH,
+            durableOwner = owner, membershipComplete = true))
+        library.createSmartCollection(LibraryCollection("smart", CollectionKind.SMART, "智能", null, 1),
+            SmartRule(root = SmartRuleNode.Predicate(SmartPredicate.SourceIn(setOf("fixture.b")))))
+
+        val prefs = (context.applicationContext as TsuyomiApplication).libraryPreferencesRepository
+        val seed = LibraryFlowController.readStartupSeed(library, prefs, "STANDARD")
+        shelf.applyStartupSeed(seed, preserveSavedPresentation = false)
+        assertEquals(1, shelf.state.collectionCounts["manual"])
+        assertTrue("smart" !in shelf.state.collectionCounts)
+        shelf.configureMirrorSummaries(inventoryReady = false) { null }
+        shelf.reload("failed")
+        assertEquals(pin.identity, shelf.state.entries.single().book.identity)
+        assertEquals(1, shelf.state.collectionCounts["manual"])
+        assertTrue("smart" !in shelf.state.collectionCounts)
+        shelf.configureMirrorSummaries { library.libraryMirrorSummary(it, owner) }
+        shelf.reload("failed")
+        assertEquals(1, shelf.state.collectionCounts["smart"])
+        shelf.selectCollection("smart")
+        shelf.reload("failed")
+        assertEquals(mirror.identity, shelf.state.entries.single().book.identity)
+
+        // An empty discovery changes no package list. Readiness alone must wake the observer.
+        val probing = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        shelf.configureMirrorSummaries(inventoryReady = false) {
+            probing.complete(Unit)
+            release.await()
+            library.libraryMirrorSummary(it, owner)
+        }
+        val subscription = launch { shelf.observe(Routes.Library, null, "failed") { true } }
+        try {
+            withTimeout(5_000) { probing.await() }
+            shelf.configureMirrorSummaries { null }
+            release.complete(Unit)
+            withTimeout(5_000) { while (shelf.state.collectionCounts["smart"] != 0) delay(10) }
+            assertEquals(1, shelf.state.collectionCounts["manual"])
+        } finally {
+            release.complete(Unit)
+            subscription.cancelAndJoin()
+        }
     }
 
     @Test

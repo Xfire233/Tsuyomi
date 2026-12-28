@@ -65,6 +65,58 @@ internal class NormalizedSourceReplayInstrumentedTest : SourceFlowInstrumentedTe
     }
 
     @Test
+    fun retiring_the_session_during_download_cancels_without_accepting_the_chapter() = runBlocking(Dispatchers.Main) {
+        val pkg = installFixture()
+        val book = summary(pkg.manifest.sourceId.value, "retiring", "Retiring download")
+        val chapter = SourceChapter("late", "Late", "https://www.wenku8.net/book/retiring/late.htm")
+        val owner = SourceGatewayFactory.durableOwner(context, pkg)
+        val target = org.tsuyomi.core.media.api.OfflineMediaTarget()
+        lateinit var flow: SourceFlowController
+        flow = controller { FakeSession(chapterResult = { _, _ ->
+            flow.removeSource(book.identity.sourceId)
+            ReaderDocument(DocumentIdentity(book.identity, chapter.chapterId), chapter.title,
+                listOf(ReaderBlock.Paragraph("body", "Late text")))
+        }) }
+        flow.use {
+            flow.open(pkg)
+            flow.prepareBook(book)
+            val result = runCatching { flow.cacheChapter(book, chapter, target = target) }
+            assertTrue("Expected cancellation, got $result", result.exceptionOrNull() is CancellationException)
+            assertFalse(target.accepted)
+            assertNull(withContext(Dispatchers.IO) { NormalizedSourceStore(context).readDocument(book.identity, chapter.chapterId, owner) })
+        }
+    }
+
+    @Test
+    fun retained_download_rechecks_source_after_readback_even_without_new_media() = runBlocking {
+        val pkg = installFixture()
+        val source = pkg.manifest.sourceId.value
+        val book = summary(source, "retained", "Retained chapter").identity
+        val document = ReaderDocument(DocumentIdentity(book, "cached"), "Cached",
+            listOf(ReaderBlock.Paragraph("body", "Previously admitted text")))
+        val store = NormalizedSourceStore(context)
+        val authority = SourceGatewayFactory.durableOwner(context, pkg)
+        store.writeDocument(book, document, authority)
+        val epoch = store.captureExplicitWriteEpoch(book, "cached", authority)
+        val revision = requireNotNull(library.sourceRemotePolicy(source)).sourceEnabledRevision
+        val target = org.tsuyomi.core.media.api.OfflineMediaTarget()
+        val rejection = runCatching {
+            store.markExplicitDownloadAndVerify(book, "cached", authority, target, commit = { accept ->
+                library.withSourceEnabledRevision(source, revision) { accept() }
+            }) {
+                assertEquals(document, store.readDocument(book, "cached", authority))
+                library.setSourceEnabled(source, false)
+                library.setSourceEnabled(source, true)
+                true
+            }
+        }.exceptionOrNull()
+        assertTrue("A retired download must not report success: $rejection", rejection is CancellationException)
+        assertFalse(target.accepted)
+        assertTrue(store.isCurrent(epoch))
+        assertEquals(document, store.readDocument(book, "cached", authority))
+    }
+
+    @Test
     fun directory_completeness_persists_and_legacy_records_default_to_complete() = runBlocking {
         val book = summary(SOURCE_FLOW_TEST_SOURCE_ID, "partial-directory", "部分目录")
         val chapter = SourceChapter("native", "站内章节", "https://www.wenku8.net/book/partial-directory/native")

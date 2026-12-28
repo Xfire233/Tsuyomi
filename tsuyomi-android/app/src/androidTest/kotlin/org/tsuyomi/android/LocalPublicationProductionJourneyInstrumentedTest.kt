@@ -349,6 +349,62 @@ class LocalPublicationProductionJourneyInstrumentedTest {
         assertFalse(first.isDisplayed())
     }
 
+    @Test fun local_read_later_uses_displayed_choice_while_native_open_waits() {
+        deliver(input("read-later.mobi", testContext.assets.open("publications/synthetic-mobi7.mobi").use { it.readBytes() }), Intent.ACTION_VIEW)
+        confirm()
+        val identity = newestBook()
+        val repository = application.libraryRepository
+        val flow = ViewModelProvider(composeRule.activity)[LocalBookFlow::class.java]
+        val lease = runBlocking {
+            repository.setReadLater(identity, true)
+            application.localPublications.openPublication(checkNotNull(repository.book(identity)))
+        }
+        lease.use {
+            clickLatestResult()
+            composeRule.waitUntil(15_000) { flow.identity == identity && flow.localState.readLater == true }
+            assertNull(flow.publication)
+            composeRule.onNodeWithContentDescription("更多加入选项").performClick()
+            val action = composeRule.onNodeWithTag("detail-read-later-action")
+            action.assertIsEnabled().assertIsSelected()
+            // Another owner already fulfilled the displayed choice. Clicking must not undo it.
+            runBlocking { repository.setReadLater(identity, false) }
+            val before = flow.catalogGeneration
+            action.performClick()
+            composeRule.waitUntil(15_000) { flow.catalogGeneration != before }
+            assertEquals(false, flow.localState.readLater)
+            assertEquals(false, runBlocking { repository.libraryEntry(identity)?.readLater })
+        }
+        composeRule.waitUntil(15_000) { flow.publication?.publicationId == identity.publicationId }
+        assertEquals(false, flow.localState.readLater)
+    }
+
+    @Test fun local_read_later_survives_failed_original_open() {
+        deliver(epub(), Intent.ACTION_VIEW)
+        confirm()
+        val identity = newestBook()
+        runBlocking { application.libraryRepository.setReadLater(identity, true) }
+        val original = File(application.noBackupFilesDir, "publication-originals/books/${identity.publicationId}/original.bin")
+        val moved = File(original.parentFile, "held-original.bin")
+        val flow = ViewModelProvider(composeRule.activity)[LocalBookFlow::class.java]
+        check(original.renameTo(moved))
+        try {
+            awaitMain {
+                val opening = application.localPublications.withTransferPreparation {
+                    val job = flow.open(identity.publicationId)
+                    assertEquals(identity, flow.identity)
+                    assertNull(flow.localState.readLater)
+                    job
+                }
+                opening?.join()
+            }
+            assertNotNull(flow.failure)
+            assertNull(flow.publication)
+            assertEquals(true, flow.localState.readLater)
+        } finally {
+            check(moved.renameTo(original))
+        }
+    }
+
     @Test fun detail_creates_one_local_folder_and_joins_only_on_confirmation() {
         deliver(epub(), Intent.ACTION_VIEW)
         confirm()
@@ -861,7 +917,7 @@ class LocalPublicationProductionJourneyInstrumentedTest {
         assertEquals(null, flow.removeFromLibrary(owner))
         assertEquals(null, flow.rate(4, owner))
         assertEquals(null, flow.tags(listOf("迟到"), owner))
-        assertEquals(null, flow.toggleReadLater(owner))
+        assertEquals(null, flow.setReadLater(true, owner))
         var invoked = false
         assertEquals(null, flow.mutate(DetailMutationOperation.ADD_TO_LIBRARY, owner) { invoked = true })
         assertFalse(invoked)
@@ -1527,10 +1583,13 @@ class LocalPublicationProductionJourneyInstrumentedTest {
         owned += identity
         identity
     }
-    private fun openLatestResult() {
+    private fun clickLatestResult() {
         val tag = "local-book-import-result-${imports.state.results.last().resultId}"
         composeRule.onNode(hasScrollToIndexAction()).performScrollToNode(hasTestTag(tag))
         composeRule.onNodeWithTag(tag).performClick()
+    }
+    private fun openLatestResult() {
+        clickLatestResult()
         try {
             composeRule.waitUntil(15_000) { composeRule.onAllNodes(readingAction).fetchSemanticsNodes().isNotEmpty() }
         } catch (error: Throwable) {

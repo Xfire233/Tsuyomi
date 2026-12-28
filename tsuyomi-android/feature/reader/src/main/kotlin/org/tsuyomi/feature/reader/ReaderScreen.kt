@@ -121,6 +121,7 @@ fun ReaderScreen(
     contentPositionLabel: ((ReaderLocator) -> String?)? = null,
     onRefresh: (() -> Unit)? = null,
     onCancelAdjacent: (() -> Unit)? = null,
+    chapterLoadInFlight: Boolean = false,
 ) {
     val auxiliarySheetState = rememberReaderAuxiliarySheetState(bookIdentity)
     val returnAnchorState = rememberReaderReturnAnchorState(bookIdentity)
@@ -193,7 +194,8 @@ fun ReaderScreen(
             onNavigateLink = onNavigateLink,
             onSelectContent = { target -> if (forum != null) forum.select(target) else onSelectContent(target) },
             onSelectAdjacentContent = onSelectAdjacentContent,
-            chapterNavigationEnabled = !chapterLoading && failure == null && forum?.state?.failure == null && forum?.state?.retired != true,
+            chapterNavigationEnabled = !chapterLoadInFlight && !chapterLoading && failure == null &&
+                forum?.state?.failure == null && forum?.state?.retired != true,
             onCancelAdjacent = forum?.let { binding -> { binding.onAction(ForumReaderAction.Cancel) } } ?: onCancelAdjacent,
             directoryControls = if (forum != null) ({ dismissDirectory -> ForumReaderDirectoryControls(forum, dismissDirectory) }) else null,
             replySetting = if (forum != null && forum.supportsReplySetting) ({ ForumReplySetting(forum) }) else null,

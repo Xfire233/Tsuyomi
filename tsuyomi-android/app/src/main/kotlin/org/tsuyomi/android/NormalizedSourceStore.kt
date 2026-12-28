@@ -199,8 +199,7 @@ internal open class NormalizedSourceStore(context: Context) {
         onAccepted: () -> Unit = {}) {
         val claims = target.claims
         if (claims.isEmpty()) {
-            onAccepted()
-            target.accept()
+            commit { onAccepted(); target.accept() }
         } else {
             files.replaceVerified(emptyMap(), { true }, claims) { publish ->
                 commit { publish(); onAccepted(); target.accept() }

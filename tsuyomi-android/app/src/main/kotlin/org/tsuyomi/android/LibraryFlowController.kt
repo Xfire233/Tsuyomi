@@ -115,9 +115,18 @@ internal class LibraryFlowController private constructor(
     private val hasSavedPresentation: Boolean = false,
 ) {
     private var mirrorSummary: suspend (String) -> LibraryMirrorSummary? = { null }
+    private var mirrorInventoryReady = true
 
-    fun configureMirrorSummaries(provider: suspend (String) -> LibraryMirrorSummary?) {
+    fun configureMirrorSummaries(inventoryReady: Boolean = true, provider: suspend (String) -> LibraryMirrorSummary?) {
         mirrorSummary = provider
+        if (mirrorInventoryReady == inventoryReady) return
+        mirrorInventoryReady = inventoryReady
+        if (!inventoryReady && state.collectionCounts.isNotEmpty()) {
+            val smart = collections.filter { it.kind == CollectionKind.SMART }.mapTo(hashSetOf()) { it.collectionId }
+            if (smart.isNotEmpty()) state = state.copy(collectionCounts = state.collectionCounts - smart)
+        }
+        // Discovery can finish with no installed packages and hence no package-list change.
+        invalidateSources()
     }
 
     fun configureSourceMirrorSnapshots(provider: suspend (String) -> org.tsuyomi.shared.librarydomain.RemoteMirrorSnapshot?) {
@@ -1016,6 +1025,7 @@ internal class LibraryFlowController private constructor(
         journal: LibraryChanges? = null, changedKeys: Set<String> = emptySet(),
     ): Boolean = reloadMutex.withLock {
         val displayRevision = sourceDisplayRevision
+        val inventoryReady = mirrorInventoryReady
         val readRevision = shelfRevision
         val handover = updateApplication?.sourceCredentials?.handoverChanges?.value
         val selectedId = selectedCollectionId
@@ -1051,7 +1061,8 @@ internal class LibraryFlowController private constructor(
                     !((root || folder) && (needsRules || mirrors || members))
                 else -> true
             }) return@withLock true
-        fun current() = displayRevision == sourceDisplayRevision && selectedId == selectedCollectionId && filter == state.filter &&
+        fun current() = displayRevision == sourceDisplayRevision && inventoryReady == mirrorInventoryReady &&
+            selectedId == selectedCollectionId && filter == state.filter &&
             (if (owner == null) readRevision == shelfRevision else owner === subscription && owner.current() && !owner.dirty) &&
             handover == updateApplication?.sourceCredentials?.handoverChanges?.value
         val hasCurrentProjection = when {
@@ -1223,7 +1234,8 @@ internal class LibraryFlowController private constructor(
                     repository.mirrorUpdateBooks(activeMirrorOwners, pending - pinned).associateBy { it.identity }
                 }
             } else updatePresentationBooks
-            val requiresUpdates = changedRules.any { "unresolved_updates" in dependencies[it].orEmpty() } ||
+            val closed = if (inventoryReady) changedRules.intersect(smartIds) else emptySet()
+            val requiresUpdates = closed.any { "unresolved_updates" in dependencies[it].orEmpty() } ||
                 (readSelected && "unresolved_updates" in dependencies[selectedId].orEmpty())
             val sourceIds = if (!requiresUpdates) emptySet() else activeMirrorOwners.keys + if (root) {
                 nextRootEntries.mapNotNull { (it.book.identity as? BookIdentity.Remote)?.sourceId }
@@ -1233,7 +1245,6 @@ internal class LibraryFlowController private constructor(
             val admissions = access?.publish { access.readUpdateAdmissions(sourceIds) }.orEmpty()
             val updateScopes = admissions.mapValues { requireNotNull(it.value.read).scope }
             val counts = if (structure) mutableMapOf<String, Int>() else state.collectionCounts.toMutableMap()
-            val closed = changedRules.intersect(smartIds)
             // Stage provenance with the counts; a superseded read must not change retirement scope.
             val contributors = mutableMapOf<String, SmartSources>()
             val excludedSources = SmartSources()
@@ -2844,13 +2855,6 @@ internal class LibraryFlowController private constructor(
                 val manualTask = if (visibleFolders.any { it.kind == CollectionKind.MANUAL }) {
                     async { repository.manualCollectionCounts() }
                 } else null
-                val smartIds = visibleFolders.filter { it.kind == CollectionKind.SMART }.mapTo(hashSetOf()) { it.collectionId }
-                val smartTask = if (smartIds.isNotEmpty()) {
-                    val deps = smartIds.associateWith { repository.smartRule(it)?.root?.dependencies().orEmpty() }
-                    if (deps.values.none { "unresolved_updates" in it }) {
-                        async { repository.smartCollectionCounts(smartIds, Instant.now(), emptyMap(), emptyMap()) }
-                    } else null
-                } else null
                 val roots = entriesTask.await()
                 val continues = continueTask.await()
                 val mirrorRoots = mirrorRootsTask.await()
@@ -2860,7 +2864,8 @@ internal class LibraryFlowController private constructor(
                 }
                 val prefs = preferencesRepository.migrateLegacyRootPresentation(defaults)
                 val counts = mutableMapOf<String, Int>()
-                counts.recordCollectionCounts(visibleFolders, manualTask?.await(), smartIds, smartTask?.await())
+                // Only the first scoped projection knows which mirror members and updates are visible.
+                counts.recordCollectionCounts(visibleFolders, manualTask?.await(), emptySet(), null)
                 val mirrorShortcuts = mirrorRoots.map { (sourceId, displayName) ->
                     LibraryMirrorShortcut(
                         sourceId = sourceId,

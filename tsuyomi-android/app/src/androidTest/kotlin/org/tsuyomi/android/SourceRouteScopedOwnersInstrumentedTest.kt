@@ -14,6 +14,7 @@ import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.test.ComposeTimeoutException
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.click
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.hasTestTag
@@ -25,6 +26,7 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
@@ -154,15 +156,84 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
     fun back_during_next_chapter_retry_keeps_mounted_and_durable_origin_after_late_body() =
         exerciseHeldReaderNext(back = true, retry = true)
 
+    @Test
+    fun prefetched_next_keeps_one_landing_image_request_and_indicates_wait_over_origin() {
+        val landing = HeldLanding()
+        try {
+            exerciseHeldReaderNext(back = false, landing = landing)
+        } finally {
+            landing.pixels.bitmap.recycle()
+        }
+    }
+
+    @Test
+    fun prefetched_next_uses_admitted_warm_landing_without_waiting_for_observation() = runBlocking(Dispatchers.Main) {
+        val pkg = installFixture()
+        val book = summary(pkg.manifest.sourceId.value, "warm-landing", "Warm landing")
+        val first = SourceChapter("origin", "Origin", "https://www.wenku8.net/origin")
+        val next = SourceChapter("landing", "Landing", "https://www.wenku8.net/landing")
+        val landing = HeldLanding(warm = true)
+        try {
+            controller { FakeSession(directoryResult = { SourceDirectory(book.identity, listOf(first, next)) },
+                chapterResult = { chapter, id ->
+                    val body = readerDocument(id, chapter)
+                    if (chapter == next) body.copy(blocks = listOf(landing.image)) else body
+                }) }.use { flow ->
+                flow.open(pkg)
+                flow.prepareBook(book)
+                flow.prepareChapter(first)
+                flow.configureCoverRepository(SourceCoverCacheState(landing, book.identity.sourceId, pkg.packageSha256, "credential"))
+                val reader = SourceReaderRouteOwner(flow, SavedStateHandle())
+                try {
+                    reader.load()
+                    coroutineScope { reader.preloadAdjacent(this, true, null, null, null, settleDelayMillis = 0L) }
+                    assertTrue(reader.hasCachedResponse(next))
+                    reader.selectAdjacentChapter(next, false)
+                    assertEquals(0, landing.reads.get())
+                    assertSame(landing.pixels, reader.imageStates[landing.image.blockId])
+                    assertEquals(next, flow.selectedChapter)
+                    assertFalse(reader.loading)
+                } finally { reader.dispose() }
+            }
+        } finally { landing.pixels.bitmap.recycle() }
+    }
+
+    private class HeldLanding(private val warm: Boolean = false) : CoverRepository {
+        val image = ReaderBlock.Image("landing-art", ReaderResourceRef.RemoteHttps("https://www.wenku8.net/landing.png"), "Landing")
+        val pixels = CoverUiState.Ready(Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888))
+        val reads = AtomicInteger()
+        val release = CompletableDeferred<Unit>()
+
+        override suspend fun cacheForOffline(request: CoverRequest, commit: suspend (suspend () -> Unit) -> Unit) =
+            error("Reading is not a download")
+        override suspend fun readOffline(request: CoverRequest, admission: () -> Unit): CoverUiState.Ready? =
+            error("Not an offline transition")
+        override fun cached(request: CoverRequest): CoverUiState.Ready? {
+            val reference = request.sourceReference as org.tsuyomi.core.media.api.SourceMediaReference.Chapter
+            reference.admission()
+            assertEquals(reference.chapter.url, request.referrerUrl)
+            assertEquals(image, reference.document.blocks.single())
+            return pixels.takeIf { warm }
+        }
+        override fun observe(request: CoverRequest): Flow<CoverUiState> = flow {
+            check(!warm) { "A warm landing must not wait for observation" }
+            reads.incrementAndGet()
+            release.await()
+            emit(pixels)
+        }
+    }
+
     @OptIn(ExperimentalTestApi::class)
-    private fun exerciseHeldReaderNext(back: Boolean, retry: Boolean = false) {
+    private fun exerciseHeldReaderNext(back: Boolean, retry: Boolean = false, landing: HeldLanding? = null) {
         val pkg = runBlocking { installFixture().also { fixtureInstaller.restoreInstalled() } }
         val book = summary(pkg.manifest.sourceId.value, "held-reader-directory", "Held Reader directory")
         val target = SourceChapter("target", "Cached target chapter", "https://www.wenku8.net/novel/2/200/target.htm")
         val next = SourceChapter("next", "Next chapter from directory", "https://www.wenku8.net/novel/2/200/next.htm")
         val directory = SourceDirectory(book.identity, listOf(target, next))
         val targetDocument = readerDocument(book.identity.remoteBookId, target)
-        val nextDocument = readerDocument(book.identity.remoteBookId, next)
+        val nextDocument = readerDocument(book.identity.remoteBookId, next).let {
+            if (landing == null) it else it.copy(blocks = listOf(landing.image))
+        }
         val directoryEntered = CompletableDeferred<Long>()
         val releaseDirectory = CompletableDeferred<Unit>()
         val nextEntered = CompletableDeferred<Unit>()
@@ -204,8 +275,8 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
                             releaseNext.await()
                             nextReturned.complete(Unit)
                         } else releaseNext.await()
-                    }
-                    readerDocument(remoteBookId, chapter)
+                        nextDocument
+                    } else readerDocument(remoteBookId, chapter)
                 },
             )
         }.use { flow ->
@@ -293,7 +364,36 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
                         runBlocking { library.progress(book.identity)?.locator?.document } == targetDocument.identity
                     }
                     val originId = runOnIdle { requireNotNull(flow.readerSelectionId) }
+                    if (landing != null) {
+                        releaseNext.complete(Unit)
+                        waitUntil(timeoutMillis = 10_000) { runOnUiThread { reader?.hasCachedResponse(next) == true } }
+                        runOnIdle {
+                            flow.configureCoverRepository(SourceCoverCacheState(landing, book.identity.sourceId, pkg.packageSha256, "credential"))
+                        }
+                    }
                     enabledNext.performClick()
+                    if (landing != null) {
+                        waitUntil(timeoutMillis = 10_000) { landing.reads.get() > 0 }
+                        body.assertIsDisplayed()
+                        onNodeWithTag("reader-chapter-loading-indicator").assertIsDisplayed()
+                        val nextButton = onNodeWithTag(nextTag)
+                        nextButton.performTouchInput { click() }
+                        nextButton.assertIsNotEnabled()
+                        onNodeWithTag("reader-chapter-loading-indicator").assertIsDisplayed()
+                        runOnIdle { assertEquals(next, reader?.pendingChapter) }
+                        withContext(Dispatchers.Main.immediate) {
+                            withTimeout(5_000) {
+                                val active = requireNotNull(reader)
+                                active.requestAdjacent(next.chapterId, end = false)
+                                active.load()
+                            }
+                        }
+                        runOnIdle {
+                            assertEquals(1, landing.reads.get())
+                            assertEquals(target, flow.selectedChapter)
+                            assertEquals(originId, flow.readerSelectionId)
+                        }
+                    }
                     // The real route has begun loading the selected target, not merely dispatched the click.
                     waitUntil(timeoutMillis = 10_000) {
                         runOnUiThread { reader?.let { it.loading && it.pendingChapter == next } == true }
@@ -337,15 +437,26 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
                         assertEquals(targetDocument.identity, library.progress(book.identity)?.locator?.document)
                         return@runComposeUiTest
                     }
-                    releaseNext.complete(Unit)
+                    if (landing == null) releaseNext.complete(Unit) else landing.release.complete(Unit)
                     waitUntil(timeoutMillis = 10_000) {
-                        nextBody.isDisplayed() &&
+                        (if (landing == null) nextBody.isDisplayed() else !body.isDisplayed()) &&
                             runBlocking { library.progress(book.identity)?.locator?.document } == nextDocument.identity
                     }
                     val locator = requireNotNull(runBlocking { library.progress(book.identity)?.locator })
                     assertEquals(nextDocument.identity, locator.document)
-                    assertEquals(nextDocument.blocks.single().blockId, locator.blockId)
-                    assertEquals(0, locator.characterOffset)
+                    if (landing == null) {
+                        assertEquals(nextDocument.blocks.single().blockId, locator.blockId)
+                        assertEquals(0, locator.characterOffset)
+                    } else {
+                        assertEquals(landing.image.blockId, locator.blockId)
+                        onNodeWithTag("reader-chapter-loading-indicator").assertDoesNotExist()
+                        runOnIdle {
+                            assertEquals(1, landing.reads.get())
+                            assertSame(landing.pixels, reader?.imageStates?.get(landing.image.blockId))
+                            assertEquals(landing.image.blockId, reader?.restoredLocator?.blockId)
+                            assertNull(reader?.pendingChapter)
+                        }
+                    }
                     runOnIdle {
                         assertEquals(Routes.Reader, nav.currentDestination?.route)
                         assertEquals(next, flow.selectedChapter)
@@ -359,6 +470,7 @@ internal class SourceRouteScopedOwnersInstrumentedTest : SourceFlowInstrumentedT
                 releaseDirectory.complete(Unit)
                 failFirst.complete(Unit)
                 releaseNext.complete(Unit)
+                landing?.release?.complete(Unit)
                 runBlocking(Dispatchers.Main.immediate) { covers.clear(); models.clear() }
             }
         }
