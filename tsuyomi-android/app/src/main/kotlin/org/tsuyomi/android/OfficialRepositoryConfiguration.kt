@@ -51,15 +51,15 @@ internal object OfficialRepositoryConfiguration {
         val fingerprint = packageInfo.publisherFingerprint ?: return false
         return !keys.isRevokedPublisher(keyId, fingerprint) &&
             !keys.isRevokedPackage(packageInfo.packageSha256, keyId, fingerprint) &&
-            keys.resolve(keyId)?.fingerprint == fingerprint && packageTrust.isApproved(packageInfo)
+            keys.resolve(keyId)?.let { it.trust == packageInfo.publisherTrust && it.fingerprint == fingerprint } == true &&
+            packageTrust.isApproved(packageInfo)
     }
 
     fun admission(context: Context): (VerifiedHxpPackage) -> Boolean {
         val application = context.applicationContext as TsuyomiApplication
         val keys = publisherKeys(application.officialRepository, application)
         return { packageInfo ->
-            isTrusted(packageInfo, keys, application.packageTrust) &&
-                (packageInfo.publisherTrust != PublisherTrust.USER_ADDED || application.packageTrust.isApproved(packageInfo)) &&
+            application.installedExtensions.isCurrent(packageInfo) && isTrusted(packageInfo, keys, application.packageTrust) &&
                 File(context.noBackupFilesDir, "extensions/active/${packageInfo.manifest.sourceId.value}.hxp").isFile
         }
     }

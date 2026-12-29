@@ -13,6 +13,9 @@ import androidx.compose.ui.text.Placeholder
 import androidx.compose.ui.text.PlaceholderVerticalAlign
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextIndent
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.unit.TextUnit
@@ -44,6 +47,8 @@ internal class ReaderRichText private constructor(
     val sourceCodePointLength: Int = sourceText.codePointCount(0, sourceText.length),
     private val actionSpanIndices: IntArray = readerActionSpanIndices(spans),
 ) {
+    val hasActions: Boolean get() = actionSpanIndices.isNotEmpty()
+
     fun codePointOffsetAt(displayOffset: Int): Int =
         displayBoundaryToCodePoint[displayOffset.coerceIn(0, displayBoundaryToCodePoint.lastIndex)]
 
@@ -57,6 +62,7 @@ internal class ReaderRichText private constructor(
         (offset < displayBoundaryToCodePoint.last() || offset == sourceCodePointLength && offset == displayBoundaryToCodePoint.last())
 
     fun accessibleText(start: Int, end: Int): String {
+        if (rubies.isEmpty()) return displayText.text.substring(start, end)
         val first = codePointOffsetAt(start)
         val last = codePointOffsetAt(end)
         if (first == last) return ""
@@ -128,6 +134,16 @@ internal class ReaderRichText private constructor(
         displayBoundaryToCodePoint, spans, sourceCodePointLength = sourceCodePointLength, actionSpanIndices = actionSpanIndices,
     )
 
+    fun shapingWindow(start: Int, end: Int): ReaderRichText {
+        if (rubies.isEmpty()) return displayFragment(start, end)
+        val first = rubies.binarySearchBy(start) { it.displayOffset }.let { if (it < 0) -it - 1 else it }
+        val limit = rubies.binarySearchBy(end) { it.displayOffset }.let { if (it < 0) -it - 1 else it }
+        return ReaderRichText(displayText.subSequence(start, end), sourceText,
+            rubies.subList(first, limit).map { it.copy(displayOffset = it.displayOffset - start) },
+            displayBoundaryToCodePoint.copyOfRange(start, end + 1), spans,
+            sourceCodePointLength = sourceCodePointLength, actionSpanIndices = actionSpanIndices)
+    }
+
     fun displayFragment(start: Int, end: Int, measuredRuby: MeasuredReaderRuby? = null,
         ruby: ReaderRuby? = null): ReaderRichText = ReaderRichText(
         displayText.subSequence(start, end), sourceText,
@@ -145,6 +161,16 @@ internal class ReaderRichText private constructor(
 
     companion object {
         fun create(text: String, spans: List<ReaderSpan>): ReaderRichText {
+            if (spans.isEmpty()) {
+                val boundaries = IntArray(text.length + 1)
+                var codePoint = 0
+                for (i in text.indices) {
+                    boundaries[i] = codePoint
+                    if (!text[i].isHighSurrogate() || i == text.lastIndex || !text[i + 1].isLowSurrogate()) codePoint++
+                }
+                boundaries[text.length] = codePoint
+                return ReaderRichText(AnnotatedString(text), text, emptyList(), boundaries, spans, sourceCodePointLength = codePoint)
+            }
             val codePointLength = text.codePointCount(0, text.length)
             val codePointToUtf16 = IntArray(codePointLength + 1)
             var utf16 = 0
@@ -472,7 +498,7 @@ internal fun measureReaderText(
 ): MeasuredReaderText {
     // A consumed hard break belongs to the next page boundary, not an extra empty line
     // in this fragment. Keep the original range for locators and accessible text.
-    val textEnd = if (end < richText.displayText.length && end > start) {
+    val textEnd = if (end > start && (end < richText.displayText.length || richText.codePointOffsetAt(end) < richText.sourceCodePointLength)) {
         when (richText.displayText[end - 1]) {
             '\n' -> end - if (end - start > 1 && richText.displayText[end - 2] == '\r') 2 else 1
             '\r', '\u2028', '\u2029' -> end - 1
@@ -545,11 +571,51 @@ internal data class ReaderLayoutItem(
     val tableCells: List<ReaderRichText>? = null,
     val continuation: Boolean = false,
     val canonical: Boolean = true,
-    val avatar: Boolean = false,
+    val avatar: ReaderBlock.Image? = null,
     val postGroup: ReaderBlock.Post? = null,
     val postGroupEnd: Boolean = false,
     val signature: Boolean = false,
-)
+) {
+    val postHeader: Boolean get() = kind == ReaderLayoutItemKind.POST_HEADER && !signature
+    val image: ReaderBlock.Image? get() = avatar ?: block as? ReaderBlock.Image
+    val cardInset: Dp get() = if (postGroup != null) 8.dp else 0.dp
+    val bottomInset: Dp get() = if (postGroupEnd) cardInset else 0.dp
+    val headerHeight: Dp get() = if (postHeader) 48.dp else 0.dp
+    val avatarLane: Dp get() = if (avatar != null) 40.dp else 0.dp
+    val replyTarget: String? get() = if (postHeader) (block as ReaderBlock.Post).replyToPostId else null
+    val replyLane: Dp get() = if (replyTarget != null) 88.dp else 0.dp
+    val postGroupSummary: String? by lazy(LazyThreadSafetyMode.NONE) {
+        postGroup?.let { group ->
+            buildString {
+                append(group.authorName ?: group.authorId ?: "#${group.postId}")
+                group.floor?.let { append(" · $it 楼") }
+            }
+        }
+    }
+
+    fun spacingBefore(first: Boolean, paragraphSpacing: Dp): Dp = when {
+        first || continuation -> 0.dp
+        postGroup == null -> paragraphSpacing
+        postHeader -> 8.dp
+        else -> minOf(4.dp, paragraphSpacing)
+    }
+
+    fun contentWidth(widthPx: Int, density: Density): Int = with(density) {
+        (widthPx - cardInset.roundToPx() * 2 - avatarLane.roundToPx() - replyLane.roundToPx()).coerceAtLeast(1)
+    }
+
+    fun textStyle(body: TextStyle, heading: TextStyle): TextStyle = when {
+        kind == ReaderLayoutItemKind.POST_HEADER -> body.copy(fontSize = 14.sp, lineHeight = 19.sp,
+            fontWeight = if (signature) FontWeight.Medium else FontWeight.Normal,
+            letterSpacing = 0.sp, textAlign = TextAlign.Start, textIndent = TextIndent.None)
+        signature -> body.copy(fontSize = body.fontSize * 0.85f, lineHeight = body.lineHeight * 0.85f, textIndent = TextIndent.None)
+        kind == ReaderLayoutItemKind.NOTE_HEADER -> body.copy(fontWeight = FontWeight.SemiBold)
+        block is ReaderBlock.Heading -> heading
+        block is ReaderBlock.Paragraph && block.preformatted -> body.copy(fontFamily = FontFamily.Monospace)
+        block is ReaderBlock.Quote -> body.copy(textIndent = TextIndent.None)
+        else -> body
+    }
+}
 
 internal fun readerListMarkerWidthPx(item: ReaderLayoutItem, style: TextStyle, measurer: TextMeasurer, density: Density): Int {
     val marker = item.listMarker ?: return 0
@@ -568,33 +634,31 @@ internal fun readerTableColumnWidthPx(item: ReaderLayoutItem, widthPx: Int, styl
 internal fun prepareReaderRubyItems(items: List<ReaderLayoutItem>, bodyStyle: TextStyle, headingStyle: TextStyle,
     measurer: TextMeasurer, density: Density, widthPx: Int, heightPx: Int): List<ReaderLayoutItem> = buildList {
     for (item in items) {
+        val availableWidth = item.contentWidth(widthPx, density)
+        val availableHeight = heightPx - with(density) { item.bottomInset.roundToPx() }
         if (item.kind == ReaderLayoutItemKind.TABLE_ROW && item.tableCells.orEmpty().any { it.rubies.isNotEmpty() }) {
             val row = (item.block as ReaderBlock.Table).rows[requireNotNull(item.tableRowIndex)]
             val padding = with(density) { 4.dp.roundToPx() }
-            val width = (readerTableColumnWidthPx(item, widthPx, bodyStyle, density) - padding * 2).coerceAtLeast(1)
+            val width = (readerTableColumnWidthPx(item, availableWidth, bodyStyle, density) - padding * 2).coerceAtLeast(1)
             val cells = item.tableCells.orEmpty().mapIndexed { index, cell ->
                 readerRubyFragments(cell, bodyStyle.copy(fontWeight = if (row.cells[index].header) FontWeight.SemiBold else bodyStyle.fontWeight),
-                    measurer, width, (heightPx - padding * 2).coerceAtLeast(1))
+                    measurer, width, (availableHeight - padding * 2).coerceAtLeast(1))
             }
             val fragmentCount = cells.maxOf { it.size }
             repeat(fragmentCount) { part ->
-                add(item.copy(key = if (part == 0) item.key else "${item.key}:ruby:$part", continuation = part > 0,
+                add(item.copy(key = if (part == 0) item.key else "${item.key}:ruby:$part", continuation = item.continuation || part > 0,
                     postGroupEnd = item.postGroupEnd && part == fragmentCount - 1,
                     tableCells = cells.mapIndexed { index, fragments -> fragments.getOrNull(part)
                         ?: item.tableCells!![index].let { it.displayFragment(it.displayText.length, it.displayText.length) } }))
             }
         } else if (item.richText?.rubies?.isNotEmpty() == true) {
-            val style = when (val block = item.block) {
-                is ReaderBlock.Heading -> headingStyle
-                is ReaderBlock.Paragraph -> if (block.preformatted) bodyStyle.copy(fontFamily = FontFamily.Monospace) else bodyStyle
-                else -> bodyStyle
-            }
-            val quotePadding = if (item.block is ReaderBlock.Quote) with(density) { 16.dp.roundToPx() } else 0
-            val width = (widthPx - quotePadding - readerListMarkerWidthPx(item, style, measurer, density)).coerceAtLeast(1)
-            val fragments = readerRubyFragments(item.richText, style, measurer, width, (heightPx - quotePadding).coerceAtLeast(1))
+            val style = item.textStyle(bodyStyle, headingStyle)
+            val quotePadding = if (item.block is ReaderBlock.Quote) with(density) { 8.dp.roundToPx() * 2 } else 0
+            val width = (availableWidth - quotePadding - readerListMarkerWidthPx(item, style, measurer, density)).coerceAtLeast(1)
+            val fragments = readerRubyFragments(item.richText, style, measurer, width, (availableHeight - quotePadding).coerceAtLeast(1))
             fragments.forEachIndexed { part, richText ->
                 add(item.copy(key = if (part == 0) item.key else "${item.key}:ruby:$part", richText = richText,
-                    continuation = part > 0, postGroupEnd = item.postGroupEnd && part == fragments.lastIndex))
+                    continuation = item.continuation || part > 0, postGroupEnd = item.postGroupEnd && part == fragments.lastIndex))
             }
         } else add(item)
     }
@@ -606,13 +670,15 @@ internal fun readerLayoutItems(
     postPresentation: List<ForumPostPresentation> = emptyList(),
     avatarLabel: String = "",
     signatureLabel: String = "",
-): List<ReaderLayoutItem> = ReaderLayoutItemBuilder(showPostHeaders, postPresentation, avatarLabel, signatureLabel).build(blocks)
+    replyPostIds: Set<String>? = null,
+): List<ReaderLayoutItem> = ReaderLayoutItemBuilder(showPostHeaders, postPresentation, avatarLabel, signatureLabel, replyPostIds).build(blocks)
 
 private class ReaderLayoutItemBuilder(
     private val showPostHeaders: Boolean,
     postPresentation: List<ForumPostPresentation>,
     private val avatarLabel: String,
     private val signatureLabel: String,
+    private val replyPostIds: Set<String>?,
 ) {
     private val presentation = postPresentation.associateBy { it.postId }
     private val items = ArrayList<ReaderLayoutItem>()
@@ -668,36 +734,36 @@ private class ReaderLayoutItemBuilder(
             }
             is ReaderBlock.Post -> {
                 val groupStart = items.size
-                if (showPostHeaders) {
-                    val metadata = buildList {
-                        add(block.authorName ?: block.authorId ?: "#${block.postId}")
-                        block.floor?.let { add("$it 楼") }
-                        block.createdAt?.let { add(formatReaderPostTimestamp(it)) }
-                        block.replyToPostId?.let { add("回复 $it") }
-                    }.joinToString(" · ")
+                // Only the admitted projection knows which owner/translator posts are story prose.
+                val card = replyPostIds?.contains(block.postId) ?: showPostHeaders
+                val decoration = if (card || showPostHeaders) presentation[block.postId] else null
+                if (card || showPostHeaders) {
+                    val author = block.authorName ?: block.authorId ?: "#${block.postId}"
+                    val metadata = buildString {
+                        append(author)
+                        block.floor?.let { append("  ·  $it 楼") }
+                        block.createdAt?.let { append('\n').append(formatReaderPostTimestamp(it)) }
+                    }
+                    val spans = buildList {
+                        val authorEnd = author.codePointCount(0, author.length)
+                        if (authorEnd > 0) add(ReaderSpan(0, authorEnd, ReaderInlineKind.Strong))
+                    }
                     items += ReaderLayoutItem(
                         key = "${block.blockId}:post-header",
                         rootBlockIndex = rootBlockIndex,
                         block = block,
                         rootCodePointStart = rootCodePointStart,
                         kind = ReaderLayoutItemKind.POST_HEADER,
-                        richText = ReaderRichText.create(metadata, emptyList()),
+                        richText = ReaderRichText.create(metadata, spans),
+                        avatar = decoration?.avatarUrl?.let { url ->
+                            ReaderBlock.Image(forumDecorationImageId(block.postId),
+                                ReaderResourceRef.RemoteHttps(url, decoration.avatarPurpose), altText = "$avatarLabel · $author")
+                        },
                         canonical = false,
                     )
                 }
-                val decoration = presentation[block.postId]
-                val avatarUrl = decoration?.avatarUrl
-                if (showPostHeaders && avatarUrl != null) {
-                    val image = ReaderBlock.Image(forumDecorationImageId(block.postId),
-                        ReaderResourceRef.RemoteHttps(avatarUrl, decoration.avatarPurpose),
-                        altText = "$avatarLabel · ${block.authorName ?: block.authorId ?: block.postId}")
-                    items += ReaderLayoutItem("${block.blockId}:avatar", rootBlockIndex, image, rootCodePointStart,
-                        ReaderLayoutItemKind.CONTENT, null, canonical = false, avatar = true)
-                }
-                addNestedBlocks(block.blocks, rootBlockIndex, rootCodePointStart, listDepth)
-                if (showPostHeaders && !decoration?.signature.isNullOrEmpty()) {
-                    val text = block.canonicalAnchorText()
-                    val end = rootCodePointStart + text.codePointCount(0, text.length)
+                val end = addNestedBlocks(block.blocks, rootBlockIndex, rootCodePointStart, listDepth)
+                if (!decoration?.signature.isNullOrEmpty()) {
                     items += ReaderLayoutItem("${block.blockId}:signature-header", rootBlockIndex, block, end,
                         ReaderLayoutItemKind.POST_HEADER, ReaderRichText.create(signatureLabel, emptyList()), canonical = false, signature = true)
                     val first = items.size
@@ -710,7 +776,7 @@ private class ReaderLayoutItemBuilder(
                             rootCodePointStart = end, canonical = false, signature = true)
                     }
                 }
-                if (showPostHeaders) {
+                if (card) {
                     for (index in groupStart until items.size) {
                         items[index] = items[index].copy(postGroup = block, postGroupEnd = index == items.lastIndex)
                     }
@@ -736,14 +802,19 @@ private class ReaderLayoutItemBuilder(
                         (row.cells.size - 1).coerceAtLeast(0)
                 }
             }
-            else -> items += ReaderLayoutItem(
-                key = block.blockId,
-                rootBlockIndex = rootBlockIndex,
-                block = block,
-                rootCodePointStart = rootCodePointStart,
-                kind = ReaderLayoutItemKind.CONTENT,
-                richText = block.readerRichText(),
-            )
+            else -> {
+                val item = ReaderLayoutItem(
+                    key = block.blockId,
+                    rootBlockIndex = rootBlockIndex,
+                    block = block,
+                    rootCodePointStart = rootCodePointStart,
+                    kind = ReaderLayoutItemKind.CONTENT,
+                    richText = block.readerRichText(),
+                )
+                if (item.richText != null && (item.richText.displayText.length > TEXT_WINDOW || item.richText.rubies.size > 64)) {
+                    splitParagraph(item)
+                } else items += item
+            }
         }
     }
 
@@ -752,7 +823,7 @@ private class ReaderLayoutItemBuilder(
         rootBlockIndex: Int,
         rootCodePointStart: Int,
         listDepth: Int,
-    ) {
+    ): Int {
         var contentOffset = rootCodePointStart
         children.forEachIndexed { index, child ->
             if (index > 0) contentOffset++
@@ -760,8 +831,45 @@ private class ReaderLayoutItemBuilder(
             val childText = child.canonicalAnchorText()
             contentOffset += childText.codePointCount(0, childText.length)
         }
+        return contentOffset
+    }
+
+    // Prefer hard breaks, otherwise a legal Unicode line boundary with intact shaping
+    // clusters. Never cut through a grapheme, joining run or nonbreaking token.
+    private fun splitParagraph(item: ReaderLayoutItem) {
+        val text = requireNotNull(item.richText)
+        val source = text.displayText.text
+        val breaks by lazy(LazyThreadSafetyMode.NONE) {
+            java.text.BreakIterator.getLineInstance(java.util.Locale.ROOT).apply { setText(source) }
+        }
+        var start = 0
+        while (start < source.length) {
+            // Each ruby occupies one indivisible display placeholder, regardless of source length.
+            val rubyLimit = if (text.rubies.isEmpty()) source.length else {
+                val rubyIndex = text.rubies.binarySearchBy(start) { it.displayOffset }.let { if (it < 0) -it - 1 else it }
+                text.rubies.getOrNull(rubyIndex + 64)?.displayOffset ?: source.length
+            }
+            val limit = minOf(start + TEXT_WINDOW, rubyLimit, source.length)
+            val end = if (limit == source.length) limit else {
+                var hard = limit - 1
+                while (hard >= start && source[hard] != '\n') hard--
+                if (hard >= start) hard + 1 else {
+                    val before = breaks.preceding(limit + 1)
+                    if (before > start) before else breaks.following(start).takeIf { it > start } ?: source.length
+                }
+            }
+            if (start == 0 && end == source.length) {
+                items += item
+                return
+            }
+            items += item.copy(key = if (start == 0) item.key else "${item.key}:part:$start",
+                richText = text.shapingWindow(start, end), continuation = start > 0)
+            start = end
+        }
     }
 }
+
+private const val TEXT_WINDOW = 8192
 
 private fun ReaderBlock.readerRichText(): ReaderRichText? = when (this) {
     is ReaderBlock.Paragraph -> ReaderRichText.create(text, spans)

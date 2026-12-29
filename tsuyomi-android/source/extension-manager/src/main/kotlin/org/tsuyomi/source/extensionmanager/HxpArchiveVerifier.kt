@@ -21,8 +21,8 @@ import org.erdtman.jcs.JsonCanonicalizer
 
 class HxpArchiveVerifier(
     private val publisherKeys: PublisherKeyResolver,
-    private val hostApiVersion: SemanticVersion = SUPPORTED_HOST_API_VERSION,
-    private val limits: HxpArchiveLimits = HxpArchiveLimits(),
+    internal val hostApiVersion: SemanticVersion = SUPPORTED_HOST_API_VERSION,
+    internal val limits: HxpArchiveLimits = HxpArchiveLimits(),
 ) {
     fun verify(file: File): VerifiedHxpPackage {
         if (!file.isFile || file.length() !in 1..limits.maxArchiveBytes) {
@@ -103,6 +103,16 @@ class HxpArchiveVerifier(
             if (error is HxpVerificationException) throw error
             fail(HxpVerificationError.INVALID_ARCHIVE_ENTRY)
         }
+    }
+
+    /** Re-evaluate mutable publisher provenance and revocation, never an execution grant. */
+    internal fun matchesCurrentPublisher(verified: VerifiedHxpPackage): Boolean {
+        val keyId = verified.manifest.publisherKeyId
+            ?: return !publisherKeys.isGloballyRevokedPackage(verified.packageSha256)
+        val key = publisherKeys.resolve(keyId) ?: return false
+        return key.trust == verified.publisherTrust && key.fingerprint == verified.publisherFingerprint &&
+            !publisherKeys.isRevokedPublisher(keyId, key.fingerprint) &&
+            !publisherKeys.isRevokedPackage(verified.packageSha256, keyId, key.fingerprint)
     }
 
     /** Re-verifies an already prepared archive against the resolver's current revocation snapshot. */
@@ -217,7 +227,7 @@ class HxpArchiveVerifier(
             val signature = entries[SIGNATURE] ?: fail(HxpVerificationError.MISSING_REQUIRED_FILE)
             if (signature.size != 64) fail(HxpVerificationError.INVALID_SIGNATURE)
             val publisher = publisherKeys.resolve(manifest.publisherKeyId)
-                ?: fail(HxpVerificationError.UNKNOWN_PUBLISHER)
+                ?: throw HxpVerificationException(HxpVerificationError.UNKNOWN_PUBLISHER, manifest.publisherKeyId)
             if (publisherKeys.isRevokedPublisher(manifest.publisherKeyId, publisher.fingerprint)) {
                 fail(HxpVerificationError.REVOKED_PUBLISHER)
             }

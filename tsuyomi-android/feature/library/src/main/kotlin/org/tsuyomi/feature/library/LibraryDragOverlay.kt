@@ -24,6 +24,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -68,20 +69,22 @@ internal fun LibraryDragVisualOverlay(
                 val previewSize = dragPreviewSize(active, layout)
 
                 val density = LocalDensity.current
-                val host = coordinator.hostTopLeft()
+
                 val previewWidthPx = with(density) { previewSize.width.toPx() }
                 val previewHeightPx = with(density) { previewSize.height.toPx() }
-                val pointer = coordinator.ghostPositionInWindow
-                val x = pointer.x - host.x - previewWidthPx / 2f
-                val y = pointer.y - host.y - previewHeightPx * 0.34f
                 Box(
-                    modifier = Modifier.offset { IntOffset(x.roundToInt(), y.roundToInt()) }
+                    modifier = Modifier.offset {
+                        val point = (coordinator.pointerInWindow ?: return@offset IntOffset.Zero) - coordinator.hostOrigin
+                        IntOffset((point.x - previewWidthPx / 2f).roundToInt(), (point.y - previewHeightPx * 0.34f).roundToInt())
+                    }
                         .testTag("library-drag-preview")
                         .graphicsLayer { alpha = 0.94f },
                 ) {
                     when (active) {
                         is LibraryDragPayload.Books -> {
-                            val activeEntries = entries.filter { it.book.identity in active.identities }
+                            val activeEntries = remember(entries, active) {
+                                entries.filter { it.book.identity in active.identities }
+                            }
                             LibraryBookDragPreview(activeEntries, layout, coverState)
                         }
                         is LibraryDragPayload.Shortcut -> RootNodeDragPreview(active.id)

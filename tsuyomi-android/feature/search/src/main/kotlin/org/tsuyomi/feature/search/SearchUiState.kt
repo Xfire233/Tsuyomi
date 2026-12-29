@@ -63,6 +63,7 @@ enum class SearchFeedbackTarget { SUBMIT, QUERY, SCOPE_AND_CONDITIONS }
 
 enum class SearchSubmitReason(val message: String, val target: SearchFeedbackTarget) {
     EMPTY_QUERY("请输入查询内容", SearchFeedbackTarget.SUBMIT),
+    DISCOVERING("正在读取来源信息", SearchFeedbackTarget.SUBMIT),
     IN_FLIGHT("相同查询正在执行", SearchFeedbackTarget.SUBMIT),
     ALREADY_SEARCHED("当前条件已搜索；请修改条件或使用恢复操作", SearchFeedbackTarget.SUBMIT),
     INVALID_TEXT("查询内容过长或包含无效字符", SearchFeedbackTarget.QUERY),
@@ -91,6 +92,7 @@ data class SearchUiState(
     val statusMessage: String? = null,
     val historyIssue: SearchHistoryIssue? = null,
     val resultSetId: String? = null,
+    val sourcesLoading: Boolean = false,
 )
 
 /** Every semantic action reaches the single host owner; opening a form never starts transport. */

@@ -4,7 +4,13 @@
  */
 package org.tsuyomi.source.extensionmanager
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.*
 import org.junit.Assert.*
 import org.junit.Test
@@ -35,6 +41,51 @@ class SourceHomeTraversalTest {
         val other = Harness(pkg = h.pkg)
         assertThrows(SourceProjectionException::class.java) { runBlocking { other.execution.beginHome(other.lease, selected, continuation) } }
     }
+    @Test fun resumedAppendWaitsForCancelledPageCleanupAndUsesOnlyNewAdmission() = runBlocking {
+        withTimeout(5000) {
+            for (exhaust in listOf(false, true)) {
+                val h = Harness()
+                val traversal = h.execution.beginHome(h.lease, emptyMap())
+                h.execution.home(traversal)
+                val position = h.execution.homeContinuation(traversal)
+                val entered = CompletableDeferred<Unit>()
+                val releasing = CompletableDeferred<Unit>()
+                val release = CompletableDeferred<Unit>()
+                h.onRequest = {
+                    entered.complete(Unit)
+                    try { release.await() } finally {
+                        withContext(NonCancellable) {
+                            releasing.complete(Unit)
+                            release.await()
+                            if (exhaust) position.retryBudget.charge(position.retryBudget.remainingMillis() * 1_000_000L)
+                        }
+                    }
+                }
+                val old = async { h.execution.home(traversal) }
+                try {
+                    entered.await()
+                    old.cancel()
+                    releasing.await()
+                    h.onRequest = null
+                    h.visit++
+                    val resumed = h.execution.beginHome(h.captured(), emptyMap(), position)
+                    val waiting = async(start = CoroutineStart.UNDISPATCHED) {
+                        try { assertTrue(h.execution.home(resumed).complete); null }
+                        catch (error: SourceProjectionException) { error.code }
+                    }
+                    assertFalse(waiting.isCompleted)
+                    assertEquals(2, h.builders)
+                    release.complete(Unit)
+                    assertEquals(if (exhaust) SourceFailureCodeV1.CAPPED else null, waiting.await())
+                    val pages = if (exhaust) listOf("1", "2") else listOf("1", "2", "2")
+                    assertEquals(pages, h.urls.map { it.substringAfterLast("page=") })
+                    val refused = runCatching { h.execution.beginHome(h.lease, emptyMap(), position) }.exceptionOrNull()
+                    assertEquals(SourceFailureCodeV1.CANCELLED, (refused as SourceProjectionException).code)
+                } finally { release.complete(Unit) }
+            }
+        }
+    }
+
     @Test fun retirementBeforeReadPreventsProducerAndTransport() = runBlocking {
         val h = Harness(); val traversal = h.execution.beginHome(h.lease, emptyMap()); h.live = false
         assertThrows(SourceProjectionException::class.java) { runBlocking { h.execution.home(traversal) } }
@@ -73,6 +124,8 @@ class SourceHomeTraversalTest {
     private class Harness(val post: Boolean = false, val pkg: VerifiedHxpPackage = projectionPackage()) {
         var live = true; var challenge = false; var duplicate = false; var builders = 0
         val urls = mutableListOf<String>()
+        var visit = 0
+        var onRequest: (suspend () -> Unit)? = null
         val lease = captured()
         private val origin = HttpsOrigin("https://source.example")
         private fun literal(value: String) = SourcePolicyValue.Literal(value)
@@ -111,10 +164,14 @@ class SourceHomeTraversalTest {
                         "selectedFilters" to selected, "sections" to JsonArray(emptyList()), "features" to JsonArray(emptyList()),
                         "tagReferences" to JsonArray(emptyList()), "nextCursor" to if (complete) JsonNull else JsonPrimitive("next"), "complete" to JsonPrimitive(complete)))
                 }
-            }, { captured, request, context, _ -> captured.admission(); assertEquals(request, requireNotNull(context).request); urls.add(request.url); projectionResponse(request.url) },
+            }, { captured, request, context, _ ->
+                captured.admission(); assertEquals(request, requireNotNull(context).request); urls.add(request.url)
+                onRequest?.invoke()
+                projectionResponse(request.url)
+            },
             { error("No credential favorite custody required for Home") })
-        fun captured(revision: Long = 1) = SourceReadLease(projectionSource, pkg.packageSha256, requireNotNull(pkg.effectiveGrantFingerprint), revision, 1, "authority") {
-            if (!live) throw SourceProjectionException(SourceFailureCodeV1.CANCELLED)
+        fun captured(revision: Long = 1, foreground: Int = visit) = SourceReadLease(projectionSource, pkg.packageSha256, requireNotNull(pkg.effectiveGrantFingerprint), revision, 1, "authority") {
+            if (!live || foreground != visit) throw SourceProjectionException(SourceFailureCodeV1.CANCELLED)
         }
         suspend fun approve(verification: SourceReadVerification) {
             val grant = requireNotNull(pkg.effectiveGrantFingerprint)

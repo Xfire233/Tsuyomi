@@ -678,7 +678,7 @@ private fun cachePath(binding: StoredPublicationResourceBinding, uri: URI): Stri
 
 private fun sha256Hex(value: String): String {
     val digest = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(StandardCharsets.UTF_8))
-    return digest.joinToString("") { byte -> "%02x".format(Locale.ROOT, byte.toInt() and 0xff) }
+    return digest.toHexString()
 }
 
 private fun validateInertRaster(bytes: ByteArray, mimeType: String): Boolean = when (mimeType) {

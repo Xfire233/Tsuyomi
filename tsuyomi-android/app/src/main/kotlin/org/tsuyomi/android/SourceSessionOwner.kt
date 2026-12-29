@@ -46,6 +46,7 @@ internal interface SourceFlowSession : Closeable {
     /** Saved-content ownership only; never interchangeable with ownerGeneration or request admission. */
     val durableOwner: String? get() = null
     suspend fun closeAndAwait() = close()
+    fun prewarmRuntime(scope: kotlinx.coroutines.CoroutineScope) {}
     suspend fun searchDescriptor(): org.tsuyomi.shared.sourcecontract.SourceSearchDescriptor? = null
     suspend fun home(
         selectedFilters: Map<String, String>,
@@ -85,7 +86,8 @@ internal interface SourceFlowSession : Closeable {
         snapshot: CapturedVerifiedPage,
         admission: (suspend () -> Unit)? = null,
     ): ReaderDocument = error("Verified-page chapter is unavailable")
-    suspend fun chapter(chapter: SourceChapter, remoteBookId: String, offlineOnly: Boolean = false, admission: (suspend () -> Unit)? = null): ReaderDocument
+    suspend fun chapter(chapter: SourceChapter, remoteBookId: String, offlineOnly: Boolean = false,
+        admission: (suspend () -> Unit)? = null, onSubmitted: (() -> Unit)? = null): ReaderDocument
     suspend fun listRemoteLibrary(cursor: String?, admission: (suspend () -> Unit)? = null): RemoteLibraryPage
     suspend fun addRemoteLibrary(remoteBookId: String, directActionToken: String): RemoteLibraryAddResult
     suspend fun removeRemoteLibrary(remoteBookId: String, directActionToken: String): RemoteLibraryRemoveResult
@@ -110,6 +112,7 @@ internal class ExtensionSourceFlowSession(
     override fun rebindPromotedRevision(previousRevision: String, promotedRevision: String) {
         storageRevision.compareAndSet(previousRevision, promotedRevision)
     }
+    override fun prewarmRuntime(scope: kotlinx.coroutines.CoroutineScope) = delegate.prewarmRuntime(scope)
     override suspend fun searchDescriptor() = delegate.searchDescriptor()
     override suspend fun home(selectedFilters: Map<String, String>, cursor: String?, offlineOnly: Boolean, admission: (suspend () -> Unit)?) =
         delegate.home(selectedFilters, cursor, offlineOnly, admission)
@@ -141,8 +144,9 @@ internal class ExtensionSourceFlowSession(
     ) = verifiedPageClient(snapshot).useAndAwait { client ->
         client.chapter(chapter, remoteBookId, offlineOnly = false, admission = admission)
     }
-    override suspend fun chapter(chapter: SourceChapter, remoteBookId: String, offlineOnly: Boolean, admission: (suspend () -> Unit)?) =
-        nativeProjection { delegate.chapter(chapter, remoteBookId, offlineOnly, admission) }
+    override suspend fun chapter(chapter: SourceChapter, remoteBookId: String, offlineOnly: Boolean,
+        admission: (suspend () -> Unit)?, onSubmitted: (() -> Unit)?) =
+        nativeProjection { delegate.chapter(chapter, remoteBookId, offlineOnly, admission, onSubmitted) }
     override suspend fun listRemoteLibrary(cursor: String?, admission: (suspend () -> Unit)?) = delegate.listRemoteLibrary(cursor, admission)
     override suspend fun addRemoteLibrary(remoteBookId: String, directActionToken: String) =
         delegate.addRemoteLibrary(remoteBookId, directActionToken)
@@ -183,6 +187,8 @@ internal fun SourceException.nativeReadVerification(): org.tsuyomi.source.extens
 internal data class ActiveSourceSession(
     val packageInfo: VerifiedHxpPackage,
     val ownerGeneration: Long,
+    // Only Home continuation identity survives a foreground handoff.
+    val readGeneration: Long = ownerGeneration,
 )
 internal enum class SourceSessionOpenResult {
     ALREADY_OPEN,
@@ -215,12 +221,28 @@ private sealed interface SourceOpenRequest {
     ) : SourceOpenRequest
 }
 
+internal class ParkedSourceHome(
+    val modern: ModernSourceController.ParkedHome? = null,
+    val legacy: SourceHomeController.ParkedHome? = null,
+    val partition: SourceFlowController.HomeCachePartition? = null,
+) {
+    val cost = (modern?.cost ?: 0) + (legacy?.cost ?: 0)
+}
+
+internal class ParkedSourceSession(
+    val active: ActiveSourceSession,
+    val client: SourceFlowSession,
+    val home: ParkedSourceHome,
+)
+
 internal class PreparedSourceSession internal constructor(
     internal val owner: SourceSessionOwner,
     internal val packageInfo: VerifiedHxpPackage,
     internal val expectedPackageSha256: String?,
     internal val expectedGeneration: Long,
     internal val client: SourceFlowSession,
+    // A borrowed client belongs to the parked map until the successful commit, never to this handle.
+    internal val borrowed: ParkedSourceSession? = null,
 ) {
     internal var consumed = false
 }
@@ -241,6 +263,16 @@ internal class SourceSessionOwner(
     private var requestedPackageSha256: String? = null
     private val preparedSessions = mutableSetOf<PreparedSourceSession>()
     private val preparingSources = mutableMapOf<Any, String>()
+    private var readGeneration = 0L
+    private val parked = linkedMapOf<String, ParkedSourceSession>()
+
+    fun trimParkedHomes(sourceId: String? = null) {
+        val removed = synchronized(lock) {
+            if (sourceId == null) parked.values.toList().also { parked.clear() }
+            else listOfNotNull(parked.remove(sourceId))
+        }
+        removed.forEach { it.client.close() }
+    }
 
     suspend fun open(
         packageInfo: VerifiedHxpPackage,
@@ -295,6 +327,7 @@ internal class SourceSessionOwner(
             when (request) {
                 is SourceOpenRequest.Unavailable -> {
                     request.invalidated?.completion?.complete(PendingOpenOutcome.UNAVAILABLE)
+                    trimParkedHomes(packageInfo.manifest.sourceId.value)
                     request.previousClient?.close()
                     discardStalePreparations()
                     return SourceSessionOpenResult.UNAVAILABLE
@@ -305,6 +338,7 @@ internal class SourceSessionOwner(
                 }
                 is SourceOpenRequest.Start -> {
                     request.superseded?.completion?.complete(PendingOpenOutcome.SUPERSEDED)
+                    trimParkedHomes(packageInfo.manifest.sourceId.value)
                     request.previousClient?.close()
                     discardStalePreparations()
                     if (request.packageChanged) {
@@ -341,6 +375,7 @@ internal class SourceSessionOwner(
                                     PendingOpenOutcome.UNAVAILABLE
                                 }
                                 else -> {
+                                    readGeneration = openGeneration
                                     client = openedClient
                                     activePackage = packageInfo
                                     statePackageSha256 = packageInfo.packageSha256
@@ -427,71 +462,91 @@ internal class SourceSessionOwner(
             true
         }
 
-    suspend fun prepare(packageInfo: VerifiedHxpPackage): PreparedSourceSession? {
+    suspend fun prepare(
+        packageInfo: VerifiedHxpPackage,
+        canResume: suspend (ParkedSourceSession) -> Boolean = { false },
+    ): PreparedSourceSession? {
         if (!isPackageTrusted(packageInfo)) return null
         val preparation = Any()
-        val (expectedPackageSha256, expectedGeneration) = synchronized(lock) {
+        val id = packageInfo.manifest.sourceId.value
+        val (expectedPackageSha256, expectedGeneration, candidate) = synchronized(lock) {
             checkOpen()
-            preparingSources[preparation] = packageInfo.manifest.sourceId.value
-            activePackage?.packageSha256 to openGeneration
+            preparingSources[preparation] = id
+            Triple(activePackage?.packageSha256, openGeneration, parked[id])
         }
         try {
-            val preparedClient = openSession(packageInfo)
-            if (!preparedClient.hasCurrentHandover) { preparedClient.closeAndAwait(); return null }
+            val borrowed = candidate?.takeIf {
+                val old = it.active.packageInfo
+                isPackageTrusted(old) && old.packageSha256 == packageInfo.packageSha256 &&
+                    old.publisherFingerprint == packageInfo.publisherFingerprint &&
+                    old.effectiveGrantFingerprint == packageInfo.effectiveGrantFingerprint && it.client.hasCurrentHandover && canResume(it)
+            }
+            if (candidate != null && borrowed == null && synchronized(lock) { parked.remove(id, candidate) }) {
+                candidate.client.close()
+            }
+            val preparedClient = borrowed?.client ?: openSession(packageInfo)
+            var registered = false
             try {
                 currentCoroutineContext().ensureActive()
-            } catch (cancelled: CancellationException) {
-                preparedClient.closeAndAwait()
-                throw cancelled
+                if (!preparedClient.hasCurrentHandover) return null
+                val prepared = PreparedSourceSession(this, packageInfo, expectedPackageSha256, expectedGeneration, preparedClient, borrowed)
+                registered = synchronized(lock) {
+                    if (closed || preparation !in preparingSources || openGeneration != expectedGeneration ||
+                        activePackage?.packageSha256 != expectedPackageSha256 || !isPackageTrusted(packageInfo) ||
+                        borrowed != null && parked[id] !== borrowed) false
+                    else preparedSessions.add(prepared)
+                }
+                return prepared.takeIf { registered }
+            } finally {
+                if (!registered && borrowed == null) preparedClient.closeAndAwait()
             }
-            val prepared = PreparedSourceSession(
-                owner = this,
-                packageInfo = packageInfo,
-                expectedPackageSha256 = expectedPackageSha256,
-                expectedGeneration = expectedGeneration,
-                client = preparedClient,
-            )
-            val registered = synchronized(lock) {
-                if (closed || preparation !in preparingSources || openGeneration != expectedGeneration ||
-                    activePackage?.packageSha256 != expectedPackageSha256 || !isPackageTrusted(packageInfo)) false
-                else { preparedSessions.add(prepared); true }
-            }
-            if (!registered) { preparedClient.closeAndAwait(); return null }
-            return prepared
         } finally {
             synchronized(lock) { preparingSources.remove(preparation) }
         }
     }
 
-    fun commitPrepared(prepared: PreparedSourceSession): Boolean {
-        if (!prepared.client.hasCurrentHandover) { discardPrepared(prepared); return false }
-        val committed: Pair<SourceFlowSession?, PendingSourceOpen?>? = synchronized(lock) {
-            check(prepared.owner === this) { "Prepared session belongs to another owner" }
-            checkOpen()
-            if (
-                prepared.consumed ||
-                !isPackageTrusted(prepared.packageInfo) ||
-                activePackage?.packageSha256 != prepared.expectedPackageSha256 ||
-                openGeneration != prepared.expectedGeneration
-            ) {
-                null
-            } else {
-                prepared.consumed = true
-                preparedSessions.remove(prepared)
-                openGeneration += 1
-                val previous = client
-                val invalidated = opening
-                opening = null
-                requestedPackageSha256 = prepared.packageInfo.packageSha256
-                client = prepared.client
-                activePackage = prepared.packageInfo
-                statePackageSha256 = prepared.packageInfo.packageSha256
-                previous to invalidated
-            }
+    fun commitPrepared(prepared: PreparedSourceSession, departing: ParkedSourceHome? = null): Boolean {
+        if (!prepared.client.hasCurrentHandover || prepared.borrowed?.let { !isPackageTrusted(it.active.packageInfo) } == true) {
+            discardPrepared(prepared)
+            return false
         }
-        val (previousClient, invalidated) = committed ?: run { discardPrepared(prepared); return false }
+        val id = prepared.packageInfo.manifest.sourceId.value
+        val retire = mutableListOf<SourceFlowSession>()
+        val invalidated: PendingSourceOpen?
+        synchronized(lock) {
+            check(prepared.owner === this) { "Prepared session belongs to another owner" }
+            if (closed || prepared.consumed || !isPackageTrusted(prepared.packageInfo) ||
+                activePackage?.packageSha256 != prepared.expectedPackageSha256 || openGeneration != prepared.expectedGeneration ||
+                prepared.borrowed != null && parked[id] !== prepared.borrowed
+            ) return false
+            prepared.consumed = true
+            preparedSessions.remove(prepared)
+            val previous = client
+            val old = activePackage
+            val previousGeneration = openGeneration
+            val oldRead = readGeneration
+            openGeneration++
+            invalidated = opening
+            opening = null
+            requestedPackageSha256 = prepared.packageInfo.packageSha256
+            client = prepared.client
+            activePackage = prepared.packageInfo
+            statePackageSha256 = prepared.packageInfo.packageSha256
+            readGeneration = prepared.borrowed?.active?.readGeneration ?: openGeneration
+            parked.remove(id)?.takeUnless { it === prepared.borrowed }?.let { retire += it.client }
+            if (previous != null && old != null && departing != null && old.manifest.sourceId.value != id &&
+                departing.cost <= MAX_PARKED_COST && isPackageTrusted(old)) {
+                // Withdraw the visit before exposing its client for reuse. No IO or runtime teardown under this lock.
+                previous.projections?.retireForegroundReads()
+                val previousVisit = ActiveSourceSession(old, previousGeneration, oldRead)
+                parked[old.manifest.sourceId.value] = ParkedSourceSession(previousVisit, previous, departing)
+                while (parked.size > MAX_PARKED_SOURCES || parked.values.sumOf { it.home.cost } > MAX_PARKED_COST) {
+                    retire += parked.remove(parked.keys.first())!!.client
+                }
+            } else if (previous != null) retire += previous
+        }
         invalidated?.completion?.complete(PendingOpenOutcome.SUPERSEDED)
-        previousClient?.close()
+        retire.forEach { it.close() }
         discardStalePreparations()
         return true
     }
@@ -502,7 +557,7 @@ internal class SourceSessionOwner(
             if (prepared.consumed) null else {
                 prepared.consumed = true
                 preparedSessions.remove(prepared)
-                prepared.client
+                prepared.client.takeIf { prepared.borrowed == null }
             }
         }
         client?.close()
@@ -512,12 +567,13 @@ internal class SourceSessionOwner(
         val stale = synchronized(lock) {
             preparedSessions.filter { closed || it.expectedGeneration != openGeneration || !isPackageTrusted(it.packageInfo) }
                 .onEach { it.consumed = true; preparedSessions.remove(it) }
-                .map { it.client }
+                .filter { it.borrowed == null }.map { it.client }
         }
         stale.forEach { it.close() }
     }
 
     val generation: Long get() = synchronized(lock) { openGeneration }
+    val mediaDisplayClient: SourceFlowSession? get() = synchronized(lock) { client }
 
     private fun handoverClient(sourceId: String): SourceFlowSession? = synchronized(lock) {
         client.takeIf { activePackage?.manifest?.sourceId?.value == sourceId }
@@ -533,7 +589,7 @@ internal class SourceSessionOwner(
             checkOpen()
             val installed = activePackage ?: return null
             val currentClient = client?.takeIf { isPackageTrusted(installed) } ?: return null
-            ActiveSourceSession(installed, openGeneration) to currentClient
+            ActiveSourceSession(installed, openGeneration, readGeneration) to currentClient
         }
         return active.takeIf { currentClient.hasCurrentHandover }
     }
@@ -634,6 +690,27 @@ internal class SourceSessionOwner(
         return open(packageInfo, forceReopen = true, expectedGeneration = generation)
     }
 
+    fun discardUntrusted() {
+        val candidates = synchronized(lock) { parked.values.toList() }
+        for (candidate in candidates) {
+            val pkg = candidate.active.packageInfo
+            if (!isPackageTrusted(pkg) && synchronized(lock) { parked.remove(pkg.manifest.sourceId.value, candidate) }) {
+                candidate.client.close()
+            }
+        }
+        discardStalePreparations()
+    }
+
+    fun discardInactive(sourceId: String) {
+        val stale = synchronized(lock) {
+            preparingSources.entries.removeAll { it.value == sourceId }
+            preparedSessions.filter { it.packageInfo.manifest.sourceId.value == sourceId }
+                .onEach { it.consumed = true; preparedSessions.remove(it) }
+        }
+        trimParkedHomes(sourceId)
+        stale.filter { it.borrowed == null }.forEach { it.client.close() }
+    }
+
     /** Retires only this source's foreground/pending session and prepared opens. */
     fun removeSource(sourceId: String, onForegroundRemoved: () -> Unit = {}): Boolean {
         var foregroundRemoved = false
@@ -671,7 +748,8 @@ internal class SourceSessionOwner(
         }
         if (foregroundRemoved) attempt(onForegroundRemoved)
         attempt { previousClient?.close() }
-        discarded.forEach { prepared -> attempt { prepared.client.close() } }
+        attempt { trimParkedHomes(sourceId) }
+        discarded.filter { it.borrowed == null }.forEach { prepared -> attempt { prepared.client.close() } }
         failure?.let { throw it }
         return foregroundRemoved
     }
@@ -749,6 +827,7 @@ internal class SourceSessionOwner(
         invalidated?.completion?.complete(PendingOpenOutcome.UNAVAILABLE)
         activeClient?.close()
         discardStalePreparations()
+        trimParkedHomes()
     }
 
     private fun checkOpen() {
@@ -756,6 +835,10 @@ internal class SourceSessionOwner(
     }
 
     companion object {
+        private const val MAX_PARKED_SOURCES = 2
+        // Combined queries, entries, viewport and continuation depth, excluding the foreground.
+        private const val MAX_PARKED_COST = 1024
+
         fun extensionClientFactory(
             context: android.content.Context,
             directActionTokens: DirectActionTokenRegistry,
@@ -788,6 +871,7 @@ internal class SourceSessionOwner(
                             onVerifiedGetChallenge = { SourceGatewayFactory.revokeExplicitForegroundVerification(context, packageInfo) },
                             nativeReadLease = { operation, book, chapter -> nativeReadLease(packageInfo, operation, book, chapter) },
                             favoriteWriteAdmission = { lease -> favoriteWriteAdmission(packageInfo, lease) },
+                            lazyRuntime = true,
                         ),
                         verifiedPageClient = { snapshot ->
                             SourceExtensionClient.open(

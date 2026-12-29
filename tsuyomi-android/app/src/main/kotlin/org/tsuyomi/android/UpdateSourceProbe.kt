@@ -14,10 +14,6 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import org.tsuyomi.core.database.ReadableMirrorOwner
 import org.tsuyomi.core.database.RoomLibraryRepository
-import org.tsuyomi.core.files.QuotaFileStore
-import org.tsuyomi.core.files.StorageQuota
-import org.tsuyomi.core.files.StorageRoot
-import org.tsuyomi.core.files.StorageRoots
 import org.tsuyomi.core.library.UpdateCoordinator
 import org.tsuyomi.core.network.DirectActionTokenRegistry
 import org.tsuyomi.core.security.CredentialStorageException
@@ -38,10 +34,14 @@ import org.tsuyomi.shared.sourcecontract.SourceException
 import org.tsuyomi.shared.sourcecontract.SourceId
 import org.tsuyomi.shared.sourcecontract.SourceUpdateOutcome
 import org.tsuyomi.shared.sourcecontract.SourceUpdateProbeResult
+import org.tsuyomi.source.extensionmanager.ExtensionInstallError
 import org.tsuyomi.source.extensionmanager.ExtensionInstallException
 import org.tsuyomi.source.extensionmanager.ExtensionInstaller
 import org.tsuyomi.source.extensionmanager.HxpArchiveVerifier
-import org.tsuyomi.source.extensionmanager.InstalledExtensionStore
+import org.tsuyomi.source.extensionmanager.HxpVerificationError
+import org.tsuyomi.source.extensionmanager.HxpVerificationException
+import org.tsuyomi.source.extensionmanager.RepositoryCatalog
+import org.tsuyomi.source.extensionmanager.RepositoryCatalogException
 import org.tsuyomi.source.extensionmanager.SourceExtensionClient
 import org.tsuyomi.source.extensionmanager.SourceReadLease
 import org.tsuyomi.source.extensionmanager.SourcePolicyNativeReadOperation
@@ -89,21 +89,19 @@ internal class UpdateSourceRuntime(
             },
         )
     }
-    private val extensionStore = InstalledExtensionStore(
-        QuotaFileStore(
-            roots = StorageRoots.from(applicationContext),
-            root = StorageRoot.NO_BACKUP,
-            namespace = "extensions",
-            quota = StorageQuota(maxBytes = 64L * 1024 * 1024, maxEntries = 16),
-        ),
-    )
-    private val installer = ExtensionInstaller(
-        verifier = HxpArchiveVerifier(OfficialRepositoryConfiguration.publisherKeys(repositoryClient, application)),
-        store = extensionStore,
-        stagingDirectory = File(applicationContext.cacheDir, "hxp-update-staging"),
-        packageExecutionTrust = application.packageTrust,
-    )
+    private val extensionStore get() = application.installedExtensions
+    private val publisherKeys by lazy { OfficialRepositoryConfiguration.publisherKeys(repositoryClient, application) }
+    private val installer by lazy {
+        ExtensionInstaller(
+            verifier = HxpArchiveVerifier(publisherKeys),
+            store = extensionStore,
+            stagingDirectory = File(applicationContext.cacheDir, "hxp-update-staging"),
+            packageExecutionTrust = application.packageTrust,
+        )
+    }
     private val credentialRevisions = mutableMapOf<String, Pair<String, Long>>()
+    @Volatile
+    private var repositoryCatalogWarmed = false
     suspend fun candidates(request: UpdateRequest = UpdateRequest()): UpdateCandidateCapture {
         val pinnedCandidates = libraryRepository.libraryEntries().mapNotNull { entry ->
             val identity = entry.book.identity as? BookIdentity.Remote ?: return@mapNotNull null
@@ -112,25 +110,14 @@ internal class UpdateSourceRuntime(
             UpdateCandidate(identity, entry.book.title)
         }
         val mirrorRootIds = libraryRepository.remoteMirrorSourceRoots().keys
-        val installedSourceIds = withContext(Dispatchers.IO) {
-            extensionStore.installedSourceIds().map { it.value }
-        }
-        val candidateMirrorSourceIds = (installedSourceIds + mirrorRootIds).distinct().filter(request::includes)
+        // A mirror needs a queryable binding. Installed archives alone are not candidates.
+        val candidateMirrorSourceIds = mirrorRootIds.filter(request::includes)
         val mirrorCandidates = mutableListOf<UpdateCandidate>()
         val unavailableMirrors = linkedMapOf<String, String>()
         for (sourceId in candidateMirrorSourceIds) {
             when (val status = sourceStatus(sourceId)) {
-                is UpdateSourceStatus.Unavailable -> {
-                    if (sourceId in mirrorRootIds) {
-                        unavailableMirrors[sourceId] = status.reason
-                    }
-                }
+                is UpdateSourceStatus.Unavailable -> unavailableMirrors[sourceId] = status.reason
                 is UpdateSourceStatus.Ready -> {
-                    val packageInfo = status.source.packageInfo
-                    val supportsMirrors = packageInfo.hasWebsiteFavorites ||
-                        packageInfo.sourcePolicy?.favorites != null ||
-                        sourceId in mirrorRootIds
-                    if (!supportsMirrors) continue
                     val lease = status.source.lease
                     val owner = lease.durableOwner
                     val alignment = lease.resultCacheScope
@@ -176,18 +163,81 @@ internal class UpdateSourceRuntime(
         return UpdateCandidateCapture(pinnedCandidates + mirrorCandidates, unavailableMirrors)
     }
 
-    suspend fun currentSource(sourceId: String, requireEnabled: Boolean = true): UpdateSource? = when (val status = sourceStatus(sourceId, requireEnabled)) {
+    suspend fun currentSource(
+        sourceId: String,
+        requireEnabled: Boolean = true,
+        preverified: VerifiedHxpPackage? = null,
+    ): UpdateSource? = when (val status = sourceStatus(sourceId, requireEnabled, preverified)) {
         is UpdateSourceStatus.Ready -> status.source
         is UpdateSourceStatus.Unavailable -> null
     }
 
+    internal suspend fun matchesCurrentLease(source: UpdateSource): Boolean {
+        if (!matchesCurrentLeasePackageAndAvailability(source)) return false
+        val options = libraryRepository.sourceRemotePolicy(source.lease.sourceId)
+        if (options?.sourceEnabled == false ||
+            (options?.sourceEnabledRevision ?: 0L) != source.lease.sourceEnabledRevision
+        ) {
+            return false
+        }
+        return matchesCurrentLeaseCredentials(source)
+    }
 
-    internal suspend fun sourceStatus(sourceId: String, requireEnabled: Boolean = true): UpdateSourceStatus {
-        val packageInfo = readVerifiedPackage(sourceId) ?: return UpdateSourceStatus.Unavailable("source-not-installed")
+    internal suspend fun matchesCurrentLeaseWithoutPolicy(source: UpdateSource): Boolean =
+        matchesCurrentLeasePackageAndAvailability(source) && matchesCurrentLeaseCredentials(source)
+
+    private suspend fun matchesCurrentLeasePackageAndAvailability(source: UpdateSource): Boolean {
+        val pkg = source.packageInfo
+        val sourceId = source.lease.sourceId
+        if (pkg.manifest.sourceId.value != sourceId || pkg.packageSha256 != source.lease.packageSha256 ||
+            extensionStore.recoveryPending() || !extensionStore.isCurrent(pkg) ||
+            !OfficialRepositoryConfiguration.isTrusted(pkg, publisherKeys, application.packageTrust)
+        ) {
+            return false
+        }
+        val availability = libraryRepository.sourceAvailability(sourceId) ?: return false
+        if (!availability.available ||
+            availability.verifiedVersion != source.lease.sourceVersion ||
+            availability.generation != source.lease.sourceGeneration
+        ) {
+            return false
+        }
+        return SourceGatewayFactory.ownerGeneration(applicationContext, pkg) == source.lease.handoverGeneration
+    }
+
+    private fun matchesCurrentLeaseCredentials(source: UpdateSource): Boolean {
+        val pkg = source.packageInfo
+        return try {
+            credentialAuthority(applicationContext, pkg) == source.lease.credentialRevision &&
+                SourceGatewayFactory.credentialStorageRevision(applicationContext, pkg) == source.lease.credentialStorageRevision &&
+                SourceGatewayFactory.mirrorAlignment(applicationContext, pkg) == source.lease.resultCacheScope
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    internal suspend fun sourceStatus(
+        sourceId: String,
+        requireEnabled: Boolean = true,
+        preverified: VerifiedHxpPackage? = null,
+    ): UpdateSourceStatus {
+        val preverifiedTrusted = preverified?.takeIf {
+            it.manifest.sourceId.value == sourceId &&
+                !extensionStore.recoveryPending() &&
+                OfficialRepositoryConfiguration.isTrusted(it, publisherKeys, application.packageTrust)
+        }
+        if (preverifiedTrusted != null && !extensionStore.matchesCurrentArchive(preverifiedTrusted)) {
+            return UpdateSourceStatus.Unavailable("source-unavailable")
+        }
+        val packageInfo = preverifiedTrusted ?: readVerifiedPackage(sourceId)
+            ?: return UpdateSourceStatus.Unavailable("source-not-installed")
         val options = libraryRepository.sourceRemotePolicy(sourceId)
         if (requireEnabled && options?.sourceEnabled == false) return UpdateSourceStatus.Unavailable("source-disabled")
-        if (!OfficialRepositoryConfiguration.isTrusted(packageInfo,
-                OfficialRepositoryConfiguration.publisherKeys(repositoryClient, application), application.packageTrust)) {
+        if (preverifiedTrusted == null &&
+            (!extensionStore.isCurrent(packageInfo) || !OfficialRepositoryConfiguration.isTrusted(packageInfo, publisherKeys, application.packageTrust))
+        ) {
             return UpdateSourceStatus.Unavailable("source-execution-not-approved")
         }
         val handoverGeneration = SourceGatewayFactory.ownerGeneration(applicationContext, packageInfo)
@@ -232,6 +282,7 @@ internal class UpdateSourceRuntime(
         }
         if (SourceGatewayFactory.ownerGeneration(applicationContext, packageInfo) != handoverGeneration)
             return UpdateSourceStatus.Unavailable("source-reverification-required")
+        if (!extensionStore.isCurrent(packageInfo)) return UpdateSourceStatus.Unavailable("source-unavailable")
         val nativeRevision = synchronized(credentialRevisions) {
             val old = credentialRevisions[sourceId]
             if (old?.first == credentialStorageRevision) old.second else ((old?.second ?: 0L) + 1L).also {
@@ -268,19 +319,59 @@ internal class UpdateSourceRuntime(
     }
 
     private suspend fun readVerifiedPackage(sourceId: String): VerifiedHxpPackage? = withContext(Dispatchers.IO) {
-        try {
-            repositoryClient?.cached()
-        } catch (_: org.tsuyomi.source.extensionmanager.RepositoryCatalogException) {
-            // Unknown repository publishers remain unavailable without disabling independent local keys.
-        }
-        try {
-            installer.readVerifiedActive(SourceId(sourceId))
-        } catch (_: ExtensionInstallException) {
-            null
-        } catch (_: IllegalArgumentException) {
+        fun warmCatalog(): RepositoryCatalog? = try {
+            repositoryClient?.cached().also { repositoryCatalogWarmed = true }
+        } catch (failure: RepositoryCatalogException) {
+            (failure.cause as? CancellationException)?.let { throw it }
+            // Independent local keys remain usable without a repository catalog.
             null
         }
+        val alreadyWarm = repositoryCatalogWarmed
+        if (!alreadyWarm) warmCatalog()
+        readUpdatePackage(
+            recoverPublisher = { keyId ->
+                // Only a previously warmed resolver may lag durable catalog state.
+                alreadyWarm && warmCatalog()?.publishers?.any { key ->
+                    key.keyId == keyId && publisherKeys.resolve(keyId)?.fingerprint == key.fingerprint &&
+                        !publisherKeys.isRevokedPublisher(keyId, key.fingerprint)
+                } == true
+            },
+            read = {
+                // Only SourceInstallController may finish a provisional activation.
+                if (extensionStore.recoveryPending()) null else {
+                    installer.readVerifiedActive(SourceId(sourceId))?.takeUnless { extensionStore.recoveryPending() }
+                }
+            },
+        )
     }
+}
+
+internal suspend inline fun readUpdatePackage(
+    recoverPublisher: (String) -> Boolean,
+    read: () -> VerifiedHxpPackage?,
+): VerifiedHxpPackage? = try {
+    currentCoroutineContext().ensureActive()
+    try {
+        read()
+    } catch (failure: ExtensionInstallException) {
+        val verification = failure.cause as? HxpVerificationException
+        val keyId = verification?.missingPublisherKeyId
+        if (failure.error != ExtensionInstallError.INSTALLED_PACKAGE_INVALID ||
+            verification?.error != HxpVerificationError.UNKNOWN_PUBLISHER || keyId == null
+        ) throw failure
+        currentCoroutineContext().ensureActive()
+        if (recoverPublisher(keyId)) {
+            currentCoroutineContext().ensureActive()
+            read()
+        } else null
+    }
+} catch (_: org.tsuyomi.core.files.StorageException) {
+    null
+} catch (failure: ExtensionInstallException) {
+    (failure.cause as? CancellationException)?.let { throw it }
+    null
+} catch (_: IllegalArgumentException) {
+    null
 }
 
 /** Runtime evidence that must remain unchanged through [UpdateCoordinator]'s commit boundaries. */

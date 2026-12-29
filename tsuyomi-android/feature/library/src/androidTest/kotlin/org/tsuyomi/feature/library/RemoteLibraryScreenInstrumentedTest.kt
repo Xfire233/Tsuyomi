@@ -35,6 +35,7 @@ import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -48,6 +49,7 @@ import androidx.compose.ui.test.moveBy
 import androidx.compose.ui.test.up
 import androidx.compose.ui.test.advanceEventTime
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToIndex
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -317,7 +319,10 @@ class RemoteLibraryScreenInstrumentedTest {
                     onRequestCopy = {}, onOpenVerification = {},
                     onOpenBook = {},
                     groupingEnabled = true,
-                    onRequestMoveBook = { movedBookId = it.identity.remoteBookId },
+                    onRequestMoveBook = { book, target ->
+                        assertEquals(null, target)
+                        movedBookId = book.identity.remoteBookId
+                    },
                     onRequestRemoveBook = { removedBookId = it.identity.remoteBookId },)
                 }
             }
@@ -439,6 +444,130 @@ class RemoteLibraryScreenInstrumentedTest {
     }
 
     @Test
+    fun unselectedHoldOnlyAddsAndClearedBatchCannotDrop() {
+        var selected by mutableStateOf(setOf(remoteLibrarySelectionId(books.first())))
+        val copies = mutableListOf<Set<String>>()
+        composeRule.setContent {
+            DisplayEnvironmentProvider(environment) {
+                TsuyomiTheme(environment) {
+                    RemoteLibraryScreen(
+                        sourceId = SourceId, sourceName = "文库8", books = books, selectedIds = selected,
+                        state = RemoteLibraryViewState.CONTENT, message = null, onNavigateUp = {}, onRefresh = {},
+                        onToggleSelection = { selected = selected + remoteLibrarySelectionId(it) },
+                        onClearSelection = { selected = emptySet() }, onRequestCopy = { copies += selected },
+                        onOpenVerification = {}, onOpenBook = {},
+                    )
+                }
+            }
+        }
+        val second = composeRule.onNodeWithTag(remoteBookTestTag(books[1].identity.remoteBookId))
+        val copy = composeRule.onNodeWithTag("remote-local-copy")
+        fun drag() {
+            second.performTouchInput { down(center); advanceEventTime(1_000); moveBy(Offset(1f, 1f)) }
+            composeRule.onNodeWithText("已选择 2 项").assertIsDisplayed()
+            composeRule.onRoot().performTouchInput { moveBy(Offset(0f, 90f)) }
+        }
+        drag()
+        copy.assertDoesNotExist()
+        composeRule.onRoot().performTouchInput { up() }
+        drag()
+        val point = copy.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.center
+        composeRule.onRoot().performTouchInput { moveTo(point) }
+        composeRule.runOnIdle { selected = emptySet() }
+        copy.assertDoesNotExist()
+        composeRule.onRoot().performTouchInput { up() }
+        assertTrue(copies.isEmpty())
+    }
+
+    @Test
+    fun deepGroupedDragUsesVisibleDestinationsAndCopiesOnlyTheSelectedBatch() {
+        val shelf = List(90) { index ->
+            books.first().copy(identity = BookIdentity.Remote(SourceId, "$index"), title = "书籍 $index")
+        }
+        var selected by mutableStateOf(emptySet<String>())
+        val groups = targets + List(6) { RemoteTarget("more-$it", "更多网站分组 $it") }
+        val copies = mutableListOf<Set<String>>()
+        val moves = mutableListOf<Pair<SourceBookSummary, RemoteTarget?>>()
+        val removals = mutableListOf<SourceBookSummary>()
+        composeRule.setContent {
+            DisplayEnvironmentProvider(environment) {
+                TsuyomiTheme(environment) {
+                    RemoteLibraryScreen(
+                        sourceId = SourceId, sourceName = "文库8", books = shelf, selectedIds = selected,
+                        state = RemoteLibraryViewState.CONTENT, message = null, onNavigateUp = {}, onRefresh = {},
+                        onToggleSelection = { book ->
+                            val id = remoteLibrarySelectionId(book)
+                            selected = if (id in selected) selected - id else selected + id
+                        },
+                        onClearSelection = { selected = emptySet() }, onRequestCopy = { copies += selected },
+                        onOpenVerification = {}, onOpenBook = {}, groupingEnabled = true,
+                        targets = groups, selectedTargetId = "default",
+                        onRequestMoveBook = { book, target -> moves += book to target },
+                        onRequestRemoveBook = { removals += it },
+                    )
+                }
+            }
+        }
+        composeRule.onNodeWithContentDescription("切换布局").performClick()
+        composeRule.onNodeWithTag("library-book-surface").performScrollToIndex(60)
+        val book = composeRule.onNodeWithTag(remoteBookTestTag("61")).assertIsDisplayed()
+        val original = book.fetchSemanticsNode().boundsInRoot
+        val folder = composeRule.onNodeWithTag("remote-library-folder-favorites")
+        val remove = composeRule.onNodeWithTag("remote-remove")
+        val copy = composeRule.onNodeWithTag("remote-local-copy")
+        fun dragOver(tag: String) {
+            copy.assertDoesNotExist()
+            book.performTouchInput {
+                down(center)
+                advanceEventTime(1_000)
+                moveBy(Offset(0f, 80f), delayMillis = 120)
+            }
+            val destination = composeRule.onNodeWithTag(tag)
+            composeRule.waitUntil(5_000) { destination.isDisplayed() }
+            val target = destination.fetchSemanticsNode().boundsInRoot
+            assertEquals(original, book.fetchSemanticsNode().boundsInRoot)
+            composeRule.onRoot().performTouchInput { moveTo(target.center) }
+        }
+        dragOver("remote-library-folder-favorites")
+        copy.assertIsDisplayed()
+        remove.assertIsDisplayed()
+        composeRule.onNodeWithTag("remote-library-folder-default").assertDoesNotExist()
+        composeRule.onRoot().performTouchInput { cancel() }
+        folder.assertDoesNotExist()
+        remove.assertDoesNotExist()
+        assertTrue(moves.isEmpty() && removals.isEmpty() && copies.isEmpty())
+        dragOver("remote-library-folder-favorites")
+        val row = composeRule.onNodeWithTag("remote-drag-folders").fetchSemanticsNode().boundsInRoot
+        val last = composeRule.onNodeWithTag("remote-library-folder-more-5")
+        last.assertDoesNotExist()
+        composeRule.onRoot().performTouchInput { moveTo(Offset(row.right - 4f, row.center.y)) }
+        composeRule.waitUntil(5_000) { last.isDisplayed() }
+        val lastCenter = last.fetchSemanticsNode().boundsInRoot.center
+        composeRule.onRoot().performTouchInput { moveTo(lastCenter); up() }
+        dragOver("remote-remove")
+        composeRule.onRoot().performTouchInput { up() }
+        assertEquals(listOf(shelf[61] to groups.last()), moves)
+        assertEquals(listOf(shelf[61]), removals)
+
+        composeRule.onNodeWithTag(remoteBookTestTag("60")).performTouchInput { down(center); up() }
+        val batch = setOf(remoteLibrarySelectionId(shelf[60]), remoteLibrarySelectionId(shelf[61]))
+        assertEquals(batch, selected)
+        dragOver("remote-local-copy")
+        composeRule.onNodeWithText("网站操作仅支持单本").assertIsDisplayed()
+        remove.assertDoesNotExist()
+        folder.assertDoesNotExist()
+        composeRule.onRoot().performTouchInput { up() }
+        copy.assertDoesNotExist()
+        assertEquals(listOf(batch), copies)
+        dragOver("remote-local-copy")
+        composeRule.runOnIdle { selected = emptySet() }
+        composeRule.onRoot().performTouchInput { up() }
+        assertEquals(listOf(batch), copies)
+        assertEquals(1, moves.size)
+        assertEquals(1, removals.size)
+    }
+
+    @Test
     fun listDragPreviewRetainsLeadingCoverAndCurrentTextStack() {
         composeRule.setContent {
             DisplayEnvironmentProvider(environment) {
@@ -485,26 +614,25 @@ class RemoteLibraryScreenInstrumentedTest {
         val coordinator = LibraryDragCoordinator()
         val moving = BookIdentity.Remote(SourceId, "moving")
         val target = BookIdentity.Remote(SourceId, "target")
-        coordinator.registerSource("moving", Rect(0f, 0f, 100f, 140f))
         coordinator.registerBook(target, index = 1, bounds = Rect(120f, 0f, 220f, 140f))
         coordinator.registerLibrary(Rect(0f, 0f, 300f, 500f), reorderEnabled = true)
         coordinator.start(
             subjectKey = "moving",
-            localPosition = Offset(50f, 70f),
+            positionInWindow = Offset(50f, 70f),
             payload = LibraryDragPayload.Books(setOf(moving)),
             canRemove = true,
             libraryReorderSource = true,
         )
 
-        coordinator.moveBy(Offset(120f, 0f))
+        coordinator.moveTo(Offset(170f, 70f))
         assertEquals(target, coordinator.bookTargetIdentity)
         assertEquals(-1, coordinator.libraryInsertionIndex)
 
-        coordinator.moveBy(Offset(-45f, 0f))
+        coordinator.moveTo(Offset(125f, 70f))
         assertEquals(null, coordinator.bookTargetIdentity)
         assertEquals(1, coordinator.libraryInsertionIndex)
 
-        coordinator.moveBy(Offset(45f, 0f))
+        coordinator.moveTo(Offset(170f, 70f))
         assertEquals(target, coordinator.bookTargetIdentity)
         assertEquals(-1, coordinator.libraryInsertionIndex)
     }
@@ -620,25 +748,59 @@ class RemoteLibraryScreenInstrumentedTest {
         val bookWindow = composeRule.onNodeWithTag(remoteBookTestTag("shortcut-book"))
             .fetchSemanticsNode().boundsInWindow
         composeRule.runOnIdle {
-            coordinator.registerSource("mounted-card-drag", bookWindow)
             coordinator.start(
                 subjectKey = "mounted-card-drag",
-                localPosition = Offset.Zero,
+                positionInWindow = bookWindow.topLeft,
                 payload = LibraryDragPayload.Books(setOf(shortcutEntry.book.identity)),
                 canRemove = false,
                 libraryReorderSource = false,
             )
-            coordinator.moveBy(mirrorWindow.center - bookWindow.topLeft)
-            assertEquals(LibraryDropDestination.RemoteMirror(SourceId, null, mirror.label), coordinator.externalDestination)
+            coordinator.moveTo(mirrorWindow.center)
+            assertEquals(LibraryDropDestination.RemoteMirror(SourceId, null, mirror.label), coordinator.destination)
             mirrorVisible = false
         }
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("library-root-node-${libraryMirrorRootId(SourceId)}").assertDoesNotExist()
         composeRule.runOnIdle {
-            assertEquals(null, coordinator.externalDestination)
-            coordinator.finish(minimumDragDistance = 0f)
+            assertEquals(null, coordinator.destination)
+            coordinator.finish()
             assertEquals(emptyList<LibraryDropDestination>(), drops)
         }
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun mirrorRestoresListViewportWithUpdatedBook() {
+        val source = "org.tsuyomi.yamibo"
+        var shelf by mutableStateOf(List(240) { index ->
+            SourceBookSummary(BookIdentity.Remote(source, "$index"), "帖子 $index", null, null,
+                "https://bbs.yamibo.com/thread-$index-1-1.html")
+        })
+        val restoration = StateRestorationTester(composeRule)
+        restoration.setContent {
+            DisplayEnvironmentProvider(environment) {
+                TsuyomiTheme(environment) {
+                    RemoteLibraryScreen(sourceId = source, sourceName = "Yamibo", books = shelf,
+                        selectedIds = emptySet(), state = RemoteLibraryViewState.CONTENT,
+                        message = null, onNavigateUp = {}, onRefresh = {}, onToggleSelection = {},
+                        onClearSelection = {}, onRequestCopy = null, onOpenVerification = {}, onOpenBook = {},
+                        groupingEnabled = false, websiteRemovalAvailable = false)
+                }
+            }
+        }
+        composeRule.onNodeWithContentDescription("切换布局").performClick()
+        composeRule.onNodeWithTag("library-book-surface").performScrollToIndex(120)
+        fun bounds(index: Int) = composeRule.onNodeWithTag(libraryBookTestTag(shelf[index].identity))
+            .assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        val before = bounds(120)
+        assertTrue(bounds(121).top >= before.bottom)
+        restoration.emulateSavedInstanceStateRestore()
+        assertEquals(before, bounds(120))
+        composeRule.runOnIdle {
+            shelf = shelf.toMutableList().apply { this[120] = this[120].copy(title = "已更新的标题") }
+        }
+        composeRule.onNodeWithText("已更新的标题").assertIsDisplayed()
+        assertEquals(before.top, bounds(120).top, 1f)
     }
 
     @Test
@@ -654,7 +816,7 @@ class RemoteLibraryScreenInstrumentedTest {
                         message = null, onNavigateUp = {}, onRefresh = {},
                     onToggleSelection = {}, onClearSelection = {}, onRequestCopy = { copied = true }, onOpenVerification = {}, onOpenBook = {},
                     groupingEnabled = false, websiteRemovalAvailable = false,
-                    onRequestMoveBook = { error("Read-only mirror cannot move website books") },
+                    onRequestMoveBook = { _, _ -> error("Read-only mirror cannot move website books") },
                     onRequestRemoveBook = { error("Read-only mirror cannot remove website books") })
                 }
             }
@@ -696,7 +858,7 @@ class RemoteLibraryScreenInstrumentedTest {
                         selectedTargetId = "default",
                         groupingEnabled = true,
                         moveTargetSelectionBook = books.first(),
-                        onConfirmMove = { _, targetId, targetName -> moves += targetId to targetName },
+                        onConfirmMove = { _, target -> moves += target.targetId to target.displayName },
                     )
                 }
             }

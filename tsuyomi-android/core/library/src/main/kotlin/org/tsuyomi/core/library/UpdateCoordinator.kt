@@ -189,20 +189,16 @@ class UpdateCoordinator(
 
     suspend fun loadMoreSessionItems(): Boolean = store.loadMoreSessionItems()
 
-    suspend fun ignore(update: UnresolvedUpdate): UpdateUndo? = store.ignore(update)
+    suspend fun ignore(update: UnresolvedUpdate, admit: () -> Unit = {}): UpdateUndo? = store.ignore(update, admit)
 
-    suspend fun undo(token: UpdateUndo) {
-        store.undo(token)
-    }
+    suspend fun undo(token: UpdateUndo, admit: () -> Unit = {}): Boolean = store.undo(token, admit)
 
     suspend fun reconcileCompleted(
         identity: BookIdentity.Remote,
         chapterIds: Set<String>,
         authority: UpdateReadAuthority,
         isCurrent: () -> Boolean = { true },
-    ) {
-        store.reconcileCompleted(identity, chapterIds, authority, isCurrent)
-    }
+    ): Boolean = store.reconcileCompleted(identity, chapterIds, authority, isCurrent)
 
     suspend fun setPolicy(policy: UpdatePolicy) {
         store.setPolicy(policy)

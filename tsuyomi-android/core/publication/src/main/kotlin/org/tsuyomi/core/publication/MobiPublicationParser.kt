@@ -14,7 +14,6 @@ import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.LinkedHashMap
-import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.CancellationException
 import org.tsuyomi.shared.librarydomain.LocalPublicationFormat
@@ -379,7 +378,7 @@ class MobiPublicationParser(
             options.outWidth.toLong() * options.outHeight > MAX_IMAGE_PIXELS) {
             fail(PublicationFailureCode.INVALID_RESOURCE, "A MOBI image exceeds the supported pixel budget.")
         }
-        return digest.digest().toHex()
+        return digest.digest().toHexString()
     }
 
     private fun validateOriginal() {
@@ -895,7 +894,7 @@ private class MobiVerifiedResourceStream(
 
     private fun verifyEnd() {
         if (verified) return
-        if (bytesRead != expected.byteLength || digest.digest().toHex() != expected.reference.sha256) failResource()
+        if (bytesRead != expected.byteLength || digest.digest().toHexString() != expected.reference.sha256) failResource()
         verified = true
     }
 
@@ -942,7 +941,7 @@ private class BoundedUtf8Digest {
         for (shift in 56 downTo 0 step 8) digest.update((value ushr shift).toByte())
     }
 
-    fun finish(): String = digest.digest().toHex()
+    fun finish(): String = digest.digest().toHexString()
 }
 
 
@@ -996,6 +995,4 @@ private fun utf8Length(value: String): Long {
 }
 
 private fun sha256(value: String): String = MessageDigest.getInstance("SHA-256")
-    .digest(value.toByteArray(StandardCharsets.UTF_8)).toHex()
-
-private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(Locale.ROOT, it.toInt() and 0xff) }
+    .digest(value.toByteArray(StandardCharsets.UTF_8)).toHexString()

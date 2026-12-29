@@ -9,7 +9,6 @@ import androidx.room.withTransaction
 import java.time.Instant
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import org.tsuyomi.core.database.room.BookIdentityRow
 import org.tsuyomi.core.database.room.CollectionEntity
 import org.tsuyomi.core.database.room.LibraryDao
 import org.tsuyomi.core.database.room.ManualCollectionMembershipEntity
@@ -17,7 +16,9 @@ import org.tsuyomi.core.database.room.SmartRuleEntity
 import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.smartshelf.SmartRule
 import org.tsuyomi.shared.smartshelf.SmartRuleCodec
+
 import org.tsuyomi.shared.librarydomain.CollectionKind
+import org.tsuyomi.shared.librarydomain.LibraryBook
 import org.tsuyomi.shared.librarydomain.LibraryCollection
 import org.tsuyomi.shared.librarydomain.LibraryEntry
 import org.tsuyomi.shared.librarydomain.UpdateResultScope
@@ -48,18 +49,101 @@ internal class RoomCollectionStore(
         )
     }
 
+    suspend fun manualCollectionCounts(): Map<String, Int> =
+        dao.manualCollectionCounts().associate { it.collectionId to it.memberCount }
+
+    private suspend fun smartRules(ids: Set<String>): Map<String, SmartRule> = buildMap {
+        for (batch in ids.asSequence().chunked(LIBRARY_BIND_LIMIT)) {
+            for (row in dao.smartRules(batch)) put(row.collectionId, SmartRuleCodec.decode(row.astJson).getOrThrow())
+        }
+        require(size == ids.size) { "Smart collection has no rule" }
+    }
+
+
+
+    suspend fun smartCollectionCounts(
+        collectionIds: Set<String>,
+        now: Instant,
+        updateScopes: Map<String, UpdateResultScope>,
+        activeMirrorOwners: Map<String, String>,
+
+        onSourceDependency: ((String, String, Boolean, Boolean) -> Unit)?,
+    ): Map<String, Int> {
+        if (collectionIds.isEmpty()) return emptyMap()
+        return database.withTransaction {
+            val rules = smartRules(collectionIds)
+            val context = currentCoroutineContext()
+            val db = database.openHelper.writableDatabase
+            db.withSmartShelfTempTables(activeMirrorOwners, updateScopes, context) {
+                val split = onSourceDependency != null && (activeMirrorOwners.isNotEmpty() || updateScopes.isNotEmpty())
+                val projection = if (split) SmartShelfQueryCompiler.Projection.COUNT_BY_SOURCE else SmartShelfQueryCompiler.Projection.COUNT
+                rules.mapValues { (id, rule) ->
+                    context.ensureActive()
+
+                    val query = SmartShelfQueryCompiler.compile(rule, now, projection)
+                    db.query(query).use { cursor ->
+                        var total = 0
+                        while (cursor.moveToNext()) {
+                            context.ensureActive()
+                            total += cursor.getInt(0)
+                            if (split && !cursor.isNull(1)) {
+                                val retired = cursor.getInt(2) != 0
+                                val updates = cursor.getInt(3) != 0
+                                if (retired || updates) onSourceDependency?.invoke(id, cursor.getString(1), retired, updates)
+                            }
+                        }
+                        total
+                    }
+                }
+            }
+        }
+    }
+
+    suspend fun nextSmartRuleExpiry(
+        collectionIds: Set<String>,
+        now: Instant,
+        activeMirrorOwners: Map<String, String>,
+    ): Instant? {
+        if (collectionIds.isEmpty()) return null
+        return database.withTransaction {
+            val queries = SmartShelfQueryCompiler.expiryQueries(smartRules(collectionIds).values, now)
+            if (queries.isEmpty()) return@withTransaction null
+            val context = currentCoroutineContext()
+            val db = database.openHelper.writableDatabase
+            db.withSmartShelfTempTables(activeMirrorOwners, context = context) {
+                var earliest = Long.MAX_VALUE
+                for (query in queries) {
+                    context.ensureActive()
+                    db.query(query).use { cursor ->
+                        check(cursor.moveToFirst())
+                        for (i in 0 until cursor.columnCount) if (!cursor.isNull(i)) earliest = minOf(earliest, cursor.getLong(i))
+                    }
+                }
+                context.ensureActive()
+                earliest.takeIf { it <= Instant.MAX.epochSecond }?.let(Instant::ofEpochSecond)
+            }
+        }
+    }
+
     suspend fun collectionEntries(
         collectionId: String,
         now: Instant,
         updateScopes: Map<String, UpdateResultScope>,
         activeMirrorOwners: Map<String, String> = emptyMap(),
+        onExcludedSource: ((String) -> Unit)?,
     ): List<LibraryEntry> = database.withTransaction {
         val collection = requireNotNull(dao.collection(collectionId)) { "Unknown collection" }
         when (collection.kind) {
-            CollectionKind.MANUAL -> catalog.entriesFor(dao.manualCollectionIdentities(collectionId))
+            CollectionKind.MANUAL -> catalog.entriesFor(dao.manualCollectionIdentities(collectionId).map { LibraryMatch(it.identityKey) })
             CollectionKind.SMART -> {
                 val rule = requireNotNull(dao.smartRule(collectionId)) { "Smart collection has no rule" }
-                catalog.smartShelfEntriesFor(entriesForSmartRule(rule.astJson, now, updateScopes, activeMirrorOwners))
+                val query = SmartShelfQueryCompiler.compile(SmartRuleCodec.decode(rule.astJson).getOrThrow(), now)
+                val context = currentCoroutineContext()
+                val db = database.openHelper.writableDatabase
+                val matches = db.withSmartShelfTempTables(activeMirrorOwners, updateScopes, context) {
+                    db.libraryMatches(query, context, onExcludedSource)
+                }
+                catalog.entriesFor(matches)
             }
             CollectionKind.SUBSCRIPTION -> emptyList()
         }
@@ -98,7 +182,9 @@ internal class RoomCollectionStore(
     suspend fun renameCollection(collectionId: String, title: String, updatedAt: Instant = Instant.now()) {
         val normalized = title.trim().replace(Regex("\\s+"), " ")
         require(normalized.isNotEmpty() && normalized.length <= 512) { "Invalid collection title" }
-        check(dao.renameCollection(collectionId, normalized, updatedAt.epochSecond, updatedAt.nano) == 1)
+        database.withTransaction {
+            check(dao.renameCollection(collectionId, normalized, updatedAt.epochSecond, updatedAt.nano) == 1)
+        }
     }
 
     suspend fun previewDeletion(ids: Set<String>, policy: CollectionDeletionPolicy): CollectionDeletionPlan =
@@ -182,27 +268,44 @@ internal class RoomCollectionStore(
     suspend fun createManualCollectionWithMemberships(
         collection: LibraryCollection,
         identities: Set<BookIdentity>,
+        missingBook: LibraryBook?,
+        admission: (() -> Unit)?,
     ) {
         require(collection.kind == CollectionKind.MANUAL) { "Stored membership requires a manual collection" }
         database.withTransaction {
-            createCollection(collection)
-            identities.forEachIndexed { index, identity ->
-                val entry = catalog.ensurePinnedEntry(identity)
-                val remote = identity as? BookIdentity.Remote
-                check(
-                    dao.insertManualMembership(
-                        ManualCollectionMembershipEntity(
-                            collectionId = collection.collectionId,
-                            identityKey = identity.storageKey,
-                            sourceId = remote?.sourceId,
-                            remoteBookId = remote?.remoteBookId,
-                            addedAtEpochSecond = entry.addedAtEpochSecond,
-                            addedAtNano = entry.addedAtNano,
-                            displayOrder = index.toLong(),
-                        ),
-                    ) != -1L,
-                )
+            admission?.invoke()
+            val existing = dao.collection(collection.collectionId)
+            if (existing != null) {
+                // Retrying the same draft after a lost result must neither duplicate nor edit it.
+                require(existing.kind == collection.kind && existing.title == collection.title &&
+                    existing.parentCollectionId == collection.parentCollectionId &&
+                    dao.manualCollectionIdentities(collection.collectionId).mapTo(hashSetOf()) { it.toIdentity() } == identities)
+                return@withTransaction
             }
+            createCollection(collection)
+            if (missingBook != null) {
+                require(identities.single() == missingBook.identity)
+                retainMissingRemoteBook(missingBook)
+            }
+            check(addManualMemberships(collection.collectionId, identities) == identities.size)
+            currentCoroutineContext().ensureActive()
+            admission?.invoke()
+        }
+    }
+
+    private suspend fun retainMissingRemoteBook(book: LibraryBook) {
+        // Never recreate a deleted publication, or downgrade richer metadata with a list summary.
+        require(book.identity is BookIdentity.Remote)
+        if (dao.bookByIdentityKey(book.identity.storageKey) == null) catalog.saveBook(book)
+    }
+
+    suspend fun joinManualCollection(collectionId: String, book: LibraryBook, admission: () -> Unit) {
+        database.withTransaction {
+            admission()
+            retainMissingRemoteBook(book)
+            addManualMembership(collectionId, book.identity)
+            currentCoroutineContext().ensureActive()
+            admission()
         }
     }
 
@@ -214,7 +317,7 @@ internal class RoomCollectionStore(
             val collection = requireNotNull(dao.collection(collectionId)) { "Unknown collection" }
             require(collection.kind == CollectionKind.MANUAL) { "Only manual collections have stored membership" }
             var nextOrder = dao.nextManualMembershipOrder(collectionId)
-            identities.count { identity ->
+            val addedCount = identities.count { identity ->
                 val entry = catalog.ensurePinnedEntry(identity)
                 val remote = identity as? BookIdentity.Remote
                 val inserted = dao.insertManualMembership(
@@ -231,13 +334,16 @@ internal class RoomCollectionStore(
                 if (inserted) nextOrder++
                 inserted
             }
+            addedCount
         }
 
     suspend fun removeManualMemberships(collectionId: String, identities: Set<BookIdentity>): Int =
         database.withTransaction {
-            identities.count { identity ->
+            val removedCount = identities.count { identity ->
                 dao.deleteManualMembershipByIdentityKey(collectionId, identity.storageKey) != 0
-            }.also { compactManualMembershipOrders(collectionId) }
+            }
+            compactManualMembershipOrders(collectionId)
+            removedCount
         }
 
     suspend fun reorderManualMemberships(collectionId: String, identities: List<BookIdentity>) =
@@ -287,46 +393,8 @@ internal class RoomCollectionStore(
         ) != -1L
     }
 
-    suspend fun removeManualMembership(collectionId: String, identity: BookIdentity): Boolean =
+    suspend fun removeManualMembership(collectionId: String, identity: BookIdentity): Boolean = database.withTransaction {
         dao.deleteManualMembershipByIdentityKey(collectionId, identity.storageKey) != 0
-
-    private suspend fun entriesForSmartRule(
-        astJson: String,
-        now: Instant,
-        updateScopes: Map<String, UpdateResultScope>,
-        activeMirrorOwners: Map<String, String> = emptyMap(),
-    ): List<SmartShelfMatchRow> {
-        val query = SmartShelfQueryCompiler.compile(SmartRuleCodec.decode(astJson).getOrThrow(), now)
-        val context = currentCoroutineContext()
-        return database.withTransaction {
-            val db = database.openHelper.writableDatabase
-            db.withSmartShelfTempTables(
-                activeMirrorOwners = activeMirrorOwners,
-                updateScopes = updateScopes,
-                context = context,
-            ) {
-                db.query(query).use { cursor ->
-                    buildList {
-                        while (cursor.moveToNext()) {
-                            context.ensureActive()
-                            add(
-                                SmartShelfMatchRow(
-                                    identity = BookIdentityRow(
-                                        cursor.getString(0),
-                                        cursor.getString(1),
-                                        if (cursor.isNull(2)) null else cursor.getString(2),
-                                        if (cursor.isNull(3)) null else cursor.getString(3),
-                                    ),
-                                    firstObservedAtEpochSecond = if (cursor.isNull(4)) null else cursor.getLong(4),
-                                    inActiveMirror = cursor.getInt(5) != 0,
-                                ),
-                            )
-                        }
-                        context.ensureActive()
-                    }
-                }
-            }
-        }
     }
 
     private suspend fun wouldCreateCycle(collectionId: String, prospectiveParentId: String): Boolean {

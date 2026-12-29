@@ -39,6 +39,11 @@ import org.junit.runner.RunWith
 import org.junit.rules.ExternalResource
 import org.junit.rules.RuleChain
 import org.junit.rules.TestRule
+import org.tsuyomi.core.database.RemoteMirrorReplaceRequest
+import org.tsuyomi.core.security.SourceCredentialHandoverKind
+import org.tsuyomi.core.security.SourceCredentialPartition
+import org.tsuyomi.shared.librarydomain.RemoteMirrorBookSnapshot
+import org.tsuyomi.source.extensionmanager.VerifiedHxpPackage
 import org.tsuyomi.shared.librarydomain.LibraryBook
 import org.tsuyomi.shared.librarydomain.ReadingProgress
 import org.tsuyomi.shared.librarydomain.SourceAvailability
@@ -50,6 +55,11 @@ import org.tsuyomi.feature.library.libraryMirrorRootId
 import org.tsuyomi.shared.backup.PortableReaderPreferences
 import org.tsuyomi.shared.librarydomain.UpdateSessionStates
 import org.tsuyomi.shared.librarydomain.UpdateSnapshot
+import org.tsuyomi.shared.librarydomain.CollectionKind
+import org.tsuyomi.shared.librarydomain.LibraryCollection
+import org.tsuyomi.shared.smartshelf.SmartPredicate
+import org.tsuyomi.shared.smartshelf.SmartRule
+import org.tsuyomi.shared.smartshelf.SmartRuleNode
 import org.tsuyomi.shared.locator.DocumentIdentity
 import org.tsuyomi.shared.locator.ReaderLocator
 import org.tsuyomi.shared.model.BookIdentity
@@ -82,7 +92,9 @@ class LibraryUpdatesProductionJourneyInstrumentedTest {
     private var sourceWasExcluded = false
     private var originalSourceAvailability: SourceAvailability? = null
     private lateinit var originalDisplayPreferences: DisplayPreferences
-    private var mirrorBindingExisted = false
+    private lateinit var fixturePackage: VerifiedHxpPackage
+    private var originalHandover: ByteArray? = null
+    private var fixtureHandoverCreated = false
     private lateinit var fixtureMirrorOwner: String
     private lateinit var fixtureArchive: File
     private var fixtureSetupStarted = false
@@ -103,7 +115,6 @@ class LibraryUpdatesProductionJourneyInstrumentedTest {
         deleteFixtureReaderState()
         application.libraryRepository.removeFromLibrary(identity)
         installSignedFixture()
-        application.libraryRepository.removeRemoteMirrorBook(identity, fixtureMirrorOwner)
         fixtureBook = LibraryBook(
             identity = identity,
             title = "雾港纪事",
@@ -144,7 +155,8 @@ class LibraryUpdatesProductionJourneyInstrumentedTest {
         deleteFixtureUpdateRows()
         deleteSessionsCreatedByThisJourney()
         if (sourceWasExcluded) restoreSourceExclusion()
-        if (!mirrorBindingExisted && ::fixtureMirrorOwner.isInitialized) deleteMirrorBinding(SOURCE_ID, fixtureMirrorOwner)
+        if (::fixtureMirrorOwner.isInitialized) deleteMirrorBinding(SOURCE_ID, fixtureMirrorOwner)
+        if (fixtureHandoverCreated) application.sourceCredentials.restoreHandoverActivationSnapshot(SOURCE_ID, originalHandover)
         if (::originalLibraryPreferences.isInitialized) {
             application.libraryPreferencesRepository.updateRootNodes(originalLibraryPreferences.rootNodes)
             application.libraryPreferencesRepository.updateShowUpdatesOnly(originalLibraryPreferences.showUpdatesOnly)
@@ -159,6 +171,59 @@ class LibraryUpdatesProductionJourneyInstrumentedTest {
             application.readerPreferencesRepository.update(originalReaderPreferences)
         }
         if (::fixtureArchive.isInitialized) fixtureArchive.delete()
+    }
+
+    @Test
+    fun realAdmissionRetirementAndCompletionWithdrawOnlyDependentResults() {
+        Phase2SourceGateway.useShortUpdateBaselineDirectory()
+        refreshAndAwaitTerminalSession("baseline")
+        Phase2SourceGateway.useAppendedUpdateDirectory()
+        val update = refreshAndAwaitTerminalSession("append").updates.single { it.identity == identity }
+        val repository = application.libraryRepository
+        val u = SmartRuleNode.Predicate(SmartPredicate.HasUnresolvedUpdate)
+        val source = SmartRuleNode.Predicate(SmartPredicate.SourceIn(setOf(SOURCE_ID)))
+        val book = SmartRuleNode.Predicate(SmartPredicate.TitleContains(setOf(fixtureBook.title)))
+        val rules = mapOf("positive" to u, "negative" to SmartRuleNode.Not(u), "independent" to SmartRuleNode.Any(listOf(source, u)))
+        val prefix = java.util.UUID.randomUUID().toString()
+        val shelf = LibraryFlowController(repository, application.libraryPreferencesRepository)
+        shelf.configureUpdateAccess(application)
+        runBlocking {
+            try {
+                for ((name, node) in rules) {
+                    repository.createSmartCollection(LibraryCollection(prefix + name, CollectionKind.SMART, name, null, 0),
+                        SmartRule(root = SmartRuleNode.All(listOf(book, node))))
+                }
+                shelf.reload("failed")
+                assertEquals(0, shelf.state.collectionCounts[prefix + "negative"])
+                assertEquals(1, shelf.state.collectionCounts[prefix + "positive"])
+                shelf.retireSourceDisplay(setOf(SOURCE_ID))
+                assertEquals(1, shelf.state.collectionCounts[prefix + "independent"])
+                assertEquals(null, shelf.state.collectionCounts[prefix + "negative"])
+                shelf.selectCollection(prefix + "negative")
+                shelf.reload("failed")
+                assertTrue(shelf.state.entries.isEmpty() && !shelf.state.loading && shelf.state.failure == null)
+                shelf.retireSourceDisplay(setOf(SOURCE_ID))
+                assertTrue(shelf.state.loading)
+                shelf.selectCollection(prefix + "positive")
+                shelf.reload("failed")
+                assertEquals(identity, shelf.state.entries.single().book.identity)
+                val undo = requireNotNull(shelf.ignoreUpdate(application.updateCoordinator, update))
+                assertTrue(shelf.state.entries.isEmpty())
+                shelf.undoUpdate(application.updateCoordinator, undo)
+                shelf.reload("failed")
+                val authority = requireNotNull(application.updateReadAuthority(SOURCE_ID))
+                for (id in update.newChapterIds) {
+                    assertEquals(identity, shelf.state.entries.single().book.identity)
+                    repository.markChapterCompleted(identity, id)
+                    shelf.reconcileCompleted(application.updateCoordinator, identity, id, authority) { true }
+                }
+                assertTrue(shelf.state.entries.isEmpty())
+                assertEquals(null, currentUpdate())
+                assertEquals(0, Phase2SourceGateway.websiteMutationCount())
+            } finally {
+                for (name in rules.keys) repository.deleteCollection(prefix + name)
+            }
+        }
     }
 
     @Test
@@ -205,9 +270,32 @@ class LibraryUpdatesProductionJourneyInstrumentedTest {
         waitUntil { currentUpdate() != null }
         waitForTag(updateRowTag)
         runBlocking {
+            application.libraryRepository.ensureRemoteMirrorBinding(SOURCE_ID, fixturePackage.manifest.displayName, fixtureMirrorOwner)
             application.libraryRepository.upsertRemoteMirrorBook(fixtureBook, targetId = null, durableOwner = fixtureMirrorOwner)
-            application.libraryRepository.removeFromLibrary(identity)
+            assertTrue(application.libraryRepository.removeFromLibrary(identity))
         }
+        val denied = refreshAndAwaitTerminalSession("unaligned mirror only")
+        val deniedSession = requireNotNull(denied.session)
+        assertEquals(UpdateSessionStates.PARTIAL, deniedSession.state)
+        assertEquals(0, deniedSession.total)
+        assertEquals(listOf("mirror-reverification-required"), deniedSession.unavailableMirrorReasons)
+        assertTrue(denied.sessionItems.isEmpty())
+        assertEquals(0, Phase2SourceGateway.websiteMutationCount())
+
+        runBlocking {
+            application.libraryRepository.saveRemoteMirrorSnapshot(
+                RemoteMirrorReplaceRequest(
+                    SOURCE_ID, fixturePackage.manifest.displayName, listOf(RemoteMirrorBookSnapshot(fixtureBook, null)),
+                    emptyList(), FIXTURE_TIME, durableOwner = fixtureMirrorOwner,
+                ),
+                mirrorAlignment = requireNotNull(SourceGatewayFactory.mirrorAlignment(application, fixturePackage)),
+            )
+        }
+        val aligned = refreshAndAwaitTerminalSession("aligned mirror only")
+        assertEquals(UpdateSessionStates.COMPLETED, aligned.session?.state)
+        assertTrue(aligned.session?.unavailableMirrorReasons.orEmpty().isEmpty())
+        assertEquals(identity, aligned.sessionItems.single().identity)
+        assertEquals(update.newChapterIds, aligned.updates.single { it.identity == identity }.newChapterIds)
         composeRule.activityRule.scenario.recreate()
         val mirrorRoot = composeRule.onNodeWithTag("library-root-node-${libraryMirrorRootId(SOURCE_ID)}")
         waitUntil { mirrorRoot.isDisplayed() }
@@ -265,11 +353,23 @@ class LibraryUpdatesProductionJourneyInstrumentedTest {
             deleteSessionsCreatedByThisJourney()
         }
         Phase2SourceGateway.useShortUpdateBaselineDirectory()
-        assertEquals(UpdateSessionStates.COMPLETED, refreshAndAwaitTerminalSession("visual baseline").session?.state)
+        val baseline = refreshAndAwaitTerminalSession("visual baseline")
+        assertEquals(UpdateSessionStates.COMPLETED, baseline.session?.state)
+        val item = baseline.sessionItems.single { it.identity == identity }
+        assertEquals("UNCHANGED", item.state)
+        assertTrue(!item.anchor.isNullOrBlank())
+        assertTrue(baseline.updates.none { it.identity == identity })
 
         Phase2SourceGateway.useAppendedUpdateDirectory()
-        assertEquals(UpdateSessionStates.COMPLETED, refreshAndAwaitTerminalSession("visual append").session?.state)
+        val appended = refreshAndAwaitTerminalSession("visual append")
+        assertEquals(UpdateSessionStates.COMPLETED, appended.session?.state)
+        assertEquals("UPDATED", appended.sessionItems.single { it.identity == identity }.state)
+        assertEquals(listOf("10002", "10003"), appended.updates.single { it.identity == identity }.newChapterIds)
+        // Both refreshes above must succeed with mirror membership alone. Only local shelf
+        // rows render the update badge, so restore the pin for the final visual check.
+        runBlocking { application.libraryRepository.addToLibrary(fixtureBook) }
         waitForTag(updateRowTag)
+        waitForText("+2")
         composeRule.onNodeWithText("+2").assertExists()
         assertEquals(0, Phase2SourceGateway.liveTransportRequestCount())
         assertEquals(0, Phase2SourceGateway.websiteMutationCount())
@@ -369,8 +469,21 @@ class LibraryUpdatesProductionJourneyInstrumentedTest {
             requireNotNull(controller.activePackage)
         }
         check(packageInfo.packageSha256 == FIXTURE_SHA256) { "Unexpected signed fixture digest" }
+        fixturePackage = packageInfo
+        // Start a fresh, signed-out private partition before the first baseline. Never manufacture
+        // an account or clear an occupied credential partition to obtain mirror alignment.
+        val credentials = application.sourceCredentials
+        val binding = SourceGatewayFactory.handoverBinding(packageInfo)
+        val state = credentials.handoverState(SOURCE_ID)
+        check(state.kind == SourceCredentialHandoverKind.READY)
+        check(state.binding == null || state.binding == binding)
+        check(state.stableUid == null && packageInfo.manifest.capabilities.cookies.origins.all { origin ->
+            credentials.getSnapshot(SourceCredentialPartition(SOURCE_ID, origin)) == null
+        })
+        originalHandover = credentials.handoverActivationSnapshot(SOURCE_ID)
+        check(credentials.clearHandover(binding, state.generation))
+        fixtureHandoverCreated = true
         fixtureMirrorOwner = SourceGatewayFactory.durableOwner(application, packageInfo)
-        mirrorBindingExisted = application.libraryRepository.remoteMirrorSnapshot(SOURCE_ID, fixtureMirrorOwner) != null
         val availability = application.libraryRepository.sourceAvailability(SOURCE_ID)
         application.libraryRepository.setSourceAvailability(
             sourceId = SOURCE_ID,
@@ -378,7 +491,6 @@ class LibraryUpdatesProductionJourneyInstrumentedTest {
             available = true,
             generation = (availability?.generation ?: 0L) + 1L,
         )
-        application.libraryRepository.ensureRemoteMirrorBinding(SOURCE_ID, packageInfo.manifest.displayName, fixtureMirrorOwner)
     }
 
     private suspend fun deleteFixtureUpdateRows() {
@@ -476,6 +588,10 @@ class LibraryUpdatesProductionJourneyInstrumentedTest {
 
 
     private suspend fun deleteMirrorBinding(sourceId: String, owner: String) = application.databaseForTesting.withTransaction {
+        application.databaseForTesting.openHelper.writableDatabase.execSQL(
+            "DELETE FROM protected_source_observations WHERE source_id = ? AND durable_owner = ? AND kind = 'favorites-actor'",
+            arrayOf(sourceId, owner),
+        )
         application.databaseForTesting.openHelper.writableDatabase.execSQL(
             "DELETE FROM remote_mirror_bindings WHERE source_id = ? AND durable_owner = ?", arrayOf(sourceId, owner),
         )

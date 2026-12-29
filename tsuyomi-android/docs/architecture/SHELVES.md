@@ -28,6 +28,7 @@ collection_refresh_run(id, collectionId, startedAt, completedAt?, completeness, 
 ```
 
 - `collection_book` is unique on `(collectionId, BookIdentity)`; creating a manual membership pins the book in the same transaction.
+- Creating a manual folder from Detail uses one stable draft. Create the folder, establish any missing local book record, join it and pin it atomically. A failed attempt must leave no partial folder or pin; cancellation before submission writes nothing. This local operation never issues a website mutation.
 - Manual collection ordering is stable and repaired transactionally after moves/deletes.
 - Parent graph is acyclic and presentation depth is capped at two levels.
 - System projections have fixed host identities and query definitions and cannot be renamed, deleted, hidden or reordered. Continue reading and Read Later are fixed tabs rather than root content nodes; only Read Later accepts direct membership writes. Recent-reading and dormant-source semantics remain available to local sort, recommendation, filter and smart-rule owners instead of separate system nodes.
@@ -41,6 +42,14 @@ collection_refresh_run(id, collectionId, startedAt, completedAt?, completeness, 
 - Only a pin puts a book directly in the root book range or permits a manual membership. Read Later and Continue Reading remain independent host projections. Search, tag and smart queries consume currently displayable membership without materializing additional pins; merely retaining a book or local entry is not membership.
 - Continue Reading uses durable actual Reader visits independently of pin, Read Later and completion. Admitting a real Reader document records a visit and retains its book identity/metadata; Detail/source browsing, cache work, preload and failed admission do not record visits. The projection deduplicates by BookIdentity, defaults to latest visit and includes completed and unpinned books. Existing valid durable Reader progress may seed historical continuity, never metadata-only rows. Visit timestamps and progress are separate: a revisit need not move the locator, and preview/cancel cannot advance either as a committed read.
 - Portable export/import follows [DATA's Transfer v6 selection](DATA.md#transfer-v6-selection), including independent bookmarks and retained non-pins. Website mirror membership does not make a book or shelf portable.
+
+### Active projections and return
+
+The resumed destination owns the read. Register Room invalidation before the initial snapshot; merge overlapping changes and re-read affected dependencies rather than letting a suspended read clear newer work. Reader saves remain independent durable transactions. No hidden Library refresh or event replay is required: returning, resuming and restoring after process loss read the selected page again, preserving the caller tab, sort and viewport. Pager neighbours do not request their own lists. Detail needs folder destinations and grouping, not history, mirror books or global counts. Search, tags, rule editing and update settings request the deduplicated catalogue explicitly.
+
+During a Detail or Reader round trip, only the caller’s still-admitted page may remain visible on return while it is read again. A known commit must update or invalidate affected rows and counts before they can be used again, even if its origin was cancelled after commit. A failed reread may retain valid rows, never a removed member or another account’s data. An unknown count is not zero. Retained website display never confers copy or write authority.
+
+Only an open folder reads members. Aggregate manual counts by relation and count visible closed smart folders with the same rule, authorized owners, update scopes and instant used for open results. Re-evaluate time predicates at their next boundary, clock changes and resume. Group mirror targets in one pass; partial evidence has unknown counts, not zero. Batch visible card reconciliation by source and durable owner; do not reuse it for live operations or readback. On retirement immediately withdraw private projections, counts, markers, artwork and reports, including mirror-only smart results, and reject late publication. Keep independent local pins, history and Read Later.
 
 ## Website mirror projection and actions
 

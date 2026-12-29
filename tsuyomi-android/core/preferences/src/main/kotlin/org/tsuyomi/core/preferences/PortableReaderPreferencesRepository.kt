@@ -16,9 +16,10 @@ import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.util.Base64
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
 import org.tsuyomi.shared.backup.PortableReaderPreferences
 import org.tsuyomi.shared.model.BookIdentity
 
@@ -28,48 +29,74 @@ data class RequestedReaderFlow(
 )
 
 class PortableReaderPreferencesRepository(private val dataStore: DataStore<Preferences>) {
+    @Volatile
+    private var latestValues: Preferences? = null
     private val data: Flow<Preferences> = dataStore.data
+        .onEach { latestValues = it }
         .catch { error -> if (error is IOException) emit(androidx.datastore.preferences.core.emptyPreferences()) else throw error }
-    val preferences: Flow<PortableReaderPreferences> = data
-        .map { values ->
-            PortableReaderPreferences(
-                flow = values[FLOW] ?: DEFAULT_FLOW,
-                fontScale = values[FONT_SCALE] ?: 1.0,
-                lineHeight = values[LINE_HEIGHT] ?: 1.5,
-                theme = values[THEME] ?: "paper",
-                horizontalMargin = values[HORIZONTAL_MARGIN] ?: 24.0,
-                paragraphSpacing = values[PARAGRAPH_SPACING] ?: 12.0,
-                lockPortrait = values[LOCK_PORTRAIT] ?: false,
-                progressVisible = values[PROGRESS_VISIBLE] ?: true,
-                immersive = values[IMMERSIVE] ?: false,
-                keepAwake = values[KEEP_AWAKE] ?: true,
-                volumePaging = values[VOLUME_PAGING] ?: true,
-                fontFamily = values[FONT_FAMILY] ?: DEFAULT_FONT_FAMILY,
-                fontWeight = values[FONT_WEIGHT] ?: DEFAULT_FONT_WEIGHT,
-                letterSpacing = values[LETTER_SPACING] ?: 0.0,
-                firstLineIndent = values[FIRST_LINE_INDENT] ?: 0.0,
-                verticalMargin = values[VERTICAL_MARGIN] ?: 24.0,
-                textAlignment = values[TEXT_ALIGNMENT] ?: DEFAULT_TEXT_ALIGNMENT,
-                foregroundColor = values[FOREGROUND_COLOR],
-                backgroundColor = values[BACKGROUND_COLOR],
-            )
-        }
+    val preferences: Flow<PortableReaderPreferences> = data.map(::preferencesFrom)
+
+    fun latestValuesOrDefault(): PortableReaderPreferences =
+        latestValues?.let(::preferencesFrom) ?: DEFAULT_PREFERENCES
+
+    private fun preferencesFrom(values: Preferences): PortableReaderPreferences = PortableReaderPreferences(
+        flow = values[FLOW] ?: DEFAULT_FLOW,
+        fontScale = values[FONT_SCALE] ?: 1.0,
+        lineHeight = values[LINE_HEIGHT] ?: 1.5,
+        theme = values[THEME] ?: "paper",
+        horizontalMargin = values[HORIZONTAL_MARGIN] ?: 24.0,
+        paragraphSpacing = values[PARAGRAPH_SPACING] ?: 12.0,
+        lockPortrait = values[LOCK_PORTRAIT] ?: false,
+        progressVisible = values[PROGRESS_VISIBLE] ?: true,
+        immersive = values[IMMERSIVE] ?: false,
+        keepAwake = values[KEEP_AWAKE] ?: true,
+        volumePaging = values[VOLUME_PAGING] ?: true,
+        fontFamily = values[FONT_FAMILY] ?: DEFAULT_FONT_FAMILY,
+        fontWeight = values[FONT_WEIGHT] ?: DEFAULT_FONT_WEIGHT,
+        letterSpacing = values[LETTER_SPACING] ?: 0.0,
+        firstLineIndent = values[FIRST_LINE_INDENT] ?: 0.0,
+        verticalMargin = values[VERTICAL_MARGIN] ?: 24.0,
+        textAlignment = values[TEXT_ALIGNMENT] ?: DEFAULT_TEXT_ALIGNMENT,
+        foregroundColor = values[FOREGROUND_COLOR],
+        backgroundColor = values[BACKGROUND_COLOR],
+    )
 
     val lastAppliedImport: Flow<String?> = data.map { it[LAST_APPLIED_IMPORT] }
     suspend fun legacyImportOutcomeUnknown(): Boolean = dataStore.data.first()[IMPORT_LEGACY_UNKNOWN] == true
 
     fun requestedFlow(identity: BookIdentity, globalDefault: PortableReaderPreferences): Flow<RequestedReaderFlow> =
-        data.map { values ->
-            val default = values[FLOW]?.takeIf(::isRequestedFlow)
-                ?: globalDefault.flow?.takeIf(::isRequestedFlow) ?: DEFAULT_FLOW
-            val override = values[FLOW_OVERRIDES]
-                .orEmpty()
-                .asSequence()
-                .mapNotNull(::decodeFlowOverride)
-                .firstOrNull { (candidate, _) -> candidate == identity }
-                ?.second
-            RequestedReaderFlow(override ?: default, override != null)
+        data.map { values -> requestedFlowFrom(values, identity, globalDefault) }
+
+    fun cachedRequestedFlow(identity: BookIdentity, globalDefault: PortableReaderPreferences): RequestedReaderFlow? =
+        latestValues?.let { requestedFlowFrom(it, identity, globalDefault) }
+
+    private fun requestedFlowFrom(
+        values: Preferences,
+        identity: BookIdentity,
+        globalDefault: PortableReaderPreferences,
+    ): RequestedReaderFlow {
+        val default = values[FLOW]?.takeIf(::isRequestedFlow)
+            ?: globalDefault.flow?.takeIf(::isRequestedFlow) ?: DEFAULT_FLOW
+        val override = values[FLOW_OVERRIDES]
+            .orEmpty()
+            .asSequence()
+            .mapNotNull(::decodeFlowOverride)
+            .firstOrNull { (candidate, _) -> candidate == identity }
+            ?.second
+        return RequestedReaderFlow(override ?: default, override != null)
+    }
+
+    /** Local to this source-qualified book; never exported as a global Reader setting. */
+    suspend fun forumReplies(identity: BookIdentity.Remote): Boolean? = data.first()[forumRepliesKey(identity)]
+
+    suspend fun setForumReplies(identity: BookIdentity.Remote, enabled: Boolean?) {
+        dataStore.edit { values ->
+            val before = captureImportGuard(values)
+            val key = forumRepliesKey(identity)
+            if (enabled == null) values.remove(key) else values[key] = enabled
+            requireImportAllowsChanges(before, values)
         }
+    }
 
     suspend fun setFlowOverride(identity: BookIdentity, requested: String?) {
         requested?.let { require(isRequestedFlow(it)) { "Invalid reader flow override" } }
@@ -130,8 +157,12 @@ class PortableReaderPreferencesRepository(private val dataStore: DataStore<Prefe
 
     /** Clears a reservation left before Room PREPARED was published, never a committed receipt. */
     suspend fun releaseOrphanedImport(activeSessionId: String?, digest: String?) {
+        val active = activeSessionId?.let { importToken(it, checkNotNull(digest)) }
+        val snapshot = dataStore.data.first()
+        if (snapshot[IMPORT_OWNER] == active &&
+            (active != null || (snapshot[IMPORT_KEYS] == null && snapshot[IMPORT_LEGACY_UNKNOWN] == null))
+        ) return
         dataStore.edit { values ->
-            val active = activeSessionId?.let { importToken(it, checkNotNull(digest)) }
             if (values[IMPORT_OWNER] != active) {
                 values.remove(IMPORT_OWNER)
                 values.remove(IMPORT_KEYS)
@@ -223,6 +254,7 @@ class PortableReaderPreferencesRepository(private val dataStore: DataStore<Prefe
         val FOREGROUND_COLOR = stringPreferencesKey("reader_foreground_color")
         val BACKGROUND_COLOR = stringPreferencesKey("reader_background_color")
         val FLOW_OVERRIDES = stringSetPreferencesKey("reader_flow_overrides_v1")
+        fun forumRepliesKey(identity: BookIdentity.Remote) = booleanPreferencesKey("reader_forum_replies:${identity.storageKey}")
         val DISPLAY_PREFERENCE = stringPreferencesKey("display_preference")
         val LAST_APPLIED_IMPORT_DIGEST = stringPreferencesKey("last_applied_import_digest")
         val LAST_APPLIED_IMPORT = stringPreferencesKey("last_applied_import_session_digest")
@@ -238,6 +270,12 @@ class PortableReaderPreferencesRepository(private val dataStore: DataStore<Prefe
         const val DEFAULT_FONT_FAMILY = "system"
         const val DEFAULT_FONT_WEIGHT = 400
         const val DEFAULT_TEXT_ALIGNMENT = "start"
+        private val DEFAULT_PREFERENCES = PortableReaderPreferences(
+            flow = DEFAULT_FLOW,
+            fontScale = 1.0,
+            lineHeight = 1.5,
+            theme = "paper",
+        )
 
         fun isRequestedFlow(value: String): Boolean = value in REQUESTED_FLOWS
 

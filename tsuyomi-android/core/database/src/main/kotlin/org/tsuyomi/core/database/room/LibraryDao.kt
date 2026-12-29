@@ -11,12 +11,28 @@ import androidx.room.Query
 import androidx.room.Update
 import androidx.room.Upsert
 import org.tsuyomi.core.database.LEGACY_UNOWNED_MIRROR_OWNER
+import org.tsuyomi.core.database.ProtectedSourceObservationEntity
 
 private const val QUERYABLE_MIRROR_OWNER =
     "trim(durable_owner) <> '' AND durable_owner <> '$LEGACY_UNOWNED_MIRROR_OWNER' " +
         "AND durable_owner NOT GLOB '$LEGACY_UNOWNED_MIRROR_OWNER:*'"
 private const val EXACT_MIRROR_OWNER = "source_id = :sourceId AND durable_owner = :durableOwner AND $QUERYABLE_MIRROR_OWNER"
 private const val OBSERVATION_PREFIX = "substr(kind, 1, length(:prefix)) = :prefix"
+private const val ACTIVE_RECONCILIATION = "state IN ('PENDING_USER_ACTION','IN_FLIGHT','UNRESOLVED')"
+
+internal data class LibraryBookRow(
+    @androidx.room.Embedded val book: BookEntity,
+    val pinned: Boolean?,
+    val entrySecond: Long?,
+    val entryNano: Int?,
+    val rating: Int?,
+    val readLater: Boolean?,
+    val available: Boolean?,
+)
+
+internal data class CollectionCountRow(val collectionId: String, val memberCount: Int)
+
+internal data class MirrorGroupCount(val targetId: String?, val memberCount: Int)
 
 internal data class BookIdentityRow(
     @androidx.room.ColumnInfo(name = "identity_key") val identityKey: String,
@@ -28,9 +44,6 @@ internal data class BookIdentityRow(
 /** A durable Reader visit, or a legacy semantic-progress fallback when [explicitVisit] is false. */
 internal data class ReaderHistoryRow(
     @androidx.room.ColumnInfo(name = "identity_key") val identityKey: String,
-    @androidx.room.ColumnInfo(name = "origin") val origin: String,
-    @androidx.room.ColumnInfo(name = "source_id") val sourceId: String?,
-    @androidx.room.ColumnInfo(name = "remote_book_id") val remoteBookId: String?,
     @androidx.room.ColumnInfo(name = "visited_at_epoch_second") val visitedAtEpochSecond: Long,
     @androidx.room.ColumnInfo(name = "visited_at_nano") val visitedAtNano: Int,
     @androidx.room.ColumnInfo(name = "explicit_visit") val explicitVisit: Boolean,
@@ -69,11 +82,29 @@ internal interface LibraryDao {
     suspend fun insertBook(entity: BookEntity): Long
 
 
-    @Query("SELECT books.* FROM books INNER JOIN library_entries USING(identity_key) WHERE library_entries.local_pin = 1 ORDER BY library_entries.display_order, library_entries.added_at_epoch_second DESC, books.title COLLATE NOCASE, books.identity_key")
-    suspend fun libraryBooks(): List<BookEntity>
+    @Query("SELECT books.identity_key FROM books INNER JOIN library_entries USING(identity_key) WHERE library_entries.local_pin = 1 ORDER BY library_entries.display_order, library_entries.added_at_epoch_second DESC, books.title COLLATE NOCASE, books.identity_key")
+    suspend fun libraryKeys(): List<String>
 
-    @Query("SELECT books.* FROM books INNER JOIN library_entries USING(identity_key) WHERE library_entries.read_later = 1 ORDER BY library_entries.display_order, library_entries.added_at_epoch_second DESC, books.title COLLATE NOCASE, books.identity_key")
-    suspend fun readLaterBooks(): List<BookEntity>
+    @Query("SELECT DISTINCT b.source_id FROM library_entries le JOIN books b USING(identity_key) WHERE le.local_pin = 1 AND b.origin = 'remote' AND b.source_id IS NOT NULL")
+    suspend fun pinnedSourceIds(): List<String>
+
+    @Query("SELECT books.identity_key FROM books INNER JOIN library_entries USING(identity_key) WHERE library_entries.read_later = 1 ORDER BY library_entries.display_order, library_entries.added_at_epoch_second DESC, books.title COLLATE NOCASE, books.identity_key")
+    suspend fun readLaterKeys(): List<String>
+
+    @Query("""
+        SELECT b.*, le.local_pin AS pinned, le.added_at_epoch_second AS entrySecond,
+               le.added_at_nano AS entryNano, le.rating, le.read_later AS readLater, sa.available
+        FROM books b LEFT JOIN library_entries le USING(identity_key)
+        LEFT JOIN source_availability sa ON sa.source_id = b.source_id
+        WHERE b.identity_key IN (:keys)
+    """)
+    suspend fun libraryRows(keys: List<String>): List<LibraryBookRow>
+
+    @Query("SELECT * FROM reading_progress WHERE identity_key IN (:keys)")
+    suspend fun progressRows(keys: List<String>): List<ReadingProgressEntity>
+
+    @Query("SELECT * FROM local_book_tags WHERE identity_key IN (:keys) ORDER BY identity_key, normalized_tag")
+    suspend fun tagRows(keys: List<String>): List<LocalBookTagEntity>
 
     @Query("SELECT * FROM books ORDER BY identity_key")
     suspend fun allBooks(): List<BookEntity>
@@ -90,6 +121,15 @@ internal interface LibraryDao {
 
     @Query("SELECT b.identity_key, b.origin, b.source_id, b.remote_book_id FROM manual_collection_memberships m INNER JOIN library_entries le USING(identity_key) INNER JOIN books b USING(identity_key) WHERE m.collection_id = :collectionId AND le.local_pin = 1 ORDER BY m.display_order, b.identity_key")
     suspend fun manualCollectionIdentities(collectionId: String): List<BookIdentityRow>
+
+    @Query("""
+        SELECT c.collection_id AS collectionId, COUNT(le.identity_key) AS memberCount
+        FROM collections c
+        LEFT JOIN manual_collection_memberships m ON m.collection_id = c.collection_id
+        LEFT JOIN library_entries le ON le.identity_key = m.identity_key AND le.local_pin = 1
+        WHERE c.kind = 'MANUAL' GROUP BY c.collection_id
+    """)
+    suspend fun manualCollectionCounts(): List<CollectionCountRow>
 
     @Query("SELECT m.collection_id FROM manual_collection_memberships m INNER JOIN library_entries le USING(identity_key) WHERE m.identity_key = :identityKey AND le.local_pin = 1 ORDER BY m.collection_id")
     suspend fun manualCollectionIdsByIdentity(identityKey: String): List<String>
@@ -179,6 +219,27 @@ internal interface LibraryDao {
     """)
     suspend fun remoteMirrorBooks(sourceId: String, durableOwner: String): List<RemoteMirrorBookRow>
 
+    @Query("""
+        SELECT source_id, durable_owner, kind, package_sha256, effective_grant, credential_hmac,
+               credential_revision, owner_generation, account_id, '' AS normalized_json, observed_at_epoch_milli
+        FROM protected_source_observations WHERE $EXACT_MIRROR_OWNER AND kind = :kind
+    """)
+    suspend fun mirrorEvidence(sourceId: String, durableOwner: String, kind: String): ProtectedSourceObservationEntity?
+
+    @Query("SELECT EXISTS(SELECT 1 FROM remote_mirror_items WHERE $EXACT_MIRROR_OWNER)")
+    suspend fun hasMirrorItems(sourceId: String, durableOwner: String): Boolean
+
+    @Query("SELECT target_id AS targetId, COUNT(*) AS memberCount FROM remote_mirror_items WHERE $EXACT_MIRROR_OWNER GROUP BY target_id")
+    suspend fun mirrorGroupCounts(sourceId: String, durableOwner: String): List<MirrorGroupCount>
+
+    @Query("""
+        SELECT b.* FROM remote_mirror_items i JOIN books b ON b.source_id=i.source_id AND b.remote_book_id=i.remote_book_id
+        JOIN remote_mirror_bindings r ON r.source_id=i.source_id AND r.durable_owner=i.durable_owner
+        WHERE i.source_id=:sourceId AND i.durable_owner=:durableOwner AND r.frozen=0 AND b.origin='remote'
+          AND i.remote_book_id IN (:ids)
+    """)
+    suspend fun mirrorUpdateBooks(sourceId: String, durableOwner: String, ids: List<String>): List<BookEntity>
+
     @Query("UPDATE remote_mirror_items SET target_id = :targetId, updated_at_epoch_second = :updatedAt WHERE $EXACT_MIRROR_OWNER AND remote_book_id = :remoteBookId")
     suspend fun updateRemoteMirrorBookTarget(sourceId: String, durableOwner: String, remoteBookId: String, targetId: String?, updatedAt: Long): Int
 
@@ -194,11 +255,18 @@ internal interface LibraryDao {
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertReconciliation(entity: RemoteLibraryReconciliationEntity)
 
-    @Query("SELECT * FROM remote_library_reconciliation WHERE source_id = :sourceId AND remote_book_id = :remoteBookId AND durable_owner IS :owner AND state IN ('PENDING_USER_ACTION','IN_FLIGHT','UNRESOLVED') ORDER BY rowid DESC LIMIT 1")
+    @Query("SELECT * FROM remote_library_reconciliation WHERE source_id = :sourceId AND remote_book_id = :remoteBookId AND durable_owner IS :owner AND $ACTIVE_RECONCILIATION ORDER BY rowid DESC LIMIT 1")
     suspend fun activeReconciliation(sourceId: String, remoteBookId: String, owner: String? = null): RemoteLibraryReconciliationEntity?
 
-    @Query("SELECT * FROM remote_library_reconciliation WHERE source_id = :sourceId AND remote_book_id = :remoteBookId AND durable_owner IS :owner ORDER BY rowid DESC LIMIT 1")
-    suspend fun latestReconciliation(sourceId: String, remoteBookId: String, owner: String? = null): RemoteLibraryReconciliationEntity?
+    @Query("""
+        SELECT * FROM remote_library_reconciliation WHERE rowid IN (
+            SELECT COALESCE(MAX(CASE WHEN $ACTIVE_RECONCILIATION THEN rowid END), MAX(rowid))
+            FROM remote_library_reconciliation
+            WHERE source_id = :sourceId AND durable_owner = :durableOwner AND remote_book_id IN (:ids)
+            GROUP BY remote_book_id
+        )
+    """)
+    suspend fun bookReconciliations(sourceId: String, ids: List<String>, durableOwner: String): List<RemoteLibraryReconciliationEntity>
 
     @Query("UPDATE remote_library_reconciliation SET state = :nextState, revision = revision + 1, updated_at_epoch_second = :updatedAt, diagnostic_id = :diagnosticId WHERE id = :id AND durable_owner IS :owner AND revision = :revision AND state = :expectedState")
     suspend fun transitionReconciliation(id: String, expectedState: String, nextState: String, updatedAt: Long, diagnosticId: String?, owner: String?, revision: Long): Int
@@ -263,6 +331,9 @@ internal interface LibraryDao {
     @Query("SELECT * FROM smart_rules WHERE collection_id = :collectionId")
     suspend fun smartRule(collectionId: String): SmartRuleEntity?
 
+    @Query("SELECT * FROM smart_rules WHERE collection_id IN (:ids)")
+    suspend fun smartRules(ids: List<String>): List<SmartRuleEntity>
+
 
     @Query("SELECT * FROM manual_collection_memberships WHERE collection_id = :collectionId ORDER BY display_order, identity_key")
     suspend fun manualMemberships(collectionId: String): List<ManualCollectionMembershipEntity>
@@ -311,6 +382,9 @@ internal interface LibraryDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertProgressIfAbsent(entity: ReadingProgressEntity): Long
 
+    @Query("SELECT h.* FROM reader_history h JOIN books b USING(identity_key) WHERE h.identity_key IN (:keys) AND b.source_id IS h.source_id AND b.remote_book_id IS h.remote_book_id")
+    suspend fun changedVisits(keys: List<String>): List<ReaderHistoryEntity>
+
 
     /**
      * Explicit Reader visits win. Existing semantic progress is an honest pre-history fallback;
@@ -318,17 +392,18 @@ internal interface LibraryDao {
      */
     @Query(
         """
-        SELECT h.identity_key, b.origin, h.source_id, h.remote_book_id,
+        SELECT h.identity_key,
             h.last_visited_at_epoch_second AS visited_at_epoch_second,
             h.last_visited_at_nano AS visited_at_nano,
             1 AS explicit_visit
-        FROM reader_history h JOIN books b USING(identity_key)
+        FROM reader_history h JOIN books b ON b.identity_key = h.identity_key
+            AND b.source_id IS h.source_id AND b.remote_book_id IS h.remote_book_id
         UNION ALL
-        SELECT p.identity_key, b.origin, p.source_id, p.remote_book_id,
+        SELECT p.identity_key,
             p.updated_at_epoch_second AS visited_at_epoch_second,
             p.updated_at_nano AS visited_at_nano,
             0 AS explicit_visit
-        FROM reading_progress p JOIN books b USING(identity_key)
+        FROM reading_progress p
         WHERE NOT EXISTS (SELECT 1 FROM reader_history h WHERE h.identity_key = p.identity_key)
         ORDER BY visited_at_epoch_second DESC, visited_at_nano DESC, identity_key
         """,

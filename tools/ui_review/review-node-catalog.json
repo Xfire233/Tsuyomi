@@ -1,6 +1,6 @@
 {
   "schema": "tsuyomi-review-node-catalog-v1",
-  "version": 168,
+  "version": 172,
   "nodes": [
     {
       "id": "L01",
@@ -32,6 +32,7 @@
         "从 root overflow 唯一 `新建收藏夹` 直接进入 `library/collections/new`，不得先出现类型菜单、短名称对话框或预选属性页；创建页 `选择书籍` 进入根书架多选，选择栏显示数量、`完成选择` 与取消而不显示常规批量加入/移除；完成返回同一创建草稿，取消返回不提交收藏夹，选书前后的名称和高级草稿不丢失",
         "拖动后立即验证布局匹配预览、完整批次数量、源项降权、目标高亮、插入间隙和结果说明；拖向书籍卡中心的紧凑内区只显示与此书新建收藏夹目标，拖向卡片外缘只显示前/后插入间隙，两区之间有中性分隔且同一时刻只表达一种意图；可见卡与瞬态目标栏使用相同目标语义，收藏夹节点和镜像节点显示各自精确结果，失效/跨来源/多本远端目标在 transport 前拒绝；插入、placement、尺寸和高亮使用共享克制 ease-out，reduced motion 立即替换；离开并返回根书架时验证选定 Tab、三套 presentation state、根筛选、根投影、节点顺序和已解析封面稳定恢复；进入收藏夹/镜像时验证计数和内容只属于当前投影",
         "从 Search/Home 无封面摘要进入 canonical Detail，验证 Detail 返回的真实封面在本地加入/read-later 后写入 Library；对既有无封面条目打开 Detail 后返回并保存进度，封面必须修复且不再被清空；Detail 目的地下拉菜单不再出现直接书籍快捷项",
+        "书架有图→详情有图→返回原位置，在同一有效归属仅有本地缓存时无需切源或联网即可显示原图；同源两本可见书在客户端就绪后均恢复。换号、撤权或旧任务迟到不得借新会话显示旧私图",
         "同步当前网站收藏后验证纯镜像书不平铺到书架根；改评分／标签／稍后再读不制造 pin。显式把选中的网站书加入本地书架或手动收藏夹产生零网站写；换号后保留独立本地书和用户状态，不显示旧账号私有详情或封面。按 §9.4 分别观察根／智能夹移出、手动夹移出、取消稍后读的真实本地作用域，纯网站成员不提供本地移出",
         "在本地批量移出框核对同站、同已确认账号且全项可移除才显示未勾选的 `同时从网站取消收藏`，且网站／可安全显示账号／数量准确；跨站、混合归属或不合格项无此选项。不勾、缺网站权限或取消时验证零网站写；选中时本地效果仍为原选作用域",
         "构造具有有效 ReadingProgress 但缺少 whole-book fraction 的本地书籍，确认 grid/list/compact 均显示 `阅读中` 而非 `未开始`；有 aggregate fraction 时显示有界百分比，完成态显示 `已读完`，+N 更新角标仍独立可见"
@@ -74,7 +75,7 @@
         "为三个 Tab 分别设置不同 layout、sort、direction 和 scroll anchor；切换、进入收藏夹等子页返回及进程重建后分别恢复。逐帧核对从子页 Back/Up 到根书架：首个可见根帧即显示固定 Tab、原调用 Tab 的内容与对应 AppBar/内容几何，不闪子页投影、不短暂空白或延迟滚动跳页。继续阅读直接进入Reader，Reader返回和系统Back恢复原Tab/锚点，不经隐藏Browse中转；再从更多选择书架仍到书架而非恢复Browse。返回时以本地持久Reader访问历史刷新投影并保留已显示内容，不发网站请求。新底栏进入默认选择书架，深链到 CONTINUE/READ_LATER 选择精确 Tab",
         "从继续阅读切至稍后再读再切回，确认 sibling 切换不累积 Back 历史且清除选择；系统 Tab Back 先回书架；修改稍后再读 membership 并验证继续阅读只由实际Reader访问历史生成，包含未pin和已读完的书，去重并默认按最近访问排序；仅打开Detail/来源列表/缓存不产生历史，首次无进度Reader进入也记录访问，出现于Continue不创建pin或收藏夹关系；重建后计数/内容/恢复目标一致",
         "验证休眠来源、最近阅读和追更不再作为系统节点、Tab 或兼容入口出现；休眠来源意图由筛选或智能收藏夹承担，最近阅读排序和本地搜索推荐仍消费持久 progress.updatedAt",
-        "以真实根书架书籍进入 canonical Detail，再执行 Detail 顶栏 Up 和系统 Back 返回：录制两个方向的首帧与转场；AppBar 与正文整体只在固定 NavHost 视口渐隐切换，不得先上下平移或让外层顶栏插入/撤走预留高度，返回首帧同时保留原 Tab、内容和滚动锚点；系统减少动态立即替换"
+        "以真实根书架书籍进入 canonical Detail，再执行 Detail 顶栏 Up 和系统 Back 返回：录制两个方向的首帧与转场；固定 NavHost 内 AppBar 与正文前进整体渐隐、提交返回整体即时交接，不得先上下平移或让外层顶栏插入/撤走预留高度，返回首帧同时保留原 Tab、内容和滚动锚点；系统减少动态立即替换"
       ],
       "visualChecks": [
         "三个固定 Primary Tab 的选中状态、标签和触控目标明确；没有动态添加、关闭、拖排或横向溢出语法",
@@ -332,11 +333,12 @@
         "将同一 Standard 手机转为横屏，按实际系统栏与 cutout 后的安全宽度检查完整 split 副段和阅读 FAB；不得被侧边系统导航栏遮挡，也不得重复消费 inset",
         "验证 Detail 的权威 summary 升级同一 BookIdentity 的 Library 元数据；加入书架、稍后再读和后续进度保存均保留 cover/author/canonical 字段；无可用持久阅读位置时 FAB 为开始阅读，有位置才为继续阅读，与 pin 状态无关；对从未加入书架的来源书直接点击目录内非首章，等待真实 ReaderDocument 挂载后立即返回同一 Detail，确认 FAB 已切为继续阅读并再次打开该精确章节，未创建 local pin、Read Later、手动收藏夹或网站收藏关系；进程重建后保持相同结果",
         "从网站收藏与本地条目打开同一个 canonical Detail 缓存与刷新路径；暂停收藏同步不挡住单书读取，返回原调用页；Detail 不为刷新书籍拉取收藏",
-        "点击可见缓存章节动作只进入目录选择，不发章节或元数据请求；全选使用带明确文字的标准三态选择语义，对当前可选章节展示全选/部分/未选并可清除；执行按钮按内容测宽并显示选中数，不铺满屏幕；单选/全选后显式执行只持久缓存所选精确章节，取消保留已完成章；未完成、失败、取消不得显示已缓存，离线重开仅命中真实缓存且不改阅读进度；Back/Up先取消工作或关闭选择，不先离开Detail",
+        "缓存章节默认只选未缓存章，全部已缓存仍可切至重新下载；进入、切换、筛选和勾选均不发请求，两种选择不混用。带标签三态全选只增减当前列表可选章，保留列表外选择；紧凑执行按钮明确当前动作和含隐藏选择的总数。显式执行只处理对应目标；工作时只能取消，Back/Up先取消工作或关闭选择，不先离开Detail",
+        "用旧版残缺缓存验证重新下载：成功后离线重开是新正文和必要插图；失败或取消仍可读取原可用副本，不伪报本次成功，可显式重试且不重复已完成章。仅真实完整副本有下载完成标记。普通章及论坛目录均验证，批次不打开Reader、不改进度或书签",
         "标签模块使用与目录标题对齐的无边框 ≥48dp 标题行（Tag 图标 20dp onSurfaceVariant、`标签` titleMedium onSurface、右侧无边框 `+` 按钮 24dp onSurface 图标配独立 48×48dp 触区），取消旧外框与 detail-add-tag-gap 断口；非空时标签在其下方以 horizontal=Md 内边距自然换行，minHorizontalGap=Sm(8dp)，含可点击标签时 verticalGap=0dp（32dp 视觉胶囊配 40dp 触高且 Standard 不追加 outer widthIn 48dp，行间距视觉统一 8dp；EINK 保留 widthIn 48dp）；满行共享最小两端对齐间隙，稀疏行与单标签行保持最小 Sm 间隙左对齐，末行仅在放得下时沿用共享间隙；每次只打开一个编辑器，相邻标签不抢触控；未加入书架的精确 Detail 可保存本地注释而不 pin",
         "日期只来自归一化源站更新字段；来源或旧扩展缺失时不显示占位日期，升级扩展并刷新后恢复；不动持久阅读进度、继续阅读或目录当前章节标记；作者链接支持键盘/TalkBack，失败不得静默回退书名搜索",
         "未确认网站 ADD 在 Detail 只有一个具名恢复横幅，提供只读重新校准和同一操作的显式精确重试；重新校准不自动确认或解锁，镜像对应书有中文待确认标识并保留网站新操作排斥",
-        "从根书架进入书籍详情与 Detail Back/Up 返回均保持全页相同视口的无位移渐隐，不得在转场中改变根页 AppBar/Tab 与正文的相对几何；保留 Detail 顶栏动作、返回优先级与 reduced-motion 瞬时路径"
+        "从根书架进入书籍详情保持固定视口无位移渐隐，Detail Back/Up 整页即时交接并立即响应首触，不得在转场中改变根页 AppBar/Tab 与正文的相对几何；保留 Detail 顶栏动作、返回优先级与 reduced-motion 瞬时路径"
       ],
       "visualChecks": [
         "2026-10-08再次人工纠正：EINK Detail按实际视口紧凑组合可同页的身份/标签/简介/目录模块，不逐元素独占一页；开始/继续阅读动作相对可用正文水平居中。作者细灰可见边框紧随文字与必要内边距，不把48dp触区画成大框；用完整生产Detail的实际PNG和bounds检查，并保持可点击/焦点/目录身份",
@@ -345,7 +347,7 @@
         "状态与日期共享普通 metadata 行且无 Badge/chip（≥3 行标题时在封面下方）；作者独占标题下一行，Standard 按 G-53 使用中性 theme link 角色和下划线；EINK 可交互作者和简介展开/收起统一白底细灰外框，固有宽度/48dp 触区/焦点/语义保持，只读 metadata 不变成按钮",
         "评分区域没有外框、填充、胶囊、分隔线或阴影，只保留五颗星；第一颗可见星形与标题/作者/状态日期/SplitButton 左缘严格对齐，评分与按钮不视觉粘连",
         "四行内书名完整显示且无 Info；真实超过四行溢出才在第四行末尾显示圆形 Info 图标，Standard 点击后以非聚焦浮动 Popup（锚定 Info 左侧 4dp、底齐原标题底、最高 180dp 可滚动）展示完整书名，不遮挡作者/评分/SplitButton/Info",
-        "下拉菜单始终锚定在按钮下方，不从屏幕底部弹出；顺序为稍后再读、网站收藏、本地收藏夹，网站 loading/unavailable 也保留在本地列表之前；构造30个本地手动收藏夹验证网站目标无需先滚过本地列表即可点击，且精确网站目标与本地操作保持独立；保留全部手动收藏夹，不新增数量截断或更多层级；完整标签和状态、恢复动作保留，不存在直接书籍快捷项",
+        "下拉菜单锚定在按钮下方，仅显示可执行行：稍后再读、适用的网站目标/恢复和刷新、新建本地收藏夹并加入、全部手动夹。空夹及30夹下均保留完整标签、选中语义和独立操作；远程/本地详情新建失败可重试、取消无副作用、成功原子加入并固定，不写网站。核对冷/热缓存、新书目的身份、目录可交互时间和切书迟到隔离",
         "正文不再显示独立稍后再读按钮；标签区采用与目录对齐的无边框 ≥48dp 标题行（20dp onSurfaceVariant Tag 图标、`标签` titleMedium onSurface、24dp onSurface `+` 图形配独立 48×48dp 触区）；无外框与页面色轮廓断口；标签行水平最小间隙为 Sm(8dp)，含可点击标签时 verticalGap=0dp（Standard 32dp 视觉胶囊、40dp 触高、无 outer widthIn 48dp，保持均一 8dp 视觉行距与胶囊间距）；满行共享一个最小两端对齐间隙，未满行和单标签行使用最小 Sm 间隙左对齐，末行若能容纳共享间隙则沿用否则回退 Sm",
         "标签视觉带和文字保持紧凑40dp视觉基准；边框内标签不得被不可见加号目标遮挡，加号保留独立48dp交互槽且大字号按实测内容增长不裁切。仅看未读保留B042-B18的FilterChip，按标签测宽而非占满剩余行宽；320dp宽度、字体1.0/2.0下筛选和排序完整处于视口且均能触摸切换，必要时操作组换行，方向图标表示当前正序/倒序而非返回；选择模式控件进入时可见、焦点可达，工作时仅允许取消，正常目录只有真实已缓存章显示下载完成图标",
         "简介三行预览与贴尾展开保持紧凑；分卷目录保留三角 disclosure；仅看未读使用标准 Material 3 FilterChip，未选中显示 filter 图标，选中显示主题 selected container 和 leading check，并具有 selected/stateDescription 语义；相邻排序保持独立图标按钮，未读投影只排除精确完成的 chapterId，不使用当前位置前缀",
@@ -388,20 +390,27 @@
         "按UI_CONSTITUTION §14 item9验证同范围/嵌套/相邻Ruby的每条注音、原生测量与绘制一致；超视口簇能逐片继续读完而不裁切/丢注音，单层原样。既有富内容seam覆盖补充字符、内联动作、全部片段可达和恢复精度；正文定位器无法区分注音续读片段时显示真实降级，不以codec保留了span代替渲染证据",
         "按2026-11-05 G-07验证普通被动资源读取不依赖逐书/origin/type额外许可或restore重新授权，直接外链动作不再额外确认而交系统browser；host仍隔离来源Cookie/Token和私密referrer，验证HTTPS、redirect/地址/解码quota与迟到结果隔离，不执行书内脚本；用户明确关闭资源联网时零新请求，独立副本/restore不继承来源凭据；失败局部可见且保持原书和定位。此项是待实现规则的行为证据义务，不是当前候选通过声明",
         "2026-10-13当前#65论坛插件范围及2026-11-05 G-07：真实共享Reader开启/关闭回复流，作者/明确楼层/时间/引用与正文可辨；真实replyToPostId引用是可访问PID动作，已挂载目标原位跳转不重建/重取，未知目标仅有界解析；post-story目标在直接查看动作后有界读取，不增设确认。owner目录、跨楼层正文续写和后续回复保持不同投影，后续讨论只有一个章节；source/package/credential/owner迟到结果失效。本轮仅实站限度验证，历史fixture/0.5.0预留不算当前通过",
+        "有确切目录时正文无框，续楼和联译保留，读者及明确回复读者的楼主内容在章末紧密卡片化；无目录按物理顺序穿插。阅读设置关闭/恢复、重进及当前在回复内时保留精确PID和正文位置，不准备隐藏媒体，不改变下载和单一后续回复。分测大目录首开与稳定滚动、长回复滚动及分页",
         "中心点击无波纹地双向显示或隐藏 chrome，并验证 chrome 可见时正文中央目标仍可收起；连续滚动拖拽不得误触 toggle",
         "使用左右点击区和分页键逐页移动，从章末继续前进进入紧邻下一章并只将刚完成的当前章写入完成集合；未到真实章末时前进、直接目录跳章或打开后续章均不得标记当前章或此前章节，再用上章、目录、设置和下章执行显式章节动作",
         "在同一章两个语义位置添加书签并退出重进/重建，确认两者独立持久且捕获时间不参与去重；顶部只操作当前已提交位置，列表打开精确locator、删除幂等；不同source/book/revision不碰撞，不改pin/进度/完成集合，卸载和偏好重置保留；Room11→12及transfer1–5将旧章书签如实迁移为降级章首，联合导入与20k原子边界保持",
         "验证分页器按实际视口连续装入多个短段落、在测量行边界拆分长段落，并分别验证分页正文和连续滚动末尾完整避开常驻阅读信息/进度栏；遍历纯文本、纯插图、图文混排、回复流、搜索、书签和大图，验证每张插图独立加载、缓存、失败和有界重试",
+        "#81 D3 · Standard 分页/双页：从长章开头和深处语义位置分别打开、恢复，先呈现目标所在的可读页/跨页，不等整章排版、总页数或屏外资源。对照文字、图文混排及纯插图的实际可见句子/图片锚点；后台补排、图片尺寸或总数到达时不跳页、不挪动当前阅读位置、不产生进度或完成写入。A6 沿既有 ReaderPaginationInstrumentedTest、ReaderRichContentInstrumentedTest 的挂载正文与 locator 回调核对首个可读帧和后续变化，证据 PENDING",
+        "#81 D3 · 快速找句子：连续向前翻过目标，立即反向回找，再横拖换页、回拉和取消。观察当前方向优先、前后均有界的邻页缓冲，反向时优先级随之切换，不扩大章节/图片预取。对照缓冲命中与未命中：有效翻页指令逐次计入目标，不漏翻、不重复；未就绪立即反馈等待，前台动作抢占过时排版与预取，不排队回放旧目标。核对最终可见句子/图片、提交位置及真实章末，迟到结果不得抢回页面或误记完成。A6 复用 ReaderPageMotionInstrumentedTest 的连点、反向和真实拖动路径，结合生产 Reader 实际排版工作量，不以静态截图代替",
         "点击区、硬件分页键和真实横向滑动执行Standard分页与可用双页翻页；拖动开始后当前页和相邻页必须按手指位移连续移动，释放从当前视觉位置完成落页或回弹，不得松手后才延迟播放整段动画。验证完整落页、一次进度提交及反向/取消无虚假完成；启用音量键翻页时同时消费按下与抬起、每次完整按键只翻一页且不调起/改变系统音量条，关闭后保留系统音量行为；seek预览取消零写入，减少动态和EINK不动画",
+        "G-43a、§14 第10项：滚动、分页、双页及嵌套回复中仅激活图下全屏图标打开对应插图，再点退出全屏图标或返回键回原位，不透传翻页、不改进度。图面与图标外单击、双击、长按均不放大；分页区松手即翻、有效连点各一次。重放同尺寸换图、下一击点回复头、链接与重试、拖动取消及换文档，核对键盘和无障碍动作，对照音量和滑动",
+        "#81 仅回复含图时关闭回复并停留超过600ms：无隐藏投机媒体请求，临时正文锚点不覆盖原回复；显式下载仍验证完整章内资源及后续写入后的逐项复读。重开回原PID与码点，真实新定位优先，独立尾部不得被顺带获取",
         "在默认和沉浸Reader分别验证真实状态栏、导航栏、横竖屏挖孔及手势区域：默认正文/信息栏/交互chrome完整处于safeDrawing，沉浸正文可使用隐藏系统栏空间但仍避开displayCutout，控件不进入不安全手势区；不得硬编码栏高或重复消费inset",
+        "普通章节按真实稳定窗口对照早于预取、在途接手及就绪命中，分开记录前后台物理请求、内容就绪和首个可读帧；失败、刷新、取消与迟到不得偷换请求归属",
         "当前exact ReaderDocument可见并稳定后，STANDARD仅低优先级预取紧邻下一章和当前文档最多两张尚未请求的插图；预取命中后进入下一章不得重复发来源请求。验证预取不替换当前正文或章节，不写进度、完成集合、继续阅读历史、pin/read-later、显式下载标记或缓存选择状态；章节/书籍/source/package/credential变化、前台导航和离开Reader均取消旧工作，迟到结果不能提交；离线、EINK、verification-required和其它失败均不显示后台错误或自动打开验证，后续前台动作仍走正常typed recovery"
       ],
       "visualChecks": [
-        "拖动中的页面位移与手指同步，释放后的短暂 settle 从当前位移继续而非重新起播；点击与硬件翻页的140ms位移不打断正文",
+        "拖动中的页面位移与手指同步，释放后的短暂 settle 从当前位移继续而非重新起播；点击与硬件翻页的140ms位移不打断正文。Standard 目标尚未就绪时保留可读正文，等待反馈与已落页明确可辨，不闪空白或错页",
         "默认Reader正文、常驻阅读信息和交互chrome避开safeDrawing；沉浸正文只扩展到隐藏系统栏区域，任何方向的displayCutout仍保留安全留白；顶部与展开式底部命令chrome继续覆盖正文且不触发正文重排",
         "连续滚动末块可完整滚到信息栏上方",
         "分页正文按视口填充而非每块独占一页，且不被信息栏裁切",
         "纯插图章节不被误判 wrong-page，图片按原比例呈现且单图失败不替换整章",
+        "每张正文或回复插图下紧邻一个小号半透明全屏图标，日夜可辨、独立触区至少48dp见方，不覆盖插图、不整行响应，页末不与图片分离；全屏退出图标可达，头像和签名不新增入口",
         "顶部仅返回、标题、书签和搜索",
         "底部 Material Slider、章节位置和四个动作层级清楚",
         "E-ink 共享测量分页、目录、书签和设置可达；切换 flow/profile 后恢复语义位置而不是旧页码"
@@ -409,7 +418,7 @@
       "humanOnlyChecks": [
         "连续阅读舒适度",
         "点击区滚动仲裁与误触",
-        "章末连续翻页是否自然",
+        "章末连续翻页是否自然；快速前翻、反向找句和拖动时能否跟上操作、辨认等待并停在想读的位置",
         "信息栏是否遮挡阅读终点",
         "插图清晰度、加载反馈与重试成本",
         "图文和回复流是否仍像一个阅读器",
@@ -436,8 +445,9 @@
         "有限Reader包获2026-10-09实施授权，证据PENDING/NOT_EXECUTED，不恢复全局EINK：EINK仅即时测量分页或合资格dual，无连续scroll，不覆盖Standard requested flow、回切恢复；同一semantic locator和实测分页绘制。阅读设置左栏按实际文字/留白/48dp触区测宽，右栏占剩余安全视口，不使用34%/66%比例；禁止双栏全表及逐项轮播，真实溢出按键可达，项目/分页/profile切换保留值和草稿。Reader辅助页左栏仅目录/书签/搜索三模式，右栏完整显示所选内容，Detail全文目录不改。调节条仍点按/拖动可用；seek始终章内，不切全书scope",
         "2026-10-08设置token间距继续有效。2026-10-09最新人工纠正：be95d85d新全视口SPECIAL预览因重影被REJECTED；删除EINK-specific ReaderEInkSeekPreview/独立canvas及origin-image pin，复用原有持续mounted ReaderDocumentBody的live scrub path。Standard原displayPageIndex预览/绘制不改；无overlay/第二render，不重引有界窗/60% gate，不改system bars/insets/沉浸。修正证据PENDING，静态像素相同不能通过重影体验",
         "ReaderPagination既有held/dual/short-landscape改名并保留mounted-body行为；既有pointer-cancel/Back、reflow/document epoch、离散spread全部stop/finish取消及ReaderRichContent宽表同列/释放一致性继续保留。已删除obsolete250dp特殊viewport-sizing、rapid-release等待special-readable-witness、track-tap等待special-page-witness cases及special sizing helpers；不把它们补回或误列为仍存在。reader-eink-seek-preview/-page tags、独立canvas/preview geometry/witness assertions均obsolete。真实pointer拖动、零hold durable writes、一次实际目标release、cancel/Back origin及epoch rejection仍由原mounted-body seams保护；无新增cases/执行，证据PENDING",
-        "SCROLL保留engine PreviewSession/FrozenPreviewPlan/PreviewVisualWitness及既有transition target/epoch seams。PAGED/DUAL(Standard/EINK)只用ORIGINAL mounted seekPreview/displayPageIndex；release capture origin、commitPage一次并commitInternalJump，不等待page-engine visual witness、不保留pending draw-release。native cancel/Back、callback lifetime/session/restoration/layout-generation invalidation拒绝stale release；无hold durable writes。Standard percent mapping不改，EINK chapter discrete page-stop mapping保留；不重建被拒special renderer/更强release-gating，不改章内range/单页/边缘",
-        "所有profile/flow seek始终当前章：连续scroll为章内连续range，分页/双页只提供实际页/跨页离散stop。已知完整单stop章节以只读页位置取代死Slider，不暴露range/SetProgress；显式前后章动作保留，不因短章默默切全书seek，未完整计划不伪造单页总数",
+        "SCROLL保留engine PreviewSession/FrozenPreviewPlan/PreviewVisualWitness及既有transition target/epoch seams。PAGED/DUAL共用原mounted body，已测页沿seekPreview/displayPageIndex预览，release capture origin、commitPage一次并commitInternalJump，不等待page-engine visual witness、不保留pending draw-release。native cancel/Back、callback lifetime/session/restoration/layout-generation invalidation拒绝stale release；无hold durable writes。Standard保留百分比输入映射，EINK保留章内离散页映射，不重建被拒special renderer/更强release-gating，不改边缘手势",
+        "所有profile/flow seek始终当前章，连续scroll为章内连续range，分页/双页落在实际页/跨页。完整可靠的页计划按离散stop定位；已知完整单stop只读、不暴露range/SetProgress，保留显式前后章动作。#81 D3 · Standard 对照当前版式总页数可靠与尚不可靠两态：后者用可靠章内进度，仍未知时提示准备中，不能把已排部分、缓冲边界或估算值当作精确页数、单页或章末，不为显示总数预排全章",
+        "#81 D3 · Standard 总页数未定时也能点按轨道或快速来回拖到缓冲外的远处；直接解析章内语义目标并按需排目标页/跨页，不逐页排完中间内容，不把百分比、页码或最近已排页当作落点。目标未就绪立即反馈，改向抢占旧工作；补排或总数转为可靠不得改写所选目标。A6 沿 ReaderPaginationInstrumentedTest 的 mounted Reader 与 ReaderPageMotionInstrumentedTest 的 seek/返回原进度路径，对照实际排版范围、预览和最终可见文字偏移/图片身份；按住零写入，松手仅最终目标成功落位提交一次，保留首次跳转前精确锚点，取消/Back恢复原位，失败或迟到不得改写进度或返回锚点。证据 PENDING",
         "Standard SCROLL仅在已知真实章末开始NEW向上拖动超过有意距离门槛并释放后到紧邻下一章开头；真实章首NEW向下拖动+门槛+释放到紧邻上一章末尾。到边缘的既有滚动/fling不跨章；单gesture最多一章，取消/低于门槛/回拉低于门槛不导航。zoom图片pan、nested table scroll、selection、Slider/sheet拥有输入；缺失相邻章、失败/取消/迟到加载保留原章原可见边缘位置，不空白替换/提前写进度。部分加载forum stream不等于完整章末。沿用现有mounted连续Reader/foreground navigation seam，新增行为证据PENDING；seamless whole-book scroll仅未来EXPERIMENTAL，不预先实现",
         "边缘eligible需实际完整admitted chapter：ReaderDocumentKind保留CHAPTER/THREAD_PAGE/UNKNOWN默认UNKNOWN；declared chapter/threadPage保留且threadPage始终优先，不由调用路径覆盖。fresh legacy无kind仅在classified chapter operation + parseChapter + exact identity/content admission后由source owner显式legacyOperationKind=CHAPTER；raw/default legacy及old normalized UNKNOWN cache不推断/不从lookup path升级。local section明确CHAPTER。UNKNOWN缓存保留offline阅读但不跨边缘，不能为eligibility捏造refetch/清cache；CHAPTER及真实top/bottom同时满足，不由endpoint/无Post推断或发明forum保证，新证据PENDING",
         "Standard打开部分目录即在首个呈现帧居中而非可见后跳动；每个分卷边界使用非交互全宽低刺激 tonal section band、语义 accent/divider 和 heading semantics，与章节行形成明确层级但不成为独立卡片；按实际可见可用列表视口测量当前章节中心，不用完整隐藏Sheet高度；中间章节居中，首尾自然夹取；展开同一Sheet保持上下文，选择章节只导航不添加书签；切到短书签列表不变矮，切回目录不自动全屏，手动选择的部分/展开高度保持，关闭重开回到上次Tab及对应视口",
@@ -452,7 +462,7 @@
       "visualChecks": [
         "track tap 与 drag preview 都和 commit 分离且只提交一次",
         "EINK共享原有Standard live mounted-body scrub，无特殊预览canvas/overlay/第二正文render或bounded window；同一native Slider拖动不中断，正常正文计划/字号/表格列与Standard path原样保留，system bars/insets/沉浸不改。be95d85d预览humanREJECTED(ghosting)，静态像素/几何不是接受；修正后的实际体验和事务证据PENDING",
-        "章内连续seek与离散页/跨页stop明确；单stop已知完整章节显示只读页位置而非死Slider，不出现全书scope。Standard边缘仅有既有token的短暂拖动/释放提示，不新增永久控制或偷走嵌套输入",
+        "章内连续seek与实际页/跨页stop明确；Standard 阅读信息、进度条读数与无障碍语义一致，可靠时显示精确页码/总页数，否则显示可靠章内进度或准备状态，不出现虚假总数或全书scope。已知完整单stop显示只读页位置而非死Slider。Standard边缘仅有既有token的短暂拖动/释放提示，不新增永久控制或偷走嵌套输入",
         "目录和书签行移除装饰性留白，仍保留48dp目标和大字可读性；部分态当前章首次呈现即在实际可用视口中心；分卷使用全宽低刺激tonal标题带、语义色accent/divider和heading语义，明显强于章节行但不堆叠卡片；目录/少量书签Tab切换保持同一Sheet高度和用户选择的展开状态，重新打开恢复上次Tab，首尾夹取，不存在章级书签图标",
         "常用 1080×2400@420/font1.0 部分设置无需滚动即可完整看见四条排版 Slider 及数值、阅读方向分段选择器、三枚等宽快捷 ToggleChip 与居中 `展开全部设置 ›` 行；大字或受限窗口所有内容在同一滚动视口可达",
         "全高重组使用共享短动效，快速控制区（分段阅读方向、三枚快捷开关与展开底栏）收起、完整分组展开；reduced motion 立即完成，所有 Reader 11 套预设及自定义语义文字/容器成对可读",
@@ -494,8 +504,8 @@
         "分别制造插件文件不可读、网络断开、连接超时、仓库/服务器响应、取消、存储、验签、审批过期和激活失败，确认 Browse 持续显示明确原因并保留旧包/数据；网络与超时说明当前网络不可达时可先启用系统代理或可信代理工具再重试，但不配置、捆绑或暗示特定代理，重试仍绑定原仓库与来源",
         "按SOURCES §User-configured routing，在已配置系统代理／HTTP CONNECT及TUN／Fake-IP路径观察原生policy读、普通来源请求、封面／Reader媒体和聚合搜索均实际使用正常路由，无强制直连、公网DNS前置或代理专属确认；CONNECT不先解析源站DNS，TLS仍验证原始网站主机与系统证书链，错误证书／主机名在native acceptance和HTTP发送前拒绝；每个native请求至多一次acceptance／handoff，总时限、取消、无自动redirect／认证／重试保留，切来源／会话／包／凭据／owner后旧结果不得发布，Cookie不跨来源泄漏",
         "确认已安装来源以紧凑名称/版本行和一个进入来源 SplitButton 呈现；搜索此来源、可用的网站收藏、完整来源信息移至锚定下拉；无 Home 时主动作进入 scoped Search 且菜单不重复同一搜索动作",
-        "名称区域和进入来源主段均一次进入 Home 并自动加载首屏；只打开副段/信息不能意外进入来源，关闭菜单返回原位置；大字体/窄屏完整按钮可换行而不裁切",
-        "从 Source Home 标题切换到另一可信已安装来源，无 Home 的目标进入 scoped Search；当前项有选中状态，重复选择不请求，单来源无假箭头；切换不累积返回栈，旧请求/筛选/专题/滚动不能污染目标，同 ID 包升级与页内缓存保留",
+        "名称区域和进入来源主段均一次进入 Home 并命中恢复原现场，未命中自动加载首屏；只打开副段/信息不能意外进入来源，关闭菜单返回原位置；大字体/窄屏完整按钮可换行而不裁切",
+        "从 Source Home 标题切换到另一可信已安装来源，无 Home 的目标进入 scoped Search；当前项有选中状态，重复选择不请求，单来源无假箭头；切换不累积返回栈，旧请求/筛选/专题/滚动不能污染目标，浏览入口及标题切回同一有效来源均首帧恢复原分类、筛选、已加载页、专题返回与锚点；静止零 Home 请求，向下操作只续下一页。切走取消的追加退出结算后再续，旧回调不能误清新访问；失权、淘汰不得复活",
         "迁移与降级确认整行的文字/勾选状态属于同一 Checkbox 语义节点，文字区可勾选且每次只切换一次；未勾选不能安装，取消不修改旧包/凭据/书籍",
         "G-36 在真实安装 owner 验证链接订阅根地址/指纹显式确认、添加订阅不安装、首次非官方风险确认及取消零激活；签名本地未知发布者仍输入公钥并先验签再审批；本地无签名 v2 不出现公钥输入，显示仅文件哈希而非发布者认证及已有登录会话/网站操作风险，未勾选风险确认无法安装，改动任何字节重新审批；仓库不得交付无签名包或把未经精确迁移授权的不同发布者显示为可更新；本地换签无需先卸载，仍须明确审批精确包、分别确认身份与风险并主动选择迁移或清除旧会话；取消、失败或中断保留原有包、会话和书籍/进度；安装后来源明确标识未签名、重启不授信别的包，同源 ID 不被静默替换；停用/移除/重加订阅不能重置吊销与防回退历史",
         "未知签名发布者公钥与新精确包授权仅在归档替换及激活信任提交成功后持久化；首次安装、同发布者更新与unsigned→signed返回均验证取消、归档配额失败、写入后信任提交失败不残留新授权且保留旧信任/数据；重建registry/controller及进程重启后，失败的未知公钥安装仍要求公钥和新的明确同意",
@@ -520,7 +530,7 @@
         "滚动接近目录末尾并自动追加下一 cursor；验证 footer working/error-retry、Search、网站书架、登录验证和刷新保持可达；当真实 Home GET 仍被验证页拒绝时，进入 Home 专用验证路由，显式打开同一暂停 GET 并仅通过使用当前页面返回解析后的 Home，且不追加第二次原生请求",
         "在无缓存首次Home、已有validated页面的replacement及显式refresh分别返回SESSION_REQUIRED/VERIFICATION_REQUIRED，按G-49核对登录与验证页提示、直接前往动作及全页失败的缓存恢复入口；再让未登录Home GET返回声明webLogin同主机的HTTP登录redirect，确认host-native transport从不请求HTTP而是在发出下一请求前保留path/query、丢弃fragment升级为声明的默认端口HTTPS，签名分类器由登录页产生同一typed恢复；已有目录保持可见且不得退化为无限Loading、静默旧页或仅有通用重试，普通网络/解析失败仍保持其独立重试与离线缓存恢复",
         "普通手机Source Home网格固定三列；成功读取网站收藏后自动加载已有或推导的有效封面地址；切换Tab与返回缓存Home不先显示Loading占位或等待重复session open，并恢复原查询内容/滚动位置；反复执行来源→书架→来源、重新进入同一来源、进程终止后从Browse重进、Tab/筛选A→B→A、切换浅深色及前后台，已验证的normalized Home页在来源ID/包修订/凭据修订/完整筛选/cursor一致时立即恢复且不重请求，已缓存query不重复打开session或把Ready封面重置；显式刷新必须绕过normalized replay，来源包或凭据真实变化必须隔离旧页，展示状态变化不能冒充安全分区变化",
-        "保持来源身份、包修订和凭据修订不变，依次验证冷Source Home、同进程返回、进程重启后的warm-disk返回及Reader大图压力；缓存文件读取、访问元数据更新和写入不得在主线程运行，解码结果不得超过请求边界，封面与Reader插图使用独立有界Bitmap预算，完整请求身份相同的并发观察者只执行一次加载且取消一个观察者不得取消其余观察者",
+        "保持来源身份、包修订和凭据修订不变，依次验证冷Source Home、同进程返回、进程重启后的warm-disk返回及Reader大图压力；缓存文件读取、访问元数据更新和写入不得在主线程运行，解码结果不得超过请求边界，封面与Reader插图使用独立有界Bitmap预算，同请求异名观察者在详情返回、取消及重试各保留自己的封面标题、首字和色板，不退回冷空白，换引用或失权清除旧展示；完整请求身份相同的并发观察者只执行一次加载且取消一个观察者不得取消其余观察者",
         "选择真实网格条目进入 canonical Detail；离开后返回，验证已完成/进行中的请求不重复且封面命中 host cache",
         "具备Home与论坛能力的来源在顶部AppBar直接切换列表/网格；实际Yamibo选中非默认分区/类型并滚到中部后双向切换，原锚定帖子在首个可见行（LIST从该帖子开始，GRID保留该帖所在原生行，可同时显示此前最多两个同排条目；不插假条目/人为断行）、选择、来源顺序、已加载页和cursor保持，无刷新/重开session/额外GET；Back/Activity重建还原本来源布局，不支持的来源无无效按钮，另一来源不继承布局或锚点；整行仍打开同一canonical Detail",
         "与Library共享短拖阈值和连续回弹策略；验证低速短拖返回、未过中心与拖过页面中心的有意拖动提交、快速甩动、反向及重复切换，目标页左右边界完整对齐视口且外部Tab回声不打断；pre-fling短暂idle不得提前提交选页，短拖返回不得重复选择或清除缓存页状态；缓存命中零请求、每页原滚动与封面Ready保持"
@@ -620,7 +630,7 @@
       "operations": [
         "从可见来源入口进入同一绑定网站收藏，使用实际线上读取验证已授权来源的真实列表和显式刷新；登录返回本身不重放拉取。明确本地保留动作时网站写请求为零",
         "观察 A→B 和回到已证实 A：隔离旧报告、计数、封面、目录和会员事实；A 对齐后只展示该账号结果。无稳定 ID 的重新登录不认领旧名单，普通同会话恢复不清零。分别确认待核验、离线旧内容和真实空结果；中断与迟到发布的确定性场景由 CI 证明",
-        "已批准的网站收藏只读能力与持久来源开关覆盖所有显式刷新；Detail 直接从更多操作→刷新网站收藏，未知状态不在进入时提示。跨切章、返回和进程恢复保留同一真实账号的既有书目状态，无自动读取或新授权；仍保留真实登录、验证与只读核对恢复",
+        "已批准的网站收藏读取及持久开关覆盖显式刷新；Detail 目标菜单可直接刷新，未知状态不在进入时提示。无快照时显式目标动作可核验当前账号，不依赖完整列表。暂停拉取、匿名、离线、切号和离页不误写，登录或验证返回不重放；跨切章、返回和进程恢复仅保留可显示的同一账号状态",
         "比较 Standard swipe 和可见等价动作并遍历 read capability、credential 与 source gate",
         "沿既有线上路由验证代理／Fake-IP及网络、验证、限流、解析失败恢复；没有额外代理确认，旧内容仅在仍可展示时保留。部分或未绑定预览不能删成员或证明写入；完整同账号连续分页才替换，含认证结构性空列表与非最终空白页区分",
         "Host API1.4现代flat收藏：真实签名policy后，Detail既有全部网站收藏目标有真实无folder callback；按G-07普通非破坏性ADD不要求首次持久许可，实际REMOVE/覆盖仍须手动授权，取消零写入，已达目标跳过mutation。稳定账号模式保持默认；显式credential-bound模式不伪造UID，fresh同页authenticated完整state、单次native秘密token与独立读回受同一credential/package/grant/owner约束；unsigned或缺失policy不能写",
@@ -871,7 +881,7 @@
       "route": null,
       "requiredStates": [],
       "operations": [
-        "在生产包按20-surface inventory对照活动合同和真实状态所有权；测试Standard滚动/EINK分页、选择和编辑状态下的Up、系统Back、根切换、旋转、分屏、后台和进程重启；按可达路由录制书架↔浏览↔更多、根→子页→Back/Up、来源/书籍子页往返首帧；Standard保留既有AppBar＋正文同层渐隐，EINK和系统减少动态在首个提交帧直接替换，无导航/tab/menu/sheet/dialog/尺寸/显隐/按压过渡；NavHost固定画幅且底栏状态切换不拖动退出页，不以最终稳定截图替代过渡验证"
+        "在生产包按20-surface inventory对照活动合同和真实状态所有权；测试Standard滚动/EINK分页、选择和编辑状态下的Up、系统Back、根切换、旋转、分屏、后台和进程重启；按可达路由录制书架↔浏览↔更多、根→子页→Back/Up、来源/书籍子页往返首帧；Standard前进保留AppBar＋正文同层渐隐，详情→非首屏首页→浏览以Back/Up及侧滑提交检查首帧整页、无重影空帧和立即点击/拖动，取消保留原页操作权，EINK和系统减少动态在首个提交帧直接替换，无导航/tab/menu/sheet/dialog/尺寸/显隐/按压过渡；NavHost固定画幅且底栏状态切换不拖动退出页，不以最终稳定截图替代过渡验证"
       ],
       "visualChecks": [
         "同一EINK窗口逐根核对书架/浏览/更多：主导航侧栏占位只扣一次，AppBar起始边/宽度/高度/标题基线完全一致，均在侧栏右侧，不侵入或挤占左栏；在真实root切换与返回中验证，不以单独模块截图替代集成几何",

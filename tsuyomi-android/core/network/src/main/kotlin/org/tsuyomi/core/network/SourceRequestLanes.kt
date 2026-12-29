@@ -12,16 +12,35 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 /** Marks a host-owned batch's source requests, without changing its authority or dispatcher. */
-suspend fun <T> withBackgroundSourceRequests(block: suspend () -> T): T = withContext(BackgroundRequests) { block() }
+suspend fun <T> withBackgroundSourceRequests(block: suspend () -> T): T = withContext(BackgroundRequests.Batch) { block() }
 
-private object BackgroundRequests : AbstractCoroutineContextElement(Key) {
-    object Key : CoroutineContext.Key<BackgroundRequests>
+/** One speculative acquisition, including any already queued source ticket. Never grants admission. */
+class AdjacentSourceRequests {
+    private val requests = BackgroundRequests()
+
+    suspend fun <T> run(block: suspend () -> T): T = withContext(requests) { block() }
+
+    fun promote() { requests.background = false }
+}
+
+/** Read at each transport decision: an in-flight foreground claim promotes this same ticket. */
+suspend fun isUnclaimedAdjacentRead(): Boolean {
+    val requests = currentCoroutineContext()[BackgroundRequests] ?: return false
+    return requests !== BackgroundRequests.Batch && requests.background
+}
+
+private class BackgroundRequests : AbstractCoroutineContextElement(Key) {
+    @Volatile var background = true
+    companion object Key : CoroutineContext.Key<BackgroundRequests> {
+        val Batch = BackgroundRequests()
+    }
 }
 
 /** One process-wide request/transaction slot per source, shared across gateway instances. */
 internal object SourceRequestLanes {
     private const val MAX_FOREGROUND_OVERTAKES = 4
-    private class Ticket(val background: Boolean) {
+    private class Ticket(private val requests: BackgroundRequests?) {
+        val background: Boolean get() = requests?.background == true
         val turn = CompletableDeferred<Unit>()
     }
     private class Lane {
@@ -31,7 +50,10 @@ internal object SourceRequestLanes {
 
         fun takeNext(): Ticket? {
             val first = waiting.firstOrNull() ?: return null
-            if (!first.background) return waiting.removeFirst()
+            if (!first.background) {
+                overtakes = 0
+                return waiting.removeFirst()
+            }
             if (overtakes < MAX_FOREGROUND_OVERTAKES) {
                 val foreground = waiting.indexOfFirst { !it.background }
                 if (foreground >= 0) {
@@ -63,7 +85,7 @@ internal object SourceRequestLanes {
     private fun enqueue(sourceId: String, context: CoroutineContext): CompletableDeferred<Unit>? = synchronized(running) {
         val current = running.putIfAbsent(sourceId, uncontended) ?: return null
         val lane = if (current === uncontended) Lane().also { running[sourceId] = it } else current
-        Ticket(context[BackgroundRequests.Key] != null).also { lane.waiting.addLast(it) }.turn
+        Ticket(context[BackgroundRequests]).also { lane.waiting.addLast(it) }.turn
     }
 
     private fun leave(sourceId: String, turn: CompletableDeferred<Unit>?) {

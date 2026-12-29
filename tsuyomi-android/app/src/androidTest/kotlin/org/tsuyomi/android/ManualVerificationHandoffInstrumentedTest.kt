@@ -33,6 +33,7 @@ import androidx.compose.ui.test.isDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.ComposeTimeoutException
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
@@ -54,6 +55,7 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.assertIsNotDisplayed
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipe
+import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -340,7 +342,7 @@ class ManualVerificationHandoffInstrumentedTest {
             assertAppliedResultsRetained()
 
             // Retain the original already-hidden-IME Status/Back negative control as well.
-            results.performScrollToNode(hasText("搜索完成"))
+            composeRule.onNodeWithText("搜索完成").performScrollTo()
             composeRule.onNodeWithText("搜索完成").performClick()
             waitForComposeText("来源状态")
             composeRule.onNodeWithText("Wenku8 搜索测试：已加载 2 项").assertIsDisplayed()
@@ -1288,6 +1290,7 @@ class ManualVerificationHandoffInstrumentedTest {
     @Test
     fun source_search_remains_usable_after_activity_recreation() {
         cleanSessionState()
+        Phase2SourceGateway.resetOperationCounts()
         runBlocking {
             (composeRule.activity.application as TsuyomiApplication).displayController
                 .setDisplayPreference(DisplayPreference.STANDARD)
@@ -1298,15 +1301,16 @@ class ManualVerificationHandoffInstrumentedTest {
         performPlatformClick("聚合搜索")
         waitForText("输入查询后搜索")
         waitForText("全部可用来源（1）")
-        waitForQuickJsLaneCount(0)
+        assertSingleSourcePrewarmedWithoutSearch()
 
         composeRule.activityRule.scenario.recreate()
 
         waitForText("输入查询后搜索")
         waitForText("全部可用来源（1）")
-        waitForQuickJsLaneCount(0)
+        assertSingleSourcePrewarmedWithoutSearch()
         submitSearchQuery("fixture")
         waitForText("雾港纪事")
+        assertEquals(1, Phase2SourceGateway.searchRequestCount())
     }
 
 
@@ -1862,15 +1866,27 @@ class ManualVerificationHandoffInstrumentedTest {
         composeRule.onNodeWithTag("source-home-feature-sugoi-2026").assertIsDisplayed()
         assertEquals(2, Phase2SourceGateway.homeRequestCount())
 
-
+        // The transport counter advances while the old grid can still be visible. This
+        // two-book page exposes its next-page action only once it accepts a forward drag.
+        val category = composeRule.onNode(hasTestTag("source-home-book-grid-category") and
+            SemanticsMatcher.keyIsDefined(SemanticsActions.CustomActions))
+        fun swipeForNextPage(firstPageRequests: Int) {
+            composeRule.waitUntil(timeoutMillis = 15_000) { category.isDisplayed() }
+            assertEquals(firstPageRequests, Phase2SourceGateway.homeRequestCount())
+            category.performTouchInput { swipeUp() }
+            composeRule.waitUntil(timeoutMillis = 15_000) { Phase2SourceGateway.homeRequestCount() == firstPageRequests + 1 }
+        }
 
         composeRule.onNodeWithText("分类").performClick()
         waitForText("按更新")
-        composeRule.onNodeWithContentDescription("题材，展开选项").performClick()
+        swipeForNextPage(firstPageRequests = 3)
+        val pager = composeRule.onNodeWithTag("source-home-pager")
+        pager.performSemanticsAction(SemanticsActions.Expand)
+        composeRule.onNodeWithContentDescription("题材，展开选项").assertIsDisplayed().performClick()
         waitForText("奇幻")
-        composeRule.onAllNodesWithText("奇幻")[1].performClick()
-        composeRule.waitUntil(timeoutMillis = 15_000) { Phase2SourceGateway.homeRequestCount() == 6 }
-
+        composeRule.onNode(hasText("奇幻") and hasAnyAncestor(hasTestTag("source-home-filter-panel"))).performClick()
+        swipeForNextPage(firstPageRequests = 5)
+        pager.performSemanticsAction(SemanticsActions.Expand)
         composeRule.onNodeWithText("推荐").performClick()
         composeRule.onNodeWithTag("source-home-book-grid-recommend").assertIsDisplayed()
         assertEquals(6, Phase2SourceGateway.homeRequestCount())
@@ -1878,7 +1894,8 @@ class ManualVerificationHandoffInstrumentedTest {
         composeRule.onNodeWithTag("source-home-book-grid-category").assertIsDisplayed()
         assertEquals(6, Phase2SourceGateway.homeRequestCount())
 
-        composeRule.onNodeWithTag("source-home-book-1234").performClick()
+        composeRule.onNode(hasTestTag("source-home-book-1234") and
+            hasAnyAncestor(hasTestTag("source-home-book-grid-category"))).assertIsDisplayed().performClick()
         waitForText("简介")
         assertEquals(6, Phase2SourceGateway.homeRequestCount())
         pressBack()
@@ -2593,10 +2610,9 @@ class ManualVerificationHandoffInstrumentedTest {
         }
     }
 
-    private fun waitForQuickJsLaneCount(expected: Int) {
-        composeRule.waitUntil(timeoutMillis = 15_000) {
-            quickJsLaneCount() == expected
-        }
+    private fun assertSingleSourcePrewarmedWithoutSearch() {
+        composeRule.waitUntil(timeoutMillis = 15_000) { quickJsLaneCount() == 1 }
+        assertEquals(0, Phase2SourceGateway.searchRequestCount())
     }
 
     private fun quickJsLaneCount(): Int = Thread.getAllStackTraces().keys.count { thread ->

@@ -16,7 +16,9 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.CancellationException
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import org.tsuyomi.shared.sourcecontract.DecodeMode
 import org.tsuyomi.shared.sourcecontract.HttpsOrigin
 import org.tsuyomi.shared.sourcecontract.NetworkCacheMode
@@ -363,7 +365,7 @@ class HostNetworkGateway(
             field(checked.path.ifBlank { "/" })
             if (allowResponseEvolution) field(capturedCookies.anchor)
             else field(capturedCookies.expected(checked).orEmpty())
-            return mac.doFinal().joinToString("") { "%02x".format(it.toInt() and 0xff) }
+            return mac.doFinal().toHexString()
         }
         val identityUri = parseAllowedUri(identityUrl, grant)
         return ProtectedSourceCookieCustody(this, grant, authorityFor(operation, identityUri), capturedCookies.expected,
@@ -673,76 +675,99 @@ class HostNetworkGateway(
         if (cached != null) {
             return cached.copy(cacheState = NetworkCacheState.FRESH)
         }
-        trace?.begin(SourceReadTrace.Stage.LANE_WAIT)
-        return try { SourceRequestLanes.run(grant.sourceId) {
-            trace?.pass(SourceReadTrace.Stage.LANE_WAIT)
-            trace?.begin(SourceReadTrace.Stage.LANE_ADMISSION)
-            admission()
-            cookieCustody?.admit()
-            trace?.pass(SourceReadTrace.Stage.LANE_ADMISSION)
-            // Independently validate the current native operation before inspecting a same-action response.
-            val reusable = responseSlot.takeIf { protectedContext != null && cookieCustody == null &&
-                request.method == NetworkMethod.GET && request.cache == NetworkCacheMode.NETWORK_ONLY &&
-                request.semanticCacheKey == null && protectedContext.redirects.isEmpty() }
-            val cookieRevision = reusable?.let { SourceCookieJar.ResponseRevision(cookieJar.revision(grant)) }
-            if (reusable != null) {
-                reusable.take(this, grant.sourceId, request, requireNotNull(cookieRevision?.value))?.let { accepted ->
-                    admission()
-                    kotlinx.coroutines.currentCoroutineContext().ensureActive()
-                    if (cookieRevision?.value == cookieJar.revision(grant) && fitsResponseText(grant, accepted)) return@run accepted
-                    reusable.clear()
+        var fill: HostNetworkRefresh? = null
+        return try {
+            // Order misses like explicit refreshes, before either can wait in the source lane.
+            if (replayKey != null && cache != null) cacheIo { fill = cache.beginRefresh(replayKey) }
+            trace?.begin(SourceReadTrace.Stage.LANE_WAIT)
+            SourceRequestLanes.run(grant.sourceId) {
+                trace?.pass(SourceReadTrace.Stage.LANE_WAIT)
+                trace?.begin(SourceReadTrace.Stage.LANE_ADMISSION)
+                admission()
+                cookieCustody?.admit()
+                trace?.pass(SourceReadTrace.Stage.LANE_ADMISSION)
+                // Independently validate the current native operation before inspecting a same-action response.
+                val reusable = responseSlot.takeIf { protectedContext != null && cookieCustody == null &&
+                    request.method == NetworkMethod.GET && request.cache == NetworkCacheMode.NETWORK_ONLY &&
+                    request.semanticCacheKey == null && protectedContext.redirects.isEmpty() }
+                val cookieRevision = reusable?.let { SourceCookieJar.ResponseRevision(cookieJar.revision(grant)) }
+                if (reusable != null) {
+                    reusable.take(this, grant.sourceId, request, requireNotNull(cookieRevision?.value))?.let { accepted ->
+                        admission()
+                        kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                        if (cookieRevision?.value == cookieJar.revision(grant) && fitsResponseText(grant, accepted)) return@run accepted
+                        reusable.clear()
+                    }
+                } else responseSlot?.clear()
+                val current = replayKey?.let { replay(grant, it) }
+                if (current != null) {
+                    return@run current.copy(cacheState = NetworkCacheState.FRESH)
                 }
-            } else responseSlot?.clear()
-            val current = replayKey?.let { replay(grant, it) }
-            if (current != null) {
-                return@run current.copy(cacheState = NetworkCacheState.FRESH)
+                val value = executeFollowingRedirects(
+                    grant = grant,
+                    initialUrl = uri,
+                    request = request,
+                    headers = allowedHeaders(request.headers),
+                    body = body,
+                    referrer = referrer,
+                    operationContext = operationContext,
+                    protectedContext = protectedContext,
+                    cookieCustody = cookieCustody,
+                    admission = admission,
+                    responseCookieRevision = cookieRevision,
+                )
+                admission()
+                val storedCookieRevision = cookieRevision?.value
+                if (reusable != null && !value.isChallengePage && value.status == 200 && value.finalUrl == request.url &&
+                    storedCookieRevision != null && storedCookieRevision == cookieJar.revision(grant)) {
+                    // Own Set-Cookie storage advances this proof; unrelated writes never do.
+                    reusable.stage(this, grant.sourceId, request, storedCookieRevision, value)
+                } else responseSlot?.clear()
+                if (replayKey != null && cache != null && !value.isChallengePage) {
+                    cacheIo { requireNotNull(fill).publish { cache.put(replayKey, value) } }
+                }
+                value
             }
-            val value = executeFollowingRedirects(
-                grant = grant,
-                initialUrl = uri,
-                request = request,
-                headers = allowedHeaders(request.headers),
-                body = body,
-                referrer = referrer,
-                operationContext = operationContext,
-                protectedContext = protectedContext,
-                cookieCustody = cookieCustody,
-                admission = admission,
-                responseCookieRevision = cookieRevision,
-            )
-            admission()
-            val storedCookieRevision = cookieRevision?.value
-            if (reusable != null && !value.isChallengePage && value.status == 200 && value.finalUrl == request.url &&
-                storedCookieRevision != null && storedCookieRevision == cookieJar.revision(grant)) {
-                // Own Set-Cookie storage advances this proof; unrelated writes never do.
-                reusable.stage(this, grant.sourceId, request, storedCookieRevision, value)
-            } else responseSlot?.clear()
-            if (cacheKey != null && !value.isChallengePage && request.method != NetworkMethod.POST && request.cache == NetworkCacheMode.DEFAULT) {
-                cache?.put(cacheKey, value)
-            }
-            value
-        } } catch (error: Throwable) {
+        } catch (error: Throwable) {
             responseSlot?.clear()
             cookieCustody?.invalidate()
             throw error
+        } finally {
+            fill?.close()
         }
     }
 
-    fun rememberLastGood(grant: SourceNetworkGrant, request: SourceNetworkRequest, response: SourceNetworkResponse) {
+    private suspend inline fun <T> cacheIo(crossinline block: () -> T): T =
+        if (cache is InMemoryHostNetworkCache) block() else withContext(Dispatchers.IO) { block() }
+
+    fun beginRefresh(grant: SourceNetworkGrant, request: SourceNetworkRequest): HostNetworkRefresh? {
+        val backing = cache ?: return null
+        val key = cacheKey(grant, request, parseAllowedUri(request.url, grant)) ?: return null
+        return backing.beginRefresh(key)
+    }
+
+    fun rememberLastGood(grant: SourceNetworkGrant, request: SourceNetworkRequest, response: SourceNetworkResponse,
+        refresh: HostNetworkRefresh?) {
         val backing = cache ?: return
         if (request.method == NetworkMethod.POST || response.isChallengePage || response.text.isNullOrEmpty() ||
+            response.cacheState == NetworkCacheState.FRESH || response.cacheState == NetworkCacheState.STALE_OFFLINE ||
             !fitsResponseText(grant, response)) return
         val uri = parseAllowedUri(request.url, grant)
         denyProtectedSurface(grant, uri)
         val key = cacheKey(grant, request, uri) ?: return
         denyProtectedSurface(grant, parseAllowedUri(response.finalUrl, grant))
-        backing.put(key, response)
+        // Only a separate transport (e.g. browser recovery) can fill an ordinary miss here.
+        // It must not displace a success that arrived while classification was running.
+        requireNotNull(refresh).publish {
+            if (request.cache == NetworkCacheMode.DEFAULT) backing.putIfAbsent(key, response)
+            else backing.put(key, response)
+        }
     }
 
-    fun forgetLastGood(grant: SourceNetworkGrant, request: SourceNetworkRequest) {
-        val uri = runCatching { parseAllowedUri(request.url, grant) }.getOrNull() ?: return
-        val key = cacheKey(grant, request, uri) ?: return
-        cache?.remove(key)
+    fun forgetLastGood(grant: SourceNetworkGrant, request: SourceNetworkRequest, rejected: SourceNetworkResponse) {
+        if (cache == null || rejected.isChallengePage) return
+        val key = cacheKey(grant, request, parseAllowedUri(request.url, grant)) ?: return
+        cache.removeIfSame(key, rejected)
     }
 
     private fun fitsResponseText(grant: SourceNetworkGrant, response: SourceNetworkResponse): Boolean {
@@ -750,8 +775,9 @@ class HostNetworkGateway(
         return response.bytes == null && text.responseUtf8Size() in 0L..grant.maxResponseBytes.toLong()
     }
 
-    private fun replay(grant: SourceNetworkGrant, key: HostNetworkCacheKey): SourceNetworkResponse? {
-        val response = cache?.get(key) ?: return null
+    private suspend fun replay(grant: SourceNetworkGrant, key: HostNetworkCacheKey): SourceNetworkResponse? {
+        val backing = cache ?: return null
+        val response = cacheIo { backing.get(key) } ?: return null
         denyProtectedSurface(grant, parseAllowedUri(response.finalUrl, grant))
         return response.takeIf { fitsResponseText(grant, it) }
     }
@@ -1452,7 +1478,7 @@ private class SourceCookieJar {
                 hash.update(bytes)
             } finally { bytes.fill(0) }
         }
-        return hash.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        return hash.digest().toHexString()
     }
 
     private fun recordDigest(record: ScopedCookieRecord): String = digest { field ->

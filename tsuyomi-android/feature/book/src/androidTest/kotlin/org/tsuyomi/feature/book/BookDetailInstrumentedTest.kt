@@ -24,6 +24,8 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.lightColorScheme
 import org.tsuyomi.core.ui.components.TsuyomiDropdownMenu
+import org.tsuyomi.core.ui.components.TsuyomiMeasuredPager
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -105,7 +107,6 @@ import org.tsuyomi.core.ui.theme.TsuyomiEInkPalette
 import org.tsuyomi.core.ui.theme.TsuyomiSpacing
 import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.sourcecontract.ReaderNavigationTarget
-import org.tsuyomi.shared.sourcecontract.RemoteTarget
 import org.tsuyomi.shared.sourcecontract.SourceBookSummary
 import org.tsuyomi.shared.sourcecontract.SourceAuthorReference
 import org.tsuyomi.shared.sourcecontract.SourceDirectoryUnit
@@ -387,6 +388,7 @@ class BookDetailInstrumentedTest {
             BookDirectory(BookIdentity.Local("01234567-89ab-cdef-0123-456789abcdee"), pages.take(2)),
         )
         var directory by mutableStateOf(cases.first())
+        var progressKnown by mutableStateOf(false)
         val selected = mutableListOf<ReaderNavigationTarget>()
         val continued = mutableListOf<ReaderNavigationTarget>()
         val context = InstrumentationRegistry.getInstrumentation().targetContext
@@ -396,7 +398,8 @@ class BookDetailInstrumentedTest {
                     BookDetailScreen(
                         state = BookScreenState.Content(BookDetailContent(directory.identity, "目录单位")),
                         directoryState = BookScreenState.Content(directory),
-                        localState = DetailLocalState(), mutation = null,
+                        localState = DetailLocalState(progressKnown = progressKnown, completedChaptersKnown = progressKnown),
+                        mutation = null,
                         coverState = CoverUiState.Fallback(FallbackSpec("目录单位", null)),
                         unreadOnly = false, descending = false, selectedChapterId = null,
                         cacheState = DetailCacheState(), onCacheAction = {}, onSetRating = {},
@@ -407,6 +410,14 @@ class BookDetailInstrumentedTest {
                     )
                 } }
             }
+        }
+        // Room has not resolved progress yet. The exact row works, but Start and unread are not facts.
+        compose.onNodeWithTag("detail-reading-fab").assertDoesNotExist()
+        val earlyTarget = directory.navigationTargets[1]
+        compose.onNodeWithTag("detail-chapter-${earlyTarget.contentId}").assertIsDisplayed().performClick()
+        compose.runOnIdle {
+            assertEquals(listOf(earlyTarget), selected)
+            progressKnown = true
         }
         for (candidate in cases) {
             compose.runOnIdle { directory = candidate; selected.clear(); continued.clear() }
@@ -1284,6 +1295,7 @@ class BookDetailInstrumentedTest {
         val book = sourceBook().copy(title = "文学少女")
         val description = "文艺社的两位成员调查十年前的人间失格事件。随着线索逐步出现，他们发现每个人都在用自己的方式保护重要的人，也必须面对被隐藏多年的真相。这个过程改变了他们对故事、记忆与彼此关系的理解。"
         var destinationsOpened = false
+        var localState by mutableStateOf(DetailLocalState())
         var searchedAuthor: String? = null
         var authorSearchCount = 0
         var removeRequests = 0
@@ -1295,9 +1307,17 @@ class BookDetailInstrumentedTest {
             DeviceConfigurationOverride(DeviceConfigurationOverride.FontScale(1f)) {
             density = LocalDensity.current.density
             var menuExpanded by remember { mutableStateOf(false) }
-            var localState by remember { mutableStateOf(DetailLocalState()) }
             DisplayEnvironmentProvider(standardTestEnvironment) {
             MaterialTheme(typography = TsuyomiTypography) {
+                val menu = BookDestinationMenu(
+                    readLater = localState.readLater,
+                    collections = emptyList(),
+                    onToggleReadLater = { enabled ->
+                        localState = localState.copy(inLibrary = true, readLater = enabled)
+                    },
+                    onToggleCollection = {},
+                    onCreateCollection = {},
+                )
                 StandardBookDetailScreen(state = BookScreenState.Content(bookDetail(book, description, listOf("奇幻"), "已完结", "2026-09-04")),
                 directoryState = BookScreenState.Content(BookDirectory(book.identity, listOf(chapter("c1", "第一章", "第一卷")))),
                 coverState = CoverUiState.Fallback(FallbackSpec(book.title, book.identity.sourceId)),
@@ -1323,28 +1343,9 @@ class BookDetailInstrumentedTest {
                 onOpenDestinations = { destinationsOpened = true },
                 destinationMenuExpanded = menuExpanded,
                 onDestinationMenuExpandedChange = { menuExpanded = it },
-                destinationMenuItemCount = 4,
-                destinationMenuItemKey = { bookDestinationMenuItemKey(it, emptyList(), emptyList(), false, false, true) },
-                destinationMenuItemContent = { index, dismissMenu ->
-                    BookDestinationMenu(
-                        itemIndex = index,
-                        readLater = localState.readLater,
-                        collections = emptyList(),
-                        remoteTargets = emptyList(),
-                        selectedRemoteTargetId = null,
-                        loadingRemoteTargets = false,
-                        websiteGroupingEnabled = false,
-                        onToggleReadLater = {
-                            localState = localState.copy(
-                                inLibrary = true,
-                                readLater = !localState.readLater,
-                            )
-                        },
-                        onToggleCollection = {},
-                        onApplyWebsite = {},
-                        onDismiss = dismissMenu,
-                    )
-                },
+                destinationMenuItemCount = bookDestinationMenuItemCount(menu),
+                destinationMenuItemKey = { bookDestinationMenuItemKey(it, menu) },
+                destinationMenuItemContent = { index, dismiss -> menu.Item(index, dismiss) },
                 onRetry = {},
                 onUseOfflineCache = {},
                 onOpenVerification = {},
@@ -1459,12 +1460,17 @@ class BookDetailInstrumentedTest {
         assertTrue(destinationsOpened)
         compose.onNodeWithTag("detail-destination-menu").assertIsDisplayed()
         compose.onNodeWithTag("detail-read-later-action")
+            .assertIsNotEnabled().assert(hasStateDescription("正在读取稍后再读状态"))
+        compose.runOnIdle { localState = localState.copy(readLater = false) }
+        compose.onNodeWithTag("detail-read-later-action")
             .assert(hasStateDescription("未稍后再读"))
             .performClick()
         compose.onNodeWithTag("detail-destination-menu").assertDoesNotExist()
         compose.onNodeWithContentDescription("更多加入选项").performClick()
         compose.onNodeWithTag("detail-read-later-action")
             .assert(hasStateDescription("已稍后再读"))
+            .performClick()
+        compose.runOnIdle { assertEquals(false, localState.readLater) }
         compose.onNodeWithTag("detail-library-action").assert(hasStateDescription("已在书架"))
         compose.onNodeWithTag("detail-rating-star-1-touch")
             .assertIsEnabled()
@@ -1635,41 +1641,58 @@ class BookDetailInstrumentedTest {
 
     @Test
     fun simpleWebsiteDestinationShowsOneAggregateTarget() {
-        var appliedTargetId: String? = null
-        compose.setContent {
+        var applied = 0
+        var refreshed = 0
+        val saved = mutableListOf<Pair<String, String>>()
+        val restoration = StateRestorationTester(compose)
+        restoration.setContent {
             DisplayEnvironmentProvider(standardTestEnvironment) {
             MaterialTheme {
-                TsuyomiDropdownMenu(expanded = true, onDismissRequest = {}, itemCount = 34, itemKey = { "destination:$it" }, itemContent = { index ->
-                    BookDestinationMenu(
-                        itemIndex = index,
-                        readLater = false,
-                        collections = List(30) { index ->
-                            DetailCollectionDestination("local-$index", "本地收藏夹 $index", false)
-                        },
-                        remoteTargets = listOf(
-                            RemoteTarget("default", "默认书架", null, "folder"),
-                            RemoteTarget("favorites", "特别收藏", null, "folder"),
-                        ),
-                        selectedRemoteTargetId = "default",
-                        loadingRemoteTargets = false,
-                        websiteGroupingEnabled = false,
-                        onToggleReadLater = {},
-                        onToggleCollection = {},
-                        onApplyWebsite = { appliedTargetId = it },
-                        onDismiss = {},
-                        sourceName = "Yamibo",
-                    )
-                })
+                val create = BookDestinationMenu.rememberCreateAction("book", "测试书") { name, id ->
+                    saved += name to id
+                    saved.size > 1
+                }
+                val menu = BookDestinationMenu(
+                    readLater = true,
+                    collections = List(30) { index ->
+                        DetailCollectionDestination("local-$index", "本地收藏夹 $index", index == 0)
+                    },
+                    onToggleReadLater = {},
+                    onToggleCollection = {},
+                    onCreateCollection = create,
+                    website = listOf(BookDestinationMenu.WebsiteAction("flat", "Yamibo网页收藏", true) { applied++ }),
+                    refresh = BookDestinationMenu.WebsiteAction("refresh", "刷新网站收藏") { refreshed++ },
+                )
+                TsuyomiDropdownMenu(expanded = true, onDismissRequest = {},
+                    itemCount = bookDestinationMenuItemCount(menu), itemKey = { bookDestinationMenuItemKey(it, menu) },
+                    itemContent = { index -> menu.Item(index) {} })
             }
             }
         }
 
-        compose.onNodeWithText("稍后再读").assertIsDisplayed()
-        compose.onNodeWithText("Yamibo网页收藏").assertIsDisplayed()
-        compose.onNodeWithText("默认书架").assertDoesNotExist()
-        compose.onNodeWithText("特别收藏").assertDoesNotExist()
-        compose.onNodeWithText("Yamibo网页收藏").performClick()
-        assertTrue(appliedTargetId == "default")
+        compose.onNodeWithText("稍后再读").assertIsDisplayed().assertIsSelected()
+        compose.onNodeWithText("Yamibo网页收藏").assertIsDisplayed().assertIsSelected().performClick()
+        compose.onNodeWithText("刷新网站收藏").assertIsDisplayed().performClick()
+        compose.onNodeWithText("本地收藏夹 0").assertIsSelected().assert(hasClickAction())
+        compose.onNodeWithText("新建本地收藏夹").performClick()
+        compose.onNodeWithText("新建并加入").assertIsNotEnabled()
+        compose.onNodeWithTag("detail-collection-name").performTextInput("未保存")
+        compose.onNodeWithText("取消").performClick()
+        compose.runOnIdle { assertTrue(saved.isEmpty()) }
+        compose.onNodeWithText("新建本地收藏夹").performClick()
+        compose.onNodeWithTag("detail-collection-name").performTextInput("  重试  ")
+        compose.onNodeWithText("新建并加入").performClick()
+        compose.onNodeWithText("未能新建并加入，请重试。").assertIsDisplayed()
+        restoration.emulateSavedInstanceStateRestore()
+        compose.runOnIdle { assertEquals("重试", saved.single().first) }
+        compose.onNodeWithText("新建并加入").performClick()
+        compose.onNodeWithTag("detail-collection-name").assertDoesNotExist()
+        compose.runOnIdle {
+            assertEquals(2, saved.size)
+            assertEquals(saved.first(), saved.last())
+            assertEquals(1, applied)
+            assertEquals(1, refreshed)
+        }
     }
 
     @Test
@@ -1679,7 +1702,7 @@ class BookDetailInstrumentedTest {
             chapter("c1", "第一章", "第一卷"),
             chapter("c2", "第二章", "第一卷"),
         )
-        var localState by mutableStateOf(DetailLocalState(inLibrary = false))
+        var localState by mutableStateOf(DetailLocalState(inLibrary = false, progressKnown = false, completedChaptersKnown = false))
         val openedChapterIds = mutableListOf<String>()
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         compose.setContent {
@@ -1701,7 +1724,7 @@ class BookDetailInstrumentedTest {
                         onConfirmTag = {},
                         onToggleUnreadOnly = {},
                         onToggleOrder = {},
-                        onSelectChapter = {},
+                        onSelectChapter = { openedChapterIds += it.contentId },
                         onContinueReading = { openedChapterIds += it.contentId },
                         onAddToLibrary = {},
                         onRequestRemoveFromLibrary = {},
@@ -1714,6 +1737,14 @@ class BookDetailInstrumentedTest {
             }
         }
 
+        compose.onNodeWithTag("detail-reading-fab").assertDoesNotExist()
+        compose.onNodeWithTag("book-detail-scroll").performScrollToNode(hasTestTag("detail-chapter-c2"))
+        compose.onNodeWithTag("detail-chapter-c2").assert(!hasStateDescription("未读")).performClick()
+        compose.runOnIdle {
+            assertEquals(listOf("c2"), openedChapterIds)
+            localState = DetailLocalState(inLibrary = false)
+        }
+        compose.onNodeWithTag("book-detail-scroll").performScrollToIndex(0)
         compose.onNodeWithTag("detail-reading-fab").assertIsDisplayed()
             .assert(hasContentDescription(context.getString(R.string.book_start_reading)))
         compose.onNodeWithTag("detail-reading-fab").performClick()
@@ -1784,6 +1815,71 @@ class BookDetailInstrumentedTest {
         scroll.performTouchInput { up() }
         compose.waitUntil(5_000) {
             compose.onAllNodesWithTag("adaptive-list-fab").fetchSemanticsNodes().isNotEmpty()
+        }
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun settledCacheSelectionKeepsCheckboxInPlaceDuringDirectoryRecovery() {
+        val book = sourceBook()
+        val directory = BookDirectory(book.identity, listOf(chapter("c1", "第一章", "正文"), chapter("c2", "第二章", "正文")))
+        val metadata = BookScreenState.Content(bookDetail(book))
+        var cache by mutableStateOf(DetailCacheState())
+        var failure: BookScreenState.Failure? by mutableStateOf(null)
+        val actions = mutableListOf<DetailCacheAction>()
+        val opened = mutableListOf<ReaderNavigationTarget>()
+        compose.setContent {
+            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(420.dp, 900.dp))) {
+                DisplayEnvironmentProvider(standardTestEnvironment) { MaterialTheme {
+                    BookDetailScreen(
+                        state = metadata, selectedSummary = book, directoryState = BookScreenState.Content(directory),
+                        directoryRefreshFailure = failure, onRetryDirectory = { failure = null },
+                        localState = DetailLocalState(), mutation = null,
+                        coverState = CoverUiState.Fallback(FallbackSpec(book.title, null)),
+                        unreadOnly = false, descending = false, selectedChapterId = null,
+                        cacheState = cache, onCacheAction = { action ->
+                            actions += action
+                            if (action is DetailCacheAction.Toggle) {
+                                val ids = cache.selectedChapterIds
+                                cache = cache.copy(selectedChapterIds = if (action.chapterId in ids) ids - action.chapterId else ids + action.chapterId)
+                            } else if (action == DetailCacheAction.Close) cache = DetailCacheState()
+                        },
+                        onSetRating = {}, onSearchAuthor = null, onToggleUnreadOnly = {}, onToggleOrder = {},
+                        onSelectChapter = { opened += it }, onContinueReading = {}, onAddToLibrary = {},
+                        onRequestRemoveFromLibrary = {}, onRetry = {}, onUseOfflineCache = {},
+                        onOpenVerification = {}, onKeepDefaultLibrary = {},
+                    )
+                } }
+            }
+        }
+        val ordinary = compose.onNodeWithTag("detail-chapter-c1")
+        val initial = ordinary.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        compose.runOnIdle { cache = DetailCacheState(selecting = true) }
+        compose.onNodeWithTag("detail-cache-toggle-all").assertIsFocused()
+        val scroll = compose.onNodeWithTag("book-detail-scroll")
+        val row = compose.onNodeWithTag("detail-cache-chapter-c1")
+        val arrival = row.assertIsDisplayed().assertIsOff().fetchSemanticsNode().boundsInRoot
+        val touch = arrival.center - scroll.fetchSemanticsNode().boundsInRoot.topLeft
+        scroll.performTouchInput { down(touch) }
+        compose.runOnIdle {
+            failure = BookScreenState.Failure("目录刷新超时", offlineCacheAvailable = false, retryLabel = "重试目录")
+        }
+        compose.onNodeWithText("目录刷新超时").assertIsDisplayed()
+        assertEquals(arrival, row.fetchSemanticsNode().boundsInRoot)
+        scroll.performTouchInput { up() }
+        row.assertIsOn()
+        compose.runOnIdle { assertEquals(listOf(DetailCacheAction.Toggle("c1")), actions) }
+        scroll.performTouchInput { click(touch) }
+        row.assertIsOff()
+        compose.onNodeWithText("重试目录").assertIsDisplayed().performClick()
+        compose.onNodeWithText("目录刷新超时").assertDoesNotExist()
+        assertEquals(arrival, row.fetchSemanticsNode().boundsInRoot)
+        compose.onNodeWithContentDescription("关闭章节缓存选择").performClick()
+        row.assertDoesNotExist()
+        assertEquals(initial, ordinary.fetchSemanticsNode().boundsInRoot)
+        compose.runOnIdle {
+            assertEquals(listOf(DetailCacheAction.Toggle("c1"), DetailCacheAction.Toggle("c1"), DetailCacheAction.Close), actions)
+            assertTrue(opened.isEmpty())
         }
     }
 
@@ -1901,7 +1997,7 @@ class BookDetailInstrumentedTest {
         compose.runOnIdle {
             cacheState = DetailCacheState(
                 selecting = true,
-                chapters = mapOf("c2" to DetailChapterCachePhase.CACHED),
+                cachedChapterIds = setOf("c2"),
             )
         }
         compose.onNodeWithTag("detail-cache-chapter-c2").assertIsNotEnabled()
@@ -1911,16 +2007,176 @@ class BookDetailInstrumentedTest {
         }
 
         compose.runOnIdle {
-            cacheState = cacheState.copy(chapters = mapOf("c1" to DetailChapterCachePhase.CACHING))
+            cacheState = cacheState.copy(chapters = mapOf("c1" to DetailChapterCachePhase.CACHING), remaining = 1)
         }
         compose.onNodeWithTag("detail-cache-chapter-c1").assertIsNotEnabled()
         compose.onNodeWithTag("detail-cache-start").assertDoesNotExist()
         compose.onNodeWithTag("detail-cache-cancel").assertIsEnabled().performClick()
         compose.runOnIdle { assertTrue(cacheActions.last() == DetailCacheAction.Cancel) }
         compose.runOnIdle {
-            cacheState = DetailCacheState(chapters = mapOf("c1" to DetailChapterCachePhase.CACHED))
+            cacheState = DetailCacheState(cachedChapterIds = setOf("c1"), chapters = mapOf("c1" to DetailChapterCachePhase.FAILED))
         }
         compose.onNodeWithTag("detail-chapter-c1").assert(hasStateDescription("未读，已下载"))
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun redownloadCountsHiddenSelectionsAndKeepsOrdinaryChoicesAtLargeType() {
+        val book = sourceBook()
+        val entries = listOf(chapter("A", "第一章", "卷"), chapter("B", "第二章", "卷"), chapter("C", "第三章", "卷"))
+        val directory = BookScreenState.Content(BookDirectory(book.identity, entries))
+        val detail = BookScreenState.Content(bookDetail(book))
+        var state by mutableStateOf(DetailCacheState(selecting = true, cachedChapterIds = setOf("A", "B"),
+            chapters = mapOf("B" to DetailChapterCachePhase.FAILED)))
+        var unread by mutableStateOf(false)
+        val started = mutableListOf<Pair<DetailCacheMode, Set<String>>>()
+        lateinit var input: InputModeManager
+        compose.setContent {
+            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(320.dp, 1000.dp))) {
+                DeviceConfigurationOverride(DeviceConfigurationOverride.FontScale(1.5f)) {
+                    input = LocalInputModeManager.current
+                    DisplayEnvironmentProvider(standardTestEnvironment) { MaterialTheme {
+                        BookDetailScreen(
+                            state = detail, selectedSummary = book, directoryState = directory,
+                            localState = DetailLocalState(completedChapterIds = setOf("B", "C")), mutation = null,
+                            coverState = CoverUiState.Fallback(FallbackSpec(book.title, null)),
+                            unreadOnly = unread, descending = true, selectedChapterId = null,
+                            cacheState = state, onCacheAction = { action ->
+                                when (action) {
+                                    is DetailCacheAction.SetMode -> state = state.switchTo(action.mode)
+                                    is DetailCacheAction.Toggle -> state = state.toggle(setOf(action.chapterId))
+                                    is DetailCacheAction.ToggleAll -> state = state.toggle(action.chapterIds)
+                                    DetailCacheAction.Start -> started += state.mode to state.selectedChapterIds
+                                    else -> error("Unexpected action: $action")
+                                }
+                            },
+                            onSetRating = {}, onSearchAuthor = null, onToggleUnreadOnly = { unread = !unread }, onToggleOrder = {},
+                            onSelectChapter = { error("Selection opened Reader") }, onContinueReading = {}, onAddToLibrary = {},
+                            onRequestRemoveFromLibrary = {}, onRetry = {}, onUseOfflineCache = {},
+                            onOpenVerification = {}, onKeepDefaultLibrary = {},
+                        )
+                    } }
+                }
+            }
+        }
+        val all = compose.onNodeWithTag("detail-cache-toggle-all")
+        val missing = compose.onNodeWithText("缓存未下载")
+        val replace = compose.onNodeWithText("重新下载")
+        missing.assertIsSelected()
+        compose.onNodeWithTag("detail-cache-chapter-C").performClick().assertIsOn()
+        compose.runOnIdle { assertTrue(input.requestInputMode(InputMode.Keyboard)) }
+        replace.assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.RadioButton))
+            .performSemanticsAction(SemanticsActions.RequestFocus) { it() }.assertIsFocused()
+            .performKeyInput { pressKey(Key.Enter) }.assertIsSelected()
+        compose.onNodeWithText("重新下载（0）").assertIsNotEnabled()
+        compose.onNodeWithTag("detail-cache-chapter-C").assertIsNotEnabled().assertIsOff()
+        compose.onNodeWithTag("detail-cache-chapter-B").assert(hasStateDescription("已读，已下载")).performClick()
+        compose.onNodeWithContentDescription("缓存失败").assertIsDisplayed()
+        all.assert(SemanticsMatcher.expectValue(SemanticsProperties.ToggleableState, ToggleableState.Indeterminate))
+        compose.onNodeWithTag("detail-unread-filter").performClick()
+        compose.onNodeWithTag("detail-cache-chapter-B").assertDoesNotExist()
+        all.assertIsOff().performClick().assertIsOn()
+        compose.onNodeWithText("重新下载（2）").assertIsDisplayed()
+        all.performClick().assertIsOff()
+        compose.onNodeWithText("重新下载（1）").assertIsEnabled().performClick()
+        compose.runOnIdle { assertEquals(listOf(DetailCacheMode.REDOWNLOAD to setOf("B")), started) }
+        missing.performClick().assertIsSelected()
+        compose.onNodeWithText("缓存已选章节（1）").assertIsEnabled()
+        compose.onNodeWithTag("detail-unread-filter").performClick()
+        compose.onNodeWithTag("detail-cache-chapter-C").assertIsOn()
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun einkCacheControlsPageAtLargeTypeWithoutLosingSelection() {
+        val eink = standardTestEnvironment.copy(effectiveProfile = DisplayProfile.EINK, motionPolicy = MotionPolicy.INSTANT)
+        var state by mutableStateOf(DetailCacheState(selecting = true, cachedChapterIds = setOf("A")))
+        compose.setContent {
+            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(320.dp, 200.dp))) {
+                DeviceConfigurationOverride(DeviceConfigurationOverride.FontScale(1.3f)) {
+                    DisplayEnvironmentProvider(eink) { MaterialTheme {
+                        TsuyomiMeasuredPager(
+                            itemCount = 1, itemKey = { "cache-selection" }, alwaysShowPageControls = true,
+                            modifier = Modifier.fillMaxSize(),
+                            itemContent = {
+                                DetailCacheSelectionToolbar(
+                                    state, if (state.eligible("A")) setOf("A") else emptySet(),
+                                    onCacheAction = { action ->
+                                        state = when (action) {
+                                            is DetailCacheAction.SetMode -> state.switchTo(action.mode)
+                                            is DetailCacheAction.ToggleAll -> state.toggle(action.chapterIds)
+                                            DetailCacheAction.Start -> state.copy(remaining = state.selectedChapterIds.size)
+                                            DetailCacheAction.Cancel -> state.copy(remaining = 0)
+                                            else -> error("Unexpected action: $action")
+                                        }
+                                    },
+                                    focusRequester = remember { FocusRequester() }, hasReadableChapters = true,
+                                )
+                            },
+                        )
+                    } }
+                }
+            }
+        }
+        fun reach(tag: String) {
+            repeat(4) {
+                if (compose.onNodeWithTag(tag).isDisplayed()) return
+                compose.onNodeWithText("下一页").assertIsEnabled().performClick()
+            }
+            error("Unreachable control: $tag")
+        }
+        compose.onNodeWithContentDescription("重新下载").performClick().assertIsSelected()
+        compose.onNodeWithText("下一页").assertIsEnabled()
+        reach("detail-cache-toggle-all")
+        compose.onNodeWithTag("detail-cache-toggle-all").performClick().assertIsOn()
+        reach("detail-cache-start")
+        compose.onNodeWithTag("detail-cache-start").assertIsEnabled().performClick()
+        reach("detail-cache-cancel")
+        compose.onNodeWithTag("detail-cache-cancel").performClick()
+        reach("detail-cache-toggle-all")
+        compose.onNodeWithTag("detail-cache-toggle-all").assertIsOn()
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun einkFullyCachedDirectoryOffersExplicitReplacementAndRetainsFailedCopy() {
+        val book = sourceBook()
+        val directory = BookDirectory(book.identity, listOf(chapter("A", "第一章", "卷")))
+        val eink = standardTestEnvironment.copy(effectiveProfile = DisplayProfile.EINK, motionPolicy = MotionPolicy.INSTANT)
+        var state by mutableStateOf(DetailCacheState(selecting = true, cachedChapterIds = setOf("A"),
+            chapters = mapOf("A" to DetailChapterCachePhase.FAILED)))
+        compose.setContent {
+            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(320.dp, 1000.dp))) {
+                DisplayEnvironmentProvider(eink) { MaterialTheme {
+                    BookDetailScreen(
+                        state = BookScreenState.Content(bookDetail(book)), selectedSummary = book,
+                        directoryState = BookScreenState.Content(directory), localState = DetailLocalState(), mutation = null,
+                        coverState = CoverUiState.Fallback(FallbackSpec(book.title, null)),
+                        unreadOnly = false, descending = false, selectedChapterId = null,
+                        cacheState = state, onCacheAction = { action ->
+                            state = when (action) {
+                                is DetailCacheAction.SetMode -> state.switchTo(action.mode)
+                                is DetailCacheAction.ToggleAll -> state.toggle(action.chapterIds)
+                                DetailCacheAction.Close -> state.copy(selecting = false)
+                                else -> error("Unexpected action: $action")
+                            }
+                        },
+                        onSetRating = {}, onSearchAuthor = null, onToggleUnreadOnly = {}, onToggleOrder = {},
+                        onSelectChapter = { error("Selection opened Reader") }, onContinueReading = {}, onAddToLibrary = {},
+                        onRequestRemoveFromLibrary = {}, onRetry = {}, onUseOfflineCache = {},
+                        onOpenVerification = {}, onKeepDefaultLibrary = {},
+                    )
+                } }
+            }
+        }
+        val all = compose.onNodeWithTag("detail-cache-toggle-all")
+        all.assertIsNotEnabled()
+        compose.onNodeWithContentDescription("重新下载").assertIsNotSelected().performClick().assertIsSelected()
+        all.assertIsOff().assertIsEnabled().performClick().assertIsOn()
+        compose.onNodeWithTag("detail-cache-chapter-A").assertIsOn().assert(hasStateDescription("未读，已下载"))
+        compose.onNodeWithContentDescription("缓存失败").assertIsDisplayed()
+        compose.onNodeWithTag("detail-cache-close").performClick()
+        compose.onNodeWithTag("detail-chapter-A").assert(hasStateDescription("未读，已下载"))
     }
 
     @OptIn(ExperimentalTestApi::class)
@@ -2348,6 +2604,28 @@ class BookDetailInstrumentedTest {
     }
 
     @Test
+    fun workingCacheKeepsUpButCannotRefreshOrRestartFromTopBar() {
+        var working by mutableStateOf(true)
+        var refreshed = false
+        compose.setContent {
+            DisplayEnvironmentProvider(standardTestEnvironment) { MaterialTheme {
+                BookDetailTopBar(
+                    title = "书籍详情", inLibrary = true, onNavigateUp = { working = false },
+                    onCacheDetail = {}, onRefresh = { refreshed = true }, onRemoveFromLibrary = {},
+                    cacheWorking = working,
+                )
+            } }
+        }
+        compose.onNodeWithContentDescription("缓存章节").assertDoesNotExist()
+        compose.onNodeWithContentDescription("更多操作").assertDoesNotExist()
+        compose.onNodeWithContentDescription("返回").performClick()
+        compose.onNodeWithContentDescription("缓存章节").assertIsDisplayed()
+        compose.onNodeWithContentDescription("更多操作").performClick()
+        compose.onNodeWithText("刷新来源数据").performClick()
+        compose.runOnIdle { assertTrue(refreshed) }
+    }
+
+    @Test
     fun detailTopBarExposesWebsiteMoveAndRemoveActions() {
         var moved = false
         var removed = false
@@ -2376,6 +2654,54 @@ class BookDetailInstrumentedTest {
         compose.onNodeWithContentDescription("更多操作").performClick()
         compose.onNodeWithText("从网站取消收藏").performClick()
         assertTrue(removed)
+    }
+
+    @Test
+    fun workingCacheMakesSourceAuthorAndTagReadOnlyUntilIdle() = cacheMetadataLinks(false)
+
+    @Test
+    fun einkWorkingCacheMakesSourceAuthorAndTagReadOnlyUntilIdle() = cacheMetadataLinks(true)
+
+    @OptIn(ExperimentalTestApi::class)
+    private fun cacheMetadataLinks(eink: Boolean) {
+        val book = sourceBook()
+        val detail = bookDetail(book, tags = listOf("来源标签"))
+        val directory = BookDirectory(book.identity, listOf(chapter("c1", "第一章", "第一卷")))
+        val environment = if (eink) standardTestEnvironment.copy(effectiveProfile = DisplayProfile.EINK,
+            motionPolicy = MotionPolicy.INSTANT) else standardTestEnvironment
+        var cache by mutableStateOf(DetailCacheState(selecting = true, remaining = 1))
+        val authors = mutableListOf<SourceAuthorReference>()
+        val tags = mutableListOf<Pair<BookIdentity.Remote, String>>()
+        compose.setContent {
+            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(360.dp, 1000.dp))) {
+                DisplayEnvironmentProvider(environment) { MaterialTheme {
+                    BookDetailScreen(
+                        state = BookScreenState.Content(detail), directoryState = BookScreenState.Content(directory),
+                        localState = DetailLocalState(), mutation = null, coverState = CoverUiState.Fallback(FallbackSpec(book.title, null)),
+                        unreadOnly = false, descending = false, selectedChapterId = null, cacheState = cache,
+                        onCacheAction = {}, onSetRating = {}, onSearchAuthor = null,
+                        onSearchSourceAuthor = { authors += it }, onSearchSourceTag = { identity, tag -> tags += identity to tag },
+                        onToggleUnreadOnly = {}, onToggleOrder = {}, onSelectChapter = {}, onContinueReading = {},
+                        onAddToLibrary = {}, onRequestRemoveFromLibrary = {}, onRetry = {}, onUseOfflineCache = {},
+                        onOpenVerification = {}, onKeepDefaultLibrary = {},
+                    )
+                } }
+            }
+        }
+        val author = compose.onNodeWithTag("detail-author")
+        val tag = compose.onNodeWithText("来源标签")
+        if (eink) {
+            if (!author.isDisplayed()) compose.onNodeWithText("首页").performClick()
+        } else compose.onNodeWithTag("book-detail-scroll").performScrollToIndex(0)
+        author.assertIsDisplayed().assert(hasClickAction().not())
+        tag.assertIsDisplayed().assert(hasClickAction().not())
+        compose.runOnIdle { cache = cache.copy(remaining = 0) }
+        author.performClick()
+        tag.performClick()
+        compose.runOnIdle {
+            assertEquals(listOf(requireNotNull(book.authorReference)), authors)
+            assertEquals(listOf(book.identity to "来源标签"), tags)
+        }
     }
 
     @Test
@@ -2459,6 +2785,67 @@ class BookDetailInstrumentedTest {
         compose.runOnIdle { assertEquals(1, websiteCalls); assertEquals(0, cacheCalls) }
     }
 
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun lateMetadataKeepsTheFirstVisibleForumTargetInPlace() {
+        val book = sourceBook()
+        val pages = (1..39).map { chapter("page-$it", "第${it}页", "同一目录") }
+        val directory = BookDirectory(book.identity, pages, unit = SourceDirectoryUnit.PAGE)
+        var metadata: BookScreenState<BookDetailContent> by mutableStateOf(BookScreenState.Loading)
+        val selected = mutableListOf<ReaderNavigationTarget>()
+        var refreshFailure: BookScreenState.Failure? by mutableStateOf(null)
+        var retries = 0
+        compose.setContent {
+            DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(420.dp, 900.dp))) {
+                DisplayEnvironmentProvider(standardTestEnvironment) { MaterialTheme {
+                    BookDetailScreen(
+                        state = metadata, selectedSummary = book, directoryState = BookScreenState.Content(directory),
+                        directoryRefreshFailure = refreshFailure, onRetryDirectory = { retries++; refreshFailure = null },
+                        localState = DetailLocalState(), mutation = null,
+                        coverState = CoverUiState.Fallback(FallbackSpec(book.title, null)),
+                        unreadOnly = false, descending = false, selectedChapterId = null,
+                        cacheState = DetailCacheState(), onCacheAction = {}, onSetRating = {},
+                        onSearchAuthor = null, onToggleUnreadOnly = {}, onToggleOrder = {},
+                        onSelectChapter = { selected += it }, onContinueReading = {}, onAddToLibrary = {},
+                        onRequestRemoveFromLibrary = {}, onRetry = {}, onUseOfflineCache = {},
+                        onOpenVerification = {}, onKeepDefaultLibrary = {},
+                    )
+                } }
+            }
+        }
+        val target = directory.navigationTargets[2]
+        val row = compose.onNodeWithTag("detail-chapter-${target.contentId}").assertIsDisplayed()
+        val arrival = row.fetchSemanticsNode().boundsInRoot
+        val scroll = compose.onNodeWithTag("book-detail-scroll")
+        val touch = arrival.center - scroll.fetchSemanticsNode().boundsInRoot.topLeft
+        scroll.performTouchInput { down(touch) }
+        compose.runOnIdle { metadata = BookScreenState.Content(bookDetail(book, description = "完整简介", tags = listOf("标签"))) }
+        assertEquals(arrival, row.fetchSemanticsNode().boundsInRoot)
+        scroll.performTouchInput { up() }
+        compose.runOnIdle { assertEquals(listOf(target), selected); selected.clear() }
+        scroll.performTouchInput { click(touch) }
+        compose.runOnIdle { assertEquals(listOf(target), selected) }
+        compose.runOnIdle { selected.clear() }
+        scroll.performTouchInput { down(touch) }
+        compose.runOnIdle {
+            refreshFailure = BookScreenState.Failure("目录刷新超时", offlineCacheAvailable = false, retryLabel = "重试目录")
+        }
+        compose.onNodeWithText("目录刷新超时").assertIsDisplayed()
+        assertEquals(arrival, row.fetchSemanticsNode().boundsInRoot)
+        scroll.performTouchInput { up() }
+        compose.runOnIdle { assertEquals(listOf(target), selected); selected.clear() }
+        scroll.performTouchInput { click(touch) }
+        compose.runOnIdle { assertEquals(listOf(target), selected); selected.clear() }
+        compose.onNodeWithText("重试目录").assertIsDisplayed().performClick()
+        compose.onNodeWithText("目录刷新超时").assertDoesNotExist()
+        assertEquals(arrival, row.fetchSemanticsNode().boundsInRoot)
+        scroll.performTouchInput { click(touch) }
+        compose.runOnIdle {
+            assertEquals(1, retries)
+            assertEquals(listOf(target), selected)
+        }
+    }
+
     @Test
     fun readyDirectoryRemainsUsableWhileMetadataLoadsFailsAndRecoversStandard() =
         assertReadyDirectoryMetadataRecovery(eink = false)
@@ -2503,12 +2890,21 @@ class BookDetailInstrumentedTest {
         compose.onNodeWithText(context.getString(R.string.book_loading_detail)).assertIsDisplayed()
         compose.onNodeWithText(chapter.title).assertIsDisplayed().performClick()
         compose.onNodeWithText(context.getString(R.string.book_introduction)).assertDoesNotExist()
+        val scroll = compose.onNodeWithTag("book-detail-scroll")
+        val row = compose.onNodeWithTag("detail-chapter-${chapter.contentId}")
+        val arrival = if (eink) null else row.fetchSemanticsNode().boundsInRoot
+        val touch = arrival?.let { it.center - scroll.fetchSemanticsNode().boundsInRoot.topLeft }
+        if (touch != null) scroll.performTouchInput { down(touch) }
         compose.runOnIdle { metadata = BookScreenState.Failure("详情会话需要验证", verificationRequired = true,
             offlineCacheAvailable = false, retryLabel = "恢复详情会话") }
         compose.onNodeWithText("详情会话需要验证").assertIsDisplayed()
-        compose.onNodeWithText(chapter.title).assertIsDisplayed().performClick()
+        if (touch != null) {
+            assertEquals(arrival, row.fetchSemanticsNode().boundsInRoot)
+            scroll.performTouchInput { up() }
+        } else compose.onNodeWithText(chapter.title).assertIsDisplayed().performClick()
         compose.onNodeWithText("恢复详情会话").performClick()
         compose.runOnIdle { metadata = BookScreenState.Failure("详情请求超时", offlineCacheAvailable = false, retryLabel = "重试详情") }
+        if (arrival != null) assertEquals(arrival, row.fetchSemanticsNode().boundsInRoot)
         compose.onNodeWithText("重试详情").performClick()
         compose.runOnIdle {
             assertEquals(1, metadataRetries)
@@ -2516,11 +2912,22 @@ class BookDetailInstrumentedTest {
             assertEquals(0, directoryRetries)
             assertEquals(0, directoryVerification)
             assertEquals(listOf(chapter, chapter), selected)
-            metadata = BookScreenState.Content(bookDetail(book, description = "真正取得的详情简介", tags = listOf("真实标签")))
+            selected.clear()
+            metadata = BookScreenState.Loading
+        }
+        if (arrival != null) assertEquals(arrival, row.fetchSemanticsNode().boundsInRoot)
+        compose.runOnIdle {
+            metadata = BookScreenState.Content(bookDetail(book, description = "真正取得的详情简介\n第二行简介\n第三行简介",
+                tags = listOf("真实标签", "另一标签")))
         }
         compose.onNodeWithText("真实标签").assertIsDisplayed()
         compose.onNodeWithText(chapter.title).assertIsDisplayed()
         compose.onNodeWithText(context.getString(R.string.book_loading_detail)).assertDoesNotExist()
+        if (touch != null) {
+            assertEquals(arrival, row.fetchSemanticsNode().boundsInRoot)
+            scroll.performTouchInput { click(touch) }
+            compose.runOnIdle { assertEquals(listOf(chapter), selected) }
+        }
     }
 
     @Test
@@ -2537,13 +2944,13 @@ class BookDetailInstrumentedTest {
         val book = sourceBook()
         val chapter = chapter("retained-chapter", "刷新失败仍可阅读的章节", "正文")
         var metadata: BookScreenState<BookDetailContent> by mutableStateOf(BookScreenState.Content(bookDetail(book)))
-        var refreshFailure: BookScreenState.Failure? by mutableStateOf(
-            BookScreenState.Failure("目录刷新超时", offlineCacheAvailable = false, retryLabel = "重试目录"))
+        val timeout = BookScreenState.Failure("目录刷新超时", offlineCacheAvailable = false, retryLabel = "重试目录")
+        var refreshFailure: BookScreenState.Failure? by mutableStateOf(if (eink) timeout else null)
         var metadataRetries = 0
         var metadataVerification = 0
         var directoryRetries = 0
         var directoryVerification = 0
-        var selected = 0
+        val selected = mutableListOf<ReaderNavigationTarget>()
         compose.setContent {
             DeviceConfigurationOverride(DeviceConfigurationOverride.ForcedSize(DpSize(420.dp, 900.dp))) {
                 val environment = if (eink) standardTestEnvironment.copy(
@@ -2557,19 +2964,38 @@ class BookDetailInstrumentedTest {
                         coverState = CoverUiState.Fallback(FallbackSpec(book.title, null)), unreadOnly = false,
                         descending = false, selectedChapterId = chapter.contentId, cacheState = DetailCacheState(),
                         onCacheAction = {}, onSetRating = {}, onSearchAuthor = null, onToggleUnreadOnly = {}, onToggleOrder = {},
-                        onSelectChapter = { selected++ }, onContinueReading = {}, onAddToLibrary = {}, onRequestRemoveFromLibrary = {},
+                        onSelectChapter = { selected += it }, onContinueReading = {}, onAddToLibrary = {}, onRequestRemoveFromLibrary = {},
                         onRetry = { metadataRetries++ }, onRetryDirectory = { directoryRetries++; refreshFailure = null }, onUseOfflineCache = {},
                         onOpenVerification = { metadataVerification++ }, onOpenDirectoryVerification = { directoryVerification++ },
                         onKeepDefaultLibrary = {})
                 } }
             }
         }
+        val scroll = compose.onNodeWithTag("book-detail-scroll")
+        val row = compose.onNodeWithTag("detail-chapter-${chapter.contentId}")
+        val arrival = if (eink) null else row.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        val touch = arrival?.let { it.center - scroll.fetchSemanticsNode().boundsInRoot.topLeft }
+        if (touch != null) {
+            scroll.performTouchInput { down(touch) }
+            compose.runOnIdle { refreshFailure = timeout }
+            assertEquals(arrival, row.fetchSemanticsNode().boundsInRoot)
+            scroll.performTouchInput { up() }
+            compose.runOnIdle { assertEquals(listOf(chapter), selected); selected.clear() }
+        }
         compose.onNodeWithText("目录刷新超时").assertIsDisplayed()
-        compose.onNodeWithText(chapter.title).assertIsDisplayed().performClick()
+        if (touch != null) scroll.performTouchInput { click(touch) }
+        else compose.onNodeWithText(chapter.title).assertIsDisplayed().performClick()
+        compose.runOnIdle { assertEquals(listOf(chapter), selected) }
         compose.onNodeWithText("重试目录").performClick()
         compose.onNodeWithText("目录刷新超时").assertDoesNotExist()
         compose.onNodeWithText(chapter.title).assertIsDisplayed()
+        if (touch != null) {
+            assertEquals(arrival, row.fetchSemanticsNode().boundsInRoot)
+            scroll.performTouchInput { click(touch) }
+            compose.runOnIdle { assertEquals(listOf(chapter, chapter), selected) }
+        }
         compose.runOnIdle {
+            selected.clear()
             metadata = BookScreenState.Failure("详情验证尚未完成", verificationRequired = true, offlineCacheAvailable = false, retryLabel = "验证详情")
             refreshFailure = BookScreenState.Failure("目录需要单独验证", verificationRequired = true, offlineCacheAvailable = false, retryLabel = "验证目录")
         }
@@ -2582,7 +3008,7 @@ class BookDetailInstrumentedTest {
             assertEquals(1, directoryVerification)
             assertEquals(0, metadataRetries)
             assertEquals(0, metadataVerification)
-            assertEquals(2, selected)
+            assertEquals(listOf(chapter), selected)
         }
     }
 

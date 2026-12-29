@@ -66,8 +66,8 @@ jobs:
 
   android-api29-instrumentation:
     runs-on: ubuntu-24.04
-    # Cold precompile plus the full serialized device matrix exceeded the former 18-minute limit.
-    timeout-minutes: 35
+    # Allow for cold precompilation and the full serialized device matrix on slower hosted runners.
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683

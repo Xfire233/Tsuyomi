@@ -1494,8 +1494,7 @@ class PublicationOriginalStore(roots: StorageRoots) {
     }
 
 
-    private fun toHex(bytes: ByteArray): String = bytes.joinToString("") { "%02x".format(it) }
-    private fun MessageDigest.toHex(): String = toHex(digest())
+    private fun MessageDigest.toHex(): String = digest().toHexString()
 
     private fun requireCanonicalUuid(value: String, name: String) {
         val parsed = runCatching { UUID.fromString(value) }.getOrNull()

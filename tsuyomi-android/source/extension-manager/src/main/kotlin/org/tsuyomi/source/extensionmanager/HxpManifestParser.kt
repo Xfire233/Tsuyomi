@@ -7,6 +7,7 @@ package org.tsuyomi.source.extensionmanager
 import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
+import java.util.Collections
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -138,7 +139,7 @@ internal object HxpManifestParser {
                 hostApiMaxExclusive = hostMax,
                 entry = entry,
                 contentDigest = contentDigest,
-                files = files,
+                files = Collections.unmodifiableMap(files),
                 publisherKeyId = keyId,
                 capabilities = capabilities,
                 resourceLimits = resourceLimits,
@@ -193,7 +194,7 @@ internal object HxpManifestParser {
             cookies = HxpCookieCapability(sourceScoped = cookieMode == "sourceScoped", origins = cookieOrigins),
             webLogin = HxpWebLoginCapability(enabled = webLoginEnabled, origins = webLoginOrigins),
             home = HxpHomeCapability(enabled = homeEnabled),
-            remoteLibrary = HxpRemoteLibraryCapability(read = read, writeOperations = writes, policies = policies),
+            remoteLibrary = HxpRemoteLibraryCapability(read, Collections.unmodifiableSet(writes), Collections.unmodifiableMap(policies)),
             storageQuotaBytes = storage.int("quotaBytes").inRange(0, 10_485_760),
             updateCheck = updateCheck,
         )
@@ -252,7 +253,7 @@ internal object HxpManifestParser {
         }
         return HxpUpdateCheckCapability(
             version = 2,
-            policy = HxpUpdateCheckPolicy(origin, path, referrerPath, parameters),
+            policy = HxpUpdateCheckPolicy(origin, path, referrerPath, Collections.unmodifiableList(parameters)),
         )
     }
 
@@ -346,7 +347,8 @@ internal object HxpManifestParser {
             else -> fail(HxpVerificationError.INVALID_MANIFEST)
         }
         if (redirects.size > 5 || redirects.distinct() != redirects) fail(HxpVerificationError.CAPABILITY_POLICY_VIOLATION)
-        return HxpRemoteOperationPolicy(operation, origin, method, path, referrerPath, parameters, redirects)
+        return HxpRemoteOperationPolicy(operation, origin, method, path, referrerPath,
+            Collections.unmodifiableList(parameters), Collections.unmodifiableList(redirects))
     }
 
     private fun parseRemoteRedirect(value: JsonObject, networkOrigins: Set<HttpsOrigin>): HxpRemoteRedirectTarget {
@@ -367,7 +369,7 @@ internal object HxpManifestParser {
             if (ruleObject.string("kind") != "fixed") fail(HxpVerificationError.CAPABILITY_POLICY_VIOLATION)
             HxpRemoteParameter.Fixed(name, ruleObject.string("value").bounded(0, 8192))
         }
-        return HxpRemoteRedirectTarget(origin, NetworkMethod.GET, path, referrerPath, parameters)
+        return HxpRemoteRedirectTarget(origin, NetworkMethod.GET, path, referrerPath, Collections.unmodifiableList(parameters))
     }
 
     private fun JsonObject.originSet(name: String, requireNonEmpty: Boolean = false): Set<HttpsOrigin> {
@@ -380,7 +382,7 @@ internal object HxpManifestParser {
             HttpsOrigin(canonical)
         }.toSet()
         if (origins.size != array.size) fail(HxpVerificationError.INVALID_MANIFEST)
-        return origins
+        return Collections.unmodifiableSet(origins)
     }
 
     private fun decodeUtf8(bytes: ByteArray): String = runCatching {

@@ -32,7 +32,9 @@ import org.tsuyomi.shared.smartshelf.SmartRule
  * The only public persistence boundary for the initial library schema. It exposes stable identities
  * and semantic locators, never Room entities or storage row identifiers.
  */
-class RoomLibraryRepository(private val database: TsuyomiDatabase) {
+class RoomLibraryRepository(
+    internal val database: TsuyomiDatabase,
+) {
     private val dao = database.libraryDao()
     private val catalog = RoomLibraryCatalogStore(database, dao)
     private val remote = RoomRemoteLibraryStore(database, dao, catalog)
@@ -40,6 +42,14 @@ class RoomLibraryRepository(private val database: TsuyomiDatabase) {
     private val progress = RoomReadingProgressStore(database, dao)
     private val bookmarks = RoomReaderBookmarkStore(database, dao)
     private val readerHistory = RoomReaderHistoryStore(database, dao)
+
+    /** Fence a shelf mutation that lacks its own admission hook, including time queued for Room. */
+    suspend fun <T> withShelfTransaction(admit: () -> Unit, write: suspend () -> T): T = database.withTransaction {
+        admit()
+        val result = write()
+        admit()
+        result
+    }
 
     suspend fun saveBook(book: LibraryBook, admission: (suspend () -> Unit)? = null) {
         if (admission == null) catalog.saveBook(book)
@@ -65,7 +75,15 @@ class RoomLibraryRepository(private val database: TsuyomiDatabase) {
     ): Boolean = catalog.compareAndSetLocalCoverResourceId(identity, format, originalSha256, originalSizeBytes, expectedResourceId, resourceId)
     suspend fun deleteLocalPublication(identity: BookIdentity.Local): Boolean =
         catalog.deleteLocalPublication(identity)
+    /** Subscribe before loading; the first emission includes every observed table. */
+    fun libraryInvalidations(): Flow<Set<String>> = database.invalidationTracker.createFlow(
+        "books", "library_entries", "reading_progress", "reader_history", "local_book_tags", "source_availability",
+        "collections", "manual_collection_memberships", "smart_rules", "unresolved_updates", "source_remote_policy",
+        "remote_mirror_bindings", "remote_mirror_targets", "remote_mirror_items", "remote_library_reconciliation",
+        "protected_source_observations",
+    )
     suspend fun libraryEntries(): List<LibraryEntry> = catalog.libraryEntries()
+    suspend fun pinnedSourceIds(): Set<String> = dao.pinnedSourceIds().toSet()
     suspend fun activeMirrorEntries(activeOwners: Map<String, String>): List<LibraryEntry> =
         catalog.activeMirrorEntries(activeOwners)
     suspend fun readLaterEntries(): List<LibraryEntry> = catalog.readLaterEntries()
@@ -93,18 +111,23 @@ class RoomLibraryRepository(private val database: TsuyomiDatabase) {
 
     suspend fun setSourceAvailability(sourceId: String, version: String?, available: Boolean, generation: Long) =
         remote.setSourceAvailability(sourceId, version, available, generation)
+
     suspend fun sourceAvailability(sourceId: String): SourceAvailability? = remote.sourceAvailability(sourceId)
+
     /** Caller must serialize this complete active-archive snapshot with package mutations. */
     suspend fun markMissingSourcesUnavailable(installedSourceIds: List<String>): Int =
         remote.markMissingSourcesUnavailable(installedSourceIds)
-    suspend fun sourceRemotePolicy(sourceId: String): SourceRemotePolicy? = remote.sourceRemotePolicy(sourceId)
+
+    suspend fun sourceRemotePolicy(sourceId: String): SourceRemotePolicy? =
+        remote.sourceRemotePolicy(sourceId)
+
     /**
      * Serializes a tiny atomic publication with source-option writes. Stage/decode/network work
-     * belongs outside this transaction; the action may switch to Main only for the final commit.
+     * belongs outside this gate; the action may switch to Main only for the final commit.
      */
     suspend fun <T> withSourceEnabledRevision(sourceId: String, expectedRevision: Long, action: suspend () -> T): T =
         database.withTransaction {
-            val policy = dao.sourceRemotePolicy(sourceId)
+            val policy = remote.sourceRemotePolicy(sourceId)
             if (policy?.sourceEnabled == false || (policy?.sourceEnabledRevision ?: 0L) != expectedRevision)
                 throw CancellationException("source-disabled")
             action()
@@ -112,16 +135,29 @@ class RoomLibraryRepository(private val database: TsuyomiDatabase) {
 
     suspend fun setSourceEnabled(sourceId: String, enabled: Boolean): SourceRemotePolicy? =
         remote.setSourceEnabled(sourceId, enabled)
+
     suspend fun setFavoritesPullEnabled(sourceId: String, enabled: Boolean): SourceRemotePolicy? =
         remote.setFavoritesPullEnabled(sourceId, enabled)
-    suspend fun saveSourceRemotePolicy(policy: SourceRemotePolicy) = remote.saveSourceRemotePolicy(policy)
+
+    suspend fun saveSourceRemotePolicy(policy: SourceRemotePolicy) =
+        remote.saveSourceRemotePolicy(policy)
+
     /** Restores only the source installation's captured local policy/availability, never books. */
-    suspend fun restoreSourceActivationState(sourceId: String, policy: SourceRemotePolicy?, availability: SourceAvailability?) = database.withTransaction {
-        require(policy == null || policy.sourceId == sourceId)
-        require(availability == null || availability.sourceId == sourceId)
-        if (policy == null) dao.deleteSourceRemotePolicy(sourceId) else remote.saveSourceRemotePolicy(policy)
-        if (availability == null) dao.deleteSourceAvailability(sourceId) else
-            remote.setSourceAvailability(sourceId, availability.verifiedVersion, availability.available, availability.generation)
+    suspend fun restoreSourceActivationState(sourceId: String, policy: SourceRemotePolicy?, availability: SourceAvailability?) {
+        database.withTransaction {
+            require(policy == null || policy.sourceId == sourceId)
+            require(availability == null || availability.sourceId == sourceId)
+            if (policy == null) {
+                dao.deleteSourceRemotePolicy(sourceId)
+            } else {
+                remote.saveSourceRemotePolicy(policy)
+            }
+            if (availability == null) {
+                dao.deleteSourceAvailability(sourceId)
+            } else {
+                remote.setSourceAvailability(sourceId, availability.verifiedVersion, availability.available, availability.generation)
+            }
+        }
     }
 
     /** Installer rollforward only; this does not renew native observation or mutation authority. */
@@ -129,6 +165,7 @@ class RoomLibraryRepository(private val database: TsuyomiDatabase) {
         newOwner: String, privatePartition: String, fromLegacySession: Boolean) = database.withTransaction {
         dao.transferSignerMirror(sourceId, oldOwner, newOwner, privatePartition, fromLegacySession)
     }
+
     suspend fun synchronizeSourceRemotePolicy(
         sourceId: String,
         trustedPublisherFingerprint: String,
@@ -159,11 +196,27 @@ class RoomLibraryRepository(private val database: TsuyomiDatabase) {
         now: Instant,
         displayAuthority: ProtectedSourceAuthority,
         mirrorAlignment: String? = displayAuthority.mirrorAlignment,
-        pinLocalBook: Boolean = false,
         admission: suspend () -> Unit,
     ): Boolean = remote.confirmNativeFavoriteMutation(
-        id, identity, operation, accepted, now, displayAuthority, mirrorAlignment, pinLocalBook, admission,
+        id, identity, operation, accepted, now, displayAuthority, mirrorAlignment, admission,
     )
+
+    /** Local effect only. An existing catalogue row always outranks a website summary. */
+    suspend fun pinRemoteBook(
+        identity: BookIdentity.Remote,
+        now: Instant,
+        missingBook: LibraryBook? = null,
+        admission: suspend () -> Unit = {},
+    ) = database.withTransaction {
+        admission()
+        if (missingBook != null && dao.bookByIdentityKey(identity.storageKey) == null) {
+            require(missingBook.identity == identity)
+            catalog.saveBook(missingBook)
+        }
+        catalog.ensurePinnedEntry(identity, now)
+        currentCoroutineContext().ensureActive()
+        admission()
+    }
 
     suspend fun transitionNativeFavoriteMutation(
         id: String,
@@ -186,6 +239,11 @@ class RoomLibraryRepository(private val database: TsuyomiDatabase) {
     ): Boolean = remote.transitionRemoteMutation(id, expected, next, now, diagnosticId, expectedSourceEnabledRevision, admission)
     suspend fun unresolvedReconciliationsForSource(sourceId: String, owner: String): List<RemoteReconciliationRecord> = remote.unresolvedReconciliationsForSource(sourceId, owner)
     suspend fun bookReconciliation(sourceId: String, remoteBookId: String, owner: String): RemoteReconciliationRecord? = remote.bookReconciliation(sourceId, remoteBookId, owner)
+    suspend fun bookReconciliations(
+        sourceId: String,
+        remoteBookIds: Set<String>,
+        durableOwner: String,
+    ): Map<String, RemoteReconciliationRecord> = remote.bookReconciliations(sourceId, remoteBookIds, durableOwner)
     suspend fun observeRemoteMutation(record: RemoteReconciliationRecord, now: Instant, admission: suspend () -> Unit = {}): Boolean =
         remote.observeRemoteMutation(record, now, admission)
     suspend fun ensureRemoteMirrorBinding(sourceId: String, sourceName: String, durableOwner: String, now: Instant = Instant.now()) =
@@ -579,12 +637,29 @@ class RoomLibraryRepository(private val database: TsuyomiDatabase) {
         remote.upsertRemoteMirrorBook(book, targetId, durableOwner, now)
 
     suspend fun collections(): List<LibraryCollection> = collections.collections()
+    suspend fun manualCollectionCounts(): Map<String, Int> = collections.manualCollectionCounts()
+    suspend fun smartCollectionCounts(
+        collectionIds: Set<String>,
+        now: Instant,
+        updateScopes: Map<String, UpdateResultScope>,
+        activeMirrorOwners: Map<String, String>,
+
+        onSourceDependency: ((collectionId: String, sourceId: String, retired: Boolean, updates: Boolean) -> Unit)? = null,
+    ): Map<String, Int> = collections.smartCollectionCounts(
+        collectionIds, now, updateScopes, activeMirrorOwners, onSourceDependency,
+    )
+    suspend fun nextSmartRuleExpiry(
+        collectionIds: Set<String>,
+        now: Instant,
+        activeMirrorOwners: Map<String, String>,
+    ): Instant? = collections.nextSmartRuleExpiry(collectionIds, now, activeMirrorOwners)
     suspend fun collectionEntries(
         collectionId: String,
         now: Instant = Instant.now(),
         updateScopes: Map<String, UpdateResultScope> = emptyMap(),
         activeMirrorOwners: Map<String, String> = emptyMap(),
-    ): List<LibraryEntry> = collections.collectionEntries(collectionId, now, updateScopes, activeMirrorOwners)
+        onExcludedSource: ((String) -> Unit)? = null,
+    ): List<LibraryEntry> = collections.collectionEntries(collectionId, now, updateScopes, activeMirrorOwners, onExcludedSource)
     suspend fun createSmartCollection(collection: LibraryCollection, rule: SmartRule) =
         collections.createSmartCollection(collection, rule)
     suspend fun smartRule(collectionId: String): SmartRule? = collections.smartRule(collectionId)
@@ -611,7 +686,11 @@ class RoomLibraryRepository(private val database: TsuyomiDatabase) {
     suspend fun createManualCollectionWithMemberships(
         collection: LibraryCollection,
         identities: Set<BookIdentity>,
-    ) = collections.createManualCollectionWithMemberships(collection, identities)
+        missingBook: LibraryBook? = null,
+        admission: (() -> Unit)? = null,
+    ) = collections.createManualCollectionWithMemberships(collection, identities, missingBook, admission)
+    suspend fun joinManualCollection(collectionId: String, book: LibraryBook, admission: () -> Unit) =
+        collections.joinManualCollection(collectionId, book, admission)
     suspend fun addManualMemberships(collectionId: String, identities: Set<BookIdentity>): Int =
         collections.addManualMemberships(collectionId, identities)
     suspend fun removeManualMemberships(collectionId: String, identities: Set<BookIdentity>): Int =
@@ -640,7 +719,7 @@ class RoomLibraryRepository(private val database: TsuyomiDatabase) {
             admission()
             val merged = bookMetadata(existing)
             require(merged.identity == incoming.identity) { "Mounted metadata must name the observed book" }
-            catalog.saveBook(merged)
+            if (merged != existing) catalog.saveBook(merged)
             currentCoroutineContext().ensureActive()
             admission()
         }
@@ -655,7 +734,26 @@ class RoomLibraryRepository(private val database: TsuyomiDatabase) {
         identity: BookIdentity,
         chapterId: String,
         completedAt: Instant = Instant.now(),
-    ): Boolean = progress.markChapterCompleted(identity, chapterId, completedAt)
+        bookMetadata: (() -> LibraryBook)? = null,
+        admission: (() -> Unit)? = null,
+    ): Boolean {
+        if (bookMetadata == null && admission == null) return progress.markChapterCompleted(identity, chapterId, completedAt)
+        return database.withTransaction {
+            currentCoroutineContext().ensureActive()
+            admission?.invoke()
+            if (bookMetadata != null && catalog.book(identity) == null) {
+                val book = bookMetadata()
+                require(book.identity == identity) { "Completion metadata must name the completed book" }
+                admission?.invoke()
+                catalog.saveBook(book)
+            }
+            admission?.invoke()
+            val inserted = progress.markChapterCompleted(identity, chapterId, completedAt)
+            currentCoroutineContext().ensureActive()
+            admission?.invoke()
+            inserted
+        }
+    }
     suspend fun completedChapterIds(identity: BookIdentity): Set<String> = progress.completedChapterIds(identity)
     fun observeBookmarks(identity: BookIdentity): Flow<List<ReaderLocator>> = bookmarks.observeBookmarks(identity)
     suspend fun bookmarks(identity: BookIdentity): List<ReaderLocator> = bookmarks.bookmarks(identity)

@@ -118,7 +118,7 @@ class SourceHomeScreenInstrumentedTest {
                         onOpenBook = {},
                         onOpenFeature = {},
                         onOpenVerification = { verificationRequested = true },
-                        onScrollPositionChanged = { _, _, _, _ -> },
+                        onScrollPositionChanged = { _, _, _, _, _ -> },
                         coverState = { CoverUiState.Fallback(FallbackSpec("缓存", "source")) },
                     )
                 }
@@ -140,7 +140,10 @@ class SourceHomeScreenInstrumentedTest {
         val selection = mapOf("view" to "recommend")
         var verificationRequested = false
         var retryRequested = false
+        val menu = org.tsuyomi.core.ui.components.TsuyomiChromePosition()
+        var mounted by mutableStateOf(true)
         composeRule.setContent {
+            if (!mounted) return@setContent
             DisplayEnvironmentProvider(standardEnvironment) {
                 TsuyomiTheme(environment = standardEnvironment) {
                     SourceHomeScreen(
@@ -148,6 +151,7 @@ class SourceHomeScreenInstrumentedTest {
                         filtersExpanded = true,
                         onFiltersExpandedChange = {},
                         state = SourceHomeViewState.Content(
+                            menuPosition = menu,
                             title = "Wenku8 书库",
                             primaryFilter = primary,
                             selectedPrimary = "recommend",
@@ -158,7 +162,7 @@ class SourceHomeScreenInstrumentedTest {
                                     page = page(
                                         filters = listOf(primary),
                                         selectedFilters = selection,
-                                        books = listOf(book(1, "缓存作品")),
+                                        books = (1..40).map { book(it, "缓存作品") },
                                         sectionTitle = "缓存推荐",
                                     ),
                                     replacementFailure = SourceHomeFailure(
@@ -177,7 +181,7 @@ class SourceHomeScreenInstrumentedTest {
                         onOpenBook = {},
                         onOpenFeature = {},
                         onOpenVerification = { verificationRequested = true },
-                        onScrollPositionChanged = { _, _, _, _ -> },
+                        onScrollPositionChanged = { _, _, _, _, _ -> },
                         coverState = { CoverUiState.Fallback(FallbackSpec("缓存", "source")) },
                     )
                 }
@@ -185,6 +189,15 @@ class SourceHomeScreenInstrumentedTest {
         }
 
         composeRule.onNodeWithText("缓存作品 1").assertIsDisplayed()
+        composeRule.onNodeWithText("需要登录来源网站后继续；现有内容仍可浏览。").assertIsDisplayed()
+        composeRule.onNodeWithTag("source-home-book-grid-recommend").performTouchInput { swipeUp() }
+        val controls = composeRule.onNodeWithTag("source-home-page-controls")
+        controls.assertDoesNotExist()
+        composeRule.runOnIdle { mounted = false }
+        composeRule.runOnIdle { mounted = true }
+        composeRule.onNodeWithTag("source-home-book-grid-recommend").assertIsDisplayed()
+        controls.assertDoesNotExist()
+        composeRule.onNodeWithTag("source-home-pager").performSemanticsAction(SemanticsActions.Expand)
         composeRule.onNodeWithText("需要登录来源网站后继续；现有内容仍可浏览。").assertIsDisplayed()
         composeRule.onNodeWithText("前往登录验证").performClick()
         composeRule.runOnIdle {
@@ -475,7 +488,7 @@ class SourceHomeScreenInstrumentedTest {
                         onOpenBook = { openedBook = it },
                         onOpenFeature = {},
                         onOpenVerification = {},
-                        onScrollPositionChanged = { _, _, index, offset ->
+                        onScrollPositionChanged = { _, _, index, offset, _ ->
                             outerGridIndex.set(index)
                             outerGridOffset.set(offset)
                         },
@@ -622,6 +635,53 @@ class SourceHomeScreenInstrumentedTest {
     }
 
     @Test
+    fun restored_near_end_and_short_home_wait_for_fresh_forward_input() {
+        val primary = primaryFilter()
+        val selected = mapOf("view" to "recommend")
+        val catalog = page(listOf(primary), selected, (1..30).map(::book), "page-2", false, "推荐")
+        val short = page(listOf(primary), selected, listOf(book(1)), "short-next", false, "推荐")
+        val current = mutableStateOf(catalog)
+        val requests = AtomicInteger()
+        composeRule.setContent {
+            DisplayEnvironmentProvider(standardEnvironment) {
+                TsuyomiTheme(environment = standardEnvironment) {
+                    val page = current.value
+                    SourceHomeScreen(
+                        sourceName = "Wenku8", filtersExpanded = false, onFiltersExpandedChange = {},
+                        state = SourceHomeViewState.Content(
+                            title = page.title, primaryFilter = primary, selectedPrimary = "recommend",
+                            pages = mapOf("recommend" to SourceHomePageViewState(
+                                queryKey = if (page === short) "short" else "restored",
+                                selectedFilters = selected, page = page,
+                                firstVisibleItemIndex = if (page === short) 0 else 28,
+                            )),
+                        ),
+                        onSelectPrimary = {}, onSelectFilters = {}, onRefresh = {},
+                        onLoadMore = { requests.incrementAndGet() }, onRetryReplacement = {},
+                        onUseOfflineCache = {}, onOpenBook = {}, onOpenFeature = {}, onOpenVerification = {},
+                        onScrollPositionChanged = { _, _, _, _, _ -> },
+                        coverState = { CoverUiState.Fallback(FallbackSpec(it.title, "Wenku8")) },
+                    )
+                }
+            }
+        }
+        val grid = composeRule.onNodeWithTag("source-home-book-grid-recommend")
+        composeRule.runOnIdle { assertEquals(0, requests.get()) }
+        grid.performTouchInput { swipeUp() }
+        composeRule.runOnIdle {
+            assertEquals(1, requests.get())
+            current.value = catalog.copy(nextCursor = "page-3")
+        }
+        composeRule.runOnIdle {
+            assertEquals("Publishing a cursor is not a new scroll", 1, requests.get())
+            current.value = short
+        }
+        composeRule.runOnIdle { assertEquals(1, requests.get()) }
+        grid.performTouchInput { swipeUp() }
+        composeRule.runOnIdle { assertEquals(2, requests.get()) }
+    }
+
+    @Test
     fun source_home_chrome_collapses_and_reveals_without_moving_catalog_or_requesting_data() {
         val primary = primaryFilter()
         val category = SourceHomeFilter(
@@ -676,7 +736,7 @@ class SourceHomeScreenInstrumentedTest {
                         onOpenBook = {},
                         onOpenFeature = {},
                         onOpenVerification = {},
-                        onScrollPositionChanged = { _, _, index, offset ->
+                        onScrollPositionChanged = { _, _, index, offset, _ ->
                             latestAnchor.set(index to offset)
                         },
                         coverState = { summary -> CoverUiState.Fallback(FallbackSpec(summary.title, "Wenku8")) },
@@ -738,6 +798,49 @@ class SourceHomeScreenInstrumentedTest {
 
 
     @Test
+    fun restored_book_keeps_same_geometry_offset_but_drops_tall_offset_on_wide_cards() {
+        val catalog = page(emptyList(), emptyMap(), (1..90).map(::book), sectionTitle = "推荐")
+        val saved = mutableStateOf(SourceHomePageViewState("first", emptyMap(), catalog, firstVisibleItemIndex = 19))
+        val presentation = mutableStateOf(CoverCardPresentation.STANDARD)
+        var measured: SourceHomeGridGeometry? = null
+        var position: Pair<Int, Int>? = null
+        composeRule.setContent {
+            DisplayEnvironmentProvider(standardEnvironment) {
+                CoverCardPresentationProvider(presentation.value) {
+                    TsuyomiTheme(environment = standardEnvironment) {
+                        SourceHomeScreen(
+                            sourceName = "Wenku8", filtersExpanded = false, onFiltersExpandedChange = {},
+                            state = SourceHomeViewState.Content(catalog.title, null, "home", mapOf("home" to saved.value)),
+                            onSelectPrimary = {}, onSelectFilters = {}, onRefresh = {}, onLoadMore = {},
+                            onRetryReplacement = {}, onUseOfflineCache = {}, onOpenBook = {}, onOpenFeature = {},
+                            onOpenVerification = {},
+                            onScrollPositionChanged = { _, _, index, offset, geometry ->
+                                position = index to offset
+                                measured = geometry
+                            },
+                            coverState = { CoverUiState.Fallback(FallbackSpec(it.title, "Wenku8")) },
+                        )
+                    }
+                }
+            }
+        }
+        val target = composeRule.onNodeWithTag("source-home-book-19")
+        val tallOffset = (target.fetchSemanticsNode().boundsInRoot.height * 0.75f).roundToInt()
+        composeRule.runOnIdle {
+            assertTrue(tallOffset > 0)
+            saved.value = saved.value.copy(queryKey = "same", firstVisibleItemScrollOffset = tallOffset,
+                gridGeometry = requireNotNull(measured))
+        }
+        composeRule.runOnIdle {
+            assertEquals(19 to tallOffset, position)
+            presentation.value = CoverCardPresentation.WIDE
+            saved.value = saved.value.copy(queryKey = "wide")
+        }
+        target.assertIsDisplayed()
+        composeRule.runOnIdle { assertEquals(19 to 0, position) }
+    }
+
+    @Test
     fun wideSourceHomeCardsKeepThreeColumnsAndASeparatePortraitArtworkLane() {
         val books = (1..3).map(::book)
         composeRule.setContent {
@@ -774,7 +877,7 @@ class SourceHomeScreenInstrumentedTest {
                             onOpenBook = {},
                             onOpenFeature = {},
                             onOpenVerification = {},
-                            onScrollPositionChanged = { _, _, _, _ -> },
+                            onScrollPositionChanged = { _, _, _, _, _ -> },
                             coverState = { summary ->
                                 CoverUiState.Fallback(FallbackSpec(summary.title, "Wenku8"))
                             },
@@ -880,7 +983,7 @@ class SourceHomeScreenInstrumentedTest {
                             onOpenFeature = {},
                             onOpenBook = {},
                             onOpenVerification = {},
-                            onScrollPositionChanged = { primaryValue, _, index, offset ->
+                            onScrollPositionChanged = { primaryValue, _, index, offset, _ ->
                                 val pair = index to offset
                                 observedScroll[primaryValue] = pair
                                 anchors = anchors + (primaryValue to pair)
@@ -1043,7 +1146,7 @@ class SourceHomeScreenInstrumentedTest {
                         onOpenBook = {},
                         onOpenFeature = {},
                         onOpenVerification = {},
-                        onScrollPositionChanged = { _, _, _, _ -> },
+                        onScrollPositionChanged = { _, _, _, _, _ -> },
                         coverState = { summary -> CoverUiState.Fallback(FallbackSpec(summary.title, "Wenku8")) },
                     )
                 }
@@ -1211,7 +1314,7 @@ class SourceHomeScreenInstrumentedTest {
                             featureOpen = true
                         },
                         onOpenVerification = {},
-                        onScrollPositionChanged = { _, _, _, _ -> },
+                        onScrollPositionChanged = { _, _, _, _, _ -> },
                         coverState = { summary -> CoverUiState.Fallback(FallbackSpec(summary.title, "Wenku8")) },
                     )
                 }
@@ -1481,7 +1584,7 @@ class SourceHomeScreenInstrumentedTest {
                         onRefresh = onUnexpectedRequest, onLoadMore = onUnexpectedRequest,
                         onRetryReplacement = onUnexpectedRequest, onUseOfflineCache = onUnexpectedRequest,
                         onOpenBook = {}, onOpenFeature = onOpenFeature, onOpenVerification = {},
-                        onScrollPositionChanged = { _, _, _, _ -> },
+                        onScrollPositionChanged = { _, _, _, _, _ -> },
                         coverState = { CoverUiState.Fallback(FallbackSpec(it.title, "测试来源")) },
                         onCoverVisibility = onCoverVisibility,
                         onPreviousPage = onPreviousPage, onNextPage = onNextPage,

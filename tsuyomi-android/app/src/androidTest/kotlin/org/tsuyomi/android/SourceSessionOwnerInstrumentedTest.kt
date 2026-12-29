@@ -374,7 +374,6 @@ internal class SourceSessionOwnerInstrumentedTest : SourceFlowInstrumentedTestFi
             assertEquals(listOf(firstPackage.manifest.sourceId.value), requestedSourceIds)
 
             assertTrue(controller.commitPreparedSourceSession(prepared))
-            controller.commitSourceSwitch(secondPackage)
             withContext(Dispatchers.Main) {
                 controller.home.ensureInitial(secondPackage.manifest.sourceId.value, secondPackage.packageSha256) { filters, cursor ->
                     controller.loadHome(filters, cursor)

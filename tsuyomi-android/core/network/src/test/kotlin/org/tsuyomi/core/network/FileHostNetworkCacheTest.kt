@@ -241,8 +241,9 @@ class FileHostNetworkCacheTest {
                 },
                 FileHostNetworkCache(files).forPartition(),
             )
-            val liveResponse = gateway.request(grant, live)
-            gateway.rememberLastGood(grant, live, liveResponse)
+            gateway.beginRefresh(grant, live).use { refresh ->
+                gateway.rememberLastGood(grant, live, gateway.request(grant, live), refresh)
+            }
 
             val reopened = HostNetworkGateway(
                 HostHttpTransport { error("Transport must not run for last-good offline reads") },
@@ -288,17 +289,19 @@ class FileHostNetworkCacheTest {
                 },
                 cache,
             )
-            val challenge = gateway.request(grant, live)
-            val unadmitted = runCatching {
-                HostNetworkGateway(
-                    HostHttpTransport { error("unadmitted challenge must not be last-good") },
-                    FileHostNetworkCache(files).forPartition(),
-                ).request(grant, live.copy(cache = NetworkCacheMode.OFFLINE_ONLY))
-            }.exceptionOrNull()
-            assertTrue(unadmitted is HostNetworkException && unadmitted.error == HostNetworkError.OFFLINE_MISS)
+            gateway.beginRefresh(grant, live).use { refresh ->
+                val challenge = gateway.request(grant, live)
+                val unadmitted = runCatching {
+                    HostNetworkGateway(
+                        HostHttpTransport { error("unadmitted challenge must not be last-good") },
+                        FileHostNetworkCache(files).forPartition(),
+                    ).request(grant, live.copy(cache = NetworkCacheMode.OFFLINE_ONLY))
+                }.exceptionOrNull()
+                assertTrue(unadmitted is HostNetworkException && unadmitted.error == HostNetworkError.OFFLINE_MISS)
 
-            gateway.rememberLastGood(grant, live, challenge)
-            gateway.forgetLastGood(grant, live)
+                gateway.rememberLastGood(grant, live, challenge, refresh)
+                gateway.forgetLastGood(grant, live, challenge)
+            }
             val forgotten = runCatching {
                 HostNetworkGateway(
                     HostHttpTransport { error("forgotten ranking challenge must not be last-good") },
@@ -320,7 +323,9 @@ class FileHostNetworkCacheTest {
                 val source = grant.copy(sourceId = "fixture.cache.lane")
                 val request = request(cache = NetworkCacheMode.DEFAULT, semanticCacheKey = "detail:1")
                 val release = CompletableDeferred<Unit>()
+                val started = CompletableDeferred<Unit>()
                 val first = HostNetworkGateway(HostHttpTransport { wire ->
+                    started.complete(Unit)
                     release.await()
                     HostHttpResponse(200, wire.url, responseHeaders(), "account A".encodeToByteArray())
                 }, backing.forPartition("credential-a"))
@@ -332,6 +337,7 @@ class FileHostNetworkCacheTest {
                 }, backing.forPartition("credential-b"))
 
                 val sent = async(start = CoroutineStart.UNDISPATCHED) { first.request(source, request) }
+                started.await()
                 val queued = async(start = CoroutineStart.UNDISPATCHED) { samePartition.request(source, request) }
                 val isolated = async(start = CoroutineStart.UNDISPATCHED) { otherPartition.request(source, request) }
                 assertFalse(queued.isCompleted)
@@ -345,6 +351,75 @@ class FileHostNetworkCacheTest {
                 val isolatedResult = isolated.await()
                 assertEquals(NetworkCacheState.MISS, isolatedResult.cacheState)
                 assertEquals("account B", isolatedResult.text)
+            }
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test fun freshPublicationOrdersOverlappingVersionsButNotOtherPartitions() = runBlocking {
+        val directory = Files.createTempDirectory("source-cache-refresh").toFile()
+        try {
+            val backing = FileHostNetworkCache(files(directory))
+            fun gateway(partition: String, body: String) = HostNetworkGateway(HostHttpTransport {
+                HostHttpResponse(200, it.url, responseHeaders(), body.encodeToByteArray())
+            }, backing.forPartition(partition))
+            val older = gateway("account-a", "older")
+            val newer = gateway("account-a", "newer")
+            val other = gateway("account-b", "other")
+            val live = request(cache = NetworkCacheMode.NETWORK_ONLY, semanticCacheKey = null)
+            val offline = live.copy(cache = NetworkCacheMode.OFFLINE_ONLY)
+            val updated = grant.copy(extensionVersion = "2.0.1")
+            other.beginRefresh(grant, live).use { isolated ->
+                val separate = other.request(grant, live)
+                older.beginRefresh(grant, live).use { first ->
+                    val delayed = older.request(grant, live)
+                    newer.beginRefresh(updated, live).use { second ->
+                        newer.rememberLastGood(updated, live, newer.request(updated, live), second)
+                    }
+                    older.rememberLastGood(grant, live, delayed, first)
+                }
+                other.rememberLastGood(grant, live, separate, isolated)
+            }
+            assertEquals("newer", older.request(grant, offline).text)
+            assertEquals("other", other.request(grant, offline).text)
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test fun rejectionMatchesStoredBodyAcrossPartitionsVersionsAndLegacyCopies() {
+        val directory = Files.createTempDirectory("source-cache-rejection").toFile()
+        try {
+            val files = files(directory)
+            val key = HostNetworkCacheKey(grant.sourceId, "1.0.0", "GET:https://www.wenku8.net/", DecodeMode.GB18030)
+            val upgraded = key.copy(extensionVersion = "2.0.0")
+            val backing = FileHostNetworkCache(files)
+            val owner = backing.forPartition("owner")
+            val other = backing.forPartition("other")
+            val rejected = response()
+            val newer = rejected.copy(text = "different body, same diagnostic id")
+            owner.put(key, rejected)
+            other.put(key, rejected)
+            val canonical = historicalPath(key, "owner", versioned = false)
+            assertTrue(files.relocate(canonical, historicalPath(key, "owner", versioned = true)))
+            owner.put(upgraded, rejected)
+            val replay = requireNotNull(owner.get(upgraded)).copy(cacheState = NetworkCacheState.STALE_OFFLINE)
+            backing.forPartition("owner").put(upgraded, newer)
+            owner.removeIfSame(key, replay)
+            owner.putIfAbsent(key, rejected)
+            assertEquals(newer.text, owner.get(key)?.text)
+            owner.removeIfSame(upgraded, newer)
+            assertNull(FileHostNetworkCache(files).forPartition("owner").get(key))
+            assertEquals(rejected.text, other.get(key)?.text)
+            for (cache in listOf(owner, InMemoryHostNetworkCache())) {
+                cache.put(key, newer)
+                cache.removeIfSame(upgraded, rejected)
+                assertEquals(newer.text, cache.get(key)?.text)
+                cache.removeIfSame(key, newer.copy(diagnosticId = "different-id"))
+                assertEquals(newer.text, cache.get(key)?.text)
+                cache.removeIfSame(upgraded, newer.copy(cacheState = NetworkCacheState.FRESH))
+                assertNull(cache.get(key))
             }
         } finally {
             directory.deleteRecursively()

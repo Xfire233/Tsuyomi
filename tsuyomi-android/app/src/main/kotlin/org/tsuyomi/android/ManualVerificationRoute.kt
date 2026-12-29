@@ -172,7 +172,9 @@ fun ManualVerificationRoute(
     }
     val credentialOwnerCurrentValue by rememberUpdatedState(credentialOwnerCurrent)
     var cleanSignIn by remember(packageInfo.packageSha256, packageInfo.effectiveGrantFingerprint) { mutableStateOf(false) }
-    val credentials = remember(context) { SourceCredentialStore(context) }
+    val credentials = remember(context) {
+        (context.applicationContext as? TsuyomiApplication)?.sourceCredentials ?: SourceCredentialStore(context)
+    }
     val completion = remember(packageInfo.packageSha256, packageInfo.effectiveGrantFingerprint, cleanSignIn) {
         InteractiveCredentialCompletion(context, packageInfo, credentials)
     }

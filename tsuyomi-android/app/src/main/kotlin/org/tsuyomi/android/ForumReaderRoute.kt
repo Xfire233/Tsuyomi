@@ -39,10 +39,12 @@ internal fun ForumReaderRoute(
     LaunchedEffect(reader, reader.entryAborted) {
         if (reader.entryAborted && navController.currentBackStackEntry === entry) navController.navigateUp()
     }
+    val installation = owner.installer.trustedInstalledPackage(summary.identity.sourceId)
+    val initialResolved = installation?.takeIf { it.packageSha256 == reader.packageSha }
     val requestedPackageState = produceState<Pair<Boolean, VerifiedHxpPackage?>>(
-        false to null, reader.packageSha, owner.installer.trustedInstalledPackages,
+        (initialResolved != null) to initialResolved, reader, reader.packageSha, installation,
     ) {
-        value = false to null
+        value = (initialResolved != null) to initialResolved
         value = true to owner.installer.resolveInstalledSource(summary.identity.sourceId)
             ?.takeIf { it.packageSha256 == reader.packageSha }
     }
@@ -60,7 +62,7 @@ internal fun ForumReaderRoute(
     }
     // An unresolved package is not evidence that the activity's media authority disappeared.
     val mediaOwner = packageInfo?.let(owner.flow::sourceMediaSession)
-    val cache = remember(owner, reader, requestedPackage.first, packageInfo, owner.installer.trustedInstalledPackages,
+    val cache = remember(owner, reader, requestedPackage.first, packageInfo, installation,
         reader.credentialPartition, owner.credentialGeneration, mediaOwner, owner.flow.mediaOwnerGeneration,
         owner.flow.mediaRetirement, owner.flow.modern.authorityGeneration) {
         if (requestedPackage.first) owner.coverCacheState(packageInfo, reader.credentialPartition)
@@ -110,11 +112,17 @@ internal fun ForumReaderRoute(
         org.tsuyomi.core.display.DisplayProfile.EINK
     val routeLifecycle by entry.lifecycle.currentStateFlow.collectAsState()
     fun activeReader() = entry.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && navController.currentBackStackEntry === entry
+    ReaderStorageFeedback(owner.flow, reader, documentGeneration) {
+        activeReader() && reader.state?.documentGeneration == documentGeneration
+    }
+    suspend fun notifyIfMounted() {
+        if (activeReader() && reader.state?.documentGeneration == documentGeneration) owner.notifyLibraryChanged()
+    }
     LaunchedEffect(reader, routeLifecycle) {
         if (!activeReader()) reader.cancelPreload()
     }
     val admittedCover = state?.cover as? org.tsuyomi.shared.sourcecontract.ForumCoverEvidence.Present
-    LaunchedEffect(reader, documentGeneration, reader.mountedDocumentGeneration, reader.initialLoading, state?.loading,
+    LaunchedEffect(reader, routeLifecycle, renewalPending, documentGeneration, reader.mountedDocumentGeneration, reader.initialLoading, state?.loading,
         state?.failure, reader.mountedFailure, bookmarks != null, requestedFlow != null, adjacentPreloadEnabled,
         cache.packageRevision, cache.credentialRevision, admittedCover?.url, admittedCover?.purpose) {
         val settled = !reader.initialLoading && state?.loading == false && state.failure == null &&
@@ -122,7 +130,7 @@ internal fun ForumReaderRoute(
         if (settled && admittedCover != null && summary.coverUrl.isNullOrBlank()) {
             owner.flow.modern.adoptCover(summary.copy(coverUrl = admittedCover.url, coverPurpose = admittedCover.purpose))
         }
-        if (settled && reader.flushMountedObservation()) owner.notifyLibraryChanged()
+        if (settled && activeReader()) owner.flow.commitForumObservation(reader::flushMountedObservation, ::notifyIfMounted)
         reader.preloadAdjacent(scope, enabled = settled && adjacentPreloadEnabled && !renewalPending,
             cache = cache, isActive = ::activeReader)
     }
@@ -154,26 +162,19 @@ internal fun ForumReaderRoute(
                 catch (_: Exception) { externalLinkFailed = true }
         } },
         onNavigateUp = { navController.navigateUp() },
-        imageStates = reader.imageStates,
+        imageStore = reader.imageStore,
         imageVisibilityGeneration = imageGeneration,
-        onImageVisible = { block -> if (presentationReady) reader.loadImage(block, cache, scope) },
-        onRetryImage = { block -> if (presentationReady) reader.loadImage(block, cache, scope, retry = true) },
+        onImageVisible = { block -> if (presentationReady && reader.imageGeneration == imageGeneration) reader.loadImage(block, cache, scope) },
+        onRetryImage = { block -> if (presentationReady && reader.imageGeneration == imageGeneration) reader.loadImage(block, cache, scope, retry = true) },
         onImageHidden = { reader.hideImage(it, imageGeneration) },
         onLocatorChanged = { locator, precision ->
-            if (bookmarks != null && requestedFlow != null) scope.launch {
-                preferenceContext.withImportMutationFeedback {
-                    if (reader.saveProgress(locator, precision, documentGeneration)) owner.notifyLibraryChanged()
-                }
+            if (bookmarks != null && requestedFlow != null) scope.launch(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                owner.flow.commitForumObservation({ reader.commitObservation(locator, precision, documentGeneration) }, ::notifyIfMounted)
             }
         },
         onChapterCompleted = { chapterId ->
-            val (completedId, completionOwner) = reader.completionTarget(chapterId, documentGeneration) ?: return@ReaderScreen
-            scope.launch {
-                preferenceContext.withImportMutationFeedback {
-                    if (!completionOwner()) return@withImportMutationFeedback
-                    owner.flow.markChapterCompleted(summary.identity, completedId)
-                    if (completionOwner()) owner.notifyLibraryChanged()
-                }
+            reader.submitCompletion(chapterId, documentGeneration) {
+                owner.flow.withReaderStorageFeedback(committed = true, write = ::notifyIfMounted)
             }
         },
         preferences = preferences,

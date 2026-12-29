@@ -57,6 +57,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.key
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
@@ -260,21 +261,26 @@ internal fun ReaderBottomChrome(
     canNextChapter: Boolean = (chapterIndex >= 0 && chapterIndex < chapterCount - 1),
     chapterContentComplete: Boolean = true,
     contentPositionLabel: String? = null,
+    seekOwner: Any? = null,
 ) {
     val compactHeightPx = with(LocalDensity.current) { 600.dp.roundToPx() }
     val compact = LocalWindowInfo.current.containerSize.height < compactHeightPx
+    val indexed = eInk || !continuousSeek
     val preview = seekPreview ?: chapterProgress
-    val previewPosition = when {
-        eInk -> ReaderPosition.fromPageIndex(preview, position.pageCount, position.pageStep)
-        continuousSeek -> ReaderPosition.fromProgress(preview, position.pageCount, position.pageStep)
-        else -> ReaderPosition.fromSeekProgress(preview, position.pageCount, position.pageStep)
+    val previewPosition = remember(indexed, preview, position.pageCount, position.pageStep) {
+        if (indexed) {
+            ReaderPosition.fromPageIndex(preview, position.pageCount, position.pageStep)
+        } else {
+            ReaderPosition.fromProgress(preview, position.pageCount, position.pageStep)
+        }
     }
     val boundedPositionLabel = if (!chapterContentComplete) contentPositionLabel ?: boundedReaderPositionLabel(previewPosition, continuousSeek) else ""
+    val percentLabel = if (chapterContentComplete) {
+        stringResource(R.string.reader_chapter_percent, if (indexed) previewPosition.progress else preview)
+    } else boundedPositionLabel
     val seekConfirmationLabel = if (chapterContentComplete) "确认本章定位" else stringResource(R.string.reader_confirm_bounded_seek)
     val selectableStops = position.selectablePageCount
     val sliderSteps = if (continuousSeek) 0 else (selectableStops - 2).coerceAtLeast(0)
-    var interactionProgress by remember { mutableIntStateOf(preview) }
-    LaunchedEffect(preview) { interactionProgress = preview }
     Surface(
         modifier = modifier.fillMaxWidth(),
         color = if (eInk) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.surfaceContainer,
@@ -334,7 +340,7 @@ internal fun ReaderBottomChrome(
                 } else if (!continuousSeek) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            stringResource(R.string.reader_chapter_percent, preview),
+                            percentLabel,
                             modifier = Modifier.weight(1f),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -351,7 +357,7 @@ internal fun ReaderBottomChrome(
                     }
                 } else {
                     Text(
-                        stringResource(R.string.reader_chapter_percent, preview),
+                        percentLabel,
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -369,19 +375,22 @@ internal fun ReaderBottomChrome(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,
                 )
-            } else {
+            } else key(seekOwner) {
+                // Retire held gestures on replacement without remounting the chapter actions.
+                var interactionProgress by remember { mutableIntStateOf(preview) }
+                LaunchedEffect(preview) { interactionProgress = preview }
                 val dragLabel = if (seekPreview != null) {
                     when {
                         !chapterContentComplete -> boundedPositionLabel
                         continuousSeek -> "$preview%"
-                        else -> "${previewPosition.page}/${previewPosition.pageCount} · $preview%"
+                        else -> "${previewPosition.page}/${previewPosition.pageCount} · ${previewPosition.progress}%"
                     }
                 } else null
                 Box(Modifier.fillMaxWidth()) {
                     TsuyomiSlider(
-                        value = if (eInk) ((previewPosition.page - 1) / position.pageStep).toFloat() else preview.toFloat(),
+                        value = if (indexed) ((previewPosition.page - 1) / position.pageStep).toFloat() else preview.toFloat(),
                         onValueChange = { value ->
-                            val target = if (eInk) {
+                            val target = if (indexed) {
                                 value.roundToInt().coerceIn(0, selectableStops - 1) * position.pageStep
                             } else {
                                 value.roundToInt().coerceIn(0, 100)
@@ -389,11 +398,10 @@ internal fun ReaderBottomChrome(
                             interactionProgress = target
                             onSeekPreview(target)
                         },
-                        label = if (chapterContentComplete) stringResource(R.string.reader_chapter_percent, if (eInk) previewPosition.progress else preview)
-                            else boundedPositionLabel,
+                        label = percentLabel,
                         onValueChangeFinished = { onSeekCommit(interactionProgress) },
                         onValueChangeCancelled = onSeekCancel,
-                        valueRange = if (eInk) 0f..(selectableStops - 1).toFloat() else 0f..100f,
+                        valueRange = if (indexed) 0f..(selectableStops - 1).toFloat() else 0f..100f,
                         steps = sliderSteps,
                         enabled = true,
                         dragBubbleLabel = dragLabel,
@@ -519,17 +527,25 @@ private fun ReaderBottomAction(
 @Stable
 class ReaderAuxiliarySheetState internal constructor(
     private val selectedTabState: MutableState<ReaderAuxiliaryTab>,
-    val contentsListState: LazyListState,
-    val bookmarksListState: LazyListState,
-    val searchResultsListState: LazyListState,
-    val contentsPagerState: TsuyomiMeasuredPagerState,
-    val bookmarksPagerState: TsuyomiMeasuredPagerState,
-    val searchResultsPagerState: TsuyomiMeasuredPagerState,
-    internal val modePagerState: TsuyomiMeasuredPagerState,
+    contentsListState: Lazy<LazyListState>,
+    bookmarksListState: Lazy<LazyListState>,
+    searchResultsListState: Lazy<LazyListState>,
+    private val contentsPager: TsuyomiMeasuredPagerState?,
+    private val bookmarksPager: TsuyomiMeasuredPagerState?,
+    private val searchResultsPager: TsuyomiMeasuredPagerState?,
+    private val modePager: TsuyomiMeasuredPagerState?,
     private val searchDraftState: MutableState<TextFieldValue>,
     private val submittedSearchState: MutableState<String>,
     private val centeredDirectoryTargetState: MutableState<String?>,
 ) {
+    val contentsListState by contentsListState
+    val bookmarksListState by bookmarksListState
+    val searchResultsListState by searchResultsListState
+    val contentsPagerState get() = checkNotNull(contentsPager)
+    val bookmarksPagerState get() = checkNotNull(bookmarksPager)
+    val searchResultsPagerState get() = checkNotNull(searchResultsPager)
+    internal val modePagerState get() = checkNotNull(modePager)
+
     var selectedTab: ReaderAuxiliaryTab
         get() = selectedTabState.value
         private set(value) {
@@ -565,6 +581,19 @@ class ReaderAuxiliarySheetState internal constructor(
     }
 }
 
+// An unopened tab has no viewport to save. Use the normal list saver for every visited tab.
+private fun <S : Any> deferredListSaver(delegate: Saver<LazyListState, S>) = Saver<Lazy<LazyListState>, S>(
+    save = { list -> if (list.isInitialized()) with(delegate) { save(list.value) } else null },
+    restore = { saved -> delegate.restore(saved)?.let { lazyOf(it) } },
+)
+
+private val readerListSaver = deferredListSaver(LazyListState.Saver)
+
+@Composable
+private fun rememberReaderList(identityKey: String) = rememberSaveable(identityKey, saver = readerListSaver) {
+    lazy(LazyThreadSafetyMode.NONE) { LazyListState() }
+}
+
 @Composable
 fun rememberReaderAuxiliarySheetState(
     bookIdentity: BookIdentity?,
@@ -572,28 +601,33 @@ fun rememberReaderAuxiliarySheetState(
 ): ReaderAuxiliarySheetState {
     val identityKey = bookIdentity?.storageKey ?: "reader-no-identity"
     val selectedTab = rememberSaveable(identityKey) { mutableStateOf(initialTab) }
-    val contentsList = rememberSaveable(identityKey, saver = LazyListState.Saver) { LazyListState() }
-    val bookmarksList = rememberSaveable(identityKey, saver = LazyListState.Saver) { LazyListState() }
-    val searchResultsList = rememberSaveable(identityKey, saver = LazyListState.Saver) { LazyListState() }
-    val contentsPager = key(identityKey) { rememberTsuyomiMeasuredPagerState() }
-    val bookmarksPager = key(identityKey) { rememberTsuyomiMeasuredPagerState() }
-    val searchResultsPager = key(identityKey) { rememberTsuyomiMeasuredPagerState() }
-    val modePager = key(identityKey) { rememberTsuyomiMeasuredPagerState() }
+    val contentsList = rememberReaderList(identityKey)
+    val bookmarksList = rememberReaderList(identityKey)
+    val searchResultsList = rememberReaderList(identityKey)
+    // Once mounted, keep the pager anchors even across a switch back to Standard.
+    val eInk = LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK
+    var usedEInk by rememberSaveable(identityKey) { mutableStateOf(eInk) }
+    if (eInk && !usedEInk) SideEffect { usedEInk = true }
+    val keepPagers = eInk || usedEInk
+    val contentsPager = if (keepPagers) key(identityKey) { rememberTsuyomiMeasuredPagerState() } else null
+    val bookmarksPager = if (keepPagers) key(identityKey) { rememberTsuyomiMeasuredPagerState() } else null
+    val searchResultsPager = if (keepPagers) key(identityKey) { rememberTsuyomiMeasuredPagerState() } else null
+    val modePager = if (keepPagers) key(identityKey) { rememberTsuyomiMeasuredPagerState() } else null
     val searchDraft = rememberSaveable(identityKey, stateSaver = TextFieldValue.Saver) {
         mutableStateOf(TextFieldValue(""))
     }
     val submittedSearch = rememberSaveable(identityKey) { mutableStateOf("") }
     val centeredDirectoryTarget = rememberSaveable(identityKey) { mutableStateOf<String?>(null) }
-    return remember(identityKey) {
+    return remember(identityKey, keepPagers) {
         ReaderAuxiliarySheetState(
             selectedTabState = selectedTab,
             contentsListState = contentsList,
             bookmarksListState = bookmarksList,
             searchResultsListState = searchResultsList,
-            contentsPagerState = contentsPager,
-            bookmarksPagerState = bookmarksPager,
-            searchResultsPagerState = searchResultsPager,
-            modePagerState = modePager,
+            contentsPager = contentsPager,
+            bookmarksPager = bookmarksPager,
+            searchResultsPager = searchResultsPager,
+            modePager = modePager,
             searchDraftState = searchDraft,
             submittedSearchState = submittedSearch,
             centeredDirectoryTargetState = centeredDirectoryTarget,

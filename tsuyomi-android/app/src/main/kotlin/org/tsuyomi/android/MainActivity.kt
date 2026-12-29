@@ -7,7 +7,7 @@ package org.tsuyomi.android
 
 import android.os.Bundle
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalActivity
 import androidx.activity.viewModels
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
@@ -28,6 +28,7 @@ import androidx.compose.runtime.produceState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.mutableIntStateOf
@@ -45,6 +46,7 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
@@ -60,6 +62,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.CoroutineScope
+import org.tsuyomi.core.database.libraryMirrorSummary
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.ui.unit.dp
 import org.tsuyomi.shared.librarydomain.LibraryEntry
 import org.tsuyomi.core.display.DisplayController
 import org.tsuyomi.core.display.DisplayEnvironment
@@ -67,12 +76,14 @@ import org.tsuyomi.core.display.DisplayEnvironmentProvider
 import org.tsuyomi.core.display.DisplayEnvironmentResolver
 import org.tsuyomi.core.display.displayRedrawLayer
 import org.tsuyomi.core.display.displayGrayscaleLayer
+import org.tsuyomi.core.preferences.DisplayPreferences
 import org.tsuyomi.core.ui.components.TsuyomiNavigation
 import org.tsuyomi.core.ui.components.TsuyomiTopBar
 import org.tsuyomi.core.ui.components.TsuyomiTopBarAction
 import org.tsuyomi.core.ui.components.TsuyomiTopBarTitleMenu
 import org.tsuyomi.core.ui.components.TsuyomiOverflowAction
 import org.tsuyomi.core.ui.icons.TsuyomiIcons
+import org.tsuyomi.core.ui.layout.TsuyomiNavigationLayout
 import org.tsuyomi.core.ui.layout.TsuyomiWindowSize
 import org.tsuyomi.core.ui.theme.TsuyomiBootScreen
 import org.tsuyomi.core.ui.theme.TsuyomiTheme
@@ -91,6 +102,7 @@ import org.tsuyomi.core.ui.components.TsuyomiNavigationEnter
 import org.tsuyomi.core.ui.components.TsuyomiNavigationExit
 import org.tsuyomi.core.ui.theme.instantMotion
 import org.tsuyomi.feature.backup.TransferScreen
+import org.tsuyomi.feature.backup.TransferUiState
 import org.tsuyomi.feature.book.BookDetailScreen
 import org.tsuyomi.feature.book.BookDetailTopBar
 import org.tsuyomi.feature.browse.BrowseScreen
@@ -106,6 +118,8 @@ import org.tsuyomi.shared.librarydomain.CollectionKind
 import org.tsuyomi.shared.librarydomain.UpdateSnapshot
 
 class MainActivity : ComponentActivity() {
+    internal var freshLibraryLaunch = false
+        private set
     private var updateNavigationSignal by mutableIntStateOf(0)
     private val publicationImports by viewModels<PublicationImportCoordinator> {
         PublicationOwnerFactory(application as TsuyomiApplication)
@@ -113,25 +127,50 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val app = application as TsuyomiApplication
+        val controller = app.displayController
+        // Start the one display subscription at START, seeded by pre-warmed initial preferences.
+        var displayPreferences by mutableStateOf(app.initialDisplayPreferences)
+        var windowInsetsReady by mutableStateOf(window.decorView.rootWindowInsets != null)
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                controller.preferences.collect {
+                    app.initialDisplayPreferences = it
+                    displayPreferences = it
+                }
+            }
+        }
+        freshLibraryLaunch = savedInstanceState == null &&
+            (intent?.action == null || intent?.action == android.content.Intent.ACTION_MAIN) &&
+            intent?.data == null && intent?.extras?.isEmpty != false
         if (savedInstanceState == null) handleIntent(intent)
         WindowCompat.setDecorFitsSystemWindows(window, false)
+        androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(window.decorView) { view, insets ->
+            windowInsetsReady = true
+            androidx.core.view.ViewCompat.onApplyWindowInsets(view, insets)
+        }
+        androidx.core.view.ViewCompat.requestApplyInsets(window.decorView)
         setContent {
             TsuyomiApplicationRoot(
-                controller = (application as TsuyomiApplication).displayController,
+                controller = controller,
+                currentPreferences = displayPreferences,
                 updateNavigationSignal = updateNavigationSignal,
+                insetsReady = windowInsetsReady,
             )
         }
     }
 
     override fun onNewIntent(intent: android.content.Intent) {
         super.onNewIntent(intent)
+        freshLibraryLaunch = false
         setIntent(intent)
         handleIntent(intent)
     }
 
     private fun handleIntent(intent: android.content.Intent?) {
         if (intent?.action == UpdateNotificationOpenAction) updateNavigationSignal++
-        publicationImports.enqueue(publicationIntentUris(intent))
+        val uris = publicationIntentUris(intent)
+        if (uris.isNotEmpty()) publicationImports.enqueue(uris)
     }
 }
 
@@ -143,24 +182,32 @@ internal fun TsuyomiApp(
     environment: DisplayEnvironment,
     controller: DisplayController,
     updateNavigationSignal: Int = 0,
+    insetsReady: Boolean = true,
 ) {
     val context = LocalContext.current
     val resources = LocalResources.current
     val scope = rememberCoroutineScope()
     val application = context.applicationContext as TsuyomiApplication
-    val rawUpdateSnapshot by produceState<UpdateSnapshot?>(initialValue = null, application.updateCoordinator) {
-        application.updateCoordinator.snapshots.collect { value = it }
+    var insetsTimedOut by remember { mutableStateOf(false) }
+    LaunchedEffect(insetsReady) {
+        if (!insetsReady) {
+            kotlinx.coroutines.delay(150L)
+            insetsTimedOut = true
+        }
     }
-    val handoverRevision by application.sourceCredentials.handoverChanges.collectAsStateWithLifecycle()
-    val readerPreferences by application.readerPreferencesRepository.preferences.collectAsStateWithLifecycle(
-        PortableReaderPreferences(flow = "scroll", fontScale = 1.0, lineHeight = 1.5, theme = "paper"),
-    )
-    val presentationPreferences by application.libraryPreferencesRepository.preferences
-        .collectAsStateWithLifecycle(initialValue = org.tsuyomi.core.preferences.LibraryPresentationPreferences())
+    val effectiveInsetsReady = insetsReady || insetsTimedOut
     val transferCoordinator = remember(application) { application.transferCoordinator }
-    if (!transferCoordinator.isolationReady) {
+    // Ensure Compose attaches WindowInsetsHolder during Frame 1 (BootLoading) so the first shelf frame uses final system bar insets.
+    WindowInsets.systemBars
+    if (!effectiveInsetsReady || !transferCoordinator.isolationReady) {
+        // Before journal discovery completes, Idle is not an interactive backup destination.
+        val transferState = transferCoordinator.state
+        if (transferState == TransferUiState.Idle) {
+            BootLoading()
+            return
+        }
         TransferScreen(
-            state = transferCoordinator.state,
+            state = transferState,
             onChooseImport = {},
             onConfirmImport = {},
             onCancelImport = {},
@@ -173,18 +220,37 @@ internal fun TsuyomiApp(
         )
         return
     }
+    val currentUpdateSnapshot = remember(application) { mutableStateOf<UpdateSnapshot?>(null) }
+    val handoverRevision by application.sourceCredentials.handoverChanges.collectAsStateWithLifecycle()
+    val initialReaderPreferences = remember(application) {
+        application.readerPreferencesRepository.latestValuesOrDefault()
+    }
+    val readerPreferences by application.readerPreferencesRepository.preferences.collectAsStateWithLifecycle(
+        initialReaderPreferences,
+    )
 
+    val startupSeed = remember(application, environment.effectiveProfile.name) {
+        application.startupSeedOwner.claim()?.takeIf { transferCoordinator.state == TransferUiState.Idle }
+    }
     val libraryFlow = rememberLibraryFlowController(
         application.libraryRepository,
         application.libraryPreferencesRepository,
         environment.effectiveProfile.name,
+        initialSeed = startupSeed?.initial,
+        startupSeedDeferred = startupSeed?.pending,
     )
     libraryFlow.configureUpdateAccess(application)
+
     suspend fun reloadLibrary() {
         libraryFlow.reload(resources.getString(R.string.library_read_failure_safe))
     }
 
     val navController = rememberNavController()
+    val hostView = androidx.compose.ui.platform.LocalView.current
+    DisposableEffect(hostView, navController) {
+        androidx.navigation.Navigation.setViewNavController(hostView, navController)
+        onDispose { androidx.navigation.Navigation.setViewNavController(hostView, null) }
+    }
     val instantNavigation = environment.instantMotion || rememberSystemReducedMotion()
     val publicationFactory = remember(application) { PublicationOwnerFactory(application) }
     val publicationImports: PublicationImportCoordinator = viewModel(factory = publicationFactory)
@@ -214,19 +280,6 @@ internal fun TsuyomiApp(
     fun requestManualUpdate() {
         application.updateScheduler.enqueueManual()
     }
-    val updateSnapshot = remember(rawUpdateSnapshot, handoverRevision) {
-        rawUpdateSnapshot?.admittedDuringHandover(application)
-    }
-    val currentUpdateSnapshot = androidx.compose.runtime.rememberUpdatedState(updateSnapshot)
-    LaunchedEffect(updateSnapshot) {
-        libraryFlow.updateUnresolved(updateSnapshot?.updates.orEmpty(), updateSnapshot?.session)
-    }
-    val smartUpdateIdentities = remember(updateSnapshot?.updates) {
-        updateSnapshot?.updates.orEmpty().mapTo(hashSetOf()) { it.identity }
-    }
-    LaunchedEffect(smartUpdateIdentities) {
-        if (libraryFlow.collections.any { it.kind == CollectionKind.SMART }) reloadLibrary()
-    }
     LaunchedEffect(updateNavigationSignal) {
         if (updateNavigationSignal > 0) {
             withContext(Dispatchers.Main.immediate) {
@@ -254,6 +307,7 @@ internal fun TsuyomiApp(
         if (localPublicationId != null) {
             if (!localBook.admitRoute(entry.id, localPublicationId)) {
                 withContext(Dispatchers.Main.immediate) {
+                    libraryFlow.bookChanged(org.tsuyomi.shared.model.BookIdentity.Local(localPublicationId), ShelfChange.Delete)
                     publicationImports.removeDeletedBookActions(localPublicationId)
                     navController.pruneLocalBookRoutes(localPublicationId)
                 }
@@ -268,25 +322,63 @@ internal fun TsuyomiApp(
     val sourceOwner = rememberSourceRouteOwner(
         application = application,
         navController = navController,
-        onLibraryChanged = { scope.launch { reloadLibrary() } },
+        onLibraryChanged = { withContext(Dispatchers.Main.immediate) { libraryFlow.invalidate() } },
     )
-    val trustedSourcePackages = sourceOwner.installer.trustedInstalledPackages
-    val handoverGenerations = remember(trustedSourcePackages, handoverRevision) {
-        trustedSourcePackages.associate { it.manifest.sourceId.value to SourceGatewayFactory.ownerGeneration(application, it) }
+    sourceOwner.RecoverSearchOnlyHome()
+    val installer = sourceOwner.installer
+    DisposableEffect(localBook, sourceOwner, libraryFlow) {
+        localBook.onShelfChange = libraryFlow::bookChanged
+        sourceOwner.flow.remoteLibrary.onShelfChange = libraryFlow::bookChanged
+        sourceOwner.flow.remoteLibrary.onMirrorPublished = libraryFlow::mirrorPublished
+        sourceOwner.flow.modern.onMirrorPublished = libraryFlow::mirrorPublished
+        sourceOwner.flow.modern.onShelfChange = libraryFlow::bookChanged
+        onDispose {
+            localBook.onShelfChange = null
+            sourceOwner.flow.remoteLibrary.onShelfChange = null
+            sourceOwner.flow.remoteLibrary.onMirrorPublished = null
+            sourceOwner.flow.modern.onMirrorPublished = null
+            sourceOwner.flow.modern.onShelfChange = null
+        }
+    }
+    SideEffect {
+        libraryFlow.retireSourceOpening = sourceOwner::retireLibraryOpening
+        libraryFlow.retireSourceOpeningForSources = sourceOwner::retireLibraryOpeningForSources
+    }
+    val needsSourceList = currentRoute in LibraryProjectionRoutes && currentRoute != Routes.Detail &&
+        currentRoute != Routes.LibraryMirror && currentRoute != Routes.LibraryMirrorFolder
+    val trustedSourcePackages = remember(needsSourceList, installer.installedPackages, installer.managementRevision, handoverRevision) {
+        if (needsSourceList) installer.trustedInstalledPackages else emptyList()
+    }
+    val targetPackage = sourceOwner.flow.operationPackage
+    val handoverGenerations = remember(needsSourceList, trustedSourcePackages, targetPackage, handoverRevision, installer.sourcePolicies, installer.managementRevision) {
+        val watched = if (needsSourceList) trustedSourcePackages else listOfNotNull(targetPackage?.takeIf(installer::isCurrentInstallation))
+        watched.associate { pkg ->
+            val id = pkg.manifest.sourceId.value
+            id to if (installer.isSourceEnabled(id)) SourceGatewayFactory.ownerGeneration(application, pkg) else null
+        }
     }
     val previousHandoverGenerations = remember(sourceOwner) { mutableMapOf<String, String?>() }
-    LaunchedEffect(sourceOwner, handoverGenerations) {
-        val retired = (handoverGenerations.keys + previousHandoverGenerations.keys).filterTo(linkedSetOf()) { sourceId ->
-            handoverGenerations[sourceId] == null ||
-                (sourceId in previousHandoverGenerations && handoverGenerations[sourceId] != previousHandoverGenerations[sourceId])
+    val inventoryReady = installer.installedLoaded
+    val completeInventory = needsSourceList && inventoryReady
+    SideEffect {
+        val watched = if (completeInventory) handoverGenerations.keys + previousHandoverGenerations.keys
+            else if (needsSourceList) handoverGenerations.keys
+            else setOfNotNull(targetPackage?.manifest?.sourceId?.value)
+        val retired = watched.filterTo(linkedSetOf()) { sourceId ->
+            sourceId in previousHandoverGenerations && (sourceId !in handoverGenerations ||
+                handoverGenerations[sourceId] != previousHandoverGenerations[sourceId])
         }
-        previousHandoverGenerations.clear()
+        if (completeInventory) previousHandoverGenerations.clear()
+        else retired.forEach { previousHandoverGenerations.remove(it) }
         previousHandoverGenerations.putAll(handoverGenerations)
         if (retired.isNotEmpty()) {
             retired.forEach(org.tsuyomi.core.media.api.CoverRepositoryFactory::evictSourceMemory)
-            trustedSourcePackages.filter { it.manifest.sourceId.value in retired }.forEach(sourceOwner.flow::retireHandoverDisplay)
+            retired.forEach(sourceOwner.flow::discardInactiveSource)
+            targetPackage?.takeIf { it.manifest.sourceId.value in retired }?.let(sourceOwner.flow::retireHandoverDisplay)
             libraryFlow.retireSourceDisplay(retired)
-            reloadLibrary()
+            sourceOwner.retireLibraryOpeningForSources(retired)
+            currentUpdateSnapshot.value = currentUpdateSnapshot.value?.admittedDuringHandover(application)
+            libraryFlow.invalidateSources()
         }
     }
     val sourceTagLabels = remember(trustedSourcePackages) {
@@ -295,31 +387,36 @@ internal fun TsuyomiApp(
         }
     }
     SideEffect { libraryFlow.updateSourceTagLabels(sourceTagLabels) }
-    libraryFlow.configureInstalledMirrorRoots(sourceOwner.installer::installedRemoteLibraryRoots)
-    val mirrorDestinationAvailability = trustedSourcePackages.associate { packageInfo ->
+    val mirrorDestinationAvailability = if (currentRoute == Routes.Library) trustedSourcePackages.associate { packageInfo ->
         packageInfo.manifest.sourceId.value to sourceOwner.remoteDestinationUnavailableReason(packageInfo)?.let {
             application.getString(favoriteWriteUnavailableMessageResource(it))
         }
-    }
+    } else emptyMap()
     SideEffect {
         libraryFlow.updateMirrorDestinationAvailability(mirrorDestinationAvailability,
             application.getString(R.string.remote_destination_source_missing))
     }
-    val ownedMirrorProvider = remember<suspend (String) -> org.tsuyomi.shared.librarydomain.RemoteMirrorSnapshot?>(sourceOwner, application.libraryRepository) {
-        { sourceId ->
-            val installed = sourceOwner.installer.trustedInstalledPackages.firstOrNull { it.manifest.sourceId.value == sourceId }
+    val ownedMirrorProvider = remember<suspend (String) -> org.tsuyomi.core.database.LibraryMirrorSummary?>(sourceOwner, application) {
+        provider@{ sourceId ->
+            val pkg = installer.trustedInstalledPackage(sourceId)?.takeIf { installer.isSourceEnabled(sourceId) }
+                ?: return@provider null
             try {
-                installed?.let { pkg -> sourceOwner.flow.remoteMirrorSnapshot(pkg)?.takeIf {
-                    sourceOwner.installer.trustedInstalledPackages.any { current -> current.manifest.sourceId == pkg.manifest.sourceId &&
-                        current.packageSha256 == pkg.packageSha256 && current.effectiveGrantFingerprint == pkg.effectiveGrantFingerprint }
-                } }
+                val generation = SourceGatewayFactory.ownerGeneration(application, pkg) ?: return@provider null
+                val summary = if (pkg.sourcePolicy != null) sourceOwner.flow.modern.libraryMirrorSummary(pkg)
+                else withContext(Dispatchers.IO) {
+                    application.libraryRepository.libraryMirrorSummary(sourceId,
+                        SourceGatewayFactory.durableOwner(application, pkg), SourceGatewayFactory.mirrorAlignment(application, pkg))
+                }
+                summary?.takeIf { installer.isCurrentInstallation(pkg) && installer.isSourceEnabled(sourceId) &&
+                    generation == SourceGatewayFactory.ownerGeneration(application, pkg) &&
+                    it.durableOwner == SourceGatewayFactory.durableOwner(application, pkg) }
             } catch (_: org.tsuyomi.core.security.CredentialStorageException) { null }
         }
     }
-    SideEffect { libraryFlow.configureSourceMirrorSnapshots(ownedMirrorProvider) }
+    SideEffect { libraryFlow.configureMirrorSummaries(inventoryReady, ownedMirrorProvider) }
     val ledgerOwnerProvider = remember<suspend (String) -> String?>(sourceOwner, application) {
         { sourceId ->
-            sourceOwner.installer.trustedInstalledPackages.firstOrNull { it.manifest.sourceId.value == sourceId }?.let { installed ->
+            installer.trustedInstalledPackage(sourceId)?.takeIf { installer.isSourceEnabled(sourceId) }?.let { installed ->
                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                     try { SourceGatewayFactory.durableOwner(application, installed) }
                     catch (_: org.tsuyomi.core.security.CredentialStorageException) { null }
@@ -327,10 +424,20 @@ internal fun TsuyomiApp(
             }
         }
     }
-    SideEffect { libraryFlow.configureSourceReconciliationOwners(ledgerOwnerProvider) }
+    SideEffect {
+        libraryFlow.configureSourceReconciliationOwners(ledgerOwnerProvider)
+        // Never join installer recovery on the local first frame. The installer publishes
+        // verified packages as they become available, independently of Browse selection.
+        libraryFlow.configureInstalledMirrorRoots {
+            trustedSourcePackages.filter { it.hasWebsiteFavorites && installer.isCurrentInstallation(it) }.map {
+                org.tsuyomi.feature.library.LibraryMirrorShortcut(it.manifest.sourceId.value, null,
+                    it.manifest.displayName, null, false, icon = SourceIconCache.iconFor(it))
+            }
+        }
+    }
     LaunchedEffect(handoverRevision, trustedSourcePackages, sourceOwner.credentialGeneration) {
         val report = libraryFlow.batchUnfavoriteReport ?: return@LaunchedEffect
-        val pkg = trustedSourcePackages.firstOrNull { it.manifest.sourceId.value == report.sourceId }
+        val pkg = installer.trustedInstalledPackage(report.sourceId)
         val currentOwner = pkg?.let { installed ->
             kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 try {
@@ -341,119 +448,9 @@ internal fun TsuyomiApp(
         }
         libraryFlow.reconcileBatchUnfavoriteOwner(currentOwner)
     }
-    val currentCollectionArg = currentEntry?.arguments?.getString("collectionId")
-    val activeBatchUnfavoritePlan by produceState<BatchUnfavoritePlan?>(
-        initialValue = null,
-        currentRoute,
-        currentCollectionArg,
-        libraryFlow.state.selectionDialog,
-        libraryFlow.state.selectionKind,
-        libraryFlow.state.selectedBookIds,
-        libraryFlow.state.filter,
-        libraryFlow.selectedCollectionId,
-        libraryFlow.batchUnfavoriteInFlight,
-        handoverRevision,
-        trustedSourcePackages,
-        sourceOwner.credentialGeneration,
-        sourceOwner.installer.sourcePolicies,
-        sourceOwner.flow.modern.authorityGeneration,
-        sourceOwner.flow.modern.authenticated,
-        sourceOwner.flow.modern.cookieMetadataRequiredPackage,
-    ) {
-        val uiState = libraryFlow.state
-        if (libraryFlow.batchUnfavoriteInFlight ||
-            uiState.selectionDialog != LibrarySelectionDialog.CONFIRM_REMOVE ||
-            uiState.selectionKind != LibrarySelectionKind.BOOK ||
-            libraryFlow.deletionPreview != null ||
-            uiState.selectedBookIds.isEmpty()
-        ) {
-            value = null
-            return@produceState
-        }
-        val forceRootScope = currentRoute == Routes.LibraryTagBooks
-        val manualCollectionId = if (forceRootScope) null else (
-            if (currentRoute == Routes.LibraryCollection) currentCollectionArg else libraryFlow.selectedCollectionId
-            )?.takeIf { id ->
-            libraryFlow.collections.firstOrNull { it.collectionId == id }?.kind == CollectionKind.MANUAL
-        }
-        val effectiveFilter = if (forceRootScope) SystemLibraryFilter.ALL else uiState.filter
-        val remoteIds = uiState.selectedBookIds.map { it as? org.tsuyomi.shared.model.BookIdentity.Remote }
-        if (remoteIds.any { it == null }) { value = null; return@produceState }
-        val nonNullIds = remoteIds.filterNotNull()
-        val singleSourceId = nonNullIds.map { it.sourceId }.distinct().singleOrNull()
-        if (singleSourceId == null) { value = null; return@produceState }
-        val pkg = trustedSourcePackages.firstOrNull { it.manifest.sourceId.value == singleSourceId }
-        if (pkg == null || !sourceOwner.installer.isSourceEnabled(singleSourceId)) { value = null; return@produceState }
-        val isModern = pkg.sourcePolicy?.favorites != null
-        val removeCapable = if (isModern) {
-            sourceOwner.flow.modern.canBatchRemoveFromWebsite(pkg)
-        } else {
-            sourceOwner.flow.remoteLibrary.isLegacyBatchRemoveAuthorized(pkg)
-        }
-        if (!removeCapable) { value = null; return@produceState }
-        val grant = pkg.effectiveGrantFingerprint ?: sourceOwner.installer.remoteCapabilitySetFingerprint(pkg)
-        val resolved = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            val locallyEligibleIds = when {
-                manualCollectionId != null -> application.libraryRepository.collectionEntries(manualCollectionId)
-                    .mapTo(hashSetOf()) { it.book.identity }
-                effectiveFilter == SystemLibraryFilter.READ_LATER -> application.libraryRepository.readLaterEntries()
-                    .mapTo(hashSetOf()) { it.book.identity }
-                else -> application.libraryRepository.libraryEntries()
-                    .mapTo(hashSetOf()) { it.book.identity }
-            }
-            if (!locallyEligibleIds.containsAll(nonNullIds)) return@withContext null
-            val ownerGen = SourceGatewayFactory.ownerGeneration(application, pkg) ?: return@withContext null
-            val durableOwner = try { SourceGatewayFactory.durableOwner(application, pkg) }
-                catch (_: org.tsuyomi.core.security.CredentialStorageException) { return@withContext null }
-            val sessionRev = try { SourceGatewayFactory.credentialStorageRevision(application, pkg) }
-                catch (_: org.tsuyomi.core.security.CredentialStorageException) { return@withContext null }
-            val alignment = SourceGatewayFactory.mirrorAlignment(application, pkg) ?: return@withContext null
-            val binding = application.libraryRepository.remoteMirrorBindings(
-                mapOf(singleSourceId to org.tsuyomi.core.database.ReadableMirrorOwner(durableOwner, alignment)),
-            ).firstOrNull()?.takeUnless { it.frozen } ?: return@withContext null
-            if (binding.frozen) return@withContext null
-            val activeMirror = application.libraryRepository.activeMirrorEntries(mapOf(singleSourceId to durableOwner))
-                .associateBy { it.book.identity }
-            val items = nonNullIds.map { id ->
-                val mirrorEntry = activeMirror[id] ?: return@withContext null
-                val recon = application.libraryRepository.bookReconciliation(id.sourceId, id.remoteBookId, durableOwner)
-                if (recon?.state in setOf(
-                        org.tsuyomi.shared.librarydomain.RemoteReconciliationState.PENDING_USER_ACTION,
-                        org.tsuyomi.shared.librarydomain.RemoteReconciliationState.IN_FLIGHT,
-                        org.tsuyomi.shared.librarydomain.RemoteReconciliationState.UNRESOLVED,
-                    )
-                ) return@withContext null
-                val b = mirrorEntry.book
-                BatchUnfavoriteItem(
-                    identity = id,
-                    title = b.title,
-                    summary = org.tsuyomi.shared.sourcecontract.SourceBookSummary(
-                        identity = id,
-                        title = b.title,
-                        author = b.author,
-                        coverUrl = b.coverUrl,
-                        canonicalUrl = b.canonicalUrl ?: return@withContext null,
-                        coverPurpose = b.coverPurpose,
-                    ),
-                )
-            }
-            val accountLabel = pkg.manifest.capabilities.cookies.origins.firstOrNull()?.let { origin ->
-                try { SourceGatewayFactory.displayAccountId(application, pkg, origin) }
-                catch (_: org.tsuyomi.core.security.CredentialStorageException) { null }
-            }
-            BatchUnfavoritePlan(
-                sourceId = singleSourceId,
-                sourceName = pkg.manifest.displayName.ifBlank { singleSourceId },
-                accountLabel = accountLabel,
-                durableOwner = durableOwner,
-                ownerGeneration = ownerGen,
-                packageSha256 = pkg.packageSha256,
-                effectiveGrantFingerprint = grant,
-                initialSessionRevision = sessionRev,
-                books = items,
-            )
-        }
-        value = resolved
+    val batchPlan = remember(libraryFlow) { mutableStateOf<BatchUnfavoritePlan?>(null) }
+    if (currentRoute == Routes.Library || currentRoute == Routes.LibraryCollection || currentRoute == Routes.LibraryTagBooks) {
+        LibraryBatchHost(application, sourceOwner, libraryFlow, currentRoute, currentEntry, batchPlan)
     }
     var detailRemoveConfirmationVisible by rememberSaveable { mutableStateOf(false) }
     fun issueDetailCommand(command: SourceDetailRouteOwner.Command) {
@@ -473,9 +470,7 @@ internal fun TsuyomiApp(
         libraryFlow.setFilterAndSortPanelExpanded(false)
     }
     val activeSourcePackage = sourceOwner.installer.activePackage
-    val sourceHomeList = activeSourcePackage?.takeIf { it.hasSourceHomeLayouts }?.let {
-        presentationPreferences.sourceHomeList(it.manifest.sourceId.value, environment.effectiveProfile.name)
-    } == true
+    val sourceHomeList = rememberSourceHomeList(application, activeSourcePackage, environment.effectiveProfile.name)
     val credentialGeneration = sourceOwner.credentialGeneration
     // The remote Reader binds its exact media partition itself. Do not replace it from the shell.
     if (currentRoute != Routes.Reader) {
@@ -484,28 +479,25 @@ internal fun TsuyomiApp(
             Routes.LibraryMirror, Routes.LibraryMirrorFolder -> currentEntry?.arguments?.getString("bindingId")
             else -> activeSourcePackage?.manifest?.sourceId?.value
         }
-        val coverSourcePackage = trustedSourcePackages.firstOrNull {
-            it.manifest.sourceId.value == coverSourceId && sourceOwner.installer.isSourceEnabled(it.manifest.sourceId.value) &&
-                handoverGenerations[it.manifest.sourceId.value] != null
+        val candidate = coverSourceId?.let(installer::trustedInstalledPackage)
+        val coverHandoverGeneration = remember(candidate, handoverRevision) {
+            candidate?.let { SourceGatewayFactory.ownerGeneration(application, it) }
+        }
+        val coverSourcePackage = candidate?.takeIf {
+            installer.isSourceEnabled(it.manifest.sourceId.value) && coverHandoverGeneration != null
         }
         val mediaSession = coverSourcePackage?.let(sourceOwner.flow::sourceMediaSession)
-        val coverHandoverGeneration = coverSourceId?.let(handoverGenerations::get)
         LaunchedEffect(sourceOwner, coverSourcePackage?.packageSha256, credentialGeneration, coverHandoverGeneration,
             mediaSession, sourceOwner.flow.mediaOwnerGeneration, sourceOwner.flow.mediaRetirement) {
             sourceOwner.coverCacheState(coverSourcePackage)
         }
     }
-    val libraryMediaSession = trustedSourcePackages.firstNotNullOfOrNull(sourceOwner.flow::sourceMediaSession)
     val libraryCoverProvider = remember<(String) -> LibraryCoverLease?>(
-        sourceOwner, trustedSourcePackages, sourceOwner.installer.sourcePolicies,
-        sourceOwner.installer.managementRevision, credentialGeneration, handoverGenerations, libraryMediaSession,
-        sourceOwner.flow.mediaOwnerGeneration, sourceOwner.flow.mediaRetirement,
+        sourceOwner, application,
     ) {
         val trusted = OfficialRepositoryConfiguration.admission(application)
         val provider: (String) -> LibraryCoverLease? = { sourceId ->
-            val packageInfo = sourceOwner.installer.trustedInstalledPackages.firstOrNull {
-                it.manifest.sourceId.value == sourceId && sourceOwner.installer.isSourceEnabled(sourceId)
-            }
+            val packageInfo = installer.trustedInstalledPackage(sourceId)?.takeIf { installer.isSourceEnabled(sourceId) }
             if (packageInfo == null) null else {
                 var cache: SourceCoverCache? = null
                 var acquired = false
@@ -514,12 +506,8 @@ internal fun TsuyomiApp(
                     val created = SourceCoverCache(
                         application,
                         isPackageTrusted = { candidate ->
-                            trusted(candidate) && sourceOwner.installer.isSourceEnabled(sourceId) &&
-                                sourceOwner.installer.trustedInstalledPackages.any {
-                                    it.manifest.sourceId == candidate.manifest.sourceId &&
-                                        it.packageSha256 == candidate.packageSha256 &&
-                                        it.effectiveGrantFingerprint == candidate.effectiveGrantFingerprint
-                                } && try {
+                            trusted(candidate) && installer.isSourceEnabled(sourceId) &&
+                                installer.isCurrentInstallation(candidate) && try {
                                     SourceGatewayFactory.canUseOwner(application, candidate) &&
                                         SourceGatewayFactory.credentialStorageRevision(application, candidate) == storageRevision
                                 } catch (_: org.tsuyomi.core.security.CredentialStorageException) {
@@ -544,13 +532,11 @@ internal fun TsuyomiApp(
         }
         provider
     }
-    val libraryPublicationGeneration = publicationImports.catalogGeneration + localBook.catalogGeneration
-    DisposableEffect(libraryFlow, libraryCoverProvider, activityLifecycle, libraryPublicationGeneration) {
+    DisposableEffect(libraryFlow, libraryCoverProvider, activityLifecycle) {
         fun configure() = libraryFlow.configureCoverRepositories(
             provider = libraryCoverProvider,
             scope = scope,
             localPublications = application.localPublications,
-            publicationGeneration = libraryPublicationGeneration,
         )
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
@@ -566,23 +552,8 @@ internal fun TsuyomiApp(
             libraryFlow.closeCoverRepositories()
         }
     }
-    LaunchedEffect(activeSourcePackage?.packageSha256, publicationImports.catalogGeneration, localBook.catalogGeneration) {
-        reloadLibrary()
-    }
-    BackHandler(
-        enabled = currentRoute == Routes.Library &&
-            libraryFlow.state.selectionKind == null &&
-            libraryFlow.state.filter != SystemLibraryFilter.ALL,
-    ) {
-        scope.launch {
-            libraryFlow.selectTab(SystemLibraryFilter.ALL)
-        }
-    }
-
+    LibraryCoverAuthority(libraryFlow, sourceOwner.flow, installer, credentialGeneration, handoverRevision)
     val appNavigationItems = navigationItems()
-    val sourceHomeContent = sourceOwner.flow.homeState as? SourceHomeViewState.Content
-    val sourceHomeSourceName = activeSourcePackage?.manifest?.displayName.orEmpty()
-    val sourceHomeSources = sourceOwner.installer.executableInstalledPackages
     var sourceSwitchUnavailable by remember(currentRoute) { mutableStateOf(false) }
     val settingsDependencies = remember(environment, controller, transferCoordinator, readerPreferences, application) {
         SettingsRouteDependencies(
@@ -776,32 +747,27 @@ internal fun TsuyomiApp(
         )
     }
     val detailChrome: @Composable (SourceDetailRouteOwner, VerifiedHxpPackage?, NavBackStackEntry, Boolean?, TsuyomiOverflowAction?) -> Unit = { detail, routePackage, entry, detailBookInRemoteLibrary, refreshWebsiteFavorites ->
-        val selectedPackage = routePackage?.takeIf { packageInfo ->
-            sourceOwner.installer.trustedInstalledPackages.any {
-                it.manifest.sourceId == packageInfo.manifest.sourceId &&
-                    it.packageSha256 == packageInfo.packageSha256 &&
-                    it.effectiveGrantFingerprint == packageInfo.effectiveGrantFingerprint
-            }
-        }
+        val selectedPackage = routePackage?.takeIf(installer::isCurrentInstallation)
+        val updateSnapshot = currentUpdateSnapshot.value
         val detailContent = (detail.state as? org.tsuyomi.feature.book.SourceBookState.Content)?.value
             ?.takeIf {
-                navController.currentBackStackEntry === entry &&
-                    it.summary.identity == detail.selectedBook?.identity &&
+                it.summary.identity == detail.selectedBook?.identity &&
                     it.summary.identity.sourceId == selectedPackage?.manifest?.sourceId?.value &&
                     it.summary.identity.sourceId == entry.savedStateHandle.get<String>(DetailSourceIdKey) &&
                     entry.savedStateHandle.get<String>(DetailPackageShaKey)?.let { sha ->
                         sha == selectedPackage?.packageSha256
                     } != false
             }
-        val selectedBook = detailContent?.summary
+        // Keep the outgoing entry's cache glyph until its whole toolbar leaves, not its command authority.
         val selectedDirectory = (detail.directoryState as? org.tsuyomi.feature.book.SourceBookState.Content)?.value
-            ?.takeIf { it.bookIdentity == selectedBook?.identity }
+            ?.takeIf { it.bookIdentity == detailContent?.summary?.identity }
         val directoryAvailable = detailContent?.directoryAvailable == true && selectedDirectory != null
+        val selectedBook = detailContent?.summary?.takeIf { navController.currentBackStackEntry === entry }
         val sameRouteSource = selectedBook != null &&
             selectedPackage?.manifest?.sourceId?.value == selectedBook.identity.sourceId
         val remotePolicies = selectedPackage?.manifest?.capabilities?.remoteLibrary?.policies
         val uriHandler = androidx.compose.ui.platform.LocalUriHandler.current
-        val websiteUrl = detailContent?.summary?.canonicalUrl?.takeIf { value ->
+        val websiteUrl = selectedBook?.canonicalUrl?.takeIf { value ->
             val uri = runCatching { java.net.URI(value) }.getOrNull()
             uri?.scheme == "https" && uri.userInfo == null && selectedPackage?.manifest?.capabilities?.network?.origins
                 ?.any { it.canonical == "https://${uri.host}${if (uri.port in 1..65535 && uri.port != 443) ":${uri.port}" else ""}" } == true
@@ -815,8 +781,16 @@ internal fun TsuyomiApp(
                 ?.takeIf { it.book.identity == selectedBook.identity }?.localMembership == true,
             sourceDisplayName = selectedPackage?.manifest?.displayName,
             onNavigateUp = { backDispatcher.onBackPressed() },
-            onCacheDetail = { issueDetailCommand(SourceDetailRouteOwner.Command.CACHE_DETAIL) },
-            onRefresh = { issueDetailCommand(SourceDetailRouteOwner.Command.REFRESH_DETAIL) },
+            onCacheDetail = {
+                if (navController.currentBackStackEntry === entry && !detail.cacheState.working) {
+                    issueDetailCommand(SourceDetailRouteOwner.Command.CACHE_DETAIL)
+                }
+            },
+            onRefresh = {
+                if (navController.currentBackStackEntry === entry && !detail.cacheState.working) {
+                    issueDetailCommand(SourceDetailRouteOwner.Command.REFRESH_DETAIL)
+                }
+            },
             onRemoveFromLibrary = { detailRemoveConfirmationVisible = true },
             remoteRemoveAvailable = detailBookInRemoteLibrary == true && sameRouteSource && selectedPackage?.let { packageInfo ->
                 if (packageInfo.sourcePolicy != null) sourceOwner.flow.modern.favoriteWriteUnavailableReason(packageInfo, false) == null
@@ -847,11 +821,21 @@ internal fun TsuyomiApp(
                     }
                 }
             },
-            directoryAvailable = directoryAvailable,
-            cacheAvailable = directoryAvailable && selectedDirectory?.chapters?.isNotEmpty() == true,
+            directoryAvailable = selectedBook != null && directoryAvailable,
+            cacheAvailable = directoryAvailable && selectedDirectory?.supportsDetailCache(selectedPackage?.sourcePolicy?.forum != null) == true,
+            cacheWorking = detail.cacheState.working,
             onOpenWebsite = websiteUrl?.let { url -> { uriHandler.openUri(url) } },
             refreshWebsiteFavorites = refreshWebsiteFavorites.takeIf { sameRouteSource },
         )
+    }
+    // Only a fresh launcher start has a known destination before graph installation.
+    // Start the real, journaled subscription after isolation and source configuration.
+    // Restores and external intents must let Navigation establish ownership first.
+    val activity = LocalActivity.current as? MainActivity
+    val earlyLibrary = remember(navController) { activity?.freshLibraryLaunch == true }
+    if (earlyLibrary) {
+        LibraryProjectionHost(application, sourceOwner, libraryFlow,
+            currentEntry ?: navController.currentBackStackEntry, currentUpdateSnapshot)
     }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val windowSize = TsuyomiWindowSize(
@@ -866,9 +850,8 @@ internal fun TsuyomiApp(
             color = MaterialTheme.colorScheme.background,
         ) {
             CompositionLocalProvider(
-                LocalDestinationScaffold provides DestinationScaffold(
+                LocalDestinationScaffold provides rememberDestinationScaffold(
                     windowSize = windowSize,
-                    instantNavigation = instantNavigation,
                     topBar = { chromeRoute, chromeEntry ->
                     val routeOwnsAppBar = destinationOwnsAppBar(chromeRoute)
                     if (routeOwnsAppBar || chromeRoute in setOf(Routes.Library, Routes.LibraryCollection, Routes.LibraryTagBooks)) {
@@ -887,12 +870,15 @@ internal fun TsuyomiApp(
                         libraryChrome(chromeRoute, chromeEntry, null)
                     } else if (chromeRoute == Routes.Browse) {
                         BrowseTopBar(
-                            installedSourceCount = sourceOwner.installer.installedPackages.size,
+                            installedSourceCount = installer.installedPackages.size.takeIf { installer.installedLoaded },
                             onSearch = { navController.navigate(Routes.Search) },
                             onImport = sourceOwner::requestImport,
                             onRefreshSources = { scope.launch { sourceOwner.refreshInstalledSources() } },
                         )
                     } else if (chromeRoute == Routes.SourceHome) {
+                        val sourceHomeContent = sourceOwner.flow.homeState as? SourceHomeViewState.Content
+                        val sourceHomeSourceName = activeSourcePackage?.manifest?.displayName.orEmpty()
+                        val sourceHomeSources = installer.executableInstalledPackages
                         TsuyomiTopBar(
                             title = sourceOwner.flow.modern.home?.title?.takeIf(String::isNotBlank) ?: sourceHomeContent?.title?.takeIf(String::isNotBlank)
                                 ?: sourceHomeSourceName.ifBlank { stringResource(R.string.title_source_home_standard_fallback) },
@@ -936,33 +922,19 @@ internal fun TsuyomiApp(
                                 )
                             },
                             onNavigateUp = {
-                                if (!sourceOwner.navigateBackFromHomeFeature()) navController.navigateUp()
+                                if (navController.currentBackStackEntry === chromeEntry &&
+                                    !sourceOwner.navigateBackFromHomeFeature()) navController.navigateUp()
                             },
                             actions = buildList {
                                 add(
                                     TsuyomiTopBarAction(
                                         icon = TsuyomiIcons.Search,
                                         label = stringResource(R.string.title_source_home_search),
-                                        onClick = { scope.launch(Dispatchers.Main.immediate) { sourceOwner.openInstalledSource() } },
+                                        onClick = sourceOwner::openInstalledSource,
                                     ),
                                 )
                                 activeSourcePackage?.takeIf { it.hasSourceHomeLayouts }?.let { source ->
-                                    val currentLayout = stringResource(if (sourceHomeList) R.string.source_home_layout_list else R.string.source_home_layout_grid)
-                                    val destinationLayout = stringResource(if (sourceHomeList) R.string.source_home_layout_grid else R.string.source_home_layout_list)
-                                    val profile = environment.effectiveProfile.name
-                                    add(TsuyomiTopBarAction(
-                                        icon = if (sourceHomeList) TsuyomiIcons.List else TsuyomiIcons.Grid,
-                                        label = stringResource(R.string.source_home_switch_layout, destinationLayout),
-                                        stateDescription = stringResource(R.string.source_home_current_layout, currentLayout),
-                                        testTag = "source-home-layout",
-                                        onClick = {
-                                            scope.launch {
-                                                application.libraryPreferencesRepository.updateSourceHomeList(
-                                                    source.manifest.sourceId.value, profile, !sourceHomeList,
-                                                )
-                                            }
-                                        },
-                                    ))
+                                    add(sourceHomeLayoutAction(application, source, environment.effectiveProfile.name, sourceHomeList(), scope))
                                 }
                             },
                             overflow = buildList {
@@ -1064,6 +1036,14 @@ internal fun TsuyomiApp(
                     exitTransition = {
                         if (instantNavigation) TsuyomiInstantExit else TsuyomiNavigationExit
                     },
+                    popEnterTransition = { TsuyomiInstantEnter },
+                    popExitTransition = {
+                        // Navigation 2.9 seeks the pop transition while the outgoing entry still owns
+                        // the stack. Ordinary pops have already changed the current entry.
+                        if (!instantNavigation && navController.currentBackStackEntry === initialState) {
+                            androidx.compose.animation.slideOutHorizontally { it }
+                        } else TsuyomiInstantExit
+                    },
                 ) {
                     libraryRoutes(
                         navController = navController,
@@ -1088,12 +1068,13 @@ internal fun TsuyomiApp(
                         onManualUpdate = { application.updateScheduler.enqueueManual() },
                         onCancelUpdate = { scope.launch { application.updateScheduler.cancel() } },
                         onOpenUpdateSettings = { navController.navigate(Routes.UpdateSettings) },
-                        onIgnoreUpdate = application.updateCoordinator::ignore,
-                        onUndoUpdate = application.updateCoordinator::undo,
-                        batchUnfavoriteEligibility = { _, _ -> activeBatchUnfavoritePlan?.toEligibility() },
+                        onIgnoreUpdate = { libraryFlow.ignoreUpdate(application.updateCoordinator, it) },
+                        onUndoUpdate = { libraryFlow.undoUpdate(application.updateCoordinator, it) },
+                        batchUnfavoriteEligibility = { _, _ -> batchPlan.value?.toEligibility() },
                         onRemoveSelectionWithRemote = { alsoRemote, failureMessage, changedMessage, forceRootScope, onRemoved ->
                             scope.launch(Dispatchers.Main.immediate) {
-                                val plan = activeBatchUnfavoritePlan
+                                val plan = batchPlan.value
+                                if (alsoRemote && (plan == null || plan.books.mapTo(hashSetOf()) { it.identity } != libraryFlow.state.selectedBookIds)) return@launch
                                 if (!alsoRemote || plan == null || libraryFlow.deletionPreview != null ||
                                     libraryFlow.state.selectionKind == LibrarySelectionKind.COLLECTION
                                 ) {
@@ -1113,7 +1094,7 @@ internal fun TsuyomiApp(
                                                 )
                                             },
                                             readSession = { sid ->
-                                                val currentPkg = sourceOwner.installer.trustedInstalledPackages.firstOrNull { it.manifest.sourceId.value == sid }
+                                                val currentPkg = installer.trustedInstalledPackage(sid)
                                                     ?: return@executeBatchUnfavorite null
                                                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                                                     try {
@@ -1134,7 +1115,7 @@ internal fun TsuyomiApp(
                                                 }
                                             },
                                             removeOne = { item, expectedRev ->
-                                                val currentPkg = sourceOwner.installer.trustedInstalledPackages.firstOrNull { it.manifest.sourceId.value == plan.sourceId }
+                                                val currentPkg = installer.trustedInstalledPackage(plan.sourceId)
                                                     ?: return@executeBatchUnfavorite BatchRemoteRemoveStep.NotAttempted("来源当前不可用。")
                                                 if (sourceOwner.flow.open(currentPkg) in setOf(SourceSessionOpenResult.UNAVAILABLE, SourceSessionOpenResult.SUPERSEDED)) {
                                                     return@executeBatchUnfavorite BatchRemoteRemoveStep.NotAttempted("来源会话不可用。")
@@ -1194,20 +1175,336 @@ internal fun TsuyomiApp(
                         onExactChapterCompleted = { identity, chapterId, current ->
                             val authority = application.updateReadAuthority(identity.sourceId)
                             if (authority != null && current()) {
-                                application.updateCoordinator.reconcileCompleted(identity, setOf(chapterId), authority, current)
+                                libraryFlow.reconcileCompleted(application.updateCoordinator, identity, chapterId, authority, current)
                             }
                         },
                     )
                     settingsRoutes(
                         navController = navController,
                         dependencies = settingsDependencies,
-                        onImportConfirmed = { reloadLibrary() },
+                        onImportConfirmed = { libraryFlow.invalidate() },
                     )
                     appDestination(Routes.LocalBookImport) {
                         PublicationImportRoute(publicationImports, navController)
                     }
                 }
+                // NavHost has installed the graph (including any restored stack). Attach
+                // on this pass, before the back-stack flow's first recomposition.
+                if (!earlyLibrary) {
+                    (currentEntry ?: navController.currentBackStackEntry)?.let { entry ->
+                        LibraryProjectionHost(application, sourceOwner, libraryFlow, entry, currentUpdateSnapshot)
+                    }
+                }
+            }
+        }
+        if (currentRoute in LibraryProjectionRoutes) {
+            LibraryOpeningNotice(sourceOwner, Modifier.align(androidx.compose.ui.Alignment.TopCenter))
+        }
+    }
+}
+
+@Composable
+internal fun LibraryCoverAuthority(
+    libraryFlow: LibraryFlowController,
+    flow: SourceFlowController,
+    installer: SourceInstallController,
+    credentialGeneration: Long,
+    handoverRevision: Long,
+) {
+    // Opening retires the previous client before publishing the new one in the same generation.
+    LaunchedEffect(libraryFlow, installer.managementRevision, installer.sourcePolicies, credentialGeneration,
+        handoverRevision, flow.mediaOwnerGeneration, flow.mediaRetirement, flow.mediaDisplayClient) {
+        libraryFlow.refreshCoverAuthority()
+    }
+}
+
+@Composable
+internal fun rememberSourceHomeList(application: TsuyomiApplication, source: VerifiedHxpPackage?, profile: String): () -> Boolean {
+    val sourceId = source?.takeIf { it.hasSourceHomeLayouts }?.manifest?.sourceId?.value
+    // Observe all contexts once: a warm list must not mount as a grid while restarting a collector.
+    val preferences = application.libraryPreferencesRepository.preferences.collectAsStateWithLifecycle(initialValue = null)
+    val current = rememberUpdatedState(sourceId?.let { preferences.value?.sourceHomeList(it, profile) } == true)
+    return remember { { current.value } }
+}
+
+@Composable
+internal fun sourceHomeLayoutAction(
+    application: TsuyomiApplication, source: VerifiedHxpPackage, profile: String, list: Boolean, scope: CoroutineScope,
+): TsuyomiTopBarAction {
+    val currentLayout = stringResource(if (list) R.string.source_home_layout_list else R.string.source_home_layout_grid)
+    val destinationLayout = stringResource(if (list) R.string.source_home_layout_grid else R.string.source_home_layout_list)
+    return TsuyomiTopBarAction(
+        icon = if (list) TsuyomiIcons.List else TsuyomiIcons.Grid,
+        label = stringResource(R.string.source_home_switch_layout, destinationLayout),
+        stateDescription = stringResource(R.string.source_home_current_layout, currentLayout),
+        testTag = "source-home-layout",
+        onClick = {
+            scope.launch {
+                application.libraryPreferencesRepository.updateSourceHomeList(source.manifest.sourceId.value, profile, !list)
+            }
+        },
+    )
+}
+
+// Replacing this static local invalidates the whole NavHost, including the shelf,
+// when the initial back-stack entry arrives. Keep the live composable slots.
+@Composable
+private fun rememberDestinationScaffold(
+    windowSize: TsuyomiWindowSize,
+    topBar: @Composable (String, NavBackStackEntry) -> Unit,
+    navigation: @Composable (String, NavBackStackEntry, TsuyomiNavigationLayout) -> Unit,
+): DestinationScaffold {
+    val currentTopBar by rememberUpdatedState(topBar)
+    val currentNavigation by rememberUpdatedState(navigation)
+    return remember(windowSize) {
+        DestinationScaffold(
+            windowSize = windowSize,
+            topBar = { route, entry -> currentTopBar(route, entry) },
+            navigation = { route, entry, layout -> currentNavigation(route, entry, layout) },
+        )
+    }
+}
+
+@Composable
+private fun LibraryOpeningNotice(owner: SourceRouteOwner, modifier: Modifier) {
+    val title = owner.libraryOpeningTitle ?: return
+    Surface(modifier.statusBarsPadding().padding(top = 56.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+        Text(stringResource(R.string.library_opening_title, title),
+            modifier = Modifier.padding(12.dp).semantics { liveRegion = LiveRegionMode.Polite },
+            maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
+private fun LibraryProjectionHost(
+    application: TsuyomiApplication,
+    owner: SourceRouteOwner,
+    controller: LibraryFlowController,
+    entry: NavBackStackEntry?,
+    updates: androidx.compose.runtime.MutableState<UpdateSnapshot?>,
+) {
+    // Keep the first subscription through graph attachment. At the first pause
+    // the entry takes over permanently, including normal resume/reload behavior.
+    var launching by remember(controller) { mutableStateOf(entry == null) }
+    val route = entry?.destination?.route ?: if (launching) Routes.Library else return
+    val initialRoot = launching && route == Routes.Library
+    val lifecycle = if (initialRoot) LocalLifecycleOwner.current.lifecycle else entry?.lifecycle ?: return
+    val attached by rememberUpdatedState(entry)
+    if (entry != null && route in setOf(Routes.Library, Routes.LibrarySearch, Routes.LibraryCollection, Routes.LibraryTagBooks)) {
+        DisposableEffect(entry, controller) {
+            val listener = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_PAUSE) {
+                    launching = false
+                    controller.retireOpening()
+                }
+            }
+            entry.lifecycle.addObserver(listener)
+            onDispose { entry.lifecycle.removeObserver(listener) }
+        }
+    }
+    if (route == Routes.Reader) {
+        DisposableEffect(controller, entry) {
+            controller.setReaderActive(true)
+            onDispose { controller.setReaderActive(false) }
+        }
+    }
+    if (route == Routes.Detail || route !in LibraryProjectionRoutes) {
+        LaunchedEffect(entry, controller) {
+            lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                controller.releaseBookLists(retainCaller = route == Routes.Detail || route == Routes.Reader)
+                if (route != Routes.Detail) updates.value = null
             }
         }
     }
+    if (route !in LibraryProjectionRoutes) return
+    val failure = stringResource(R.string.library_read_failure_safe)
+    val installer = owner.installer
+    val handover by application.sourceCredentials.handoverChanges.collectAsStateWithLifecycle()
+    // configureMirrorSummaries handles empty discovery; removal still changes the packages key.
+    val revision = if (installer.installedPackages.isEmpty()) null else installer.managementRevision
+    val generation = owner.credentialGeneration
+    val packages = installer.installedPackages
+    val policies = installer.sourcePolicies
+    if (route == Routes.Library || route == Routes.LibraryCollection) {
+        DisposableEffect(controller, application) {
+            val receiver = object : android.content.BroadcastReceiver() {
+                override fun onReceive(context: android.content.Context, intent: android.content.Intent) {
+                    controller.invalidateClock()
+                }
+            }
+            val filter = android.content.IntentFilter(android.content.Intent.ACTION_TIME_CHANGED).apply {
+                addAction(android.content.Intent.ACTION_TIMEZONE_CHANGED)
+            }
+            androidx.core.content.ContextCompat.registerReceiver(application, receiver, filter,
+                androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED)
+            onDispose { application.unregisterReceiver(receiver) }
+        }
+    }
+    LaunchedEffect(lifecycle, controller) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            controller.observe(route, entry?.arguments?.getString("collectionId"), failure) {
+                lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && (!initialRoot ||
+                    (launching && (attached == null || attached?.destination?.route == Routes.Library)))
+            }
+        }
+    }
+    // Each new observer already reads all sources. Only changes after attachment
+    // should dirty that read; a return to the original values is still a change.
+    val sourceRevision = remember(revision, generation, packages, policies, handover) { Any() }
+    val initialRevision = remember(lifecycle, controller) { sourceRevision }
+    if (sourceRevision !== initialRevision) {
+        LaunchedEffect(sourceRevision) { controller.invalidateSources() }
+    }
+    if (route == Routes.LibraryMirror || route == Routes.LibraryMirrorFolder) return
+    LaunchedEffect(lifecycle, handover) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            application.updateCoordinator.snapshots.collect { snapshot ->
+                val admitted = snapshot.admittedDuringHandover(application)
+                controller.hasUpdateSnapshot = true
+                updates.value = admitted
+                controller.updateUnresolved(admitted.updates, admitted.session)
+            }
+        }
+    }
+}
+
+@Composable
+private fun LibraryBatchHost(
+    application: TsuyomiApplication,
+    sourceOwner: SourceRouteOwner,
+    libraryFlow: LibraryFlowController,
+    currentRoute: String,
+    currentEntry: NavBackStackEntry?,
+    batchPlan: androidx.compose.runtime.MutableState<BatchUnfavoritePlan?>,
+) {
+    val currentCollectionArg = currentEntry?.arguments?.getString("collectionId")
+    val handoverRevision by application.sourceCredentials.handoverChanges.collectAsStateWithLifecycle()
+    val trustedSourcePackages = sourceOwner.installer.installedPackages
+    if (libraryFlow.state.selectionDialog != LibrarySelectionDialog.CONFIRM_REMOVE) {
+        SideEffect { batchPlan.value = null }
+        return
+    }
+    val activeBatchUnfavoritePlan by produceState<BatchUnfavoritePlan?>(
+        initialValue = null,
+        currentRoute,
+        currentCollectionArg,
+        libraryFlow.state.selectionDialog,
+        libraryFlow.state.selectionKind,
+        libraryFlow.state.selectedBookIds,
+        libraryFlow.state.filter,
+        libraryFlow.selectedCollectionId,
+        libraryFlow.batchUnfavoriteInFlight,
+        libraryFlow.sourceDisplayRevision,
+        sourceOwner.installer.managementRevision,
+        handoverRevision,
+        trustedSourcePackages,
+        sourceOwner.credentialGeneration,
+        sourceOwner.installer.sourcePolicies,
+        sourceOwner.flow.modern.authorityGeneration,
+        sourceOwner.flow.modern.authenticated,
+        sourceOwner.flow.modern.cookieMetadataRequiredPackage,
+    ) {
+        value = null
+        val uiState = libraryFlow.state
+        if (libraryFlow.batchUnfavoriteInFlight ||
+            uiState.selectionDialog != LibrarySelectionDialog.CONFIRM_REMOVE ||
+            uiState.selectionKind != LibrarySelectionKind.BOOK ||
+            libraryFlow.deletionPreview != null ||
+            uiState.selectedBookIds.isEmpty()
+        ) {
+            value = null
+            return@produceState
+        }
+        val forceRootScope = currentRoute == Routes.LibraryTagBooks
+        val manualCollectionId = if (forceRootScope) null else (
+            if (currentRoute == Routes.LibraryCollection) currentCollectionArg else libraryFlow.selectedCollectionId
+            )?.takeIf { id ->
+            libraryFlow.collections.firstOrNull { it.collectionId == id }?.kind == CollectionKind.MANUAL
+        }
+        val effectiveFilter = if (forceRootScope) SystemLibraryFilter.ALL else uiState.filter
+        val remoteIds = uiState.selectedBookIds.map { it as? org.tsuyomi.shared.model.BookIdentity.Remote }
+        if (remoteIds.any { it == null }) { value = null; return@produceState }
+        val nonNullIds = remoteIds.filterNotNull()
+        val singleSourceId = nonNullIds.map { it.sourceId }.distinct().singleOrNull()
+        if (singleSourceId == null) { value = null; return@produceState }
+        val pkg = sourceOwner.installer.trustedInstalledPackage(singleSourceId)
+        if (pkg == null || !sourceOwner.installer.isSourceEnabled(singleSourceId)) { value = null; return@produceState }
+        val isModern = pkg.sourcePolicy?.favorites != null
+        val removeCapable = if (isModern) {
+            sourceOwner.flow.modern.canBatchRemoveFromWebsite(pkg)
+        } else {
+            sourceOwner.flow.remoteLibrary.isLegacyBatchRemoveAuthorized(pkg)
+        }
+        if (!removeCapable) { value = null; return@produceState }
+        val grant = pkg.effectiveGrantFingerprint ?: sourceOwner.installer.remoteCapabilitySetFingerprint(pkg)
+        val resolved = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val locallyEligibleIds = when {
+                manualCollectionId != null -> application.libraryRepository.collectionEntries(manualCollectionId)
+                    .mapTo(hashSetOf()) { it.book.identity }
+                effectiveFilter == SystemLibraryFilter.READ_LATER -> application.libraryRepository.readLaterEntries()
+                    .mapTo(hashSetOf()) { it.book.identity }
+                else -> application.libraryRepository.libraryEntries()
+                    .mapTo(hashSetOf()) { it.book.identity }
+            }
+            if (!locallyEligibleIds.containsAll(nonNullIds)) return@withContext null
+            val ownerGen = SourceGatewayFactory.ownerGeneration(application, pkg) ?: return@withContext null
+            val durableOwner = try { SourceGatewayFactory.durableOwner(application, pkg) }
+                catch (_: org.tsuyomi.core.security.CredentialStorageException) { return@withContext null }
+            val sessionRev = try { SourceGatewayFactory.credentialStorageRevision(application, pkg) }
+                catch (_: org.tsuyomi.core.security.CredentialStorageException) { return@withContext null }
+            val alignment = SourceGatewayFactory.mirrorAlignment(application, pkg) ?: return@withContext null
+            val binding = application.libraryRepository.remoteMirrorBindings(
+                mapOf(singleSourceId to org.tsuyomi.core.database.ReadableMirrorOwner(durableOwner, alignment)),
+            ).firstOrNull()?.takeUnless { it.frozen } ?: return@withContext null
+            if (binding.frozen) return@withContext null
+            val activeMirror = application.libraryRepository.activeMirrorEntries(mapOf(singleSourceId to durableOwner))
+                .associateBy { it.book.identity }
+            val records = application.libraryRepository.bookReconciliations(singleSourceId,
+                nonNullIds.mapTo(linkedSetOf()) { it.remoteBookId }, durableOwner)
+            val items = nonNullIds.map { id ->
+                val mirrorEntry = activeMirror[id] ?: return@withContext null
+                val recon = records[id.remoteBookId]
+                if (recon?.state in setOf(
+                        org.tsuyomi.shared.librarydomain.RemoteReconciliationState.PENDING_USER_ACTION,
+                        org.tsuyomi.shared.librarydomain.RemoteReconciliationState.IN_FLIGHT,
+                        org.tsuyomi.shared.librarydomain.RemoteReconciliationState.UNRESOLVED,
+                    )
+                ) return@withContext null
+                val b = mirrorEntry.book
+                BatchUnfavoriteItem(
+                    identity = id,
+                    title = b.title,
+                    summary = org.tsuyomi.shared.sourcecontract.SourceBookSummary(
+                        identity = id,
+                        title = b.title,
+                        author = b.author,
+                        coverUrl = b.coverUrl,
+                        canonicalUrl = b.canonicalUrl ?: return@withContext null,
+                        coverPurpose = b.coverPurpose,
+                    ),
+                )
+            }
+            val accountLabel = pkg.manifest.capabilities.cookies.origins.firstOrNull()?.let { origin ->
+                try { SourceGatewayFactory.displayAccountId(application, pkg, origin) }
+                catch (_: org.tsuyomi.core.security.CredentialStorageException) { null }
+            }
+            BatchUnfavoritePlan(
+                sourceId = singleSourceId,
+                sourceName = pkg.manifest.displayName.ifBlank { singleSourceId },
+                accountLabel = accountLabel,
+                durableOwner = durableOwner,
+                ownerGeneration = ownerGen,
+                packageSha256 = pkg.packageSha256,
+                effectiveGrantFingerprint = grant,
+                initialSessionRevision = sessionRev,
+                books = items,
+            )
+        }
+        value = resolved?.takeIf { plan ->
+            sourceOwner.installer.isCurrentInstallation(pkg) && sourceOwner.installer.isSourceEnabled(singleSourceId) &&
+                plan.ownerGeneration == SourceGatewayFactory.ownerGeneration(application, pkg)
+        }
+    }
+    SideEffect { batchPlan.value = activeBatchUnfavoritePlan }
+    DisposableEffect(currentEntry) { onDispose { batchPlan.value = null } }
 }

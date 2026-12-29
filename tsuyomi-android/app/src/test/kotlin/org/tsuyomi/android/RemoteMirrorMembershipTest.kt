@@ -7,42 +7,16 @@ package org.tsuyomi.android
 
 import org.junit.Assert.assertEquals
 import org.junit.Test
-import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.sourcecontract.RemoteTarget
-import org.tsuyomi.shared.sourcecontract.SourceBookSummary
 
 class RemoteMirrorMembershipTest {
     @Test
-    fun missingMembershipUsesVisibleDefaultTargetWithoutOverwritingExplicitFolders() {
-        val targets = listOf(
-            RemoteTarget("0", "默认书架", null, "folder"),
-            RemoteTarget("1", "第1组书架", null, "folder"),
-        )
-        val books = listOf(
-            book("default-book", null),
-            book("folder-book", "1"),
-        )
-
-        val normalized = normalizeRemoteTargetMembership(books, targets)
-
-        assertEquals(listOf("0", "1"), normalized.map(SourceBookSummary::remoteTargetId))
+    fun menuProposesOnlyOneUnambiguousLabelRegardlessOfOrder() {
+        val ordinary = listOf(RemoteTarget("a", "其他分组"), RemoteTarget("b", "主书架"), RemoteTarget("c", "非默认"))
+        assertEquals(null, proposedWebsiteTarget(ordinary))
+        val named = RemoteTarget("d", "默认书架")
+        assertEquals(named, proposedWebsiteTarget(ordinary + named))
+        assertEquals(null, proposedWebsiteTarget(ordinary + named + RemoteTarget("another", "默认")))
     }
 
-    @Test
-    fun missingMembershipRemainsUnknownWithoutAnExplicitDefault() {
-        val book = book("unclassified", null)
-
-        assertEquals(listOf(book), normalizeRemoteTargetMembership(listOf(book), emptyList()))
-        val ordinary = listOf(RemoteTarget("42", "Later", null, "folder"))
-        assertEquals(listOf(book), normalizeRemoteTargetMembership(listOf(book), ordinary))
-    }
-
-    private fun book(remoteBookId: String, targetId: String?) = SourceBookSummary(
-        identity = BookIdentity.Remote("org.tsuyomi.wenku8", remoteBookId),
-        title = remoteBookId,
-        author = null,
-        coverUrl = null,
-        canonicalUrl = "https://www.wenku8.net/book/$remoteBookId.htm",
-        remoteTargetId = targetId,
-    )
 }

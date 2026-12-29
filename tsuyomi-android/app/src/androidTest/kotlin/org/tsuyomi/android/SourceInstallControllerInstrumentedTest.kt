@@ -207,9 +207,12 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
             install.providePublisherKey(publicKey)
             val occupied = List(16) { File(context.noBackupFilesDir, "extensions/occupied-$it") }
             try {
+                val directory = requireNotNull(occupied.first().parentFile)
+                check(directory.isDirectory || directory.mkdirs())
                 occupied.forEach { it.writeText("occupied") }
                 install.approve(allowDowngrade = false, allowNonOfficial = true)
                 assertEquals(BrowseInstallFailure.STORAGE, (install.state as BrowseUiState.Failure).reason)
+                assertFalse((install.state as BrowseUiState.Failure).inventory)
                 assertEquals(null, install.activePackage)
                 assertEquals(null, application.packageTrust.publisherKeys.resolve("tsuyomi-user-consent-test"))
                 val afterFailure = PackageTrustRegistry(trustDirectory)
@@ -247,6 +250,53 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
             restored.approve(allowDowngrade = false, allowNonOfficial = true)
             assertEquals(active.packageSha256, restored.activePackage?.packageSha256)
         } finally {
+            archive.delete()
+        }
+    }
+
+    @Test
+    fun managementWriteFailureAfterCommitLeavesNoPartialPolicyAndRestoresForward() = runBlocking {
+        val source = "org.tsuyomi.management"
+        val archive = assembleUnsignedCandidate("9.9.8", source)
+        val install = fixtureInstaller
+        val journal = File(context.noBackupFilesDir, "extensions/activation/rollback")
+        val premature = AtomicBoolean()
+        val interrupted = AtomicBoolean()
+        try {
+            install.restoreInstalled()
+            install.prepare(Uri.fromFile(archive), context.contentResolver)
+            val digest = (install.state as BrowseUiState.Approval).packageSha256
+            queryObserver = { sql ->
+                if (sql.startsWith("INSERT", ignoreCase = true) &&
+                    (sql.contains("source_remote_policy") || sql.contains("source_availability"))) {
+                    if (journal.exists()) premature.set(true)
+                    if (sql.contains("source_availability")) interrupted.set(true)
+                }
+            }
+            // Query callbacks observe SQL on a separate coroutine. Fail the actual write in SQLite.
+            val db = database.openHelper.writableDatabase
+            db.execSQL("CREATE TRIGGER reject_availability BEFORE INSERT ON source_availability " +
+                "BEGIN SELECT RAISE(ABORT, 'Interrupted availability write'); END")
+            try {
+                install.approve(false, allowUnsignedRisk = true, expectedPackageSha256 = digest)
+            } finally {
+                queryObserver = null
+                db.execSQL("DROP TRIGGER reject_availability")
+            }
+            assertTrue(interrupted.get())
+            assertFalse(premature.get())
+            assertFalse(journal.exists())
+            assertTrue(install.state is BrowseUiState.Failure)
+            assertNull(install.activePackage)
+            assertNull(install.sourcePolicies[source])
+            assertNull(library.sourceRemotePolicy(source))
+            assertNull(library.sourceAvailability(source))
+            install.restoreInstalled()
+            assertEquals(digest, install.activePackage?.packageSha256)
+            assertEquals("local-unsigned:$digest", library.sourceRemotePolicy(source)?.trustedPublisherFingerprint)
+            assertTrue(requireNotNull(library.sourceAvailability(source)).available)
+        } finally {
+            queryObserver = null
             archive.delete()
         }
     }
@@ -586,7 +636,7 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
                 }, oldOwner)
             try {
                 oldMedia.cacheForOffline(mediaRequest) { it() }
-                assertEquals(pixel, requireNotNull(oldMedia.readOffline(mediaRequest) {}).bitmap.getPixel(0, 0))
+                assertEquals(pixel, (oldMedia.readOffline(mediaRequest) {} as org.tsuyomi.core.media.api.CoverUiState.Ready).bitmap.getPixel(0, 0))
             } finally { oldMedia.close() }
             assertEquals(1, mediaReads)
             assertTrue(install.uninstall(sourceId, install.managementRevision))
@@ -625,6 +675,8 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
                 assertEquals(null, install.activePackage)
                 assertEquals(null, sessions.getSnapshot(partition))
                 assertEquals(SourceCredentialTransferStep.NORMALIZED, credentials.pendingSignerTransfer(sourceId)?.step)
+                assertFalse(requireNotNull(library.sourceAvailability(sourceId)).available)
+                assertNull(install.trustedInstalledPackage(sourceId))
                 assertEquals(null, records.readDocument(book.identity, "chapter", expectedOwner))
                 assertFalse(File(context.noBackupFilesDir, "extensions/activation/rollback").exists())
             } finally {
@@ -658,7 +710,7 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
                     throw AssertionError("Transferred offline media must not fetch")
                 }, newOwner)
             try {
-                assertEquals(pixel, requireNotNull(newMedia.readOffline(offlineRequest) {}).bitmap.getPixel(0, 0))
+                assertEquals(pixel, (newMedia.readOffline(offlineRequest) {} as org.tsuyomi.core.media.api.CoverUiState.Ready).bitmap.getPixel(0, 0))
             } finally { newMedia.close() }
             assertEquals(1, mediaReads)
             val restored = SourceInstallController(context, library)
@@ -747,6 +799,8 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
         val before = requireNotNull(library.book(book.identity))
         val install = SourceInstallController(context, library)
         install.restoreInstalled()
+        val captured = requireNotNull(install.trustedInstalledPackage(sourceId))
+        assertTrue(install.isCurrentInstallation(captured))
         controller { FakeSession(detail = { org.tsuyomi.shared.sourcecontract.SourceBookDetail(book, null, emptyList(), null) }) }.use { flow ->
             flow.open(installed)
             assertTrue(flow.requestDetail(book) is org.tsuyomi.feature.book.SourceBookState.Content)
@@ -761,6 +815,9 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
         }
         val restored = installFixture()
         assertEquals(installed.packageSha256, restored.packageSha256)
+        install.refreshInstalled()
+        assertFalse(install.isCurrentInstallation(captured))
+        assertTrue(install.isCurrentInstallation(requireNotNull(install.trustedInstalledPackage(sourceId))))
         assertTrue(requireNotNull(library.sourceAvailability(sourceId)).available)
         assertEquals(before, library.book(book.identity))
         assertEquals(progress, library.progress(book.identity))
@@ -1165,6 +1222,188 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
         }
     }
 
+    private suspend fun withPausedInventory(
+        install: SourceInstallController,
+        insidePeer: Boolean = false,
+        whilePaused: suspend () -> Unit,
+    ) = kotlinx.coroutines.coroutineScope {
+        val paused = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        // Hold only the cold scan continuation. In peer mode skip the publication yield
+        // and stop on return from peer IO, before its Room synchronization finishes.
+        val mutation = (context.applicationContext as TsuyomiApplication).extensionMutationMutex
+        val dispatcher = object : CoroutineDispatcher() {
+            override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) {
+                if (install.activePackage != null && mutation.isLocked == insidePeer && paused.complete(Unit)) {
+                    resume.invokeOnCompletion { Dispatchers.Default.dispatch(context, block) }
+                } else Dispatchers.Default.dispatch(context, block)
+            }
+        }
+        val startup = async(dispatcher) { install.restoreInstalled() }
+        try {
+            withTimeout(10_000) {
+                paused.await()
+                assertFalse(install.installedLoaded)
+                whilePaused()
+            }
+        } finally {
+            resume.complete(Unit)
+        }
+        startup.await()
+    }
+
+    @Test
+    fun publishedTargetResolvesWhileUnrelatedInventoryProcessingIsBlocked() = runBlocking(Dispatchers.Main) {
+        val peer = installFixture()
+        val target = installSignedSwitchOverlay(fixtureInstaller, "source-switch-home")
+        val install = SourceInstallController(context, library)
+        val id = target.manifest.sourceId.value
+        val peerId = peer.manifest.sourceId.value
+        val before = requireNotNull(library.sourceAvailability(peerId)).generation
+        withPausedInventory(install, insidePeer = true) {
+            assertSame(target, install.activePackage)
+            assertSame(target, install.resolveInstalledSource(id))
+            assertEquals(before, requireNotNull(library.sourceAvailability(peerId)).generation)
+            assertFalse(install.installedLoaded)
+        }
+        assertTrue(install.installedLoaded)
+        assertEquals(before + 1, requireNotNull(library.sourceAvailability(peerId)).generation)
+        assertSame(target, install.activePackage)
+    }
+
+    @Test
+    fun restoredHomeSelectsBookBeforeInventoryAndExplicitSwitchWins() = runBlocking(Dispatchers.Main) {
+        val first = installFixture()
+        val other = installSignedSwitchOverlay(fixtureInstaller, "source-switch-home")
+        val id = first.manifest.sourceId.value
+        assertSame(first, fixtureInstaller.activateInstalledSource(id))
+        val install = SourceInstallController(context, library)
+        val book = summary(id, "1001", "Home selection")
+        withPausedInventory(install) {
+            val target = requireNotNull(install.activePackage)
+            assertSame(first, target)
+            assertSame(first, install.trustedInstalledPackage(id))
+            assertTrue(install.isSourceEnabled(id))
+            assertTrue(requireNotNull(library.sourceAvailability(id)).available)
+            assertTrue(install.installedPackages.isEmpty())
+            controller { FakeSession(homeResult = { _, _, _ ->
+                org.tsuyomi.shared.sourcecontract.SourceHomePage(
+                    title = "Home", schemaVersion = 1, filters = emptyList(), selectedFilters = emptyMap(),
+                    sections = listOf(org.tsuyomi.shared.sourcecontract.SourceHomeSection("books", "Books", listOf(book))),
+                    nextCursor = null, complete = true,
+                )
+            }) }.use { flow ->
+                flow.openHome(target)
+                val home = flow.loadHome(emptyMap(), useNormalizedCache = false).getOrThrow()
+                flow.beginSummarySelection(home.sections.single().items.single(), target, null)
+                assertEquals(book.identity, flow.selectedBook?.identity)
+            }
+            assertSame(other, install.activateInstalledSource(other.manifest.sourceId.value))
+            assertSame(other, install.activePackage)
+            assertTrue(install.isSourceEnabled(other.manifest.sourceId.value))
+        }
+        assertTrue(install.installedLoaded)
+        assertSame(other, install.activePackage)
+        assertSame(first, install.trustedInstalledPackage(id))
+        assertEquals(2, install.installedPackages.size)
+    }
+
+    @Test
+    fun coldScanCannotRepublishRetiredResidentEvenWithIdenticalBytes() = runBlocking(Dispatchers.Main) {
+        val first = installFixture()
+        installSignedSwitchOverlay(fixtureInstaller, "source-switch-home")
+        val id = first.manifest.sourceId.value
+        assertSame(first, fixtureInstaller.activateInstalledSource(id))
+        val install = SourceInstallController(context, library)
+        withPausedInventory(install) {
+            (context.applicationContext as TsuyomiApplication).installedExtensions.writeActive(first)
+            assertNull(install.activePackage)
+            assertNull(install.trustedInstalledPackage(id))
+        }
+        val current = requireNotNull(install.activePackage)
+        assertFalse(first === current)
+        assertEquals(first.packageSha256, current.packageSha256)
+        assertSame(current, install.installedPackages.single { it.manifest.sourceId.value == id })
+    }
+
+    @Test
+    fun failedSwitchAndUninstallCannotBeUndoneByColdInventory() = runBlocking(Dispatchers.Main) {
+        val first = installFixture()
+        val other = installSignedSwitchOverlay(fixtureInstaller, "source-switch-home")
+        val id = other.manifest.sourceId.value
+        val install = SourceInstallController(context, library)
+        withPausedInventory(install) {
+            assertNull(install.activateInstalledSource(first.manifest.sourceId.value) { false })
+            assertSame(other, install.activePackage)
+            val removing = SourceInstallController(context, library)
+            removing.restoreInstalled()
+            assertSame(other, removing.activePackage)
+            assertTrue(removing.uninstall(id, removing.managementRevision))
+            assertNull(install.activePackage)
+        }
+        assertSame(first, install.activePackage)
+        assertNull(install.trustedInstalledPackage(id))
+        assertEquals(listOf(first), install.installedPackages)
+    }
+
+    @Test
+    fun failedInventorySyncNeverPublishesUnsynchronizedTargetOrClearsReadyHome() = runBlocking(Dispatchers.Main) {
+        installFixture()
+        val target = installSignedSwitchOverlay(fixtureInstaller, "source-switch-home")
+        val install = SourceInstallController(context, library)
+        val db = database.openHelper.writableDatabase
+        fun failWrites() = db.execSQL("CREATE TRIGGER reject_restore BEFORE INSERT ON source_availability " +
+            "BEGIN SELECT RAISE(ABORT, 'Interrupted inventory'); END")
+        failWrites()
+        try {
+            install.restoreInstalled()
+            assertNull(install.activePackage)
+            assertFalse(install.installedLoaded)
+            assertEquals(BrowseInstallFailure.STORAGE, (install.state as BrowseUiState.Failure).reason)
+            assertTrue((install.state as BrowseUiState.Failure).inventory)
+        } finally {
+            db.execSQL("DROP TRIGGER reject_restore")
+        }
+        try {
+            withPausedInventory(install) {
+                assertSame(target, install.activePackage)
+                failWrites()
+            }
+            assertFalse(install.installedLoaded)
+            assertSame(target, install.activePackage)
+            assertEquals(BrowseInstallFailure.STORAGE, (install.state as BrowseUiState.Failure).reason)
+            assertTrue((install.state as BrowseUiState.Failure).inventory)
+            install.restoreInstalled()
+            assertFalse(install.installedLoaded)
+            assertTrue((install.state as BrowseUiState.Failure).inventory)
+        } finally {
+            db.execSQL("DROP TRIGGER IF EXISTS reject_restore")
+        }
+        install.restoreInstalled()
+        assertTrue(install.installedLoaded)
+        assertSame(target, install.activePackage)
+        assertTrue(install.state is BrowseUiState.Installed)
+    }
+
+    @Test
+    fun startupAndMirrorDiscoveryJoinOneRestorationWithoutRetiringTheNewSelection() = runBlocking(Dispatchers.Main) {
+        val first = installFixture()
+        val other = installSignedSwitchOverlay(fixtureInstaller, "source-switch-home")
+        val install = SourceInstallController(context, library)
+        val sourceId = first.manifest.sourceId.value
+        val before = requireNotNull(library.sourceAvailability(sourceId)).generation
+        val startup = async(start = CoroutineStart.UNDISPATCHED) { install.restoreInstalled() }
+        val discovery = async(start = CoroutineStart.UNDISPATCHED) { install.installedRemoteLibraryRoots() }
+        val selection = async(start = CoroutineStart.UNDISPATCHED) { install.activateInstalledSource(sourceId) }
+        startup.cancelAndJoin()
+        discovery.await()
+        assertSame(first, selection.await())
+        install.restoreInstalled()
+        assertSame(first, install.activePackage)
+        assertSame(other, install.trustedInstalledPackage(other.manifest.sourceId.value))
+        assertEquals(before + 1, requireNotNull(library.sourceAvailability(sourceId)).generation)
+    }
+
     @Test
     fun queuedInstallerRestoreCannotResurrectRetiredSourceOptions() = runBlocking {
         val packageInfo = installFixture()
@@ -1247,6 +1486,9 @@ internal class SourceInstallControllerInstrumentedTest : SourceFlowInstrumentedT
             assertSame(foreground, install.activePackage)
 
             val resolved = withTimeout(5_000) { listOf(first.await(), second.await()) }
+            assertSame(requested, resolved.first())
+            assertSame(resolved.first(), resolved.last())
+            assertTrue(install.isCurrentInstallation(requested))
             for (packageInfo in resolved) {
                 assertEquals(requested.manifest.sourceId, packageInfo?.manifest?.sourceId)
                 assertEquals(requested.packageSha256, packageInfo?.packageSha256)

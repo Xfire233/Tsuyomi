@@ -46,11 +46,13 @@ import org.tsuyomi.shared.sourcecontract.ReaderResourceRef
 
 /** App composition boundary. Source extensions and publication parsers never acquire each other's grants. */
 internal class LocalPublicationManager(private val application: TsuyomiApplication) {
-    val originals = PublicationOriginalStore(StorageRoots.from(application))
-    val resources = PublicationResourceAccess(application)
+    // The shell registers this owner before transfer isolation is ready. Do not enumerate the
+    // original store here; recovery opens it under the existing isolation gate on IO.
+    val originals by lazy { PublicationOriginalStore(StorageRoots.from(application)) }
+    val resources by lazy { PublicationResourceAccess(application) }
     private val recoveryMutex = Mutex()
     suspend fun <T> withTransferPreparation(action: suspend () -> T): T = recoveryMutex.withLock { action() }
-    private var recovered = false
+    @Volatile private var recovered = false
     private val mobiSlot = Semaphore(1)
     private val importInterests = mutableSetOf<ImportInterest>()
     private val localOwners = mutableSetOf<LocalOwner>()
@@ -178,6 +180,7 @@ internal class LocalPublicationManager(private val application: TsuyomiApplicati
 
     private val coverlessOriginals = linkedSetOf<Pair<BookIdentity.Local, OriginalCatalogState>>()
     suspend fun recover() {
+        if (recovered && application.transferCoordinator.isolationReady) return
         // Do not join complete cross-store recovery; unrelated books remain readable.
         application.transferCoordinator.awaitIsolation()
         recoveryMutex.withLock {
@@ -248,6 +251,7 @@ internal class LocalPublicationManager(private val application: TsuyomiApplicati
         identity: BookIdentity.Local,
         originalOnly: Boolean,
         caller: LocalOwner? = null,
+        onCatalogCommit: (() -> Unit)? = null,
         onDeleted: ((BookIdentity.Local) -> Unit)? = null,
     ): PublicationDeleteStatus = recoveryMutex.withLock {
         if (application.transferRepository.isBookIsolated(identity)) return@withLock PublicationDeleteStatus.CATALOG_REJECTED
@@ -269,9 +273,15 @@ internal class LocalPublicationManager(private val application: TsuyomiApplicati
             val outcome = withContext(Dispatchers.IO) {
                 coverlessOriginals.removeAll { it.first == identity }
                 resources.revoke(identity.publicationId)
-                if (originalOnly) originals.removeOriginal(identity.publicationId) {
-                    application.libraryRepository.setLocalOriginalAvailable(it, false)
-                } else originals.deletePublication(identity.publicationId, application.libraryRepository::deleteLocalPublication)
+                suspend fun updateCatalog(book: BookIdentity.Local): Boolean {
+                    val committed = if (originalOnly) application.libraryRepository.setLocalOriginalAvailable(book, false)
+                        else application.libraryRepository.deleteLocalPublication(book)
+                    // Journal cleanup can still fail after Room has removed the original or the entire book.
+                    if (committed && onCatalogCommit != null) withContext(Dispatchers.Main.immediate) { onCatalogCommit() }
+                    return committed
+                }
+                if (originalOnly) originals.removeOriginal(identity.publicationId, ::updateCatalog)
+                else originals.deletePublication(identity.publicationId, ::updateCatalog)
             }
             if (outcome == PublicationDeleteStatus.COMPLETED && !originalOnly && onDeleted != null) {
                 withContext(Dispatchers.Main.immediate) {

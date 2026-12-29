@@ -11,6 +11,7 @@ import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -19,7 +20,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 
 import androidx.compose.foundation.lazy.LazyItemScope
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.grid.LazyGridItemScope
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -30,14 +33,21 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -45,8 +55,12 @@ import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import org.tsuyomi.shared.librarydomain.CollectionKind
 import org.tsuyomi.shared.librarydomain.LibraryCollection
 import org.tsuyomi.shared.librarydomain.LibraryEntry
@@ -75,7 +89,7 @@ sealed interface LibraryRootItem {
 
     data class Collection(
         val collection: LibraryCollection,
-        val count: Int,
+        val count: Int?,
     ) : LibraryRootItem {
         override val key: String = libraryCollectionRootId(collection.collectionId)
     }
@@ -104,7 +118,7 @@ fun buildLibraryRootItems(
         .forEach { collection ->
             structuralById[libraryCollectionRootId(collection.collectionId)] = LibraryRootItem.Collection(
                 collection,
-                collectionCounts[collection.collectionId] ?: 0,
+                collectionCounts[collection.collectionId],
             )
         }
     mirrors.asSequence()
@@ -144,17 +158,14 @@ internal fun LibraryRootNodeGridCard(
     onToggleCollectionSelection: (String) -> Unit,
 ) {
     val model = item.nodeModel() ?: return
-    val targeted = when (item) {
-        is LibraryRootItem.Collection -> dragCoordinator.collectionTargetId == item.collection.collectionId
-        is LibraryRootItem.Mirror -> (dragCoordinator.externalDestination as? LibraryDropDestination.RemoteMirror)
-            ?.sourceId == item.mirror.sourceId
-        is LibraryRootItem.Book -> false
-    }
-    val scale = tsuyomiAnimateFloatAsState(
-        target = if (targeted) 1.025f else 1f,
-        instant = LocalDisplayEnvironment.current.instantMotion,
-        label = "libraryRootNodeTargetScale",
-    )
+    val targeted = dragCoordinator.targetsRootNode(item)
+    val scale = if (selectionActive || selected || targeted || dragCoordinator.activePayload != null) {
+        tsuyomiAnimateFloatAsState(
+            target = if (targeted) 1.025f else 1f,
+            instant = LocalDisplayEnvironment.current.instantMotion,
+            label = "libraryRootNodeTargetScale",
+        )
+    } else 1f
     Card(
         modifier = Modifier.fillMaxWidth()
             .testTag("library-root-node-${item.key}")
@@ -175,7 +186,7 @@ internal fun LibraryRootNodeGridCard(
         colors = CardDefaults.cardColors(
             containerColor = if (selected || targeted) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
         ),
-        border = BorderStroke(2.dp, if (selected || targeted) MaterialTheme.colorScheme.primary else Color.Transparent),
+        border = if (selected || targeted) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null,
     ) {
         TsuyomiCoverCardContent(
             title = model.title,
@@ -213,12 +224,7 @@ internal fun LibraryRootNodeListRow(
     onToggleCollectionSelection: (String) -> Unit,
 ) {
     val model = item.nodeModel() ?: return
-    val targeted = when (item) {
-        is LibraryRootItem.Collection -> dragCoordinator.collectionTargetId == item.collection.collectionId
-        is LibraryRootItem.Mirror -> (dragCoordinator.externalDestination as? LibraryDropDestination.RemoteMirror)
-            ?.sourceId == item.mirror.sourceId
-        is LibraryRootItem.Book -> false
-    }
+    val targeted = dragCoordinator.targetsRootNode(item)
     ListItem(
         headlineContent = { Text(model.title, maxLines = if (compact) 1 else 2, overflow = TextOverflow.Ellipsis) },
         supportingContent = { Text(model.supporting, maxLines = 1, overflow = TextOverflow.Ellipsis) },
@@ -250,29 +256,26 @@ internal fun LibraryRootNodeListRow(
     )
 }
 
+private fun LibraryDragCoordinator.targetsRootNode(item: LibraryRootItem): Boolean =
+    activeRailId == null && when (item) {
+        is LibraryRootItem.Collection -> collectionTargetId == item.collection.collectionId
+        is LibraryRootItem.Mirror -> (destination as? LibraryDropDestination.RemoteMirror)?.sourceId == item.mirror.sourceId
+        is LibraryRootItem.Book -> false
+    }
+
 @Composable
 private fun Modifier.rootNodeTargets(
     item: LibraryRootItem,
     index: Int,
     coordinator: LibraryDragCoordinator,
 ): Modifier = when (item) {
-    is LibraryRootItem.Collection -> this
-        .libraryShortcutDropTarget(
-            coordinator,
-            item.key,
-            index,
-            LibraryShortcutDropKind.COLLECTION,
-            null,
-            null,
-        )
-        .libraryCollectionDropTarget(coordinator, item.collection.collectionId)
+    is LibraryRootItem.Collection -> libraryShortcutDropTarget(
+        coordinator, item.key, index,
+        if (item.collection.kind == CollectionKind.MANUAL) LibraryShortcutDropKind.COLLECTION else LibraryShortcutDropKind.ITEM,
+        inRail = false, mirror = null,
+    )
     is LibraryRootItem.Mirror -> libraryShortcutDropTarget(
-        coordinator,
-        item.key,
-        index,
-        LibraryShortcutDropKind.REMOTE_MIRROR,
-        null,
-        item.mirror,
+        coordinator, item.key, index, LibraryShortcutDropKind.REMOTE_MIRROR, inRail = false, mirror = item.mirror,
     )
     is LibraryRootItem.Book -> this
 }
@@ -360,6 +363,45 @@ internal fun LibraryFilterSummary(
     }
 }
 
+// The drag source owns the held pointer, so neither destination row can be swiped independently.
+@Composable
+internal fun LibraryDragTargetRow(
+    coordinator: LibraryDragCoordinator,
+    spacing: Dp,
+    modifier: Modifier = Modifier,
+    contentPadding: PaddingValues = PaddingValues(0.dp),
+    content: LazyListScope.() -> Unit,
+) {
+    val row = rememberLazyListState()
+    var bounds by remember { mutableStateOf(Rect.Zero) }
+    val edge = with(LocalDensity.current) { 32.dp.toPx() }
+    val start = if (LocalLayoutDirection.current == LayoutDirection.Ltr) -1 else 1
+    val direction by remember(coordinator, edge, start) {
+        derivedStateOf {
+            val point = coordinator.pointerInWindow
+            when {
+                point == null || !bounds.contains(point) -> 0
+                point.x < bounds.left + edge -> start
+                point.x > bounds.right - edge -> -start
+                else -> 0
+            }
+        }
+    }
+    LaunchedEffect(row, direction) {
+        while (if (direction > 0) row.canScrollForward else direction < 0 && row.canScrollBackward) {
+            delay(350)
+            row.scrollToItem((row.firstVisibleItemIndex + direction).coerceAtLeast(0))
+        }
+    }
+    LazyRow(
+        state = row,
+        modifier = modifier.onGloballyPositioned { bounds = it.boundsInWindow() },
+        contentPadding = contentPadding,
+        horizontalArrangement = Arrangement.spacedBy(spacing),
+        content = content,
+    )
+}
+
 @Composable
 internal fun LibraryDragDestinationRail(
     collections: List<LibraryCollection>,
@@ -370,56 +412,62 @@ internal fun LibraryDragDestinationRail(
     val sourceId = (coordinator.activeBookIds.singleOrNull() as? org.tsuyomi.shared.model.BookIdentity.Remote)?.sourceId
     val eligibleMirrors = mirrors.filter { it.targetId == null && sourceId != null && it.sourceId == sourceId && !it.frozen && it.dropUnavailableReason == null }
     Surface(
-        modifier = modifier.fillMaxWidth().libraryShelfDropTarget(coordinator, allowsBookRoot = false)
+        modifier = modifier.fillMaxWidth().libraryShelfDropTarget(coordinator)
             .testTag("library-drag-destination-rail"),
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         tonalElevation = 3.dp,
     ) {
-        LazyRow(
-            contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = TsuyomiSpacing.Sm, vertical = TsuyomiSpacing.Xs),
-            horizontalArrangement = Arrangement.spacedBy(TsuyomiSpacing.Xs),
+        LibraryDragTargetRow(
+            coordinator = coordinator,
+            spacing = TsuyomiSpacing.Xs,
+            contentPadding = PaddingValues(horizontal = TsuyomiSpacing.Sm, vertical = TsuyomiSpacing.Xs),
         ) {
             item(key = "create-collection") {
                 DestinationChip(
                     label = "新建收藏夹",
                     icon = TsuyomiIcons.CreateFolder,
+                    targeted = coordinator.activeRailId == "create-collection",
                     modifier = Modifier.libraryShortcutDropTarget(
                         coordinator,
                         "create-collection",
                         0,
                         LibraryShortcutDropKind.CREATE_COLLECTION,
-                        null,
+                        true,
                         null,
                     ),
                 )
             }
             collections.filter { it.kind == CollectionKind.MANUAL && it.parentCollectionId == null }.forEachIndexed { index, collection ->
-                item(key = libraryCollectionRootId(collection.collectionId)) {
+                val id = libraryCollectionRootId(collection.collectionId)
+                item(key = id) {
                     DestinationChip(
                         label = collection.title,
                         icon = TsuyomiIcons.Folder,
+                        targeted = coordinator.activeRailId == id,
                         modifier = Modifier.libraryShortcutDropTarget(
                             coordinator,
-                            libraryCollectionRootId(collection.collectionId),
+                            id,
                             index + 1,
                             LibraryShortcutDropKind.COLLECTION,
-                            null,
+                            true,
                             null,
                         ),
                     )
                 }
             }
             eligibleMirrors.forEachIndexed { index, mirror ->
-                item(key = libraryMirrorRootId(mirror.sourceId)) {
+                val id = libraryMirrorRootId(mirror.sourceId)
+                item(key = id) {
                     DestinationChip(
                         label = mirror.label,
                         icon = TsuyomiIcons.Mirror,
+                        targeted = coordinator.activeRailId == id,
                         modifier = Modifier.libraryShortcutDropTarget(
                             coordinator,
-                            libraryMirrorRootId(mirror.sourceId),
+                            id,
                             collections.size + index + 1,
                             LibraryShortcutDropKind.REMOTE_MIRROR,
-                            null,
+                            true,
                             mirror,
                         ),
                     )
@@ -430,11 +478,19 @@ internal fun LibraryDragDestinationRail(
 }
 
 @Composable
-private fun DestinationChip(label: String, icon: androidx.compose.ui.graphics.vector.ImageVector, modifier: Modifier) {
+private fun DestinationChip(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    targeted: Boolean,
+    modifier: Modifier,
+) {
     Surface(
-        modifier = modifier.heightIn(min = 48.dp),
+        modifier = modifier.heightIn(min = 48.dp).semantics(mergeDescendants = true) {
+            stateDescription = if (targeted) "当前拖放目标" else "拖放目标"
+        },
         shape = MaterialTheme.shapes.large,
-        color = MaterialTheme.colorScheme.secondaryContainer,
+        color = if (targeted) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.secondaryContainer,
+        border = if (targeted) BorderStroke(2.dp, MaterialTheme.colorScheme.primary) else null,
     ) {
         Row(
             modifier = Modifier.padding(horizontal = TsuyomiSpacing.Md, vertical = TsuyomiSpacing.Sm),
@@ -459,10 +515,10 @@ private fun LibraryRootItem.nodeModel(): RootNodeModel? = when (this) {
     is LibraryRootItem.Collection -> RootNodeModel(
         title = collection.title,
         supporting = when (collection.kind) {
-            CollectionKind.MANUAL -> "收藏夹 · $count 本"
-            CollectionKind.SMART -> "智能收藏夹 · $count 本"
-            CollectionKind.SUBSCRIPTION -> "订阅收藏夹 · $count 本"
-        },
+            CollectionKind.MANUAL -> "收藏夹"
+            CollectionKind.SMART -> "智能收藏夹"
+            CollectionKind.SUBSCRIPTION -> "订阅收藏夹"
+        } + if (count == null) " · 数量未确认" else " · $count 本",
         icon = when (collection.kind) {
             CollectionKind.MANUAL -> TsuyomiIcons.Folder
             CollectionKind.SMART -> TsuyomiIcons.SmartCollection

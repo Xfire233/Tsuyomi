@@ -32,6 +32,8 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.expand
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.layout.onSizeChanged
@@ -52,7 +54,7 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.navigation.NavGraphBuilder
 import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavHostController
-import androidx.navigation.compose.currentBackStackEntryAsState
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -95,49 +97,35 @@ internal fun SourceDisabledState(nav: NavHostController) {
         onAction = { nav.navigate(Routes.Browse) { launchSingleTop = true } })
 }
 
-/** One mounted Home's bounded query viewports; evict grid/native pairs and reject retired callbacks. */
-private class ModernSourceHomeAnchors(private val state: androidx.lifecycle.SavedStateHandle, private val context: String,
-    val nativeState: SaveableStateHolder) {
-    fun bind() {
-        if (state.get<String>("source.home.viewport.context") == context) return
-        state.get<ArrayList<String>>("source.home.viewport.queries").orEmpty().forEach { query ->
-            nativeState.removeState(state.remove<String>("source.home.native-presentation.$query") ?: query)
-        }
-        state.keys().filter { it.startsWith("source.home.anchor.") || it.startsWith("source.home.native-anchor.") ||
-            it.startsWith("source.home.native-presentation.") }
-            .forEach { state.remove<Any>(it) }
-        state["source.home.viewport.context"] = context
-        state["source.home.viewport.queries"] = arrayListOf<String>()
-    }
-    private fun current() = state.get<String>("source.home.viewport.context") == context
-    private fun retained(query: String) = current() && query in state.get<ArrayList<String>>("source.home.viewport.queries").orEmpty()
+/** Only the presentation is entry-scoped. Semantic positions follow committed source queries. */
+private class ModernSourceHomeAnchors(private val modern: ModernSourceController, val nativeState: SaveableStateHolder) {
+    private val generation = modern.homeCacheGeneration
+    private val owner = Any()
+    private val queries = modern.homeViewports
+    private fun current(query: String) = queries[query]?.takeIf { generation == modern.homeCacheGeneration }
+    private fun owned(query: String) = current(query)?.takeIf { it.owner === owner }
+
     fun retain(query: String, protected: Set<String>) {
-        if (!current()) return
-        val queries = state.get<ArrayList<String>>("source.home.viewport.queries").orEmpty().toMutableList()
-        queries.remove(query)
-        queries.add(query)
-        // A retained primary protects its paired grid/native anchors, never expands the hard budget.
-        while (queries.size > MODERN_SOURCE_HOME_CACHE_LIMIT) {
-            val evicted = queries.firstOrNull { it != query && it !in protected } ?: queries.first { it != query }
-            queries.remove(evicted)
-            state.remove<ArrayList<String>>("source.home.anchor.$evicted")
-            state.remove<String>("source.home.native-anchor.$evicted")
-            nativeState.removeState(state.remove<String>("source.home.native-presentation.$evicted") ?: evicted)
+        if (generation != modern.homeCacheGeneration) return
+        val viewport = queries.remove(query) ?: ModernSourceController.HomeViewport()
+        viewport.owner = owner
+        queries[query] = viewport
+        if (queries.size > MODERN_SOURCE_HOME_CACHE_LIMIT) {
+            val evicted = queries.keys.firstOrNull { it != query && it !in protected } ?: queries.keys.first { it != query }
+            queries.remove(evicted)?.nativePresentation?.let(nativeState::removeState)
         }
-        state["source.home.viewport.queries"] = ArrayList(queries)
     }
+    fun release(query: String) { owned(query)?.owner = null }
     fun retainNativePresentation(query: String, presentation: String) {
-        if (!retained(query)) return
-        val key = "source.home.native-presentation.$query"
-        val previous = state.get<String>(key)
-        if (previous == presentation) return
-        nativeState.removeState(previous ?: query)
-        state[key] = presentation
+        val viewport = owned(query) ?: return
+        if (viewport.nativePresentation == presentation) return
+        viewport.nativePresentation?.let(nativeState::removeState)
+        viewport.nativePresentation = presentation
     }
-    fun grid(query: String): ArrayList<String>? = if (retained(query)) state["source.home.anchor.$query"] else null
-    fun native(query: String): String? = if (retained(query)) state["source.home.native-anchor.$query"] else null
-    fun saveGrid(query: String, anchor: ArrayList<String>) { if (retained(query)) state["source.home.anchor.$query"] = anchor }
-    fun saveNative(query: String, anchor: String) { if (retained(query)) state["source.home.native-anchor.$query"] = anchor }
+    fun grid(query: String) = current(query)?.grid
+    fun native(query: String) = current(query)?.native
+    fun saveGrid(query: String, anchor: ModernSourceController.HomeGridAnchor) { owned(query)?.grid = anchor }
+    fun saveNative(query: String, anchor: String) { owned(query)?.native = anchor }
 }
 
 private fun modernSourceHomeQueryKey(packageInfo: VerifiedHxpPackage, selected: Map<String, String>): String =
@@ -158,24 +146,36 @@ internal fun ModernSourceHome(
     val scope = rememberCoroutineScope()
     val flow = owner.flow
     val modern = flow.modern
-    val currentEntry by nav.currentBackStackEntryAsState()
-    val renewalToken by entry.savedStateHandle.getStateFlow(NativeReadRenewalRetryKey, 0L).collectAsState()
-    val renewalPending = renewalToken > 0L
+    val foreground = nav.isCurrentSourceEntry(entry)
     ModernReadRecoveryLifetime(owner, entry)
+    // Append in the route scope remembered above: departure must release the cursor
+    // before scope disposal, independently of the page and RESUMED listener lifetimes.
+    DisposableEffect(entry, modern) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE) modern.leaveHomeViewport(entry.id)
+        }
+        entry.lifecycle.addObserver(observer)
+        onDispose {
+            entry.lifecycle.removeObserver(observer)
+            modern.leaveHomeViewport(entry.id)
+        }
+    }
     val readVerification = modern.readVerification("home", entry.id)
     LaunchedEffect(packageInfo, readVerification) {
         if (readVerification != null && !modern.verificationNavigationBlocked) owner.autoRenewNativeRead(packageInfo, readVerification,
             { modern.readVerification("home", entry.id) === readVerification }, modern::clearReadVerification, entry.id)
     }
-    NativeReadRenewalRetry(owner, entry, packageInfo) {
+    val renewalPending = rememberSourceEntryRenewal(owner, entry, packageInfo, foreground) {
         owner.beginExplicitNativeRead()
         modern.loadHome(selected = modern.home?.selectedFilters, recoveryOwnerId = entry.id)
     }
-    LaunchedEffect(packageInfo.packageSha256, owner.credentialGeneration, currentEntry?.id) {
-        if (currentEntry !== entry || nav.currentBackStackEntry !== entry || renewalPending) return@LaunchedEffect
-        if (owner.requiresExplicitNativeRead(packageInfo)) return@LaunchedEffect
+    val credential = owner.credentialGeneration
+    LaunchedEffect(entry, packageInfo, credential, foreground) {
+        fun current() = nav.currentBackStackEntry === entry && owner.credentialGeneration == credential &&
+            !owner.requiresExplicitNativeRead(packageInfo)
+        if (!foreground || renewalPending || !current()) return@LaunchedEffect
         if (flow.open(packageInfo) !in setOf(SourceSessionOpenResult.UNAVAILABLE, SourceSessionOpenResult.SUPERSEDED) &&
-            modern.home?.sourceId != packageInfo.manifest.sourceId.value) modern.loadHome(recoveryOwnerId = entry.id)
+            current() && modern.home?.sourceId != packageInfo.manifest.sourceId.value) modern.loadHome(recoveryOwnerId = entry.id)
     }
     val navigation = modern.homeNavigation?.takeIf { it.sourceId == packageInfo.manifest.sourceId.value }
     val currentNavigation by rememberUpdatedState(navigation)
@@ -198,17 +198,12 @@ internal fun ModernSourceHome(
     var nativeControlsHeight by remember(modern.homePrimary, modern.home?.selectedFilters) { mutableIntStateOf(0) }
     val collapseNativeFilters = { einkFiltersExpanded = false; expandedId = null }
     val density = LocalDensity.current
-    val nativeState = rememberSaveableStateHolder()
-    val anchors = remember(entry, packageInfo.packageSha256, packageInfo.effectiveGrantFingerprint, modern.homeCacheGeneration) {
-        ModernSourceHomeAnchors(entry.savedStateHandle,
-            "${packageInfo.packageSha256}:${packageInfo.effectiveGrantFingerprint}:${modern.homeCacheGeneration}", nativeState)
-    }
-    SideEffect { anchors.bind() }
-    val chrome = rememberTsuyomiEnterAlwaysChromeState {
+    val nativeState = key(modern.homeCacheGeneration) { rememberSaveableStateHolder() }
+    val anchors = remember(entry, modern, nativeState) { ModernSourceHomeAnchors(modern, nativeState) }
+    val chrome = rememberTsuyomiEnterAlwaysChromeState(modern.homeMenuPosition) {
         expandedId == null && !modern.working && modern.home != null &&
             pager.currentPage == pager.settledPage && pager.currentPageOffsetFraction == 0f
     }
-    LaunchedEffect(modern.homePrimary) { chrome.reveal() }
     LaunchedEffect(pager, modern.homePrimary) {
         snapshotFlow { pager.currentPageOffsetFraction != 0f || pager.currentPage != pager.settledPage }
             .collect { if (it) { expandedId = null; chrome.reveal() } }
@@ -311,13 +306,13 @@ internal fun ModernSourceHome(
             val panelOpen = if (eink) einkFiltersExpanded else expandedId != null
             val obscuredHeight = if (!panelOpen) 0 else panelHeight.takeIf { it > 0 } ?: Int.MAX_VALUE
             if (eink || values.isEmpty()) {
-                ModernSourceHomePage(owner, nav, packageInfo, entry, list, obscuredHeight, anchors,
+                ModernSourceHomePage(owner, nav, packageInfo, entry, list, obscuredHeight, anchors, scope,
                     { !panelOpen && !renewalPending }, collapseNativeFilters, { nativeControlsHeight = it })
             } else {
                 HorizontalPager(state = pager, flingBehavior = TsuyomiTextTabPagerDefaults.flingBehavior(pager),
                     key = { values[it] }, modifier = Modifier.fillMaxSize().testTag("source-home-pager")) { index ->
                     // Never relabel the mounted board as an adjacent/pending page. Activation admits its own cache.
-                    if (values[index] == modern.homePrimary) ModernSourceHomePage(owner, nav, packageInfo, entry, list, obscuredHeight, anchors,
+                    if (values[index] == modern.homePrimary) ModernSourceHomePage(owner, nav, packageInfo, entry, list, obscuredHeight, anchors, scope,
                         { !panelOpen && !renewalPending && !pager.isScrollInProgress && pager.currentPage == pager.settledPage &&
                             pager.currentPageOffsetFraction == 0f && values.getOrNull(pager.settledPage) == modern.homePrimary },
                         collapseNativeFilters, { nativeControlsHeight = it })
@@ -448,7 +443,7 @@ private fun SourceThreadMetadataV1.hasDisplayContent(): Boolean = authorReferenc
 @Composable
 private fun ModernSourceHomePage(owner: SourceRouteOwner, nav: NavHostController, packageInfo: VerifiedHxpPackage,
     entry: NavBackStackEntry, list: Boolean, obscuredHeight: Int, anchors: ModernSourceHomeAnchors,
-    isActive: () -> Boolean, onNativePageTurn: () -> Unit, onNativeControlsHeight: (Int) -> Unit) {
+    appendScope: CoroutineScope, isActive: () -> Boolean, onNativePageTurn: () -> Unit, onNativeControlsHeight: (Int) -> Unit) {
     val scope = rememberCoroutineScope()
     val flow = owner.flow
     val modern = flow.modern
@@ -470,10 +465,10 @@ private fun ModernSourceHomePage(owner: SourceRouteOwner, nav: NavHostController
     val queryKey = remember(packageInfo.packageSha256, page.selectedFilters) {
         modernSourceHomeQueryKey(packageInfo, page.selectedFilters)
     }
-    val protectedQueries = remember(page, modern.homePrimary, modern.homeCacheGeneration) {
-        modern.cachedHomeSelections().mapTo(hashSetOf()) { modernSourceHomeQueryKey(packageInfo, it) }
+    DisposableEffect(anchors, queryKey) {
+        anchors.retain(queryKey, modern.cachedHomeSelections().mapTo(hashSetOf()) { modernSourceHomeQueryKey(packageInfo, it) })
+        onDispose { anchors.release(queryKey) }
     }
-    SideEffect { anchors.retain(queryKey, protectedQueries) }
     val showTopStatus = !eink && ((modern.working && !modern.homeAppending) || (modern.failure != null && !modern.homeAppendFailure))
     val showBottomStatus = !eink && ((modern.working && modern.homeAppending) || (modern.failure != null && modern.homeAppendFailure))
     val itemKeys = remember(page, modern.working, modern.failure, modern.homeAppending, modern.homeAppendFailure, eink) {
@@ -494,7 +489,23 @@ private fun ModernSourceHomePage(owner: SourceRouteOwner, nav: NavHostController
     var catalogTop by remember { mutableFloatStateOf(0f) }
     BoxWithConstraints(Modifier.fillMaxSize().onGloballyPositioned { catalogTop = it.positionInRoot().y }) {
         val wide = maxWidth >= 600.dp
-        val grid = remember(queryKey) { LazyGridState() }
+        val density = LocalDensity.current
+        val ratio = if (list) null else org.tsuyomi.core.ui.components.currentCoverCardLayout().gridAspectRatio
+        val presentation = "$list:${constraints.maxWidth}:${density.density}:${density.fontScale}:$ratio"
+        fun savedAnchor() = anchors.grid(queryKey) ?: anchors.native(queryKey)?.let {
+            ModernSourceController.HomeGridAnchor(modernSourceHomeBookAnchor(it), 0, presentation, 0)
+        }
+        fun position(saved: ModernSourceController.HomeGridAnchor?): Pair<Int, Int> {
+            if (saved == null) return 0 to 0
+            val index = itemKeys.indexOf(saved.key)
+            if (index < 0) return saved.index.coerceAtMost(itemKeys.lastIndex) to 0
+            // Never let a pixel offset from a taller card scroll past the restored topic.
+            return index to if (saved.presentation == presentation) saved.offset else 0
+        }
+        val grid = remember(anchors, queryKey) {
+            val (index, offset) = position(savedAnchor())
+            LazyGridState(index, offset)
+        }
         var forwardInput by remember(grid) { mutableLongStateOf(0L) }
         val appendScroll = remember(grid) {
             object : NestedScrollConnection {
@@ -505,67 +516,51 @@ private fun ModernSourceHomePage(owner: SourceRouteOwner, nav: NavHostController
                 }
             }
         }
-        fun currentAnchor(mode: Boolean): ArrayList<String>? {
+        fun currentAnchor(mode: String): ModernSourceController.HomeGridAnchor? {
             val layout = grid.layoutInfo
             fun visible(item: LazyGridItemInfo): Boolean =
                 item.offset.y < layout.viewportEndOffset && item.offset.y + item.size.height > layout.viewportStartOffset
             val first = layout.visibleItemsInfo.firstOrNull(::visible) ?: return null
-            val retainedKey = anchors.grid(queryKey)?.getOrNull(0)
+            val retainedKey = anchors.grid(queryKey)?.key
             // Reflow may place earlier siblings beside the topic; keep that topic, not the row's left tile.
             val retained = layout.visibleItemsInfo.firstOrNull {
                 it.key == retainedKey && it.offset.y == first.offset.y && visible(it)
             } ?: first
             // Keep the chosen topic's own offset, including a leading gap before its row.
-            return arrayListOf(retained.key.toString(), (-retained.offset.y).toString(), mode.toString())
+            return ModernSourceController.HomeGridAnchor(retained.key.toString(), -retained.offset.y, mode, retained.index)
         }
-        val anchor = remember(queryKey, list, eink) {
-            val saved = anchors.grid(queryKey) ?: anchors.native(queryKey)?.let {
-                arrayListOf(modernSourceHomeBookAnchor(it), "0", list.toString())
+        val anchor = remember(grid, presentation, eink) {
+            // Only a mounted reflow has an old layout. Sample it before the new columns measure.
+            currentAnchor("") ?: savedAnchor()
+        }
+        // Let the first measure align a restored topic even in the last row. Keep only the
+        // measured shortfall below that row, never a scrollable blank viewport on append.
+        var bottom by remember(grid, presentation, eink) {
+            mutableStateOf(if (anchor == null) 96.dp else maxOf(96.dp, maxHeight))
+        }
+        DisposableEffect(grid, presentation, eink) {
+            if (!eink && grid.layoutInfo.totalItemsCount > 0) {
+                val (index, offset) = position(anchor)
+                grid.requestScrollToItem(index, offset)
             }
-            // Read the mounted old layout before the new columns can measure it.
-            currentAnchor(saved?.getOrNull(2)?.toBooleanStrictOrNull() ?: list) ?: saved
+            onDispose { if (!eink) currentAnchor(presentation)?.let { anchors.saveGrid(queryKey, it) } }
         }
-        val bottomPadding = remember(anchor, page.sections, maxHeight) {
-            val restoredKey = anchor?.firstOrNull()
-            val restoresBook = restoredKey != null && page.sections.any { section ->
-                section.items.any { "${section.id}:${it.summary.identity.remoteBookId}" == restoredKey }
-            }
-            // A real last row needs a viewport of trailing scroll range to stay at the top after reflow.
-            // An untouched catalog keeps its original bottom gutter; this allowance follows its anchor.
-            if (restoresBook) maxOf(96.dp, maxHeight) else 96.dp
-        }
-        var restoring by remember(queryKey, list, eink) { mutableStateOf(true) }
-        LaunchedEffect(grid, list, eink) {
+        LaunchedEffect(grid, presentation, eink) {
             if (eink) return@LaunchedEffect
-            anchor?.let { saved ->
-                val index = saved.firstOrNull()?.let(itemKeys::indexOf)?.takeIf { it >= 0 }
-                // A missing semantic item is not interchangeable with whichever item now has its old index.
-                val offset = if (index != null && saved.getOrNull(2) == list.toString()) {
-                    saved.getOrNull(1)?.toIntOrNull() ?: 0
-                } else 0 // Pixel offsets from a taller grid card must not skip the semantic list item.
-                grid.scrollToItem(index ?: 0, offset)
-            }
-            restoring = false
-        }
-        LaunchedEffect(grid, list, eink) {
-            snapshotFlow {
-                if (restoring) null else currentAnchor(list)
-            }.filterNotNull().distinctUntilChanged().collect { anchors.saveGrid(queryKey, it) }
-        }
-        DisposableEffect(grid, list, eink) {
-            onDispose { if (!restoring) currentAnchor(list)?.let { anchors.saveGrid(queryKey, it) } }
+            snapshotFlow { currentAnchor(presentation) }.filterNotNull().distinctUntilChanged()
+                .collect { anchors.saveGrid(queryKey, it) }
         }
         val activeNow by rememberUpdatedState(isActive)
         val pageNow by rememberUpdatedState(page)
         val keysNow by rememberUpdatedState(itemKeys)
-        LaunchedEffect(grid, list, eink, owner, entry) {
+        LaunchedEffect(grid, eink, owner, entry) {
             if (eink) return@LaunchedEffect
-            var pendingPage: SourceHomePageV2? = null
             entry.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                var pendingPage: SourceHomePageV2? = null
                 var previousPosition: Pair<Int, Int>? = null
                 var previousInput = forwardInput
                 snapshotFlow {
-                    Triple(grid.layoutInfo, forwardInput, !restoring && activeNow() &&
+                    Triple(grid.layoutInfo, forwardInput, activeNow() &&
                         nav.currentBackStackEntry === entry && !owner.requiresExplicitNativeRead(packageInfo) &&
                         !modern.working && modern.failure == null)
                 }.collect { (layout, input, ready) ->
@@ -589,7 +584,7 @@ private fun ModernSourceHomePage(owner: SourceRouteOwner, nav: NavHostController
                     val cursor = expected.nextCursor
                     if (!(advanced || forward) || !nearEnd || expected.complete || cursor == null || expected === pendingPage) return@collect
                     pendingPage = expected
-                    launch {
+                    appendScope.launch {
                         try {
                             if (activeNow() && nav.currentBackStackEntry === entry &&
                                 entry.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && !owner.requiresExplicitNativeRead(packageInfo))
@@ -609,14 +604,21 @@ private fun ModernSourceHomePage(owner: SourceRouteOwner, nav: NavHostController
                 ModernSourceStatus(modern)
                 if (modern.failure != null && !modern.working) {
                     val loginRequired = modern.failure in setOf("login-required", "session-expired", "verification-required")
+                    val retryAppend = modern.homeAppendFailure
                     TsuyomiButton(stringResource(if (loginRequired) R.string.title_verification
-                        else if (modern.homeAppendFailure) org.tsuyomi.core.ui.R.string.coreui_retry else R.string.modern_source_refresh),
+                        else if (retryAppend) org.tsuyomi.core.ui.R.string.coreui_retry else R.string.modern_source_refresh),
                         onClick = {
                             if (loginRequired) owner.navigateToModernReadVerification("home")
-                            else { owner.beginExplicitNativeRead(); if (modern.homeAppendFailure) flow.retryFailedVisibleCovers(); scope.launch {
-                                val target = if (modern.homeAppendFailure) page.selectedFilters else modern.homeFailedFilterSelections ?: page.selectedFilters
-                                modern.loadHome(append = modern.homeAppendFailure, selected = target, recoveryOwnerId = entry.id)
-                            } }
+                            else appendScope.launch {
+                                if (modern.home !== page || nav.currentBackStackEntry !== entry ||
+                                    entry.lifecycle.currentState != Lifecycle.State.RESUMED || modern.working ||
+                                    modern.failure == null || retryAppend != modern.homeAppendFailure) return@launch
+                                owner.beginExplicitNativeRead()
+                                if (retryAppend) {
+                                    flow.retryFailedVisibleCovers()
+                                    modern.appendHomeIfCurrent(page, entry.id, retry = true)
+                                } else modern.loadHome(selected = modern.homeFailedFilterSelections ?: page.selectedFilters, recoveryOwnerId = entry.id)
+                            }
                         }, style = TsuyomiButtonStyle.TEXT)
                 }
             }
@@ -652,7 +654,10 @@ private fun ModernSourceHomePage(owner: SourceRouteOwner, nav: NavHostController
                         val feature = page.features.single { "feature:${it.id}" == itemKey }
                         TsuyomiNavigationCard(feature.title, supportingText = null, onClick = {
                             owner.beginExplicitNativeRead()
-                            scope.launch { modern.loadHome(selected = feature.selectedFilters, recoveryOwnerId = entry.id) }
+                            scope.launch {
+                                if (modern.home === page && nav.currentBackStackEntry === entry)
+                                    modern.loadHome(selected = feature.selectedFilters, recoveryOwnerId = entry.id)
+                            }
                         })
                     }
                     itemKey == "tags" -> if (LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK) {
@@ -671,7 +676,10 @@ private fun ModernSourceHomePage(owner: SourceRouteOwner, nav: NavHostController
                         Modifier.fillMaxWidth().heightIn(max = LocalTsuyomiPagerMaxContentHeight.current ?: this@BoxWithConstraints.maxHeight))
                     itemKey == "next" -> TsuyomiButton(stringResource(R.string.modern_source_next), onClick = {
                         onNativePageTurn()
-                        owner.beginExplicitNativeRead(); scope.launch { modern.loadHome(append = true, recoveryOwnerId = entry.id) }
+                        owner.beginExplicitNativeRead(); appendScope.launch {
+                            if (nav.currentBackStackEntry === entry && entry.lifecycle.currentState == Lifecycle.State.RESUMED)
+                                modern.appendHomeIfCurrent(page, entry.id)
+                        }
                     }, enabled = !modern.working && modern.failure == null)
                 }
             }
@@ -704,7 +712,7 @@ private fun ModernSourceHomePage(owner: SourceRouteOwner, nav: NavHostController
             SideEffect { anchors.retainNativePresentation(queryKey, presentation) }
             anchors.nativeState.SaveableStateProvider(presentation) {
                 key(queryKey, list, columns) {
-                    val saved = anchors.native(queryKey) ?: anchors.grid(queryKey)?.firstOrNull()
+                    val saved = anchors.native(queryKey) ?: anchors.grid(queryKey)?.key
                     val book = saved?.let(::modernSourceHomeBookAnchor)
                     val metadata = saved != null && saved != book
                     val initialAnchor = rows.firstOrNull { book != null && it.metadata == metadata && book in it.keys }?.key
@@ -713,7 +721,7 @@ private fun ModernSourceHomePage(owner: SourceRouteOwner, nav: NavHostController
                     fun saveRow(key: String) {
                         val row = rows.firstOrNull { it.key == key } ?: return
                         val retainedBook = anchors.native(queryKey)?.let(::modernSourceHomeBookAnchor)
-                            ?: anchors.grid(queryKey)?.firstOrNull()
+                            ?: anchors.grid(queryKey)?.key
                         // A regrouped row may start before the semantic topic; its restoration echo must not replace that topic.
                         val topic = retainedBook?.takeIf { it in row.keys } ?: row.keys.first()
                         anchors.saveNative(queryKey, if (row.metadata) modernSourceHomeMetadataAnchor(topic) else topic)
@@ -755,8 +763,22 @@ private fun ModernSourceHomePage(owner: SourceRouteOwner, nav: NavHostController
             }
             LazyVerticalGrid(
                 columns = if (list) GridCells.Fixed(1) else if (wide) GridCells.Adaptive(150.dp) else GridCells.Fixed(3),
-                state = grid, modifier = Modifier.fillMaxWidth().weight(1f).nestedScroll(appendScroll).testTag("source-home-v2"),
-                contentPadding = PaddingValues(16.dp, 4.dp, 16.dp, bottomPadding),
+                state = grid, modifier = Modifier.fillMaxWidth().weight(1f).nestedScroll(appendScroll)
+                    .testTag("source-home-v2").onGloballyPositioned {
+                        if (bottom > 96.dp) {
+                            val layout = grid.layoutInfo
+                            // A transient load/retry footer is not another row of topics. Only actual
+                            // content can consume the extra room, including a short appended page.
+                            val last = itemKeys.lastIndex - if (showBottomStatus) 1 else 0
+                            val items = layout.visibleItemsInfo
+                            val gap = if (last >= 0 && items.any { it.index == last }) {
+                                val end = items.maxOf { if (it.index > last) 0 else it.offset.y + it.size.height }
+                                layout.viewportEndOffset - end
+                            } else 0
+                            bottom = with(density) { gap.toDp() }.coerceIn(96.dp, bottom)
+                        }
+                    },
+                contentPadding = PaddingValues(16.dp, 4.dp, 16.dp, bottom),
                 horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 items(itemKeys, key = { it }, span = { GridItemSpan(if (it in books) 1 else maxLineSpan) }) { content(it, false) }
@@ -919,11 +941,29 @@ internal fun NavGraphBuilder.modernAccountRoutes(owner: SourceRouteOwner, nav: N
         Scaffold(topBar = { TsuyomiTopBar(stringResource(R.string.modern_source_history), onNavigateUp = { nav.navigateUp() },
             actions = listOf(TsuyomiTopBarAction(TsuyomiIcons.Refresh, stringResource(R.string.modern_source_refresh), { owner.beginExplicitNativeRead(); scope.launch { modern.pullHistory(recoveryOwnerId = entry.id) } }))) }) { padding ->
             Column(Modifier.fillMaxSize().padding(padding)) {
-                ModernSourceStatus(modern, historyFailure, receipt = historyImportResult?.let {
+                val receipt = historyImportResult?.let {
                     stringResource(R.string.modern_source_imported_count, it.importedCount, it.preservedCount, it.notListedCount)
-                })
-                CookieMetadataRecovery(owner)
-                modern.historyObservedAt?.let { Text(stringResource(R.string.modern_source_observed_at, formatModernLocalTimestamp(it)), Modifier.padding(16.dp)) }
+                }
+                val observed = modern.historyObservedAt?.let { stringResource(R.string.modern_source_observed_at, formatModernLocalTimestamp(it)) }
+                if (modern.history.isEmpty()) {
+                    ModernSourceStatus(modern, historyFailure, receipt)
+                    CookieMetadataRecovery(owner)
+                    observed?.let { Text(it, Modifier.padding(16.dp)) }
+                } else {
+                    // Reuse the sync line instead of inserting a banner above the user's tap target.
+                    val status = when {
+                        modern.working -> stringResource(R.string.modern_source_loading)
+                        historyFailure != null -> modernFailureMessage(historyFailure)
+                        else -> receipt ?: observed.orEmpty()
+                    }
+                    val style = MaterialTheme.typography.bodyMedium
+                    val height = with(LocalDensity.current) { style.lineHeight.toDp() * 2 }
+                    Text(status, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)
+                        .height(height).verticalScroll(key(status) { rememberScrollState() })
+                        .semantics { liveRegion = LiveRegionMode.Polite }.testTag("modern-source-status"),
+                        style = style, color = if (historyFailure != null && !modern.working) MaterialTheme.colorScheme.error
+                            else MaterialTheme.colorScheme.onSurface)
+                }
                 TsuyomiButton(stringResource(R.string.modern_source_import_missing), onClick = { scope.launch {
                     modern.importHistory(onCommittedLocalChange = owner::notifyLibraryChanged)
                 } }, enabled = modern.history.isNotEmpty() && !modern.working)
@@ -940,8 +980,14 @@ internal fun NavGraphBuilder.modernAccountRoutes(owner: SourceRouteOwner, nav: N
                             HistoryImportOutcome.NOT_LISTED -> stringResource(R.string.modern_source_history_not_listed)
                             null -> null
                         }
-                        outcomeText?.let { Text(it, Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                            style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                        // Retiring a receipt during refresh must not move the next book under a tap.
+                        val outcomeStyle = MaterialTheme.typography.bodyMedium
+                        Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp)
+                            .height(with(LocalDensity.current) { outcomeStyle.lineHeight.toDp() * 2 })) {
+                            if (outcomeText != null) Text(outcomeText,
+                                Modifier.verticalScroll(key(outcomeText) { rememberScrollState() }),
+                                style = outcomeStyle, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
                         TsuyomiButton(stringResource(R.string.modern_source_adopt_chapter), onClick = { scope.launch {
                             modern.importHistory(
                                 adopt = item.summary.identity,
@@ -951,6 +997,7 @@ internal fun NavGraphBuilder.modernAccountRoutes(owner: SourceRouteOwner, nav: N
                         } }, enabled = !modern.working, style = TsuyomiButtonStyle.TEXT)
                     }
                 }
+                if (modern.history.isNotEmpty()) CookieMetadataRecovery(owner)
             }
         }
         modern.pendingHistoryAdoptConfirmation?.let { item ->
@@ -986,32 +1033,34 @@ internal fun ModernSourceMirror(owner: SourceRouteOwner, nav: NavHostController,
     val scope = rememberCoroutineScope()
     val modern = owner.flow.modern
     val pullDisabled = mirrorDisabledReason(owner, packageInfo.manifest.sourceId.value)
-    val renewalToken by entry.savedStateHandle.getStateFlow(NativeReadRenewalRetryKey, 0L).collectAsState()
-    val renewalPending = renewalToken > 0L
     ModernReadRecoveryLifetime(owner, entry)
     val readVerification = modern.readVerification("favorites", entry.id)
     LaunchedEffect(packageInfo, readVerification, pullDisabled) {
         if (pullDisabled == null && readVerification != null && !modern.verificationNavigationBlocked) owner.autoRenewNativeRead(packageInfo, readVerification,
             { modern.readVerification("favorites", entry.id) === readVerification }, modern::clearReadVerification, entry.id)
     }
-    NativeReadRenewalRetry(owner, entry, packageInfo) {
+    val foreground = nav.isCurrentSourceEntry(entry)
+    val renewalPending = rememberSourceEntryRenewal(owner, entry, packageInfo, foreground) {
         // Only the bound list retry may resume a pull. The fallback is a Room-only restore.
         modern.restoreFavorites()
     }
-    var selected by remember(packageInfo.packageSha256, owner.credentialGeneration, handoverGeneration, modern.authorityGeneration) { mutableStateOf(emptySet<String>()) }
+    var selection by remember(packageInfo.packageSha256, owner.credentialGeneration, handoverGeneration, modern.authorityGeneration) { mutableStateOf(emptySet<String>()) }
     var removeBook by remember(packageInfo.packageSha256, owner.credentialGeneration, handoverGeneration, modern.authorityGeneration) { mutableStateOf<SourceBookSummary?>(null) }
     var removeLease by remember(packageInfo.packageSha256, owner.credentialGeneration, handoverGeneration, modern.authorityGeneration) {
         mutableStateOf<org.tsuyomi.source.extensionmanager.SourceFavoriteWriteLease?>(null)
     }
-    val currentMirrorEntry by nav.currentBackStackEntryAsState()
-    LaunchedEffect(packageInfo, owner.credentialGeneration, handoverGeneration, currentMirrorEntry === entry, renewalPending) {
-        if (currentMirrorEntry !== entry || renewalPending) return@LaunchedEffect
-        if (owner.flow.open(packageInfo) !in setOf(SourceSessionOpenResult.UNAVAILABLE, SourceSessionOpenResult.SUPERSEDED)) {
+    val credential = owner.credentialGeneration
+    LaunchedEffect(entry, packageInfo, credential, handoverGeneration, foreground, pullDisabled) {
+        fun current() = nav.currentBackStackEntry === entry && owner.credentialGeneration == credential
+        if (!foreground || renewalPending || !current()) return@LaunchedEffect
+        if (owner.flow.open(packageInfo) !in setOf(SourceSessionOpenResult.UNAVAILABLE, SourceSessionOpenResult.SUPERSEDED) && current()) {
             modern.restoreFavorites()
+            if (!current()) return@LaunchedEffect
             val hasRetainedCache = modern.favorites.isNotEmpty() || modern.favoritesKnownEmpty || modern.favoritesObservedAt != null
             if (hasRetainedCache && pullDisabled == null && handoverGeneration != null &&
                 !owner.requiresExplicitNativeRead(packageInfo) &&
-                modern.shouldAutoRefreshFavorites(packageInfo)
+                modern.shouldAutoRefreshFavorites(packageInfo) && current() &&
+                SourceGatewayFactory.ownerGeneration(owner.flow.applicationContext, packageInfo) == handoverGeneration
             ) {
                 val before = modern.localPublicationGeneration
                 modern.pullFavorites(recoveryOwnerId = entry.id, manual = false) { nav.currentBackStackEntry === entry }
@@ -1026,7 +1075,11 @@ internal fun ModernSourceMirror(owner: SourceRouteOwner, nav: NavHostController,
             it.effectiveGrantFingerprint == packageInfo.effectiveGrantFingerprint
     } == true
     val books = if (bound) modern.favorites else emptyList()
-    fun mounted() = books === modern.favorites
+    fun mounted() = bound && books === modern.favorites
+    val selected = if (selection.isEmpty()) selection else remember(books, selection) { selection.retainedMirrorIds(books) }
+    if (selected !== selection) SideEffect { selection = selected }
+    val confirmation = removeBook?.takeIf { it in books }
+    if (removeBook != null && confirmation == null) SideEffect { removeBook = null; removeLease = null }
     val preview = owner.cookieReadPreviewDisplay(entry.id)?.takeIf { pullDisabled == null }
     if (preview != null && books.isEmpty()) {
         CookieReadPreviewList(preview, stringResource(R.string.title_remote_library), nav,
@@ -1036,7 +1089,6 @@ internal fun ModernSourceMirror(owner: SourceRouteOwner, nav: NavHostController,
             } }, onKeep = { book -> owner.keepFavoritePreviewBook(entry.id, preview, book) })
         return
     }
-    val selectedBook = books.singleOrNull { remoteLibrarySelectionId(it) in selected }
     val metadataChanged = if (bound) modern.favoriteMetadataChanged else emptySet()
     val artwork = remember(packageInfo, owner.credentialGeneration, handoverGeneration, owner.flow.mediaRetirement) { FavoriteMirrorArtwork() }
     var statusNotice by remember(packageInfo, owner.credentialGeneration, handoverGeneration) { mutableStateOf<String?>(null) }
@@ -1054,8 +1106,8 @@ internal fun ModernSourceMirror(owner: SourceRouteOwner, nav: NavHostController,
         bound && modern.favoritesKnownEmpty -> RemoteLibraryViewState.EMPTY
         else -> RemoteLibraryViewState.IDLE
     }
-    BackHandler(enabled = currentMirrorEntry?.id == entry.id && selected.isNotEmpty()) {
-        selected = emptySet()
+    BackHandler(enabled = foreground && selected.isNotEmpty()) {
+        selection = emptySet()
     }
     RemoteLibraryScreen(sourceId = packageInfo.manifest.sourceId.value, sourceName = packageInfo.manifest.displayName,
         books = books, selectedIds = selected, state = state,
@@ -1076,11 +1128,21 @@ internal fun ModernSourceMirror(owner: SourceRouteOwner, nav: NavHostController,
             modern.pullFavorites(recoveryOwnerId = entry.id) { nav.currentBackStackEntry === entry }
             if (modern.localPublicationGeneration != before && modern.canNotifyLocalPublication(packageInfo.manifest.sourceId.value)) owner.notifyLibraryChanged()
         } }),
-        onToggleSelection = { book -> val id = remoteLibrarySelectionId(book); selected = if (id in selected) selected - id else selected + id },
-        onClearSelection = { selected = emptySet() }, onRequestCopy = if (!modern.canCopyFavoriteShelf()) null else ({ scope.launch {
+        onToggleSelection = { book ->
+            val id = remoteLibrarySelectionId(book)
+            selection = if (id in selection) selection - id else selection + id
+        },
+        onClearSelection = { selection = emptySet() }, onRequestCopy = if (!modern.canCopyFavoriteShelf()) null else ({ scope.launch(Dispatchers.Main.immediate) {
+            if (nav.currentBackStackEntry !== entry || !mounted() || selection != selected) return@launch
+            val payload = books.mapNotNullTo(linkedSetOf()) { book ->
+                book.identity.takeIf { selected.isEmpty() || remoteLibrarySelectionId(book) in selected }
+            }
+            if (payload.isEmpty() || selected.isNotEmpty() && payload.size != selected.size) return@launch
             val before = modern.localPublicationGeneration
-            modern.copyFavorites(books.filter { selected.isEmpty() || remoteLibrarySelectionId(it) in selected }.mapTo(linkedSetOf()) { it.identity })
-            selected = emptySet()
+            modern.copyFavorites(payload) {
+                if (selection !== selected) throw org.tsuyomi.source.extensionmanager.SourceProjectionException(SourceFailureCodeV1.CANCELLED)
+            }
+            if (selection === selected) selection = emptySet()
             if (modern.localPublicationGeneration != before && modern.canNotifyLocalPublication(packageInfo.manifest.sourceId.value)) owner.notifyLibraryChanged()
         } }), onOpenVerification = {
             if (handoverGeneration == null) owner.navigateToVerificationFor(packageInfo)
@@ -1098,13 +1160,13 @@ internal fun ModernSourceMirror(owner: SourceRouteOwner, nav: NavHostController,
             statusNotice = resources.getString(R.string.source_mirror_updates_enqueued, packageInfo.manifest.displayName)
         }),
         coverState = { book -> artwork.coverState(owner.flow, book, packageInfo, nav, entry,
-            foreground = currentMirrorEntry === entry, resolveMissing = canRefreshBooks && !modern.working && deviceOnline,
+            foreground = foreground, resolveMissing = canRefreshBooks && !modern.working && deviceOnline,
             mounted = ::mounted) },
         websiteRemovalAvailable = modern.favoritesCompleteForDisplay && modern.favoriteWriteUnavailableReason(packageInfo, false) == null,
         unresolvedBookOperations = modern.unresolvedFavoriteOperations,
-        removeConfirmationBook = removeBook.takeIf { modern.favoritesCompleteForDisplay },
+        removeConfirmationBook = confirmation?.takeIf { modern.favoritesCompleteForDisplay },
         onRequestRemoveBook = { book ->
-            if (!mounted() || !modern.favoritesCompleteForDisplay) return@RemoteLibraryScreen
+            if (!mounted() || !modern.favoritesCompleteForDisplay || selection.singleOrNull() != remoteLibrarySelectionId(book)) return@RemoteLibraryScreen
             val options = owner.installer.sourcePolicies[book.identity.sourceId]
             removeLease = options?.let { modern.captureFavoriteAction(packageInfo, book, false, it) }
             removeBook = book.takeIf { removeLease != null }
@@ -1119,7 +1181,7 @@ internal fun ModernSourceMirror(owner: SourceRouteOwner, nav: NavHostController,
                 val before = modern.localPublicationGeneration
                 val result = modern.setFavorite(book, false, lease, ::current)
                 if (modern.localPublicationGeneration != before && modern.canNotifyLocalPublication(book.identity.sourceId)) {
-                    if (result == RemoteMutationUiResult.Confirmed) selected = selected - remoteLibrarySelectionId(book)
+                    if (result == RemoteMutationUiResult.Confirmed) selection = selection - remoteLibrarySelectionId(book)
                     owner.notifyLibraryChanged()
                 }
             }
@@ -1205,12 +1267,8 @@ internal fun cookieRecoveryLabel(owner: SourceRouteOwner): Int = when {
 
 /** Returns whether Detail was actually opened for [book]. */
 private suspend fun openModernBook(owner: SourceRouteOwner, nav: NavHostController, book: SourceBookSummary, packageInfo: VerifiedHxpPackage): Boolean {
-    if (owner.flow.open(packageInfo) in setOf(SourceSessionOpenResult.UNAVAILABLE, SourceSessionOpenResult.SUPERSEDED)) return false
-    owner.flow.prepareBook(book)
-    nav.navigateToBookRoute(Routes.Detail)
-    nav.currentBackStackEntry?.savedStateHandle?.set(DetailSourceIdKey, book.identity.sourceId)
-    nav.currentBackStackEntry?.savedStateHandle?.set(DetailPackageShaKey, packageInfo.packageSha256)
-    return true
+    val origin = nav.currentBackStackEntry ?: return false
+    return owner.openHomeBook(packageInfo, book, origin)
 }
 
 @Composable

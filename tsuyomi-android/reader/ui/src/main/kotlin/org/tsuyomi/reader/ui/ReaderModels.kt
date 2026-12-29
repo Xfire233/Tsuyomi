@@ -8,40 +8,12 @@ import androidx.compose.runtime.Immutable
 import kotlin.math.roundToInt
 import org.tsuyomi.core.ui.components.TsuyomiReaderThemePalette
 import org.tsuyomi.core.ui.components.readerThemePaletteFor
-import org.tsuyomi.shared.sourcecontract.ReaderDocument
-import org.tsuyomi.shared.sourcecontract.canonicalAnchorText
+import org.tsuyomi.reader.engine.ReaderDocumentSession
 
 /** Chapter-local canonical characters; presentation headers, avatars and signatures have no weight. */
-internal class ReaderScrollPositions(document: ReaderDocument) {
-    private val starts = LongArray(document.blocks.size + 1)
-
-    init {
-        document.blocks.forEachIndexed { index, block ->
-            val text = block.canonicalAnchorText()
-            starts[index + 1] = starts[index] + text.codePointCount(0, text.length)
-        }
-    }
-
-    fun target(progress: Int): Pair<Int, Int> {
-        if (starts.last() == 0L) {
-            return ((starts.lastIndex - 1) * (progress.coerceIn(0, 100) / 100.0)).roundToInt() to 0
-        }
-        val offset = (starts.last() * (progress.coerceIn(0, 100) / 100.0)).toLong()
-        var low = 0
-        var high = starts.lastIndex - 1
-        while (low < high) {
-            val middle = (low + high + 1) / 2
-            if (starts[middle] <= offset) low = middle else high = middle - 1
-        }
-        return low to (offset - starts[low]).toInt()
-    }
-
-    fun fraction(blockIndex: Int, codePointOffset: Int): Double {
-        val root = blockIndex.coerceIn(0, starts.lastIndex - 1)
-        if (starts.last() == 0L) return if (starts.lastIndex == 1) 0.0 else root.toDouble() / (starts.lastIndex - 1)
-        val offset = starts[root] + codePointOffset.toLong().coerceIn(0, starts[root + 1] - starts[root])
-        return offset.toDouble() / starts.last()
-    }
+internal class ReaderScrollPositions(private val session: ReaderDocumentSession) {
+    fun target(progress: Int) = session.chapterTarget(progress)
+    fun fraction(blockIndex: Int, codePointOffset: Int) = session.chapterFraction(blockIndex, codePointOffset)
 
     fun position(blockIndex: Int, codePointOffset: Int): ReaderPosition {
         val progress = (fraction(blockIndex, codePointOffset) * 100).roundToInt()
@@ -67,14 +39,6 @@ data class ReaderPosition(
     val selectablePageCount: Int
         get() = ((pageCount.coerceAtLeast(1) - 1) / pageStep.coerceAtLeast(1)) + 1
 
-    val seekProgress: Int
-        get() {
-            val stopCount = selectablePageCount
-            if (stopCount == 1) return 0
-            val stopIndex = ((page - 1) / pageStep.coerceAtLeast(1)).coerceIn(0, stopCount - 1)
-            return (stopIndex * 100f / (stopCount - 1)).roundToInt()
-        }
-
     fun adjacentPage(direction: Int): ReaderPosition? {
         if (direction == 0 || pageCount <= 1) return null
         val rawIndex = (page - 1) + if (direction < 0) -pageStep else pageStep
@@ -94,17 +58,6 @@ data class ReaderPosition(
             }
             return fromPageIndex(index, safeCount, pageStep)
         }
-        fun fromSeekProgress(progress: Int, pageCount: Int, pageStep: Int = 1): ReaderPosition {
-            val safeCount = pageCount.coerceAtLeast(1)
-            val safeStep = pageStep.coerceAtLeast(1)
-            val stopCount = ((safeCount - 1) / safeStep) + 1
-            val stopIndex = if (stopCount == 1) 0 else {
-                (progress.coerceIn(0, 100) / 100f * (stopCount - 1)).roundToInt()
-            }
-            return fromPageIndex(stopIndex * safeStep, safeCount, safeStep)
-        }
-
-
         fun fromPageIndex(index: Int, pageCount: Int, pageStep: Int = 1): ReaderPosition {
             val safeCount = pageCount.coerceAtLeast(1)
             val safeIndex = index.coerceIn(0, safeCount - 1)

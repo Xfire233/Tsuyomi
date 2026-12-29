@@ -14,6 +14,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -32,8 +33,11 @@ import org.tsuyomi.core.ui.components.TsuyomiMeasuredTextPager
 import org.tsuyomi.core.ui.components.TsuyomiStateKind
 import org.tsuyomi.core.ui.components.TsuyomiTopBar
 import org.tsuyomi.core.ui.theme.TsuyomiSpacing
+import org.tsuyomi.reader.ui.ReaderImageStore
 import org.tsuyomi.reader.ui.ReaderSurface
 import org.tsuyomi.shared.sourcecontract.ReaderNavigationCountUnit
+import org.tsuyomi.reader.engine.ForumFailureKind
+import org.tsuyomi.reader.engine.ForumImageFailure
 import org.tsuyomi.reader.engine.ReaderAdjacentNavigation
 import org.tsuyomi.reader.ui.rememberReaderAuxiliarySheetState
 import org.tsuyomi.reader.ui.rememberReaderReturnAnchorState
@@ -52,7 +56,12 @@ suspend fun precomputeReaderLayoutItems(
     document: ReaderDocument,
     showPostHeaders: Boolean = true,
     postPresentation: List<org.tsuyomi.shared.sourcecontract.ForumPostPresentation> = emptyList(),
-) = org.tsuyomi.reader.ui.precomputeReaderLayoutItems(context, document, showPostHeaders, postPresentation)
+    replyPostIds: Set<String>? = null,
+) = org.tsuyomi.reader.ui.precomputeReaderLayoutItems(context, document, showPostHeaders, postPresentation, replyPostIds)
+
+suspend fun prepareReaderLanding(context: android.content.Context, target: org.tsuyomi.reader.engine.ForumReaderController.AdjacentLanding) =
+    org.tsuyomi.reader.ui.prepareReaderLanding(context, target.document, target.locator, target.showHeaders,
+        target.presentation, target.replyIds)
 
 @Composable
 fun ReaderScreen(
@@ -75,11 +84,12 @@ fun ReaderScreen(
     onSelectContent: (ReaderNavigationTarget) -> Unit,
     onNavigateLink: (org.tsuyomi.shared.sourcecontract.ReaderLinkTarget) -> Unit,
     onNavigateUp: () -> Unit,
-    imageStates: Map<String, CoverUiState>,
     onImageVisible: (ReaderBlock.Image) -> Unit,
     onRetryImage: (ReaderBlock.Image) -> Unit,
     onLocatorChanged: (ReaderLocator, LocatorPrecision) -> Unit,
     modifier: Modifier = Modifier,
+    imageStates: Map<String, CoverUiState> = emptyMap(),
+    imageStore: ReaderImageStore? = null,
     navigationCountUnit: ReaderNavigationCountUnit = ReaderNavigationCountUnit.CHAPTER,
     onChapterCompleted: (String) -> Unit = {},
     preferences: PortableReaderPreferences = PortableReaderPreferences(
@@ -110,22 +120,44 @@ fun ReaderScreen(
     onMountedLocator: ((ReaderLocator, LocatorPrecision) -> Unit)? = null,
     contentPositionLabel: ((ReaderLocator) -> String?)? = null,
     onRefresh: (() -> Unit)? = null,
+    onCancelAdjacent: (() -> Unit)? = null,
+    chapterLoadInFlight: Boolean = false,
 ) {
     val auxiliarySheetState = rememberReaderAuxiliarySheetState(bookIdentity)
     val returnAnchorState = rememberReaderReturnAnchorState(bookIdentity)
     require(forum == null || forum.state.lease.book == bookIdentity && forum.state.document == document) {
         "Forum binding must name the mounted Reader book/document"
     }
-    LaunchedEffect(failure) {
-        if (failure != null) returnAnchorState.navigationFailed()
+    val currentForum = rememberUpdatedState(forum?.state)
+    val turnTicket = forum?.state?.takeIf { !it.retired && it.failure != null }?.adjacentTicket
+    val turnFailure = forum?.state?.failure.takeIf { turnTicket != null }
+    val attempt = forum?.state?.generation.takeIf { turnFailure != null }
+    // Freeze this failure's handoff before navigationFailed retires the command and its dependents.
+    val retryAdjacent = remember(returnAnchorState, document, restorationGeneration, failure, attempt) {
+        if (document == null || failure == null && turnFailure == null) null
+        else if (forum == null) returnAnchorState.captureAdjacentRetry()
+        else forum.state.adjacentTicket?.let { ticket ->
+            returnAnchorState.captureAdjacentRetry {
+                val mounted = currentForum.value
+                mounted != null && mounted.failure == null && mounted.adjacentTicket === ticket &&
+                    mounted.documentGeneration != restorationGeneration
+            }
+        }
     }
-    val physicalSectionTitle = stringResource(R.string.reader_forum_physical_directory)
-    val ownerSectionTitle = stringResource(R.string.reader_forum_owner_directory)
-    val forumNavigationTargets = remember(forum?.state?.retired, forum?.state?.catalogueEnabled,
-        forum?.state?.navigation?.catalogueEntries, forum?.state?.acceptedCatalogue?.entries,
-        forum?.state?.storyBoundary?.lease?.threadId, forum?.state?.capabilities?.repliesMode,
-        physicalSectionTitle, ownerSectionTitle) {
-        forum?.navigationTargets(physicalSectionTitle, ownerSectionTitle)
+    if (failure != null || forum?.state?.failure != null || forum?.state?.retired == true) {
+        LaunchedEffect(failure, forum?.state?.failure, forum?.state?.retired, attempt) {
+            returnAnchorState.navigationFailed()
+        }
+    }
+    val forumNavigationTargets = forum?.let { binding ->
+        val physicalSectionTitle = stringResource(R.string.reader_forum_physical_directory)
+        val ownerSectionTitle = stringResource(R.string.reader_forum_owner_directory)
+        val state = binding.state
+        remember(state.retired, state.catalogueEnabled, state.navigation?.catalogueEntries,
+            state.acceptedCatalogue?.entries, state.storyBoundary?.lease?.threadId, state.capabilities.repliesMode,
+            physicalSectionTitle, ownerSectionTitle) {
+            binding.navigationTargets(physicalSectionTitle, ownerSectionTitle)
+        }
     }
     val chapterLoading = loading || forum?.state?.loading == true
     when {
@@ -162,9 +194,13 @@ fun ReaderScreen(
             onNavigateLink = onNavigateLink,
             onSelectContent = { target -> if (forum != null) forum.select(target) else onSelectContent(target) },
             onSelectAdjacentContent = onSelectAdjacentContent,
-            chapterNavigationEnabled = !chapterLoading && failure == null && forum?.state?.retired != true,
+            chapterNavigationEnabled = !chapterLoadInFlight && !chapterLoading && failure == null &&
+                forum?.state?.failure == null && forum?.state?.retired != true,
+            onCancelAdjacent = forum?.let { binding -> { binding.onAction(ForumReaderAction.Cancel) } } ?: onCancelAdjacent,
             directoryControls = if (forum != null) ({ dismissDirectory -> ForumReaderDirectoryControls(forum, dismissDirectory) }) else null,
-            showPostHeaders = forum?.state?.let { it.repliesEnabled || it.ownerHeaderVisible } ?: true,
+            replySetting = if (forum != null && forum.supportsReplySetting) ({ ForumReplySetting(forum) }) else null,
+            showPostHeaders = forum?.state?.ownerHeaderVisible ?: true,
+            replyPostIds = forum?.state?.replyPostIds,
             postPresentation = forum?.state?.postPresentation.orEmpty(),
             adjacentNavigation = forum?.adjacentNavigation() ?: adjacentNavigation,
             chapterContentComplete = forum?.chapterContentComplete() ?: chapterContentComplete,
@@ -183,6 +219,7 @@ fun ReaderScreen(
             onRefresh = onRefresh,
             onChapterCompleted = onChapterCompleted,
             imageStates = imageStates,
+            imageStore = imageStore,
             onImageVisible = onImageVisible,
             onImageHidden = onImageHidden,
             imageVisibilityGeneration = imageVisibilityGeneration,
@@ -243,23 +280,50 @@ fun ReaderScreen(
             )
         }
     }
-    forum?.let { ForumReaderDialogs(it, sourceFailureOwnedExternally = failure != null) }
-    if (presentationReady && document != null && failure != null && !loading) {
+    forum?.let { ForumReaderDialogs(it, sourceFailureOwnedExternally = failure != null || turnFailure != null,
+        unfinishedTurns = returnAnchorState.unfinishedTurns) }
+    if (presentationReady && document != null && (failure != null || turnFailure != null) && !chapterLoading) {
+        val title = stringResource(when (turnTicket?.forward) {
+            true -> R.string.reader_forum_next_failed
+            false -> R.string.reader_forum_previous_failed
+            null -> R.string.reader_chapter_failure
+        })
+        val reason = stringResource(when {
+            turnTicket != null && (failure?.code == SourceErrorCode.NETWORK_TIMEOUT || failure?.code == SourceErrorCode.EXTENSION_TIMEOUT) ->
+                R.string.reader_forum_timeout
+            failure != null -> readerFailureMessage(failure.code)
+            else -> forumFailureLabel(requireNotNull(turnFailure), adjacent = true)
+        })
+        val message = turnTicket?.targetLabel?.let { stringResource(R.string.reader_forum_turn_reason, it, reason) } ?: reason
+        val blocked = turnFailure?.imageFailure == ForumImageFailure.NOT_GRANTED || turnFailure?.imageFailure == ForumImageFailure.INVALID_REFERENCE
+        val detail = if (returnAnchorState.unfinishedTurns > 0) message + "\n" + stringResource(
+            if (blocked) R.string.reader_dropped_turns else R.string.reader_failed_turns, returnAnchorState.unfinishedTurns) else message
+        if (blocked) {
+            TsuyomiDialog(title = title, text = detail, onDismissRequest = onDismissFailure,
+                confirmLabel = stringResource(R.string.reader_forum_keep_current), onConfirm = onDismissFailure)
+            return
+        }
+        val offlineEnabled = offlineCacheEnabled && turnFailure?.kind != ForumFailureKind.OFFLINE_MISSING
+        fun retryTarget(retry: () -> Unit) {
+            retryAdjacent?.invoke()
+            retry()
+        }
         TsuyomiDialog(
-            title = stringResource(R.string.reader_chapter_failure),
-            text = stringResource(readerFailureMessage(failure.code)),
+            title = title,
+            text = detail,
             body = {
-                val needsVerification = verificationAvailable && (failure.code == SourceErrorCode.SESSION_REQUIRED || failure.code == SourceErrorCode.VERIFICATION_REQUIRED)
+                val needsVerification = verificationAvailable && (failure?.code == SourceErrorCode.SESSION_REQUIRED ||
+                    failure?.code == SourceErrorCode.VERIFICATION_REQUIRED)
                 if (LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK) {
                     TsuyomiMeasuredPager(
                         itemCount = if (needsVerification) 2 else 1,
-                        itemKey = { index -> "reader-failure:${failure.diagnostic.correlationId}:$index" },
+                        itemKey = { index -> "reader-failure:${failure?.diagnostic?.correlationId ?: attempt}:$index" },
                         itemContent = { index ->
                             when (index) {
                                 0 -> TsuyomiButton(
                                     text = stringResource(R.string.reader_offline),
-                                    onClick = onUseOfflineCache,
-                                    enabled = offlineCacheEnabled,
+                                    onClick = { retryTarget(onUseOfflineCache) },
+                                    enabled = offlineEnabled,
                                     style = TsuyomiButtonStyle.SECONDARY,
                                 )
                                 else -> TsuyomiButton(
@@ -274,8 +338,8 @@ fun ReaderScreen(
                 } else {
                     TsuyomiButton(
                         text = stringResource(R.string.reader_offline),
-                        onClick = onUseOfflineCache,
-                        enabled = offlineCacheEnabled,
+                        onClick = { retryTarget(onUseOfflineCache) },
+                        enabled = offlineEnabled,
                         style = TsuyomiButtonStyle.SECONDARY,
                     )
                     if (needsVerification) {
@@ -287,8 +351,8 @@ fun ReaderScreen(
                 }
             },
             onDismissRequest = onDismissFailure,
-            confirmLabel = stringResource(R.string.reader_retry),
-            onConfirm = onRetry,
+            confirmLabel = stringResource(if (turnTicket == null) R.string.reader_retry else R.string.reader_forum_retry),
+            onConfirm = { retryTarget(onRetry) },
             confirmEnabled = retryEnabled,
             dismissLabel = stringResource(android.R.string.cancel),
         )

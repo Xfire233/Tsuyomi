@@ -7,7 +7,9 @@ package org.tsuyomi.core.ui.components
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.FloatingActionButtonDefaults
 import androidx.compose.material3.Icon
+import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
@@ -18,7 +20,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import org.tsuyomi.core.ui.icons.TsuyomiIcons
 import org.tsuyomi.core.display.DisplayProfile
@@ -39,7 +45,10 @@ fun TsuyomiAdaptiveListFab(
 ) {
     if (LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK) return
     val scope = rememberCoroutineScope()
-    val show by remember(state, hideWhileScrolling) {
+    val hasScrollableContent by remember(state) {
+        derivedStateOf { state.layoutInfo.totalItemsCount > 0 && (state.canScrollBackward || state.canScrollForward) }
+    }
+    val visible by remember(state, hideWhileScrolling) {
         derivedStateOf {
             state.layoutInfo.totalItemsCount > 0 && (state.canScrollBackward || state.canScrollForward) &&
                 (!hideWhileScrolling || !state.isScrollInProgress)
@@ -51,24 +60,28 @@ fun TsuyomiAdaptiveListFab(
         snapshotFlow {
             AdaptiveListScrollSample(
                 index = state.firstVisibleItemIndex,
-                offset = state.firstVisibleItemScrollOffset,
+                offset = state.firstVisibleItemScrollOffset ushr 4,
                 scrolling = state.isScrollInProgress,
                 canScrollForward = state.canScrollForward,
             )
-        }.collect { sample ->
+        }.distinctUntilChanged().collect { sample ->
             tracker.update(sample)?.let { movingToEnd = it }
             if (!sample.scrolling && !tracker.hasObservedDirection) movingToEnd = sample.canScrollForward
         }
     }
     AdaptiveListFab(
-        show = show,
+        composed = hasScrollableContent,
+        visible = visible,
+        keepComposed = hideWhileScrolling,
         movingToEnd = movingToEnd,
         topLabel = topLabel,
         endLabel = endLabel,
         onClick = {
-            scope.launch {
-                val target = if (movingToEnd) state.layoutInfo.totalItemsCount - 1 else 0
-                state.animateScrollToItem(target.coerceAtLeast(0))
+            if (visible) {
+                scope.launch {
+                    val target = if (movingToEnd) state.layoutInfo.totalItemsCount - 1 else 0
+                    state.animateScrollToItem(target.coerceAtLeast(0))
+                }
             }
         },
         modifier = modifier,
@@ -86,7 +99,10 @@ fun TsuyomiAdaptiveListFab(
 ) {
     if (LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK) return
     val scope = rememberCoroutineScope()
-    val show by remember(state, hideWhileScrolling) {
+    val hasScrollableContent by remember(state) {
+        derivedStateOf { state.layoutInfo.totalItemsCount > 0 && (state.canScrollBackward || state.canScrollForward) }
+    }
+    val visible by remember(state, hideWhileScrolling) {
         derivedStateOf {
             state.layoutInfo.totalItemsCount > 0 && (state.canScrollBackward || state.canScrollForward) &&
                 (!hideWhileScrolling || !state.isScrollInProgress)
@@ -98,24 +114,28 @@ fun TsuyomiAdaptiveListFab(
         snapshotFlow {
             AdaptiveListScrollSample(
                 index = state.firstVisibleItemIndex,
-                offset = state.firstVisibleItemScrollOffset,
+                offset = state.firstVisibleItemScrollOffset ushr 4,
                 scrolling = state.isScrollInProgress,
                 canScrollForward = state.canScrollForward,
             )
-        }.collect { sample ->
+        }.distinctUntilChanged().collect { sample ->
             tracker.update(sample)?.let { movingToEnd = it }
             if (!sample.scrolling && !tracker.hasObservedDirection) movingToEnd = sample.canScrollForward
         }
     }
     AdaptiveListFab(
-        show = show,
+        composed = hasScrollableContent,
+        visible = visible,
+        keepComposed = hideWhileScrolling,
         movingToEnd = movingToEnd,
         topLabel = topLabel,
         endLabel = endLabel,
         onClick = {
-            scope.launch {
-                val target = if (movingToEnd) state.layoutInfo.totalItemsCount - 1 else 0
-                state.animateScrollToItem(target.coerceAtLeast(0))
+            if (visible) {
+                scope.launch {
+                    val target = if (movingToEnd) state.layoutInfo.totalItemsCount - 1 else 0
+                    state.animateScrollToItem(target.coerceAtLeast(0))
+                }
             }
         },
         modifier = modifier,
@@ -176,18 +196,36 @@ internal class AdaptiveListFabDirectionTracker(initialMovingToEnd: Boolean) {
 
 @Composable
 private fun AdaptiveListFab(
-    show: Boolean,
+    composed: Boolean,
+    visible: Boolean,
+    keepComposed: Boolean,
     movingToEnd: Boolean,
     topLabel: String,
     endLabel: String,
     onClick: () -> Unit,
     modifier: Modifier,
 ) {
-    if (!show) return
+    if (!composed || (!keepComposed && !visible)) return
     val label = if (movingToEnd) endLabel else topLabel
     FloatingActionButton(
         onClick = onClick,
-        modifier = modifier.testTag("adaptive-list-fab"),
+        modifier = modifier
+            .then(
+                if (keepComposed && !visible) {
+                    Modifier.layout { _, _ -> layout(0, 0) {} }.graphicsLayer { alpha = 0f }
+                } else if (keepComposed) {
+                    Modifier.graphicsLayer { alpha = 1f }
+                } else Modifier,
+            )
+            .then(
+                if (!visible) Modifier.clearAndSetSemantics { } else Modifier.testTag("adaptive-list-fab"),
+            ),
+        elevation = FloatingActionButtonDefaults.elevation(
+            defaultElevation = 0.dp,
+            pressedElevation = 0.dp,
+            focusedElevation = 0.dp,
+            hoveredElevation = 0.dp,
+        ),
     ) {
         Icon(
             imageVector = if (movingToEnd) TsuyomiIcons.ToBottom else TsuyomiIcons.ToTop,

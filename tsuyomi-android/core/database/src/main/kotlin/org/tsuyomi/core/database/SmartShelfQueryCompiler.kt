@@ -12,7 +12,6 @@ import java.time.Instant
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.serialization.json.JsonPrimitive
-import org.tsuyomi.core.database.room.BookIdentityRow
 import org.tsuyomi.shared.librarydomain.UpdateResultScope
 import org.tsuyomi.shared.smartshelf.MatchMode
 import org.tsuyomi.shared.smartshelf.ProgressState
@@ -20,53 +19,116 @@ import org.tsuyomi.shared.smartshelf.SmartPredicate
 import org.tsuyomi.shared.smartshelf.SmartRule
 import org.tsuyomi.shared.smartshelf.SmartRuleNode
 
-internal data class SmartShelfMatchRow(
-    val identity: BookIdentityRow,
-    val firstObservedAtEpochSecond: Long?,
-    val inActiveMirror: Boolean,
-)
+internal fun SupportSQLiteDatabase.libraryMatches(
+    selection: SupportSQLiteQuery, context: CoroutineContext, onExcludedSource: ((String) -> Unit)? = null,
+): List<LibraryMatch> =
+    query(selection).use { cursor ->
+        buildList {
+            while (cursor.moveToNext()) {
+                context.ensureActive()
+                // A negated match withheld only by an admitted update is not a card.
+                if (cursor.isNull(0)) {
+                    onExcludedSource?.invoke(cursor.getString(4))
+                    continue
+                }
+                add(LibraryMatch(cursor.getString(0), cursor.getInt(1) != 0,
+                    if (cursor.isNull(2)) null else cursor.getLong(2), updateMatch = if (cursor.isNull(3)) null else cursor.getInt(3) != 0))
+            }
+            context.ensureActive()
+        }
+    }
 
 internal object SmartShelfQueryCompiler {
-    private const val MAX_SQL_ARGUMENTS = 900
     const val UPDATE_SCOPES_TABLE = "smart_shelf_update_scopes"
     const val ACTIVE_OWNERS_TABLE = "smart_shelf_active_owners"
 
-    fun compile(rule: SmartRule, now: Instant): SupportSQLiteQuery {
+    // One owner per source and one member per (source, owner, book). The pin branch wins
+    // overlaps, but a retained non-pin never suppresses a readable mirror sighting.
+    private const val MIRROR_KEYS = """
+        SELECT b.identity_key, 1 AS in_mirror, i.first_observed_at_epoch_second AS observed
+        FROM temp.$ACTIVE_OWNERS_TABLE ao
+        CROSS JOIN remote_mirror_bindings r ON r.source_id = ao.source_id AND r.durable_owner = ao.durable_owner
+        CROSS JOIN remote_mirror_items i ON i.source_id = r.source_id AND i.durable_owner = r.durable_owner
+        CROSS JOIN books b ON b.source_id = i.source_id AND b.remote_book_id = i.remote_book_id
+        WHERE r.frozen = 0 AND b.origin = 'remote'
+    """
+    private const val ELIGIBLE = """
+        FROM (
+            SELECT identity_key, 0 AS in_mirror, NULL AS observed FROM library_entries WHERE local_pin = 1
+            UNION ALL
+            $MIRROR_KEYS AND NOT EXISTS (
+                SELECT 1 FROM library_entries pin WHERE pin.identity_key = b.identity_key AND pin.local_pin = 1
+            )
+        ) eligible
+        CROSS JOIN books b ON b.identity_key = eligible.identity_key
+        LEFT JOIN library_entries le ON le.identity_key = b.identity_key
+    """
+    private const val ADDED = "COALESCE(le.added_at_epoch_second, eligible.observed)"
+    private const val METADATA = "b.metadata_updated_at_epoch_second"
+    private const val LAST_READ = "p.updated_at_epoch_second"
+    private const val ENTRY_COLUMNS = "b.identity_key, eligible.in_mirror, eligible.observed"
+    private const val ENTRY_ORDER = "ORDER BY b.title COLLATE NOCASE, b.identity_key"
+
+    val activeMirrorQuery = SimpleSQLiteQuery("SELECT *, NULL FROM ($MIRROR_KEYS $ENTRY_ORDER)")
+
+    enum class Projection(val columns: String, val suffix: String) {
+        ENTRIES("$ENTRY_COLUMNS, NULL", ENTRY_ORDER),
+        COUNT("COUNT(*)", ""),
+        COUNT_BY_SOURCE("COUNT(*), CASE WHEN eligible.in_mirror = 1 THEN b.source_id END AS mirror_source, 1, 0", "GROUP BY mirror_source"),
+    }
+
+    fun compile(rule: SmartRule, now: Instant, projection: Projection = Projection.ENTRIES): SupportSQLiteQuery {
         requireWithinArgumentLimit(rule)
         val arguments = ArrayList<Any>(32)
-        val predicate = compileNode(rule.root, arguments, now.epochSecond)
-        check(arguments.size <= MAX_SQL_ARGUMENTS)
+        val scoped = rule.root.usesUpdates()
+        val predicate = compileNode(rule.root, arguments, now.epochSecond, scoped)
+        if (scoped) return updateQuery(predicate, projection, arguments)
+        check(arguments.size <= LIBRARY_BIND_LIMIT)
         return SimpleSQLiteQuery(
             """
-            SELECT b.identity_key, b.origin, b.source_id, b.remote_book_id,
-                   active_rm.first_observed_at_epoch_second,
-                   CASE WHEN active_rm.remote_book_id IS NOT NULL THEN 1 ELSE 0 END AS is_active_mirror
-            FROM books b
-            LEFT JOIN library_entries le ON le.identity_key = b.identity_key
-            LEFT JOIN (
-                SELECT rmi.source_id, rmi.remote_book_id,
-                       MIN(rmi.first_observed_at_epoch_second) AS first_observed_at_epoch_second
-                FROM remote_mirror_items rmi
-                JOIN remote_mirror_bindings rmb
-                  ON rmb.source_id = rmi.source_id AND rmb.durable_owner = rmi.durable_owner
-                JOIN temp.$ACTIVE_OWNERS_TABLE ao
-                  ON ao.source_id = rmi.source_id AND ao.durable_owner = rmi.durable_owner
-                WHERE rmb.frozen = 0
-                GROUP BY rmi.source_id, rmi.remote_book_id
-            ) active_rm
-              ON b.origin = 'remote'
-             AND active_rm.source_id = b.source_id
-             AND active_rm.remote_book_id = b.remote_book_id
+            SELECT ${projection.columns}
+            $ELIGIBLE
             LEFT JOIN source_availability sa ON sa.source_id = b.source_id
-            WHERE (le.local_pin = 1 OR active_rm.remote_book_id IS NOT NULL) AND ($predicate)
-            ORDER BY b.title COLLATE NOCASE, b.identity_key
+            WHERE $predicate
+            ${projection.suffix}
             """.trimIndent(),
             arguments.toTypedArray(),
         )
     }
 
     fun requireWithinArgumentLimit(rule: SmartRule) {
-        require(sqlArgumentCost(rule.root) <= MAX_SQL_ARGUMENTS) { "smart rule exceeds SQL argument limit" }
+        require(sqlArgumentCost(rule.root) <= LIBRARY_BIND_LIMIT) { "smart rule exceeds SQL argument limit" }
+    }
+
+    /** An inclusive day predicate can next change one second after its oldest still-matching date ages out. */
+    fun expiryQueries(rules: Collection<SmartRule>, now: Instant): List<SupportSQLiteQuery> {
+        val windows = linkedSetOf<Pair<String, Long>>()
+        fun collect(node: SmartRuleNode) {
+            when (node) {
+                is SmartRuleNode.All -> node.children.forEach(::collect)
+                is SmartRuleNode.Any -> node.children.forEach(::collect)
+                is SmartRuleNode.Not -> collect(node.child)
+                is SmartRuleNode.Predicate -> when (val p = node.value) {
+                    is SmartPredicate.AddedWithinDays -> windows += ADDED to p.days
+                    is SmartPredicate.LastReadWithinDays -> windows += LAST_READ to p.days
+                    is SmartPredicate.MetadataUpdatedWithinDays -> windows += METADATA to p.days
+                    else -> Unit
+                }
+            }
+        }
+        for (rule in rules) collect(rule.root)
+        return windows.chunked(LIBRARY_BIND_LIMIT / 2).map { batch ->
+            val args = ArrayList<Any>(batch.size * 2)
+            val columns = batch.joinToString { (date, days) ->
+                val duration = days * 86_400L
+                args += now.epochSecond - duration
+                args += duration + 1
+                "MIN(CASE WHEN $date >= ? THEN $date END) + ?"
+            }
+            val progress = if (batch.any { it.first == LAST_READ })
+                "LEFT JOIN reading_progress p ON p.identity_key = b.identity_key" else ""
+            SimpleSQLiteQuery("SELECT $columns $ELIGIBLE $progress", args.toTypedArray())
+        }
     }
 
     private fun sqlArgumentCost(node: SmartRuleNode): Int = when (node) {
@@ -87,11 +149,59 @@ internal object SmartShelfQueryCompiler {
         }
     }
 
-    private fun compileNode(node: SmartRuleNode, arguments: MutableList<Any>, now: Long): String = when (node) {
-        is SmartRuleNode.All -> node.children.joinToString(" AND ", "(", ")") { compileNode(it, arguments, now) }
-        is SmartRuleNode.Any -> node.children.joinToString(" OR ", "(", ")") { compileNode(it, arguments, now) }
-        is SmartRuleNode.Not -> "(NOT ${compileNode(node.child, arguments, now)})"
-        is SmartRuleNode.Predicate -> compilePredicate(node.value, arguments, now)
+    private fun SmartRuleNode.usesUpdates(): Boolean = when (this) {
+        is SmartRuleNode.All -> children.any { it.usesUpdates() }
+        is SmartRuleNode.Any -> children.any { it.usesUpdates() }
+        is SmartRuleNode.Not -> child.usesUpdates()
+        is SmartRuleNode.Predicate -> value == SmartPredicate.HasUnresolvedUpdate
+    }
+
+    // Evaluate the same rule for update=false (bit 0) and true (bit 1). All occurrences
+    // refer to the same book, so even U OR NOT U is independent. Bind each atom once.
+    private fun compileNode(node: SmartRuleNode, arguments: MutableList<Any>, now: Long, scoped: Boolean): String {
+        fun child(n: SmartRuleNode) = compileNode(n, arguments, now, scoped)
+        return when (node) {
+            is SmartRuleNode.All -> balanced(node.children, if (scoped) "&" else "AND", ::child)
+            is SmartRuleNode.Any -> balanced(node.children, if (scoped) "|" else "OR", ::child)
+            is SmartRuleNode.Not -> if (scoped) "(3 - ${child(node.child)})" else "(NOT ${child(node.child)})"
+            is SmartRuleNode.Predicate -> {
+                val atom = compilePredicate(node.value, arguments, now)
+                if (scoped && node.value != SmartPredicate.HasUnresolvedUpdate) "(CASE WHEN $atom THEN 3 ELSE 0 END)" else atom
+            }
+        }
+    }
+
+    private fun updateQuery(mask: String, projection: Projection, arguments: List<Any>): SupportSQLiteQuery {
+        val rows = """
+            SELECT $ENTRY_COLUMNS, b.title, b.source_id, $mask AS truth,
+                EXISTS (
+                    SELECT 1 FROM unresolved_updates u
+                    JOIN temp.$UPDATE_SCOPES_TABLE scope
+                      ON scope.source_id = u.source_id AND scope.result_scope = u.result_scope
+                    WHERE b.origin = 'remote' AND u.source_id = b.source_id AND u.remote_book_id = b.remote_book_id
+                ) AS updated
+            $ELIGIBLE
+            LEFT JOIN source_availability sa ON sa.source_id = b.source_id
+        """.trimIndent()
+        val matches = "(truth & (1 << updated)) != 0"
+        val sql = when (projection) {
+            Projection.ENTRIES -> """
+                SELECT CASE WHEN $matches THEN identity_key END, in_mirror, observed,
+                       CASE WHEN truth IN (1, 2) THEN updated END, source_id
+                FROM ($rows) WHERE $matches OR (in_mirror = 0 AND updated AND truth = 1)
+                ORDER BY title COLLATE NOCASE, identity_key
+            """
+            Projection.COUNT -> "SELECT COUNT(*) FROM ($rows) WHERE $matches"
+            // Retirement removes mirror-only rows, but only clears the update bit for pins.
+            // Include nonmatches: NOT U can gain a pin even when the current count is zero.
+            Projection.COUNT_BY_SOURCE -> """
+                SELECT SUM($matches), source_id,
+                       MAX((in_mirror = 1 AND $matches) OR (in_mirror = 0 AND updated AND truth IN (1, 2))),
+                       MAX(truth IN (1, 2))
+                FROM ($rows) GROUP BY source_id
+            """
+        }
+        return SimpleSQLiteQuery(sql.trimIndent(), arguments.toTypedArray())
     }
 
     private fun compilePredicate(predicate: SmartPredicate, arguments: MutableList<Any>, now: Long): String = when (predicate) {
@@ -103,7 +213,7 @@ internal object SmartShelfQueryCompiler {
         is SmartPredicate.TagContains -> combine(predicate.mode, predicate.tags) { tag -> tagClause(tag, arguments) }
         is SmartPredicate.FacetIn -> {
             arguments += predicate.sourceId
-            val facets = predicate.facetIds.joinToString(" OR ", "(", ")") { facet -> remoteTagClause(facet, arguments) }
+            val facets = balanced(predicate.facetIds, "OR") { facet -> remoteTagClause(facet, arguments) }
             "(b.origin = 'remote' AND b.source_id IS NOT NULL AND b.source_id = ? AND $facets)"
         }
         is SmartPredicate.TitleContains -> combine(MatchMode.ANY, predicate.terms) { term -> likeClause("b.title", term, arguments) }
@@ -116,26 +226,14 @@ internal object SmartShelfQueryCompiler {
             predicate.maximum?.let { arguments += it; clauses += "le.rating <= ?" }
             clauses.joinToString(" AND ", "(", ")")
         }
-        is SmartPredicate.AddedWithinDays -> withinDays(
-            "CASE WHEN le.local_pin = 1 THEN le.added_at_epoch_second ELSE active_rm.first_observed_at_epoch_second END",
-            predicate.days,
-            arguments,
-            now,
-        )
+        is SmartPredicate.AddedWithinDays -> withinDays(ADDED, predicate.days, arguments, now)
         is SmartPredicate.LastReadWithinDays -> {
             arguments += now - predicate.days * 86_400L
-            "EXISTS (SELECT 1 FROM reading_progress p WHERE p.identity_key = b.identity_key AND p.updated_at_epoch_second >= ?)"
+            "EXISTS (SELECT 1 FROM reading_progress p WHERE p.identity_key = b.identity_key AND $LAST_READ >= ?)"
         }
-        is SmartPredicate.MetadataUpdatedWithinDays -> withinDays("b.metadata_updated_at_epoch_second", predicate.days, arguments, now)
+        is SmartPredicate.MetadataUpdatedWithinDays -> withinDays(METADATA, predicate.days, arguments, now)
         is SmartPredicate.ProgressIn -> progressClause(predicate.states)
-        SmartPredicate.HasUnresolvedUpdate -> """
-            EXISTS (
-                SELECT 1 FROM unresolved_updates u
-                JOIN temp.$UPDATE_SCOPES_TABLE scope
-                  ON scope.source_id = u.source_id AND scope.result_scope = u.result_scope
-                WHERE b.origin = 'remote' AND u.source_id = b.source_id AND u.remote_book_id = b.remote_book_id
-            )
-        """.trimIndent()
+        SmartPredicate.HasUnresolvedUpdate -> "2"
         SmartPredicate.IsDormantSource -> "(b.origin = 'remote' AND b.source_id IS NOT NULL AND sa.available IS NOT 1)"
     }
 
@@ -235,7 +333,23 @@ internal object SmartShelfQueryCompiler {
     }
 
     private fun combine(mode: MatchMode, values: Collection<String>, clause: (String) -> String): String =
-        values.joinToString(if (mode == MatchMode.ALL) " AND " else " OR ", "(", ")", transform = clause)
+        balanced(values, if (mode == MatchMode.ALL) "AND" else "OR", clause)
+
+    // Keep wide boolean groups logarithmic without changing left-to-right bind order.
+    private fun <T> balanced(values: Collection<T>, operator: String, clause: (T) -> String): String {
+        val iterator = values.iterator()
+        fun StringBuilder.appendGroup(count: Int) {
+            if (count == 1) append(clause(iterator.next())) else {
+                append('(')
+                appendGroup(count / 2)
+                append(' ').append(operator).append(' ')
+                appendGroup(count - count / 2)
+                append(')')
+            }
+        }
+        require(values.isNotEmpty())
+        return buildString { appendGroup(values.size) }
+    }
 
     private fun placeholders(count: Int): String = List(count) { "?" }.joinToString(",")
 
@@ -263,28 +377,24 @@ internal fun <T> SupportSQLiteDatabase.withSmartShelfTempTables(
         execSQL("DELETE FROM $scopeTable")
     }
     try {
-        val validOwners = activeMirrorOwners.entries.filter { (sourceId, owner) ->
+        fun load(table: String, pairs: Sequence<Pair<String, String>>) {
+            for (batch in pairs.chunked(LIBRARY_BIND_LIMIT / 2)) {
+                context.ensureActive()
+                val values = batch.joinToString { "(?, ?)" }
+                compileStatement("INSERT INTO $table VALUES $values").use { insert ->
+                    batch.forEachIndexed { index, (key, value) ->
+                        insert.bindString(index * 2 + 1, key)
+                        insert.bindString(index * 2 + 2, value)
+                    }
+                    insert.executeInsert()
+                }
+            }
+        }
+        load(ownerTable, activeMirrorOwners.asSequence().filter { (sourceId, owner) ->
             sourceId.isNotBlank() && isQueryableMirrorOwner(owner)
-        }
-        if (validOwners.isNotEmpty()) {
-            compileStatement("INSERT INTO $ownerTable (source_id, durable_owner) VALUES (?, ?)").use { insert ->
-                validOwners.forEach { (sourceId, owner) ->
-                    context.ensureActive()
-                    insert.bindString(1, sourceId)
-                    insert.bindString(2, owner)
-                    insert.executeInsert()
-                }
-            }
-        }
-        if (!updateScopes.isNullOrEmpty() && scopeTable != null) {
-            compileStatement("INSERT INTO $scopeTable (source_id, result_scope) VALUES (?, ?)").use { insert ->
-                updateScopes.forEach { (sourceId, scope) ->
-                    context.ensureActive()
-                    insert.bindString(1, sourceId)
-                    insert.bindString(2, scope.key)
-                    insert.executeInsert()
-                }
-            }
+        }.map { it.toPair() })
+        if (scopeTable != null && updateScopes != null) {
+            load(scopeTable, updateScopes.asSequence().map { (sourceId, scope) -> sourceId to scope.key })
         }
         context.ensureActive()
         return block()

@@ -129,7 +129,7 @@ internal object HxpMonochromeSvgIconParser {
             minY = minY,
             viewportWidth = viewportWidth,
             viewportHeight = viewportHeight,
-            paths = paths,
+            paths = java.util.Collections.unmodifiableList(paths),
         )
     }
 

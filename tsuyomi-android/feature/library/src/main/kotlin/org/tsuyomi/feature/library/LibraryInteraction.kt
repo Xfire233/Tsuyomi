@@ -20,7 +20,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -33,7 +32,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -86,465 +85,198 @@ sealed interface LibraryDropDestination {
 }
 
 internal enum class LibraryShortcutDropKind {
-    ITEM,
-    COLLECTION,
-    BOOK,
-    CREATE_COLLECTION,
-    REMOTE_MIRROR,
-    REMOTE_FOLDER,
-    LOCAL_COPY,
-    REMOTE_REMOVE,
+    ITEM, COLLECTION, CREATE_COLLECTION, REMOTE_MIRROR, REMOTE_FOLDER, LOCAL_COPY, REMOTE_REMOVE,
 }
 
 private data class LibraryShortcutTarget(
     val id: String,
     val index: Int,
     val kind: LibraryShortcutDropKind,
-    val bookIdentity: BookIdentity?,
     val bounds: Rect,
+    val fullBounds: Rect,
     val mirror: LibraryMirrorShortcut?,
 )
 
-private data class LibraryCollectionTarget(
-    val id: String,
-    val bounds: Rect,
-)
+private data class LibraryBookTarget(val identity: BookIdentity, val index: Int, val bounds: Rect, val fullBounds: Rect)
 
-private data class LibraryBookTarget(
-    val identity: BookIdentity,
-    val index: Int,
-    val bounds: Rect,
-)
-
-private data class LibraryShelfTarget(
-    val bounds: Rect,
-    val allowsBookRoot: Boolean,
-    val onHover: (() -> Unit)?,
+private fun LayoutCoordinates.fullBoundsInWindow() = Rect(
+    localToWindow(Offset.Zero), localToWindow(Offset(size.width.toFloat(), size.height.toFloat())),
 )
 
 @Stable
-internal class LibraryDragCoordinator {
+internal class LibraryDragCoordinator(
+    val acceptsBookDrops: Boolean = true,
+    private val reorderNodes: Boolean = true,
+) {
+    var activeRailId by mutableStateOf<String?>(null)
+        private set
     var activePayload by mutableStateOf<LibraryDragPayload?>(null)
         private set
     var activeSubjectKey by mutableStateOf<String?>(null)
         private set
-    var activeBookIds by mutableStateOf(emptySet<BookIdentity>())
-        private set
+    val activeBookIds get() = (activePayload as? LibraryDragPayload.Books)?.identities.orEmpty()
     var pointerInWindow by mutableStateOf<Offset?>(null)
         private set
-    var ghostPositionInWindow by mutableStateOf(Offset.Zero)
+    var hostOrigin by mutableStateOf(Offset.Zero)
         private set
-    var collectionTargetId by mutableStateOf<String?>(null)
+    var destination by mutableStateOf<LibraryDropDestination?>(null)
         private set
-    var bookTargetIdentity by mutableStateOf<BookIdentity?>(null)
-        private set
-    var bookTargetShortcutId by mutableStateOf<String?>(null)
-        private set
-    var rootInsertionIndex by mutableIntStateOf(-1)
-        private set
-    var libraryInsertionIndex by mutableIntStateOf(-1)
-        private set
-    var isOverShelf by mutableStateOf(false)
-        private set
-    var isOverDelete by mutableStateOf(false)
-        private set
-    var externalDestination by mutableStateOf<LibraryDropDestination?>(null)
-        private set
-    var dropRejectionReason by mutableStateOf<String?>(null)
-        private set
-
-    var onLongPress: (BookIdentity) -> Unit = {}
+    val isOverDelete get() = destination == LibraryDropDestination.Remove
+    val bookTargetIdentity get() = (destination as? LibraryDropDestination.Book)?.identity
+    val collectionTargetId get() = (destination as? LibraryDropDestination.Collection)?.id
+    val libraryInsertionIndex get() = (destination as? LibraryDropDestination.Library)?.index ?: -1
     var onDrop: (LibraryDragPayload, LibraryDropDestination) -> Unit = { _, _ -> }
     var onDropRejected: ((String) -> Unit)? = null
 
+    private var rejection: String? = null
     private var activeCanRemove = false
     private var activeLibraryReorderSource = false
-    private val shelfTargets = mutableMapOf<Int, LibraryShelfTarget>()
-    private var nextShelfTargetId = 0
-    private var activeShelfTargetId: Int? = null
+    private var railBounds: Rect? = null
     private var libraryBounds: Rect? = null
-    private var libraryReorderEnabled = false
-    private var hostBounds: Rect? = null
     private var deleteBounds: Rect? = null
-    private val sourceBounds = mutableMapOf<String, Rect>()
-    private val shortcutBounds = mutableMapOf<String, LibraryShortcutTarget>()
-    private val collectionBounds = mutableMapOf<String, LibraryCollectionTarget>()
-    private val bookBounds = mutableMapOf<String, LibraryBookTarget>()
-    private var dragShortcutBounds: Map<String, LibraryShortcutTarget> = emptyMap()
-    private var dragCollectionBounds: Map<String, LibraryCollectionTarget> = emptyMap()
-    private var dragBookBounds: Map<String, LibraryBookTarget> = emptyMap()
-    private var dragDistance = 0f
+    // A rail chip and the root card for the same folder can both be mounted.
+    private val rail = mutableMapOf<String, LibraryShortcutTarget>()
+    private val nodes = mutableMapOf<String, LibraryShortcutTarget>()
+    private val books = mutableMapOf<BookIdentity, LibraryBookTarget>()
 
-    fun registerSource(subjectKey: String, bounds: Rect) {
-        sourceBounds[subjectKey] = bounds
-    }
+    fun registerHost(origin: Offset) { hostOrigin = origin }
 
-    fun unregisterSource(subjectKey: String) {
-        sourceBounds.remove(subjectKey)
-        if (activeSubjectKey == subjectKey) cancel()
-    }
-
-    fun allocateShelfTargetId(): Int = nextShelfTargetId++
-
-    fun registerShelf(id: Int, bounds: Rect, allowsBookRoot: Boolean, onHover: (() -> Unit)?) {
-        shelfTargets[id] = LibraryShelfTarget(bounds, allowsBookRoot, onHover)
+    fun registerRail(bounds: Rect?) {
+        railBounds = bounds
         updateTarget()
-    }
-
-    fun unregisterShelf(id: Int) {
-        shelfTargets.remove(id)
-        updateTarget()
-    }
-
-
-    fun registerHost(bounds: Rect) {
-        hostBounds = bounds
-    }
-
-    fun hostTopLeft(): Offset = hostBounds?.topLeft ?: Offset.Zero
-
-    fun unregisterHost() {
-        hostBounds = null
     }
 
     fun registerShortcut(
-        id: String,
-        index: Int,
-        kind: LibraryShortcutDropKind,
-        bookIdentity: BookIdentity?,
-        bounds: Rect,
-        mirror: LibraryMirrorShortcut?,
+        id: String, index: Int, kind: LibraryShortcutDropKind, inRail: Boolean, bounds: Rect, mirror: LibraryMirrorShortcut?,
+        fullBounds: Rect = bounds,
     ) {
-        val target = LibraryShortcutTarget(id, index, kind, bookIdentity, bounds, mirror)
-        shortcutBounds[id] = target
-        if (activePayload != null) dragShortcutBounds = dragShortcutBounds + (id to target)
+        val targets = if (inRail) rail else nodes
+        targets[id] = LibraryShortcutTarget(id, index, kind, bounds, fullBounds, mirror)
         updateTarget()
     }
 
-    fun updateShortcutMirror(id: String, mirror: LibraryMirrorShortcut?) {
-        val target = shortcutBounds[id] ?: return
-        if (target.mirror == mirror) return
-        registerShortcut(id, target.index, target.kind, target.bookIdentity, target.bounds, mirror)
+    fun updateShortcut(id: String, index: Int, kind: LibraryShortcutDropKind, inRail: Boolean, mirror: LibraryMirrorShortcut?) {
+        val target = (if (inRail) rail else nodes)[id] ?: return
+        if (target.index != index || target.kind != kind || target.mirror != mirror) {
+            registerShortcut(id, index, kind, inRail, target.bounds, mirror, target.fullBounds)
+        }
     }
 
-    fun unregisterShortcut(id: String) {
-        shortcutBounds.remove(id)
-        dragShortcutBounds = dragShortcutBounds - id
+    fun unregisterShortcut(id: String, inRail: Boolean) {
+        (if (inRail) rail else nodes).remove(id)
         updateTarget()
     }
 
-    fun registerCollection(id: String, bounds: Rect) {
-        collectionBounds[id] = LibraryCollectionTarget(id, bounds)
+    fun registerBook(identity: BookIdentity, index: Int, bounds: Rect, fullBounds: Rect = bounds) {
+        if (!acceptsBookDrops) return
+        books[identity] = LibraryBookTarget(identity, index, bounds, fullBounds)
         updateTarget()
     }
-
-
-    fun unregisterCollection(id: String) {
-        collectionBounds.remove(id)
-        dragCollectionBounds = dragCollectionBounds - id
-        updateTarget()
-    }
-    fun registerBook(identity: BookIdentity, index: Int, bounds: Rect) {
-        bookBounds[identity.stableKey()] = LibraryBookTarget(identity, index, bounds)
-        updateTarget()
-    }
-
 
     fun unregisterBook(identity: BookIdentity) {
-        val key = identity.stableKey()
-        bookBounds.remove(key)
-        dragBookBounds = dragBookBounds - key
+        books.remove(identity)
         updateTarget()
     }
+
     fun registerLibrary(bounds: Rect, reorderEnabled: Boolean) {
-        libraryBounds = bounds
-        libraryReorderEnabled = reorderEnabled
-        if (!reorderEnabled) libraryInsertionIndex = -1
+        libraryBounds = bounds.takeIf { reorderEnabled }
         updateTarget()
     }
 
-    fun unregisterLibrary() {
-        libraryBounds = null
-        libraryReorderEnabled = false
-        updateTarget()
-    }
-
-    fun registerDeleteTarget(bounds: Rect) {
+    fun registerDeleteTarget(bounds: Rect?) {
         deleteBounds = bounds
         updateTarget()
     }
 
-    fun unregisterDeleteTarget() {
-        deleteBounds = null
-        updateTarget()
-    }
-
-    fun start(
-        subjectKey: String,
-        localPosition: Offset,
-        payload: LibraryDragPayload,
-        canRemove: Boolean,
-        libraryReorderSource: Boolean,
-    ) {
-        val bounds = sourceBounds[subjectKey] ?: return
-        dragShortcutBounds = shortcutBounds.toMap()
-        dragCollectionBounds = collectionBounds.toMap()
-        dragBookBounds = bookBounds.toMap()
+    fun start(subjectKey: String, positionInWindow: Offset, payload: LibraryDragPayload, canRemove: Boolean, libraryReorderSource: Boolean) {
+        if (activePayload != null) return
         activeSubjectKey = subjectKey
         activePayload = payload
-        activeBookIds = (payload as? LibraryDragPayload.Books)?.identities.orEmpty()
         activeCanRemove = canRemove
         activeLibraryReorderSource = libraryReorderSource
-        dragDistance = 0f
-        pointerInWindow = bounds.topLeft + localPosition
-        ghostPositionInWindow = pointerInWindow ?: Offset.Zero
+        moveTo(positionInWindow)
+    }
+
+    fun moveTo(positionInWindow: Offset) {
+        pointerInWindow = positionInWindow
         updateTarget()
     }
 
-    fun moveBy(delta: Offset) {
-        dragDistance += delta.getDistance()
-        pointerInWindow = pointerInWindow?.plus(delta)
-        pointerInWindow?.let { ghostPositionInWindow = it }
-        updateTarget()
-    }
-
-    fun finish(minimumDragDistance: Float) {
-        val payload = activePayload
-        val destination = when {
-            isOverDelete -> LibraryDropDestination.Remove
-            externalDestination != null -> externalDestination
-            collectionTargetId != null -> LibraryDropDestination.Collection(requireNotNull(collectionTargetId))
-            bookTargetIdentity != null -> LibraryDropDestination.Book(
-                identity = requireNotNull(bookTargetIdentity),
-                shortcutId = bookTargetShortcutId,
-            )
-            rootInsertionIndex >= 0 -> LibraryDropDestination.Root(rootInsertionIndex)
-            libraryInsertionIndex >= 0 -> LibraryDropDestination.Library(libraryInsertionIndex)
-            else -> null
-        }
-        if (payload != null && destination != null && dragDistance >= minimumDragDistance) {
-            onDrop(payload, destination)
-        } else if (payload is LibraryDragPayload.Books && dragDistance >= minimumDragDistance) {
-            dropRejectionReason?.let { onDropRejected?.invoke(it) }
-        }
+    fun finish() {
+        val payload = activePayload ?: return
+        val target = destination
+        val reason = rejection
         cancel()
+        if (target != null) onDrop(payload, target) else if (reason != null) onDropRejected?.invoke(reason)
     }
 
     fun cancel() {
         activePayload = null
         activeSubjectKey = null
-        activeBookIds = emptySet()
-        activeCanRemove = false
-        activeLibraryReorderSource = false
         pointerInWindow = null
-        collectionTargetId = null
-        bookTargetIdentity = null
-        bookTargetShortcutId = null
-        rootInsertionIndex = -1
-        libraryInsertionIndex = -1
-        isOverShelf = false
-        activeShelfTargetId = null
-        isOverDelete = false
-        externalDestination = null
-        dropRejectionReason = null
-        dragShortcutBounds = emptyMap()
-        dragCollectionBounds = emptyMap()
-        dragBookBounds = emptyMap()
-        dragDistance = 0f
+        destination = null
+        activeRailId = null
+        rejection = null
     }
 
     private fun updateTarget() {
-        dropRejectionReason = null
-        val pointer = pointerInWindow
-        isOverDelete = pointer != null && activeCanRemove && deleteBounds?.contains(pointer) == true
-        if (isOverDelete) {
-            clearDestinationExceptDelete()
-            return
-        }
-
-        val shelfTarget = pointer?.let { point ->
-            shelfTargets.entries.firstOrNull { it.value.bounds.contains(point) }
-        }
-        val shelfTargetId = shelfTarget?.key
-        if (shelfTargetId == null) {
-            activeShelfTargetId = null
-        } else if (activePayload != null && activeShelfTargetId != shelfTargetId) {
-            activeShelfTargetId = shelfTargetId
-            shelfTarget.value.onHover?.invoke()
-        }
-        val activeShelfTarget = shelfTarget?.value
-        isOverShelf = activeShelfTarget != null
-        if (activeShelfTarget != null) {
-            val shelfPointer = requireNotNull(pointer)
-            libraryInsertionIndex = -1
-            val targets = if (dragShortcutBounds.isNotEmpty()) dragShortcutBounds else shortcutBounds
-            val hit = targets.entries.firstOrNull { (_, target) -> target.bounds.contains(shelfPointer) }
-            if (hit?.value?.kind == LibraryShortcutDropKind.LOCAL_COPY) {
-                externalDestination = LibraryDropDestination.LocalCopy
-                collectionTargetId = null
-                bookTargetIdentity = null
-                bookTargetShortcutId = null
-                rootInsertionIndex = -1
-                return
-            }
-            if (hit?.value?.kind == LibraryShortcutDropKind.REMOTE_REMOVE) {
-                externalDestination = if (activeBookIds.size == 1) LibraryDropDestination.RemoteRemove else null
-                collectionTargetId = null
-                bookTargetIdentity = null
-                bookTargetShortcutId = null
-                rootInsertionIndex = -1
-                return
-            }
-            if (hit?.value?.kind == LibraryShortcutDropKind.CREATE_COLLECTION) {
-                externalDestination = LibraryDropDestination.CreateCollection
-                collectionTargetId = null
-                bookTargetIdentity = null
-                bookTargetShortcutId = null
-                rootInsertionIndex = -1
-                return
-            }
-            val mirror = hit?.value?.mirror
-            if (mirror != null) {
-                dropRejectionReason = if (activePayload is LibraryDragPayload.Books) mirrorRejectionReason(mirror) else null
-                externalDestination = if (activePayload is LibraryDragPayload.Books && dropRejectionReason == null)
-                    LibraryDropDestination.RemoteMirror(mirror.sourceId, mirror.targetId, mirror.label) else null
-                collectionTargetId = null
-                bookTargetIdentity = null
-                bookTargetShortcutId = null
-                rootInsertionIndex = -1
-                return
-            }
-            if (activeBookIds.isNotEmpty() && hit?.value?.kind == LibraryShortcutDropKind.COLLECTION &&
-                hit.value.bounds.collectionDropBounds().contains(shelfPointer)
-            ) {
-                collectionTargetId = hit.key.removePrefix("collection:")
-                bookTargetIdentity = null
-                bookTargetShortcutId = null
-                rootInsertionIndex = -1
-                externalDestination = null
-                return
-            }
-            if (activeBookIds.isNotEmpty() && hit?.value?.kind == LibraryShortcutDropKind.BOOK &&
-                hit.value.bookIdentity !in activeBookIds && hit.value.bounds.collectionDropBounds().contains(shelfPointer)
-            ) {
-                collectionTargetId = null
-                bookTargetIdentity = hit.value.bookIdentity
-                bookTargetShortcutId = hit.key
-                rootInsertionIndex = -1
-                externalDestination = null
-                return
-            }
-            collectionTargetId = null
-            externalDestination = null
-            bookTargetIdentity = null
-            bookTargetShortcutId = null
-            val target = hit?.value ?: targets.values.minByOrNull { candidate ->
-                val delta = candidate.bounds.center - shelfPointer
-                delta.x * delta.x + delta.y * delta.y
-            }
-            rootInsertionIndex = if (activeBookIds.isNotEmpty() && !activeShelfTarget.allowsBookRoot) {
-                -1
-            } else {
-                target?.let { if (shelfPointer.x < it.bounds.center.x) it.index else it.index + 1 } ?: 0
-            }
-            return
-        }
-
-        isOverShelf = false
-        val visibleMirror = pointer?.let { point ->
-            val targets = if (dragShortcutBounds.isNotEmpty()) dragShortcutBounds else shortcutBounds
-            targets.values.firstOrNull { it.mirror != null && it.bounds.contains(point) }?.mirror
-        }
-        if (visibleMirror != null && activePayload is LibraryDragPayload.Books) {
-            clearDestinationExceptDelete()
-            dropRejectionReason = mirrorRejectionReason(visibleMirror)
-            if (dropRejectionReason == null) externalDestination = LibraryDropDestination.RemoteMirror(
-                visibleMirror.sourceId,
-                visibleMirror.targetId,
-                visibleMirror.label,
-            )
-            return
-        }
-        rootInsertionIndex = -1
-        val collection = pointer?.let { point ->
-            dragCollectionBounds.values.firstOrNull { it.bounds.collectionDropBounds().contains(point) }
-        }
-        if (collection != null && activeBookIds.isNotEmpty()) {
-            collectionTargetId = collection.id
-            bookTargetIdentity = null
-            bookTargetShortcutId = null
-            libraryInsertionIndex = -1
-            externalDestination = null
-            return
-        }
-        collectionTargetId = null
-        externalDestination = null
-
-        val targets = dragBookBounds.values.filter { it.identity !in activeBookIds }
-        val book = pointer?.let { point ->
-            targets.firstOrNull { it.bounds.collectionDropBounds().contains(point) }
-        }
-        if (book != null && activeBookIds.isNotEmpty()) {
-            bookTargetIdentity = book.identity
-            bookTargetShortcutId = null
-            libraryInsertionIndex = -1
-            return
-        }
-        bookTargetIdentity = null
-        bookTargetShortcutId = null
-
-        val overLibrary = pointer != null && activeLibraryReorderSource && libraryReorderEnabled &&
-            libraryBounds?.contains(pointer) == true &&
-            (activeBookIds.isNotEmpty() || activePayload is LibraryDragPayload.Shortcut)
-        if (!overLibrary) {
-            libraryInsertionIndex = -1
-            return
-        }
-        val reorderTargets = buildList {
-            targets.forEach { add(it.index to it.bounds) }
-            val activeRootId = (activePayload as? LibraryDragPayload.Shortcut)?.id
-            if (activeRootId != null) {
-                val structural = if (dragShortcutBounds.isNotEmpty()) dragShortcutBounds.values else shortcutBounds.values
-                structural.filter { target ->
-                    target.id != activeRootId && target.kind in setOf(
-                        LibraryShortcutDropKind.COLLECTION,
-                        LibraryShortcutDropKind.REMOTE_MIRROR,
-                    )
-                }.forEach { add(it.index to it.bounds) }
-            }
-        }
-        val target = reorderTargets.firstOrNull { (_, bounds) -> bounds.contains(requireNotNull(pointer)) }
-            ?: reorderTargets.minByOrNull { (_, bounds) ->
-                val delta = bounds.center - requireNotNull(pointer)
-                delta.x * delta.x + delta.y * delta.y
-            }
-        libraryInsertionIndex = target?.let { (index, bounds) ->
-            val before = if (bounds.width > bounds.height * 1.5f) {
-                requireNotNull(pointer).y < bounds.center.y
-            } else {
-                requireNotNull(pointer).x < bounds.center.x
-            }
-            if (before) index else index + 1
-        } ?: 0
+        val point = pointerInWindow ?: return
+        rejection = null
+        activeRailId = null
+        destination = hitTest(point)
     }
 
-    private fun mirrorRejectionReason(mirror: LibraryMirrorShortcut): String? = when {
-        mirror.dropUnavailableReason != null -> mirror.dropUnavailableReason
-        mirror.frozen -> "网站收藏当前不可用"
-        activeBookIds.size != 1 -> "网站收藏一次只能接收一本同来源书籍"
-        (activeBookIds.singleOrNull() as? BookIdentity.Remote)?.sourceId != mirror.sourceId -> "书籍与网站收藏的来源不一致"
-        else -> null
+    private fun hitTest(point: Offset): LibraryDropDestination? {
+        val ids = activeBookIds
+        if (activeCanRemove && deleteBounds?.contains(point) == true) return LibraryDropDestination.Remove
+        if (railBounds?.contains(point) == true) {
+            val hit = rail.values.firstOrNull { it.bounds.contains(point) } ?: return null
+            return hit.destination()?.also { activeRailId = hit.id }
+        }
+        if (ids.isNotEmpty()) {
+            val node = nodes.values.firstOrNull { it.bounds.contains(point) }
+            if (node != null && (node.mirror != null || node.fullBounds.collectionDropBounds().contains(point))) {
+                return node.destination()
+            }
+            books.values.firstOrNull {
+                it.identity !in ids && it.bounds.contains(point) && it.fullBounds.collectionDropBounds().contains(point)
+            }?.let {
+                return LibraryDropDestination.Book(it.identity)
+            }
+        }
+        if (!activeLibraryReorderSource || libraryBounds?.contains(point) != true) return null
+        var distance = Float.POSITIVE_INFINITY
+        var insertion = 0
+        fun consider(index: Int, visible: Rect, bounds: Rect) {
+            if (visible.isEmpty) return
+            val delta = point - bounds.center
+            val d = if (visible.contains(point)) 0f else delta.getDistanceSquared()
+            if (d >= distance) return
+            distance = d
+            val before = if (bounds.width > bounds.height * 1.5f) delta.y < 0 else delta.x < 0
+            insertion = if (before) index else index + 1
+        }
+        for (book in books.values) if (book.identity !in ids) consider(book.index, book.bounds, book.fullBounds)
+        if (reorderNodes) for (node in nodes.values) if (node.id != activeSubjectKey) consider(node.index, node.bounds, node.fullBounds)
+        return LibraryDropDestination.Library(insertion)
     }
 
-    private fun clearDestinationExceptDelete() {
-        isOverShelf = false
-        activeShelfTargetId = null
-        collectionTargetId = null
-        bookTargetIdentity = null
-        bookTargetShortcutId = null
-        rootInsertionIndex = -1
-        libraryInsertionIndex = -1
-        externalDestination = null
+    private fun LibraryShortcutTarget.destination(): LibraryDropDestination? = when (kind) {
+        LibraryShortcutDropKind.ITEM -> null
+        LibraryShortcutDropKind.COLLECTION -> LibraryDropDestination.Collection(id.removePrefix("collection:"))
+        LibraryShortcutDropKind.CREATE_COLLECTION -> LibraryDropDestination.CreateCollection
+        LibraryShortcutDropKind.LOCAL_COPY -> LibraryDropDestination.LocalCopy
+        LibraryShortcutDropKind.REMOTE_REMOVE -> LibraryDropDestination.RemoteRemove.takeIf { activeBookIds.size == 1 }
+        LibraryShortcutDropKind.REMOTE_MIRROR, LibraryShortcutDropKind.REMOTE_FOLDER -> mirror?.let {
+            rejection = when {
+                it.dropUnavailableReason != null -> it.dropUnavailableReason
+                it.frozen -> "网站收藏当前不可用"
+                activeBookIds.size != 1 -> "网站收藏一次只能接收一本同来源书籍"
+                (activeBookIds.single() as? BookIdentity.Remote)?.sourceId != it.sourceId -> "书籍与网站收藏的来源不一致"
+                else -> null
+            }
+            if (rejection == null) LibraryDropDestination.RemoteMirror(it.sourceId, it.targetId, it.label) else null
+        }
     }
 }
 
@@ -575,6 +307,9 @@ internal fun Modifier.libraryBookGestures(
     val currentSelectionActive by rememberUpdatedState(selectionActive)
     val currentSelected by rememberUpdatedState(selected)
     val currentSelectedBookIds by rememberUpdatedState(selectedBookIds)
+    if (selected) DisposableEffect(coordinator, subjectKey, selectedBookIds) {
+        onDispose { if (coordinator.activeSubjectKey == subjectKey) coordinator.cancel() }
+    }
     return semantics {
         this.selected = selected
         onClick {
@@ -598,11 +333,10 @@ internal fun Modifier.libraryBookGestures(
             longPressEnabled = longPressEnabled,
             canRemove = canRemove,
             reorderSource = reorderSource,
-            startDragOnLongPress = { false },
+
             payload = {
-                LibraryDragPayload.Books(
-                    identities = if (currentSelectionActive && currentSelected) currentSelectedBookIds else setOf(identity),
-                )
+                if (currentSelectionActive && !currentSelected) null
+                else LibraryDragPayload.Books(if (currentSelected) currentSelectedBookIds else setOf(identity))
             },
             scrollOrientation = scrollOrientation,
             onTap = onTap,
@@ -633,8 +367,8 @@ internal fun Modifier.libraryShortcutGestures(
         longPressEnabled = true,
         canRemove = canRemove,
         reorderSource = reorderSource,
-        startDragOnLongPress = { false },
-        payload = payload,
+
+        payload = { if (selectionActive && !selected) null else payload() },
         scrollOrientation = scrollOrientation,
         onTap = onTap,
         onLongPress = onLongPress,
@@ -649,8 +383,8 @@ private fun Modifier.libraryPointerDragGestures(
     longPressEnabled: Boolean,
     canRemove: Boolean,
     reorderSource: Boolean,
-    startDragOnLongPress: () -> Boolean,
-    payload: () -> LibraryDragPayload,
+
+    payload: () -> LibraryDragPayload?,
     scrollOrientation: Orientation,
     onTap: () -> Unit,
     onLongPress: () -> Unit,
@@ -660,16 +394,18 @@ private fun Modifier.libraryPointerDragGestures(
     val haptic = LocalHapticFeedback.current
     val currentOnTap by rememberUpdatedState(onTap)
     val currentOnLongPress by rememberUpdatedState(onLongPress)
-    val currentStartDragOnLongPress by rememberUpdatedState(startDragOnLongPress)
     val currentPayload by rememberUpdatedState(payload)
-    DisposableEffect(coordinator, subjectKey) {
-        onDispose { coordinator.unregisterSource(subjectKey) }
-    }
-    return onGloballyPositioned { coordinator.registerSource(subjectKey, it.boundsInWindow()) }
-        .pointerInput(subjectKey, coordinator, dragEnabled, longPressEnabled, interactionSource, scrollOrientation) {
+    var coordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    return onGloballyPositioned { coordinates = it }
+        .pointerInput(subjectKey, coordinator, dragEnabled, longPressEnabled, interactionSource, scrollOrientation, canRemove, reorderSource) {
             coroutineScope {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = true)
+                    if (coordinator.activePayload != null) return@awaitEachGesture
+                    // Capture eligibility before long press can add this subject to the selection.
+                    var armed: LibraryDragPayload? = null
+                    // Positions belong to the event's local frame. The visible (clipped) rect is never an origin.
+                    val start = coordinates?.takeIf { it.isAttached }?.localToWindow(down.position) ?: return@awaitEachGesture
                     val press = PressInteraction.Press(down.position)
                     interactionSource.tryEmit(press)
                     var current = down
@@ -679,24 +415,13 @@ private fun Modifier.libraryPointerDragGestures(
                     var scrollGestureWon = false
                     var interactionFinished = false
 
-                    fun startDrag() {
-                        if (!dragEnabled || started) return
-                        coordinator.start(
-                            subjectKey = subjectKey,
-                            localPosition = down.position,
-                            payload = currentPayload(),
-                            canRemove = canRemove,
-                            libraryReorderSource = reorderSource,
-                        )
-                        val displacement = current.position - down.position
-                        if (displacement != Offset.Zero) coordinator.moveBy(displacement)
-                        started = coordinator.activeSubjectKey == subjectKey
-                    }
+
 
                     val longPressJob = launch {
                         if (!longPressEnabled) return@launch
                         delay(viewConfiguration.longPressTimeoutMillis)
-                        if (scrollGestureWon) return@launch
+                        if (scrollGestureWon || coordinator.activePayload != null) return@launch
+                        if (dragEnabled) armed = currentPayload()
                         longPressActivated = true
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         if (!interactionFinished) {
@@ -704,27 +429,29 @@ private fun Modifier.libraryPointerDragGestures(
                             interactionFinished = true
                         }
                         currentOnLongPress()
-                        if (currentStartDragOnLongPress() || preHoldDistance > viewConfiguration.touchSlop) {
-                            startDrag()
-                        }
                     }
                     try {
                         while (current.pressed && !scrollGestureWon) {
                             val change = awaitPointerEvent(PointerEventPass.Initial).changes
                                 .firstOrNull { it.id == down.id }
-                                ?: break
+                                ?: return@awaitEachGesture
+                            if (change.isConsumed) return@awaitEachGesture
                             current = change
-                            val displacement = change.position - down.position
-                            preHoldDistance = displacement.getDistance()
+                            val point = coordinates?.takeIf { it.isAttached }?.localToWindow(change.position)
+                                ?: return@awaitEachGesture
+                            preHoldDistance = (point - start).getDistance()
                             when {
                                 started -> {
-                                    val delta = change.positionChange()
+                                    if (coordinator.activeSubjectKey != subjectKey) return@awaitEachGesture
+                                    coordinator.moveTo(point)
                                     change.consume()
-                                    if (delta != Offset.Zero) coordinator.moveBy(delta)
                                 }
-                                longPressActivated && preHoldDistance > viewConfiguration.touchSlop -> {
-                                    startDrag()
-                                    if (started) change.consume()
+                                longPressActivated && dragEnabled && change.pressed && preHoldDistance > viewConfiguration.touchSlop -> {
+                                    val drag = armed ?: return@awaitEachGesture
+                                    if (coordinator.activePayload != null || drag != currentPayload()) return@awaitEachGesture
+                                    coordinator.start(subjectKey, point, drag, canRemove, reorderSource)
+                                    started = true
+                                    change.consume()
                                 }
                                 // A non-held cross-axis movement belongs to a parent Pager, not
                                 // to book selection or reordering. Once long press has won,
@@ -741,7 +468,7 @@ private fun Modifier.libraryPointerDragGestures(
                         }
                         if (!scrollGestureWon) {
                             when {
-                                started -> coordinator.finish(viewConfiguration.touchSlop)
+                                started -> coordinator.finish()
                                 !longPressActivated -> {
                                     longPressJob.cancel()
                                     if (!interactionFinished) {
@@ -767,46 +494,28 @@ private fun Modifier.libraryPointerDragGestures(
         .indication(interactionSource, indication)
 }
 
-internal fun Modifier.libraryShelfDropTarget(
-    coordinator: LibraryDragCoordinator,
-    allowsBookRoot: Boolean = true,
-    onHover: (() -> Unit)? = null,
-): Modifier = composed {
-    val targetId = remember(coordinator) { coordinator.allocateShelfTargetId() }
-    val currentOnHover by rememberUpdatedState(onHover)
-    DisposableEffect(coordinator, targetId) {
-        onDispose { coordinator.unregisterShelf(targetId) }
-    }
-    onGloballyPositioned {
-        coordinator.registerShelf(
-            id = targetId,
-            bounds = it.boundsInWindow(),
-            allowsBookRoot = allowsBookRoot,
-            onHover = currentOnHover?.let { callback -> { callback() } },
-        )
-    }
+internal fun Modifier.libraryShelfDropTarget(coordinator: LibraryDragCoordinator): Modifier = composed {
+    DisposableEffect(coordinator) { onDispose { coordinator.registerRail(null) } }
+    onGloballyPositioned { coordinator.registerRail(it.boundsInWindow()) }
 }
 
-internal fun Modifier.libraryDragOverlayHost(coordinator: LibraryDragCoordinator): Modifier = composed {
-    DisposableEffect(coordinator) {
-        onDispose { coordinator.unregisterHost() }
-    }
-    onGloballyPositioned { coordinator.registerHost(it.boundsInWindow()) }
-}
+internal fun Modifier.libraryDragOverlayHost(coordinator: LibraryDragCoordinator): Modifier =
+    onGloballyPositioned { coordinator.registerHost(it.localToWindow(Offset.Zero)) }
+
 internal fun Modifier.libraryShortcutDropTarget(
     coordinator: LibraryDragCoordinator,
     id: String,
     index: Int,
     kind: LibraryShortcutDropKind,
-    bookIdentity: BookIdentity?,
+    inRail: Boolean,
     mirror: LibraryMirrorShortcut?,
 ): Modifier = composed {
-    DisposableEffect(coordinator, id) {
-        onDispose { coordinator.unregisterShortcut(id) }
+    DisposableEffect(coordinator, id, inRail) {
+        onDispose { coordinator.unregisterShortcut(id, inRail) }
     }
-    SideEffect { coordinator.updateShortcutMirror(id, mirror) }
+    SideEffect { coordinator.updateShortcut(id, index, kind, inRail, mirror) }
     onGloballyPositioned {
-        coordinator.registerShortcut(id, index, kind, bookIdentity, it.boundsInWindow(), mirror)
+        coordinator.registerShortcut(id, index, kind, inRail, it.boundsInWindow(), mirror, it.fullBoundsInWindow())
     }
 }
 
@@ -818,32 +527,26 @@ internal fun Modifier.libraryBookDropTarget(
     DisposableEffect(coordinator, identity) {
         onDispose { coordinator.unregisterBook(identity) }
     }
-    onGloballyPositioned { coordinator.registerBook(identity, index, it.boundsInWindow()) }
+    if (!coordinator.acceptsBookDrops) this else onGloballyPositioned {
+        coordinator.registerBook(identity, index, it.boundsInWindow(), it.fullBoundsInWindow())
+    }
 }
 
-internal fun Modifier.libraryCollectionDropTarget(
-    coordinator: LibraryDragCoordinator,
-    collectionId: String,
-): Modifier = composed {
-    DisposableEffect(coordinator, collectionId) {
-        onDispose { coordinator.unregisterCollection(collectionId) }
-    }
-    onGloballyPositioned { coordinator.registerCollection(collectionId, it.boundsInWindow()) }
-}
+
 
 internal fun Modifier.libraryContentDropTarget(
     coordinator: LibraryDragCoordinator,
     reorderEnabled: Boolean,
 ): Modifier = composed {
     DisposableEffect(coordinator) {
-        onDispose { coordinator.unregisterLibrary() }
+        onDispose { coordinator.registerLibrary(Rect.Zero, false) }
     }
     onGloballyPositioned { coordinator.registerLibrary(it.boundsInWindow(), reorderEnabled) }
 }
 
 internal fun Modifier.libraryDeleteDropTarget(coordinator: LibraryDragCoordinator): Modifier = composed {
     DisposableEffect(coordinator) {
-        onDispose { coordinator.unregisterDeleteTarget() }
+        onDispose { coordinator.registerDeleteTarget(null) }
     }
     onGloballyPositioned { coordinator.registerDeleteTarget(it.boundsInWindow()) }
 }

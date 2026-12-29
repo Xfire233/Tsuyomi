@@ -16,12 +16,20 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.click
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isDisplayed
+import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.junit4.StateRestorationTester
@@ -142,6 +150,8 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
             summary(sourceId, "551${index.toString().padStart(2, '0')}", "分组书籍 $index")
                 .copy(remoteTargetId = targetId, coverUrl = oldArtwork, coverPurpose = MediaPurpose.PUBLIC)
         } + listOf(farBook, other)
+        val deepIndex = 18
+        val deep = listedBooks.filter { it.remoteTargetId == targetId }.sortedBy { it.title }[deepIndex]
         val initialChapter = org.tsuyomi.shared.sourcecontract.SourceChapter("1", "缓存目录", "https://www.wenku8.net/fixture-1.htm")
         val latestChapter = initialChapter.copy(chapterId = "2", title = "新目录", url = "https://www.wenku8.net/fixture-2.htm")
         val detailReads = CopyOnWriteArrayList<String>()
@@ -159,10 +169,12 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
         lateinit var localBook: LocalBookFlow
         lateinit var imports: PublicationImportCoordinator
         val mounted = androidx.compose.runtime.mutableStateOf(true)
+        val currentBooks = AtomicReference(listedBooks)
+        val folderExists = AtomicBoolean(true)
         val flow = controller { FakeSession(
-            listRemote = { pulls.incrementAndGet(); RemoteLibraryPage(listedBooks, null, true) },
-            targetsResult = { org.tsuyomi.shared.sourcecontract.RemoteLibraryTargetsResult(sourceId, listOf(
-                org.tsuyomi.shared.sourcecontract.RemoteTarget(targetId, "可见分组"),
+            listRemote = { pulls.incrementAndGet(); RemoteLibraryPage(currentBooks.get(), null, true) },
+            targetsResult = { org.tsuyomi.shared.sourcecontract.RemoteLibraryTargetsResult(sourceId, listOfNotNull(
+                org.tsuyomi.shared.sourcecontract.RemoteTarget(targetId, "可见分组").takeIf { folderExists.get() },
                 org.tsuyomi.shared.sourcecontract.RemoteTarget("other-folder", "其他分组"),
             )) },
             detail = { book ->
@@ -171,7 +183,7 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
                     org.tsuyomi.shared.sourcecontract.SourceDiagnostic("offline-favorite", "detail", "offline"))
                 val first = detailReads.size == 1
                 if (!first) { enteredRefresh.complete(Unit); finishRefresh.await() }
-                val summary = listed.copy(title = if (first) listed.title else refreshedTitle,
+                val summary = if (book.identity == deep.identity) deep else listed.copy(title = if (first) listed.title else refreshedTitle,
                     coverUrl = if (first) oldArtwork else newArtwork, coverPurpose = MediaPurpose.PUBLIC)
                 org.tsuyomi.shared.sourcecontract.SourceBookDetail(summary, "书籍简介", emptyList(), null)
             },
@@ -179,14 +191,18 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
                 directoryReads += id
                 if (offline.get()) throw SourceException(SourceErrorCode.NETWORK_OFFLINE,
                     org.tsuyomi.shared.sourcecontract.SourceDiagnostic("offline-favorite", "directory", "offline"))
-                org.tsuyomi.shared.sourcecontract.SourceDirectory(listed.identity, listOf(initialChapter, latestChapter))
+                org.tsuyomi.shared.sourcecontract.SourceDirectory(if (id == deep.identity.remoteBookId) deep.identity else listed.identity,
+                    listOf(initialChapter, latestChapter))
             },
         ) }
         fun assertPaintedCover(color: Color) {
             val row = composeRule.onNodeWithTag("library-book-${listed.identity.storageKey}").assertIsDisplayed()
             val pixels = row.captureToImage().toPixelMap()
-            assertTrue("The visible row must paint its actual artwork", (0 until pixels.height).any { y ->
-                pixels[pixels.width / 2, y] == color
+            // A retiring touch highlight may tint the cover, but must not hide or replace it.
+            assertTrue("The visible row must paint its actual artwork: $color", (0 until pixels.height).any { y ->
+                val pixel = pixels[pixels.width / 2, y]
+                kotlin.math.abs(pixel.red - color.red) < 0.1f && kotlin.math.abs(pixel.green - color.green) < 0.1f &&
+                    kotlin.math.abs(pixel.blue - color.blue) < 0.1f
             })
         }
         val repository = object : org.tsuyomi.core.media.api.CoverRepository {
@@ -230,15 +246,21 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
                         flow.configureCoverRepository(SourceCoverCacheState(repository, sourceId, installed.packageSha256, "fixture"))
                     } }
                     CompositionLocalProvider(LocalDestinationScaffold provides DestinationScaffold(
-                        TsuyomiWindowSize(400, 800), instantNavigation = true, topBar = { _, _ -> }, navigation = { _, _, _ -> },
+                        TsuyomiWindowSize(400, 800), topBar = { _, _ -> }, navigation = { _, _, _ -> },
                     )) {
                         NavHost(nav, startDestination = Routes.libraryMirrorFolder(sourceId, targetId),
-                            enterTransition = { androidx.compose.animation.EnterTransition.None }, exitTransition = { androidx.compose.animation.ExitTransition.None }) {
+                            enterTransition = { org.tsuyomi.core.ui.components.TsuyomiNavigationEnter },
+                            exitTransition = { org.tsuyomi.core.ui.components.TsuyomiNavigationExit },
+                            popEnterTransition = { androidx.compose.animation.EnterTransition.None },
+                            popExitTransition = { androidx.compose.animation.ExitTransition.None }) {
                             sourceRoutes(navController = nav, owner = owner, libraryFlow = libraryFlow,
                                 readerPreferences = PortableReaderPreferences(), onReaderPreferencesChanged = {},
-                                detailChrome = { detail, _, _, _, _ -> detailReference.set(detail) },
+                                detailChrome = { detail, _, _, _, _ ->
+                                    detailReference.set(detail)
+                                    MirrorDetailBar()
+                                },
                                 onExactChapterCompleted = { _, _, _ -> }, onRequestRemoveFromLibrary = {},
-                                localBook = localBook, publicationImports = imports, sourceHomeList = false)
+                                localBook = localBook, publicationImports = imports, sourceHomeList = { false })
                         }
                     }
                 } }
@@ -289,6 +311,20 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
                 assertEquals(listed.canonicalUrl, media.first { it.transportUrl == newArtwork }.referrerUrl)
             }
             assertPaintedCover(Color.Green)
+            val bookTag = "library-book-${listed.identity.storageKey}"
+            var previousDetail = detailReference.get()
+            fun verifyDetail() {
+                composeRule.waitUntil(10_000) { detailReference.get() !== previousDetail }
+                awaitOpenedBook(navReference.get(), detailReference, deep.identity, deep.title, anchoredDirectory = true)
+                previousDetail = detailReference.get()
+                composeRule.runOnIdle {
+                    assertEquals(listOf(initialChapter, latestChapter),
+                        (detailReference.get().directoryState as SourceBookState.Content).value.chapters)
+                }
+            }
+            checkMirrorReturn(composeRule, navReference.get(), bookTag, "library-book-${deep.identity.storageKey}",
+                deepIndex, "W", ::verifyDetail)
+            assertPaintedCover(Color.Green)
             composeRule.onNodeWithText(refreshedTitle).performTouchInput { longClick() }
             assertTrue(composeRule.onAllNodesWithText("刷新所选书籍").fetchSemanticsNodes().isEmpty())
             assertEquals("The folder and its book operations must not pull membership", 1, pulls.get())
@@ -301,6 +337,29 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
                 assertEquals(listOf(initialChapter, latestChapter), (detail.directoryState as SourceBookState.Content).value.chapters)
             }
             assertEquals(1, pulls.get())
+            pressBack()
+            composeRule.waitUntil(10_000) { composeRule.onNodeWithTag(bookTag).isDisplayed() }
+            // A fresh entry has no retained display. It must recover the updated group from Room offline.
+            val priorEntry = composeRule.runOnIdle { requireNotNull(navReference.get().currentBackStackEntry) }
+            composeRule.runOnIdle { mounted.value = false }
+            composeRule.waitForIdle()
+            composeRule.runOnIdle { mounted.value = true }
+            composeRule.waitUntil(10_000) { composeRule.onNodeWithText(refreshedTitle).isDisplayed() }
+            composeRule.runOnIdle { assertTrue(navReference.get().currentBackStackEntry !== priorEntry) }
+            composeRule.onNodeWithTag("library-book-${other.identity.storageKey}").assertDoesNotExist()
+            assertPaintedCover(Color.Green)
+            assertEquals(1, pulls.get())
+            offline.set(false)
+            currentBooks.set(listOf(other))
+            composeRule.onNodeWithContentDescription("刷新列表").performClick()
+            composeRule.waitUntil(10_000) { composeRule.onNodeWithText("网站收藏为空").isDisplayed() }
+            composeRule.onNodeWithTag(bookTag).assertDoesNotExist()
+            folderExists.set(false)
+            composeRule.onNodeWithContentDescription("刷新列表").performClick()
+            composeRule.waitUntil(10_000) { composeRule.onNodeWithText(context.getString(R.string.remote_mirror_source_cause)).isDisplayed() }
+            composeRule.onNodeWithText("网站收藏为空").assertDoesNotExist()
+            composeRule.onNodeWithTag("library-book-${other.identity.storageKey}").assertDoesNotExist()
+            assertEquals(3, pulls.get())
         } finally {
             finishRefresh.complete(Unit)
             composeRule.runOnIdle { mounted.value = false }
@@ -933,6 +992,245 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
             assertTrue(library.libraryEntries().isEmpty())
         } finally {
             controller.close()
+        }
+    }
+
+    private fun awaitOpenedBook(nav: NavHostController, detail: AtomicReference<SourceDetailRouteOwner>,
+        identity: BookIdentity, title: String, anchoredDirectory: Boolean = false) {
+        composeRule.waitUntil(15_000) {
+            composeRule.runOnIdle {
+                if (nav.currentDestination?.route != Routes.Detail) return@runOnIdle false
+                val current = detail.get() ?: return@runOnIdle false
+                val metadata = current.state
+                val directory = current.directoryState
+                assertFalse("Metadata failed: ${(metadata as? SourceBookState.Failure)?.code}", metadata is SourceBookState.Failure)
+                assertFalse("Directory failed: ${(directory as? SourceBookState.Failure)?.code}", directory is SourceBookState.Failure)
+                if (metadata !is SourceBookState.Content || directory !is SourceBookState.Content) return@runOnIdle false
+                assertEquals(identity, metadata.value.summary.identity)
+                assertEquals(identity, directory.value.bookIdentity)
+                true
+            }
+        }
+        composeRule.onNodeWithTag("detail-identity-module").assertIsDisplayed()
+        // A directory admitted first keeps its visible chapter stationary as metadata grows.
+        // Inspect the exact title within Detail; never reposition the returning mirror.
+        if (anchoredDirectory && !composeRule.onNodeWithText(title).isDisplayed()) {
+            composeRule.onNodeWithTag("detail-title-flow", useUnmergedTree = true).performScrollTo()
+        }
+        composeRule.onNodeWithText(title).assertIsDisplayed()
+    }
+
+    @Test
+    fun signedEsjFavoriteMirrorReturnsToScrolledBookWithoutWebsiteWrites() {
+        val sourceId = "org.tsuyomi.esjzone"
+        val ids = (24680..24719).map { it.toString() }
+        val rows = ids.joinToString("") { id ->
+            """<tr><td><div class="product-info"><div class="product-title"><a href="/detail/$id.html">Controlled $id</a></div></div></td></tr>"""
+        }
+        val pulls = java.util.concurrent.atomic.AtomicInteger()
+        withEsjRoute(Routes.libraryMirror(sourceId), ids.associateWith { "91" }, page = { path ->
+            when (path) {
+                "/my/view" -> ""
+                "/my/favorite/udate/1" -> {
+                    pulls.incrementAndGet()
+                    """<div class="table-responsive"><table><tbody>$rows</tbody></table></div><ul class="pagination"><li class="active"><a href="/my/favorite/udate/1">1</a></li><li class="disabled"><span>下一頁</span></li></ul>"""
+                }
+                else -> error("Unexpected favorites request")
+            }
+        }) { nav, flow, detail ->
+            val deepIndex = 24
+            val target = BookIdentity.Remote(sourceId, ids[deepIndex])
+            val firstTag = "library-book-${BookIdentity.Remote(sourceId, ids.first()).storageKey}"
+            composeRule.waitUntil(15_000) { composeRule.onNodeWithTag(firstTag).isDisplayed() }
+            composeRule.runOnIdle {
+                assertEquals(ids.toSet(), flow.modern.favorites.map { it.identity.remoteBookId }.toSet())
+                assertFalse(flow.modern.working)
+            }
+            checkMirrorReturn(composeRule, nav, firstTag, "library-book-${target.storageKey}", deepIndex, "Z") {
+                awaitOpenedBook(nav, detail, target, "Controlled ${target.remoteBookId}")
+            }
+            assertEquals("A fresh mirror must not pull on Back", 1, pulls.get())
+        }
+    }
+
+    @Test
+    fun signedEsjHistoryReturnKeepsRowsStableAndOpensSecondBookDuringRefresh() {
+        val chapters = linkedMapOf("24680" to "91", "13579" to "7", "11223" to "6", "97531" to "4", "88442" to "5")
+        val rows = chapters.entries.joinToString("") { (id, chapter) ->
+            """<tr><td class="product-title"><a href="/detail/$id.html">Controlled $id</a></td><td class="book-ep"><a href="https://www.esjzone.one/forum/$id/$chapter.html">Chapter $chapter</a></td></tr>"""
+        }
+        val history = """<div class="table-responsive"><table><tbody>$rows</tbody></table></div>"""
+        val pending = AtomicReference<CompletableDeferred<String?>?>()
+        withEsjRoute(Routes.SourceHistory, chapters, page = { path ->
+            check(path == "/my/view")
+            val response = pending.getAndSet(null)
+            if (response == null) history else withContext(NonCancellable) { withTimeout(15_000) { response.await() } }
+        }) { nav, flow, detail ->
+            fun card(id: String) = composeRule.onNode(hasText("Controlled $id") and hasText("Chapter ${chapters.getValue(id)}") and hasClickAction())
+            fun bounds() = listOf("24680", "13579").map { card(it).assertIsDisplayed().assertIsEnabled().fetchSemanticsNode().boundsInRoot }
+            composeRule.waitUntil(15_000) { card("13579").isDisplayed() && !flow.modern.working }
+            val origin = composeRule.runOnIdle { requireNotNull(nav.currentBackStackEntry) }
+            val original = bounds()
+            runBlocking { assertTrue(library.readerHistoryEntries().isEmpty()) }
+            composeRule.onNodeWithText(context.getString(R.string.modern_source_import_missing)).performClick()
+            composeRule.waitUntil(15_000) { flow.modern.historyImportResult?.importedCount == chapters.size }
+            assertEquals(original, bounds())
+            fun returnWithHeldPage(action: (CompletableDeferred<String?>) -> Unit) {
+                card("24680").performTouchInput { click() }
+                awaitOpenedBook(nav, detail, BookIdentity.Remote("org.tsuyomi.esjzone", "24680"), "Controlled 24680")
+                val response = CompletableDeferred<String?>()
+                pending.set(response)
+                try {
+                    pressBack()
+                    composeRule.waitUntil(10_000) { pending.get() == null && card("13579").isDisplayed() }
+                    composeRule.runOnIdle {
+                        assertEquals(origin, nav.currentBackStackEntry)
+                        assertTrue(flow.modern.working)
+                    }
+                    assertEquals(original, bounds())
+                    action(response)
+                } finally {
+                    response.complete(history)
+                }
+            }
+            for (success in listOf(true, false)) {
+                returnWithHeldPage { response ->
+                    val previous = composeRule.runOnIdle { requireNotNull(flow.modern.historyObservedAt) }
+                    response.complete(if (success) history else null)
+                    composeRule.waitUntil(15_000) { !flow.modern.working }
+                    composeRule.runOnIdle {
+                        if (success) {
+                            assertNull(flow.modern.failure)
+                            assertTrue(requireNotNull(flow.modern.historyObservedAt) > previous)
+                        } else {
+                            assertEquals(SourceFailureCodeV1.MALFORMED.wireValue, flow.modern.failure)
+                            assertEquals(previous, flow.modern.historyObservedAt)
+                        }
+                    }
+                    assertEquals(original, bounds())
+                }
+            }
+            returnWithHeldPage { response ->
+                val second = BookIdentity.Remote("org.tsuyomi.esjzone", "13579")
+                // Reuse the original screen position, not an accessibility action on the refreshed node.
+                composeRule.onRoot().performTouchInput { click(original[1].center) }
+                composeRule.waitUntil(10_000) {
+                    composeRule.runOnIdle { nav.currentDestination?.route == Routes.Detail && flow.selectedBook?.identity == second }
+                }
+                response.complete(history.replace("Controlled 13579", "Late title"))
+                awaitOpenedBook(nav, detail, second, "Controlled 13579")
+                composeRule.onNodeWithText("Chapter 7").assertIsDisplayed()
+                composeRule.runOnIdle {
+                    assertEquals(origin, nav.previousBackStackEntry)
+                    assertFalse(flow.modern.history.any { it.summary.title == "Late title" })
+                }
+            }
+            runBlocking {
+                assertEquals(chapters.keys.map { BookIdentity.Remote("org.tsuyomi.esjzone", it) }.toSet(),
+                    library.readerHistoryEntries().map { it.book.identity }.toSet())
+            }
+        }
+    }
+
+    private fun withEsjRoute(start: String, chapters: Map<String, String>, page: suspend (String) -> String?,
+        exercise: (NavHostController, SourceFlowController, AtomicReference<SourceDetailRouteOwner>) -> Unit) {
+        fun main(block: suspend () -> Unit) = runBlocking { withContext(Dispatchers.Main.immediate) { block() } }
+        val installed = runBlocking { installCredentialBoundEsjFixture() }
+        val sourceId = installed.manifest.sourceId.value
+        assertEquals("org.tsuyomi.esjzone", sourceId)
+        assertTrue(installed.publisherFingerprint != null && installed.sourcePolicy?.history != null)
+        assertEquals("credential-bound", installed.sourcePolicy?.favorites?.writeIdentity?.mode)
+        val cookie = "fixture_session=route-account"
+        val account = """<nav class="navbar"><a class="dropdown-toggle" href="/my/view">ControlledRoute<span>3104 EXP</span></a></nav>"""
+        val writes = CopyOnWriteArrayList<NetworkMethod>()
+        val wire = object : HostHttpTransport, HostNativeSingleHandoffTransport {
+            override suspend fun executeSingleHandoff(request: HostHttpRequest): HostHttpResponse {
+                requireNotNull(request.nativeAcceptance).invoke()
+                return execute(request)
+            }
+            override suspend fun execute(request: HostHttpRequest): HostHttpResponse {
+                if (request.method != NetworkMethod.GET) writes += request.method
+                require(request.method == NetworkMethod.GET && request.url.host == "www.esjzone.one" && request.url.rawQuery == null)
+                check(request.headers["cookie"] == cookie)
+                val path = request.url.path
+                val content = if (path.startsWith("/detail/")) {
+                    val id = path.removePrefix("/detail/").removeSuffix(".html")
+                    val chapter = chapters.getValue(id)
+                    """<div class="container"><h2>Controlled $id</h2><ul class="book-detail"><li><label>狀態：</label>連載</li></ul><div class="description"><p>Controlled description</p></div><div id="chapterList"><a href="/forum/$id/$chapter.html">Chapter $chapter</a></div></div>"""
+                } else page(path)?.let { account + it }
+                val html = """<!doctype html><html><head><link rel="canonical" href="https://www.esjzone.one$path"></head><body>${content.orEmpty()}</body></html>"""
+                return HostHttpResponse(if (content == null) 503 else 200, request.url,
+                    HostResponseHeaders.of("Content-Type" to "text/html; charset=utf-8"), html.toByteArray())
+            }
+        }
+        lateinit var flow: SourceFlowController
+        flow = controller { pkg ->
+            val client = SourceExtensionClient.open(pkg, SourceGatewayFactory.create(context, pkg, wire, directActionTokens),
+                nativeReadLease = { operation, book, chapter -> flow.modern.nativeReadLease(pkg, operation, book, chapter) })
+            ExtensionSourceFlowSession(client, { throw AssertionError("Controlled read must not open a browser") },
+                SourceGatewayFactory.searchCredentialAuthority(context, pkg), SourceGatewayFactory.credentialStorageRevision(context, pkg))
+        }
+        val environment = DisplayEnvironment(
+            preferences = DisplayPreferences(displayPreference = DisplayPreference.STANDARD),
+            effectiveProfile = DisplayProfile.STANDARD, decisionReason = DisplayDecisionReason.MANUAL_STANDARD,
+            detectedDeviceLabel = null, dynamicColorEligible = false, dynamicColorEffective = false,
+            effectiveDarkTheme = false, motionPolicy = MotionPolicy.STANDARD, redrawEpoch = 0L,
+        )
+        val application = context.applicationContext as TsuyomiApplication
+        val models = ViewModelStore()
+        val covers = SourceCoverCache(context)
+        val navReference = AtomicReference<NavHostController>()
+        val detailReference = AtomicReference<SourceDetailRouteOwner>()
+        val mounted = androidx.compose.runtime.mutableStateOf(true)
+        lateinit var libraryFlow: LibraryFlowController
+        lateinit var localBook: LocalBookFlow
+        lateinit var imports: PublicationImportCoordinator
+        try {
+            main {
+                fixtureInstaller.restoreInstalled()
+                VerifiedBrowserSessionStore(context).put(SourceCredentialPartition(sourceId, HttpsOrigin("https://www.esjzone.one")),
+                    VerifiedBrowserSession(cookie, "fixture-webview-agent/1",
+                        cookieInfo = listOf("$cookie; Domain=www.esjzone.one; Path=/; Secure; HttpOnly")))
+                libraryFlow = LibraryFlowController(library, application.libraryPreferencesRepository)
+                localBook = LocalBookFlow(application, SavedStateHandle()).also { models.put("esj-local", it) }
+                imports = PublicationImportCoordinator(application, SavedStateHandle()).also { models.put("esj-imports", it) }
+                flow.open(installed)
+                if (start == Routes.libraryMirror(sourceId)) {
+                    flow.modern.pullFavorites()
+                    assertNull(flow.modern.failure)
+                }
+            }
+            composeRule.setContent {
+                if (mounted.value) DisplayEnvironmentProvider(environment) { TsuyomiTheme(environment) {
+                    val nav = rememberNavController()
+                    navReference.set(nav)
+                    val owner = remember(nav) { SourceRouteOwner(fixtureInstaller, flow, covers, nav, {}, library, {}) }
+                    CompositionLocalProvider(LocalDestinationScaffold provides DestinationScaffold(
+                        TsuyomiWindowSize(400, 800), topBar = { _, _ -> }, navigation = { _, _, _ -> },
+                    )) {
+                        NavHost(nav, startDestination = start,
+                            enterTransition = { org.tsuyomi.core.ui.components.TsuyomiNavigationEnter },
+                            exitTransition = { org.tsuyomi.core.ui.components.TsuyomiNavigationExit },
+                            popEnterTransition = { androidx.compose.animation.EnterTransition.None },
+                            popExitTransition = { androidx.compose.animation.ExitTransition.None }) {
+                            sourceRoutes(navController = nav, owner = owner, libraryFlow = libraryFlow,
+                                readerPreferences = PortableReaderPreferences(), onReaderPreferencesChanged = {},
+                                detailChrome = { detail, _, _, _, _ ->
+                                    detailReference.set(detail)
+                                    MirrorDetailBar()
+                                },
+                                onExactChapterCompleted = { _, _, _ -> }, onRequestRemoveFromLibrary = {},
+                                localBook = localBook, publicationImports = imports, sourceHomeList = { false })
+                        }
+                    }
+                } }
+            }
+            exercise(composeRule.runOnIdle { requireNotNull(navReference.get()) }, flow, detailReference)
+            assertTrue("Browsing must not write to the website", writes.isEmpty())
+        } finally {
+            composeRule.runOnIdle { mounted.value = false }
+            composeRule.waitForIdle()
+            main { try { models.clear(); flow.close() } finally { covers.clear() } }
         }
     }
 
@@ -1602,6 +1900,62 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
                     }
                     assertTrue(requests.all { it.method == NetworkMethod.GET && (it.url.path == "/my/view" ||
                         it.url.path in allDirectoryPaths || it.url.toString() in setOf(publishedChapterUrl, illustrationUrl)) })
+
+                    // History directory isolation + persisted proof rejection + concurrent token non-aliasing.
+                    val matchingDir = org.tsuyomi.shared.sourcecontract.SourceDirectory(
+                        matching,
+                        listOf(org.tsuyomi.shared.sourcecontract.SourceChapter("2", "Chapter 2", "https://www.esjzone.one/forum/${matching.remoteBookId}/2.html")),
+                        complete = true,
+                    )
+                    val matchingLease = modern.sourceReadLease(installed)
+                    val historyMatching = withContext(Dispatchers.IO) { client.historyDirectory(matching.remoteBookId) }
+                    assertEquals(matching, historyMatching.directory.bookIdentity)
+                    assertFalse("historyDirectory must not populate normal reading directoryEvidence", client.hasDirectoryEvidence(matching.remoteBookId))
+                    assertTrue(client.hasDirectoryEvidence(missing.remoteBookId))
+
+                    // Concurrent nativeReadLease calls for the same book remain isolated per withNativeDirectoryRequest token.
+                    kotlinx.coroutines.coroutineScope {
+                        val leaseA = async {
+                            modern.withNativeDirectoryRequest(missing) {
+                                modern.nativeReadLease(
+                                    installed,
+                                    org.tsuyomi.source.extensionmanager.SourcePolicyNativeReadOperation.DIRECTORY,
+                                    missing.remoteBookId,
+                                    null,
+                                )
+                                kotlinx.coroutines.yield()
+                                modern.recordNativeDirectory(org.tsuyomi.shared.sourcecontract.SourceDirectory(missing, listOf(chapter), complete = true))
+                            }
+                        }
+                        val leaseB = async {
+                            modern.withNativeDirectoryRequest(missing) {
+                                modern.nativeReadLease(
+                                    installed,
+                                    org.tsuyomi.source.extensionmanager.SourcePolicyNativeReadOperation.DIRECTORY,
+                                    missing.remoteBookId,
+                                    null,
+                                )
+                                modern.recordNativeDirectory(org.tsuyomi.shared.sourcecontract.SourceDirectory(missing, listOf(chapter), complete = true))
+                            }
+                        }
+                        val historyConcurrent = async(Dispatchers.IO) { client.historyDirectory(missing.remoteBookId) }
+                        leaseA.await()
+                        leaseB.await()
+                        assertEquals(missing, historyConcurrent.await().directory.bookIdentity)
+                    }
+
+                    // A persisted directory proof restored for reading cannot authorize History matching or absence.
+                    assertTrue(client.restoreDirectoryEvidence(matching.remoteBookId, matchingDir, matchingLease) { })
+                    val matchingObserved = modern.history.firstOrNull()?.chapter
+                        ?: org.tsuyomi.source.extensionmanager.SourceHistoryChapterV1("2", "Chapter 2", "https://www.esjzone.one/forum/${matching.remoteBookId}/2.html")
+                    val persistedMatchFailure = runCatching {
+                        client.matchesHistoryChapter(matching.remoteBookId, matchingObserved.copy(chapterId = "2"), matchingDir.chapters.single())
+                    }.exceptionOrNull() as? SourceProjectionException
+                    assertEquals(SourceFailureCodeV1.INCOMPLETE, persistedMatchFailure?.code)
+                    val persistedAbsenceFailure = runCatching {
+                        client.admitHistoryChapterAbsence(matching.remoteBookId, matchingObserved.copy(chapterId = "999"), matchingDir)
+                    }.exceptionOrNull() as? SourceProjectionException
+                    assertEquals(SourceFailureCodeV1.INCOMPLETE, persistedAbsenceFailure?.code)
                 }
                 verifyNativeChapterAndHistoryIsolation()
             } finally { flow.close() }
@@ -1706,8 +2060,11 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
     @Test
     fun productionDetailFavoriteRecoveryKeepsUnknownMembershipAndDropsAbandonedProcessState() {
         fun main(block: suspend () -> Unit) = runBlocking { withContext(Dispatchers.Main.immediate) { block() } }
-        fun openFavoriteRefresh() {
-            composeRule.onNodeWithContentDescription("更多操作").performClick()
+        fun openFavoriteRefresh(inMenu: Boolean = false) {
+            composeRule.onNodeWithContentDescription(if (inMenu) "更多加入选项" else "更多操作").performClick()
+            if (inMenu && fixtureInstaller.activePackage?.publisherIdentity is org.tsuyomi.source.extensionmanager.HxpPublisherIdentity.Signed) {
+                composeRule.onNodeWithTag("detail-apply-website-destination").assertIsSelected()
+            }
             composeRule.onNodeWithText(context.getString(R.string.detail_website_favorites_refresh)).performClick()
         }
         val environment = DisplayEnvironment(
@@ -1862,7 +2219,7 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
                     CompositionLocalProvider(
                         androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner provides navigationModelOwner,
                         LocalDestinationScaffold provides DestinationScaffold(
-                            TsuyomiWindowSize(400, 800), instantNavigation = true, topBar = { _, _ -> }, navigation = { _, _, _ -> },
+                            TsuyomiWindowSize(400, 800), topBar = { _, _ -> }, navigation = { _, _, _ -> },
                         ),
                     ) {
                         NavHost(nav, startDestination = Routes.Detail,
@@ -1899,7 +2256,7 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
                 assertEquals("Public metadata must not implicitly read private favorites", 1, requests.count { it.url.path == "/my/favorite/udate/1" })
             }
             val metadataReads = requests.count { it.url.path == "/detail/24680.html" }
-            openFavoriteRefresh()
+            openFavoriteRefresh(inMenu = true)
             // Settle this recovery's notification tail before arming the next callback suspension.
             composeRule.waitUntil(10_000) { !flow.modern.working &&
                 requests.count { it.url.path == "/my/favorite/udate/1" } > 1 &&
@@ -2112,6 +2469,21 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
                 assertNull(library.progress(book.identity))
                 assertTrue(requests.all { it.method == NetworkMethod.GET })
             }
+            if (installed.publisherIdentity is org.tsuyomi.source.extensionmanager.HxpPublisherIdentity.Signed) {
+                composeRule.onNodeWithContentDescription("更多加入选项").performClick()
+                composeRule.onNodeWithTag("detail-apply-website-destination").assertIsSelected().performClick()
+                composeRule.waitUntil(10_000) { !flow.modern.working && flow.modern.authenticated }
+                composeRule.onNodeWithTag("detail-website-add-pin-local-checkbox").assertIsDisplayed()
+                composeRule.onNodeWithText("取消").performClick()
+                composeRule.waitForIdle()
+                main {
+                    assertEquals("Account preflight must not refresh the mirror", favoritesBeforeRecreation,
+                        requests.count { it.url.path == "/my/favorite/udate/1" })
+                    assertEquals(1, requests.count { it.url.path == "/my/view" })
+                    assertTrue(requests.all { it.method == NetworkMethod.GET })
+                    assertTrue(library.libraryEntries().isEmpty())
+                }
+            }
             composeRule.waitUntil(10_000) { !flow.modern.working }
             val accountReadsBeforeAnonymous = requests.count { it.url.path == "/my/view" }
             val favoritesBeforeAnonymous = requests.count { it.url.path == "/my/favorite/udate/1" }
@@ -2127,6 +2499,9 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
                 assertTrue("Terminal login failure must remain owned by current Detail favorites",
                     flow.modern.ownsReadFailure("favorites", navReference.get().currentBackStackEntry!!.id))
                 assertFalse("A terminal login failure cannot establish live account authority", flow.modern.authenticated)
+                if (installed.publisherIdentity is org.tsuyomi.source.extensionmanager.HxpPublisherIdentity.Signed) {
+                    assertEquals("login-required", flow.modern.favoriteWriteUnavailableReason(installed, present = true))
+                }
                 assertEquals("A failed refresh under unchanged custody is not evidence that the book was removed", true,
                     flow.modern.favoritePresence(installed, book.identity))
                 assertEquals("Explicit favorites recovery must not make an independent account request", accountReadsBeforeAnonymous,
@@ -2134,6 +2509,12 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
                 assertEquals("Only the explicit favorites recovery may request the protected list", favoritesBeforeAnonymous + 1,
                     requests.count { it.url.path == "/my/favorite/udate/1" })
             }
+            composeRule.onNodeWithContentDescription("更多加入选项").performClick()
+            composeRule.onNodeWithText(context.getString(org.tsuyomi.feature.book.R.string.book_verify_favorites)).performClick()
+            composeRule.waitUntil(5_000) { navReference.get().currentDestination?.route == Routes.Verification }
+            main { navReference.get().popBackStack() }
+            composeRule.waitForIdle()
+            assertTrue(requests.all { it.method == NetworkMethod.GET })
         } finally {
             publicationRelease.complete(Unit)
             replacementFavoriteRelease.complete(Unit)
@@ -2145,7 +2526,12 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
     }
 
     @Test
-    fun confirmedCredentialBoundTargetRetiresWithNativeCookieCustody() = runBlocking {
+    fun confirmedCredentialBoundTargetRetiresWithNativeCookieCustody() = exerciseConfirmedTarget(pinConflict = false)
+
+    @Test
+    fun confirmedNativeTargetSurvivesLocalPinConflictWithoutRepeatingWebsiteAction() = exerciseConfirmedTarget(pinConflict = true)
+
+    private fun exerciseConfirmedTarget(pinConflict: Boolean) = runBlocking {
         val installed = installCredentialBoundEsjFixture()
         assumeTrue("Requires the unchanged signed ESJ archive and publisher-key input",
             installed.publisherIdentity is org.tsuyomi.source.extensionmanager.HxpPublisherIdentity.Signed)
@@ -2203,16 +2589,60 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
                 library.setSourceAvailability(sourceId, availability.verifiedVersion, availability.available, availability.generation)
                 flow.open(installed)
                 flow.prepareBook(book)
-                flow.modern.checkAccount()
+                assertNull(flow.modern.favoritePresence(installed, book.identity))
+                assertEquals("account-unconfirmed", flow.modern.favoriteWriteUnavailableReason(installed, true))
+                library.setFavoritesPullEnabled(sourceId, false)
+                val options = requireNotNull(library.sourceRemotePolicy(sourceId))
                 val detail = SourceDetailRouteOwner(flow, SavedStateHandle()) {}
-                val lease = requireNotNull(flow.modern.captureFavoriteAction(installed, book, true,
-                    requireNotNull(library.sourceRemotePolicy(sourceId))))
+                var foreground = true
+                val abandoned = requireNotNull(detail.prepareFavoriteAdd(installed, book, options) { foreground })
+                foreground = false
+                assertNull(abandoned())
+                assertEquals(0, allReads)
+                flow.modern.isOnlineCheck = { false }
+                val offline = requireNotNull(detail.prepareFavoriteAdd(installed, book, options) { true })
+                assertNull(offline())
+                assertEquals("network:OFFLINE", flow.modern.failure)
+                assertEquals(0, allReads)
+                flow.modern.isOnlineCheck = { true }
+                val prepare = requireNotNull(detail.prepareFavoriteAdd(installed, book, options) { true })
+                val lease = requireNotNull(prepare())
+                assertNull(prepare())
+                assertEquals("Preflight must not fetch the list", 0, favoriteReads)
+                assertNull(detail.favoritePresence(installed, book.identity))
+                if (pinConflict) {
+                    withContext(Dispatchers.IO) {
+                        shelfDb.openHelper.writableDatabase.execSQL(
+                            "CREATE TRIGGER block_pin BEFORE INSERT ON library_entries BEGIN SELECT RAISE(ABORT, 'isolated'); END")
+                    }
+                    val result = try {
+                        flow.modern.setFavorite(book, true, lease, pinLocalBook = true) { true }
+                    } finally {
+                        withContext(Dispatchers.IO) { shelfDb.openHelper.writableDatabase.execSQL("DROP TRIGGER block_pin") }
+                    }
+                    assertEquals(RemoteMutationUiResult.Failure("remote-confirmed-local-pin-failed"), result)
+                    val owner = SourceGatewayFactory.durableOwner(context, installed)
+                    val record = requireNotNull(library.bookReconciliation(sourceId, book.identity.remoteBookId, owner))
+                    assertEquals(org.tsuyomi.shared.librarydomain.RemoteReconciliationState.CONFIRMED, record.state)
+                    assertFalse(library.libraryEntry(book.identity)?.localMembership == true)
+                    val requests = allReads
+                    library.pinRemoteBook(book.identity, Instant.now())
+                    assertTrue(requireNotNull(library.libraryEntry(book.identity)).localMembership)
+                    assertEquals(record, library.bookReconciliation(sourceId, book.identity.remoteBookId, owner))
+                    assertEquals(requests, allReads)
+                    assertEquals(1, favoriteReads)
+                    detail.dispose()
+                    return@withContext
+                }
                 detail.addBookToWebsite(book, lease)
                 assertEquals(org.tsuyomi.feature.book.DetailMutationReason.ALREADY_PRESENT, detail.mutation?.reason)
                 assertEquals(true, detail.favoritePresence(installed, book.identity))
                 assertEquals(false, flow.modern.confirmedFavoriteChanged(installed, book.identity))
                 assertEquals("Confirmed target must not launch an unrelated full pull", 1, favoriteReads)
                 assertTrue("A target never fabricates a complete mirror", flow.modern.favorites.isEmpty())
+                val requestsBeforeReplay = allReads
+                assertEquals(RemoteMutationUiResult.Failure("favorite-owner-retired"), flow.modern.setFavorite(book, true, lease))
+                assertEquals("A consumed Detail intent cannot replay its prerequisite or write", requestsBeforeReplay, allReads)
                 assertTrue(flow.requestDetail(book) is SourceBookState.Content)
                 assertTrue("Public metadata need not retire browser account readiness", flow.modern.canPublishSourceResult(sourceId))
                 assertEquals("The same saved actor keeps display-only membership", true, detail.favoritePresence(installed, book.identity))
@@ -2223,6 +2653,7 @@ internal class SourceRemoteLibraryPullInstrumentedTest : SourceFlowInstrumentedT
                 detail.dispose()
 
                 // Save under the response-evolved native cookie jar, then recreate both durable and live owners.
+                library.setFavoritesPullEnabled(sourceId, true)
                 flow.modern.pullFavorites()
                 assertNull(flow.modern.failure)
                 val saved = requireNotNull(flow.remoteMirrorSnapshot(installed))

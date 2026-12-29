@@ -94,7 +94,6 @@ fun RemoteLibraryScreen(
     onCoverVisibility: (SourceBookSummary, Boolean) -> Unit = { _, _ -> },
     targets: List<RemoteTarget> = emptyList(),
     selectedTargetId: String? = null,
-    onSelectTarget: (String?) -> Unit = {},
     onOpenTarget: (String) -> Unit = {},
     groupingEnabled: Boolean = false,
     onGroupingEnabledChange: (Boolean) -> Unit = {},
@@ -105,9 +104,9 @@ fun RemoteLibraryScreen(
     onConfirmRemove: (SourceBookSummary) -> Unit = {},
     moveTargetSelectionBook: SourceBookSummary? = null,
     onDismissMoveSelection: () -> Unit = {},
-    onConfirmMove: (SourceBookSummary, targetId: String, targetName: String) -> Unit = { _, _, _ -> },
+    onConfirmMove: (SourceBookSummary, RemoteTarget) -> Unit = { _, _ -> },
     onRequestRemoveBook: (SourceBookSummary) -> Unit = {},
-    onRequestMoveBook: (SourceBookSummary) -> Unit = {},
+    onRequestMoveBook: (SourceBookSummary, dropTarget: RemoteTarget?) -> Unit = { _, _ -> },
     websiteRemovalAvailable: Boolean = true,
     metadataChangedBooks: Set<BookIdentity> = emptySet(),
     /** Optional source-scoped chapter update scan entry for this mirror folder. */
@@ -120,7 +119,7 @@ fun RemoteLibraryScreen(
 
     val contentStateHolder = rememberSaveableStateHolder()
     val selectedCount = selectedIds.size
-    var layout by remember { mutableStateOf(LibraryLayout.GRID) }
+    var layout by rememberSaveable(sourceId, selectedTargetId) { mutableStateOf(LibraryLayout.GRID) }
     var sortMode by rememberSaveable(sourceId, selectedTargetId) { mutableStateOf(initialSortMode) }
     val sortedBooks = remember(books, sortMode) {
         when (sortMode) {
@@ -129,8 +128,15 @@ fun RemoteLibraryScreen(
         }
     }
     val surfacePagerState = key(sourceId, selectedTargetId, layout, sortMode) { rememberTsuyomiMeasuredPagerState() }
-    val selectedBook = sortedBooks.firstOrNull { remoteLibrarySelectionId(it) in selectedIds }
-    val allVisibleSelected = sortedBooks.isNotEmpty() && sortedBooks.all { remoteLibrarySelectionId(it) in selectedIds }
+    val selectedBooks = remember(sortedBooks, selectedIds) {
+        if (selectedIds.isEmpty()) emptyMap() else buildMap {
+            for (book in sortedBooks) {
+                if (remoteLibrarySelectionId(book) in selectedIds) put(book.identity, book)
+            }
+        }
+    }
+    val selectedBook = selectedBooks.values.singleOrNull()
+    val allVisibleSelected = sortedBooks.isNotEmpty() && selectedBooks.size == sortedBooks.size
     val unfavoriteLabel = stringResource(R.string.remote_library_unfavorite_site, sourceName.ifBlank { sourceId })
     val eInkProfile = LocalDisplayEnvironment.current.effectiveProfile == DisplayProfile.EINK
     val overflowActions = if (selectedCount == 0) {
@@ -190,7 +196,7 @@ fun RemoteLibraryScreen(
             if (onRequestCopy != null) add(TsuyomiTopBarAction(TsuyomiIcons.Copy, stringResource(R.string.remote_library_copy_selected), onRequestCopy))
             if (selectedCount == 1 && selectedBook != null) {
                 if (groupingEnabled) {
-                    add(TsuyomiTopBarAction(TsuyomiIcons.MoveToFolder, "移至网站分组", onClick = { onRequestMoveBook(selectedBook) }))
+                    add(TsuyomiTopBarAction(TsuyomiIcons.MoveToFolder, "移至网站分组", onClick = { onRequestMoveBook(selectedBook, null) }))
                 }
                 if (websiteRemovalAvailable) add(TsuyomiTopBarAction(TsuyomiIcons.Delete, unfavoriteLabel, onClick = { onRequestRemoveBook(selectedBook) }))
             }
@@ -293,25 +299,16 @@ fun RemoteLibraryScreen(
                     targets = if (groupingEnabled) targets else emptyList(),
                     selectedTargetId = selectedTargetId.takeIf { groupingEnabled },
                     groupingEnabled = groupingEnabled,
-                    selectedBookIds = sortedBooks.filter { remoteLibrarySelectionId(it) in selectedIds }.mapTo(linkedSetOf()) { it.identity },
+                    selectedBookIds = selectedBooks.keys,
                     unresolvedBookOperations = unresolvedBookOperations,
                     layout = layout,
                     onOpenTarget = { onOpenTarget(it.targetId) },
                     onOpenBook = onOpenBook,
-                    onLongPressBook = onToggleSelection,
+                    onLongPressBook = { book -> if (book.identity !in selectedBooks) onToggleSelection(book) },
                     onToggleBookSelection = onToggleSelection,
-                    onCopyToLocal = onRequestCopy?.let { copy -> { book ->
-                        if (remoteLibrarySelectionId(book) !in selectedIds) onToggleSelection(book)
-                        copy()
-                    } },
-                    onMoveToTarget = { book, target ->
-                        if (!eInkProfile) {
-                            onConfirmMove(book, target.targetId, target.displayName)
-                        } else {
-                            onSelectTarget(target.targetId)
-                            onRequestMoveBook(book)
-                        }
-                    },
+                    dragEnabled = selectedBooks.size == selectedCount,
+                    onCopyToLocal = onRequestCopy,
+                    onMoveToTarget = onRequestMoveBook,
                     onRemoveFromWebsite = onRequestRemoveBook,
                     websiteRemovalAvailable = websiteRemovalAvailable,
                     metadataChangedBooks = metadataChangedBooks,
@@ -395,7 +392,7 @@ fun RemoteLibraryScreen(
                     targets.forEach { target ->
                         TsuyomiSelectableRow(
                             selected = target.targetId == selectedTargetId,
-                            onClick = { onConfirmMove(moveTargetSelectionBook, target.targetId, target.displayName) },
+                            onClick = { onConfirmMove(moveTargetSelectionBook, target) },
                             onLongClick = null,
                             modifier = Modifier.padding(vertical = 4.dp).testTag("remote-move-target-${target.targetId}"),
                         ) {
@@ -407,7 +404,7 @@ fun RemoteLibraryScreen(
             confirmLabel = if (eInkProfile) "确认移动" else null,
             onConfirm = if (eInkProfile) ({
                 targets.firstOrNull { it.targetId == pickedTargetId }?.let {
-                    onConfirmMove(moveTargetSelectionBook, it.targetId, it.displayName)
+                    onConfirmMove(moveTargetSelectionBook, it)
                 }
             }) else null,
             confirmEnabled = eInkProfile && pickedTargetId.isNotEmpty(),

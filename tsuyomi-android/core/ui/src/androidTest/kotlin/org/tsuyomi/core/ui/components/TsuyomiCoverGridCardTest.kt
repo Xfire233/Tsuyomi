@@ -52,6 +52,8 @@ import org.tsuyomi.core.display.DisplayEnvironment
 import org.tsuyomi.core.display.DisplayEnvironmentProvider
 import org.tsuyomi.core.display.DisplayProfile
 import org.tsuyomi.core.display.MotionPolicy
+import org.tsuyomi.core.media.api.CoverFailureReason
+import org.tsuyomi.core.media.api.CoverPresentationKey
 import org.tsuyomi.core.media.api.CoverUiState
 import org.tsuyomi.core.media.api.FallbackSpec
 import org.tsuyomi.core.preferences.DisplayPreference
@@ -500,6 +502,114 @@ class TsuyomiCoverGridCardTest {
         title.value = "电子墨水即时书名"
         composeRule.mainClock.advanceTimeByFrame()
         composeRule.onNodeWithText("电子墨水即时书名", useUnmergedTree = true).assertIsDisplayed()
+    }
+
+    @Test
+    fun displayedTitleSurvivesFirstSubscriptionButNotReferenceReplacement() {
+        composeRule.mainClock.autoAdvance = false
+        val spec = FallbackSpec("冷启动书架", "local", CoverPresentationKey())
+        val mounted = mutableStateOf(true)
+        val state = mutableStateOf<CoverUiState>(CoverUiState.Fallback(spec))
+        composeRule.setContent {
+            DisplayEnvironmentProvider(standardEnvironment) {
+                TsuyomiTheme(environment = standardEnvironment) {
+                    Box(Modifier.width(120.dp)) {
+                        TsuyomiCoverCardContent(
+                            title = (state.value as? CoverUiState.Loading)?.fallback?.title ?: spec.title,
+                            supportingText = null,
+                            showTitleOverlay = false,
+                            cover = { if (mounted.value) CoverImage(state.value, Modifier.fillMaxSize()) },
+                        )
+                    }
+                }
+            }
+        }
+        composeRule.mainClock.advanceTimeByFrame()
+        composeRule.onNodeWithText(spec.title, useUnmergedTree = true).assertIsDisplayed()
+        state.value = CoverUiState.Loading(spec)
+        composeRule.mainClock.advanceTimeByFrame()
+        composeRule.onNodeWithText(spec.title, useUnmergedTree = true).assertIsDisplayed()
+        mounted.value = false
+        composeRule.mainClock.advanceTimeByFrame()
+        composeRule.onNodeWithText(spec.title, useUnmergedTree = true).assertDoesNotExist()
+        mounted.value = true
+        composeRule.mainClock.advanceTimeByFrame()
+        composeRule.onNodeWithText(spec.title, useUnmergedTree = true).assertIsDisplayed()
+        val renamed = spec.copy(title = "书名已更新")
+        state.value = CoverUiState.Loading(renamed)
+        composeRule.mainClock.advanceTimeByFrame()
+        composeRule.onNodeWithText(spec.title, useUnmergedTree = true).assertDoesNotExist()
+        composeRule.onNodeWithText(renamed.title, useUnmergedTree = true).assertIsDisplayed()
+        val replacement = spec.copy(presentationKey = CoverPresentationKey())
+        state.value = CoverUiState.Loading(replacement)
+        composeRule.mainClock.advanceTimeByFrame()
+        composeRule.onNodeWithText(spec.title, useUnmergedTree = true).assertDoesNotExist()
+        // Last subscription disappears before the cold delay expires, without disposing the slot.
+        state.value = CoverUiState.Fallback(replacement)
+        composeRule.mainClock.advanceTimeByFrame()
+        composeRule.onNodeWithText(spec.title, useUnmergedTree = true).assertIsDisplayed()
+        state.value = CoverUiState.Loading(replacement)
+        composeRule.mainClock.advanceTimeByFrame()
+        composeRule.onNodeWithText(spec.title, useUnmergedTree = true).assertIsDisplayed()
+    }
+
+    @Test
+    fun compactRetryKeepsSettledGlyphUntilBitmapOrReferenceReplacement() {
+        composeRule.mainClock.autoAdvance = false
+        val spec = FallbackSpec("唯一", "fixture.cover", CoverPresentationKey())
+        val state = mutableStateOf<CoverUiState>(CoverUiState.Loading(spec))
+        val mounted = mutableStateOf(true)
+        composeRule.setContent {
+            DisplayEnvironmentProvider(standardEnvironment) {
+                TsuyomiTheme(environment = standardEnvironment) {
+                    if (mounted.value) CoverImage(state.value, Modifier.size(80.dp, 112.dp).testTag("compact"))
+                }
+            }
+        }
+        // Only the glyph can introduce contrast here: exclude the rounded edges and right groove.
+        fun hasGlyph(): Boolean {
+            val image = composeRule.onNodeWithTag("compact").captureToImage()
+            val pixels = image.toPixelMap()
+            val paper = pixels[image.width / 4, image.height / 4].luminance()
+            for (y in image.height / 3 until image.height * 2 / 3) {
+                for (x in image.width / 4 until image.width * 2 / 3) {
+                    if (kotlin.math.abs(pixels[x, y].luminance() - paper) > 0.2f) return true
+                }
+            }
+            return false
+        }
+        composeRule.mainClock.advanceTimeByFrame()
+        assertFalse(hasGlyph())
+        state.value = CoverUiState.Failed(CoverFailureReason.NETWORK, spec)
+        composeRule.mainClock.advanceTimeByFrame()
+        assertTrue(hasGlyph())
+        state.value = CoverUiState.Loading(spec, retryingJacket = true)
+        composeRule.mainClock.advanceTimeByFrame()
+        assertTrue(hasGlyph())
+        mounted.value = false
+        composeRule.mainClock.advanceTimeByFrame()
+        composeRule.onNodeWithTag("compact").assertDoesNotExist()
+        mounted.value = true
+        composeRule.mainClock.advanceTimeByFrame()
+        assertTrue(hasGlyph())
+        composeRule.mainClock.advanceTimeBy(150L)
+        assertTrue(hasGlyph())
+        val replacement = spec.copy(presentationKey = CoverPresentationKey())
+        state.value = CoverUiState.Loading(replacement)
+        composeRule.mainClock.advanceTimeByFrame()
+        assertFalse(hasGlyph())
+        state.value = CoverUiState.Fallback(replacement)
+        composeRule.mainClock.advanceTimeByFrame()
+        assertTrue(hasGlyph())
+        state.value = CoverUiState.Loading(replacement, retryingJacket = true)
+        composeRule.mainClock.advanceTimeByFrame()
+        assertTrue(hasGlyph())
+        state.value = CoverUiState.Ready(Bitmap.createBitmap(5, 7, Bitmap.Config.ARGB_8888).apply {
+            eraseColor(AndroidColor.RED)
+        })
+        composeRule.mainClock.advanceTimeByFrame()
+        val image = composeRule.onNodeWithTag("compact").captureToImage()
+        assertEquals(Color.Red, image.toPixelMap()[image.width / 2, image.height / 2])
     }
 
     @Test

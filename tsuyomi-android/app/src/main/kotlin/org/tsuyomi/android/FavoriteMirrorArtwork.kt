@@ -17,7 +17,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.tsuyomi.core.media.api.CoverUiState
 import org.tsuyomi.core.media.api.CoverFailureReason
-import org.tsuyomi.core.ui.components.LocalTsuyomiPagerItemVisible
+import org.tsuyomi.feature.library.LibraryCoverVisibilityEffect
 import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.sourcecontract.SourceBookSummary
 import org.tsuyomi.source.extensionmanager.VerifiedHxpPackage
@@ -40,31 +40,38 @@ internal class FavoriteMirrorArtwork {
         mounted: () -> Boolean,
     ): CoverUiState {
         val session = packageInfo?.let(flow::sourceMediaSession)
-        val visible = foreground && LocalTsuyomiPagerItemVisible.current
-        var learned by remember(this, book, session) { mutableStateOf<SourceBookSummary?>(null) }
         val suppliedState = flow.coverState(book)
         val needsArtwork = book.coverUrl.isNullOrBlank() || suppliedState is CoverUiState.Failed && when (suppliedState.reason) {
             CoverFailureReason.INVALID_REFERENCE, CoverFailureReason.ORIGIN_NOT_GRANTED,
             CoverFailureReason.RESPONSE_REJECTED, CoverFailureReason.DECODE_FAILED -> true
             CoverFailureReason.NETWORK -> false
         }
-        LaunchedEffect(this, book, session, visible, resolveMissing, needsArtwork) {
-            if (!visible || !resolveMissing || session == null || packageInfo == null || !needsArtwork) return@LaunchedEffect
-            val owner = flow.controlledBrowserOwner(packageInfo)
-            fun current() = nav.currentBackStackEntry === origin && mounted() && owner()
-            lookup.withLock {
-                if (!current()) return@withLock
-                val observation = observations.get(book.identity)?.takeIf { it.session === session && it.supplied == book }
-                    ?: Observation(session, book, flow.favoriteCover(book, packageInfo, ::current))
-                        .also { if (current()) observations.put(book.identity, it) }
-                if (current()) learned = observation.summary
-            }
+        var learned by remember(this, book, session) {
+            mutableStateOf(if (needsArtwork && resolveMissing && session != null) observation(book, session)?.summary else null)
         }
         val artwork = learned ?: book
-        DisposableEffect(flow, artwork, visible) {
-            if (visible) flow.setCoverVisible(artwork, true)
-            onDispose { if (visible) flow.setCoverVisible(artwork, false) }
+        if (foreground) LibraryCoverVisibilityEffect {
+            if (resolveMissing && needsArtwork && session != null && packageInfo != null && artwork === book) {
+                LaunchedEffect(this, book, session) {
+                    val owner = flow.controlledBrowserOwner(packageInfo)
+                    fun current() = nav.currentBackStackEntry === origin && mounted() && owner()
+                    lookup.withLock {
+                        if (!current()) return@withLock
+                        val result = observation(book, session)
+                            ?: Observation(session, book, flow.favoriteCover(book, packageInfo, ::current))
+                                .also { if (current()) observations.put(book.identity, it) }
+                        if (current()) learned = result.summary
+                    }
+                }
+            }
+            DisposableEffect(flow, artwork) {
+                flow.setCoverVisible(artwork, true)
+                onDispose { flow.setCoverVisible(artwork, false) }
+            }
         }
-        return flow.coverState(artwork)
+        return if (artwork === book) suppliedState else flow.coverState(artwork)
     }
+
+    private fun observation(book: SourceBookSummary, session: SourceFlowSession) =
+        observations.get(book.identity)?.takeIf { it.session === session && it.supplied == book }
 }

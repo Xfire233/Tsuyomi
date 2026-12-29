@@ -24,6 +24,7 @@ import java.security.SecureRandom
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Semaphore
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -71,6 +72,7 @@ class SourceCredentialStore(
 
     private fun writeLegacyPrivatePartition(sourceId: String, partition: String) {
         check(privatePartitions.edit().putString(sourceId, partition).commit())
+        lifecycle.mutationCounter.incrementAndGet()
     }
 
     fun restorePrivatePartition(sourceId: String, partition: String) = withExclusiveAccess {
@@ -191,6 +193,25 @@ class SourceCredentialStore(
                     }
                     copySnapshot(snapshot)
                 } else readyRevision(memo, partition)?.let { checkedSnapshot(handoverPartition(sourceId, origin.canonical), it) }
+            }
+        }
+
+    /** Only confirms an existing derivation over the caller's complete declared origin set.
+     * A revision probe, an absent memo, or bytes authenticated by another AEAD never suffice. */
+    fun matchesReadySnapshots(sourceId: String, generation: String, versions: Map<HttpsOrigin, String?>): Boolean =
+        synchronized(lifecycle) {
+            val memo = memoizedHandover(sourceId) ?: return@synchronized false
+            if (memo.needsRecovery || memo.blocked || lifecycle.mutatingActive && lifecycle.access.get()?.active != true)
+                return@synchronized false
+            val state = stateOf(sourceId, memo)
+            if (state.kind != SourceCredentialHandoverKind.READY || state.generation != generation) return@synchronized false
+            val target = memo.journal?.target?.revisions
+            if (!memo.missing && target?.size != versions.size) return@synchronized false
+            versions.all { (origin, revision) ->
+                val partition = SourceCredentialPartition(sourceId, origin)
+                if (target != null && (!target.containsKey(origin.canonical) || target[origin.canonical] != revision)) false
+                else if (revision != null) cachedSnapshot(partition)?.storageRevision == revision
+                else target != null || lifecycle.snapshots[fileFor(partition).name] === CachedSnapshot.Absent
             }
         }
 
@@ -679,7 +700,10 @@ class SourceCredentialStore(
                     journal.kind != SourceCredentialHandoverKind.HANDOVER_PENDING && installed(journal.target, sourceId))) {
                 rememberHandover(sourceId, HandoverMemo(aead, journal))
             }
-        } finally { advanceLegacyFence(sourceId) }
+        } finally {
+            lifecycle.mutationCounter.incrementAndGet()
+            advanceLegacyFence(sourceId)
+        }
     }
 
     private fun writeHandoverFile(file: File, bytes: ByteArray) {
@@ -716,6 +740,7 @@ class SourceCredentialStore(
     private fun freshGeneration(): String = UUID.randomUUID().toString()
     private fun advanceLegacyFence(sourceId: String) {
         lifecycle.legacyFences[sourceId] = freshGeneration()
+        lifecycle.mutationCounter.incrementAndGet()
         lifecycle.handoverUpdates.value += 1
     }
 
@@ -768,7 +793,10 @@ class SourceCredentialStore(
 
     private fun releasePermit(wasMutating: Boolean) {
         val notify = synchronized(lifecycle) {
-            if (wasMutating) lifecycle.mutatingActive = false
+            if (wasMutating) {
+                lifecycle.mutatingActive = false
+                lifecycle.mutationCounter.incrementAndGet()
+            }
             lifecycle.pendingContentionNotify.also { if (it) lifecycle.pendingContentionNotify = false }
         }
         lifecycle.permit.release()
@@ -801,7 +829,10 @@ class SourceCredentialStore(
         val reboundFences = HashMap<String, Pair<String, String>>()
         val handoverUpdates = MutableStateFlow(0L)
         val handoverChanges = handoverUpdates.asStateFlow()
+        val mutationCounter = AtomicLong(0L)
     }
+
+    val mutationEpoch: Long get() = lifecycle.mutationCounter.get()
 
     /** A copied context on a foreign writer Job has no snapshot/cleanup access to this owner. */
     private class PublicationContext(private val lifecycle: CredentialLifecycle, private val access: CredentialAccess) :
@@ -851,6 +882,7 @@ class SourceCredentialStore(
             forget(fileFor(partition))
             lifecycle.handovers.remove(partition.sourceId)
         }
+        lifecycle.mutationCounter.incrementAndGet()
     }
 
     private fun forget(file: File) {
@@ -996,7 +1028,9 @@ class SourceCredentialStore(
     }
 
     private fun deleteQuietly(file: File) {
-        if (file.exists()) file.delete()
+        if (file.exists() && file.delete()) {
+            lifecycle.mutationCounter.incrementAndGet()
+        }
     }
 
     private fun readyRevision(memo: HandoverMemo, partition: SourceCredentialPartition): String? =
@@ -1106,6 +1140,8 @@ class SourceCredentialStore(
         if (existed && retireLegacyPartition) {
             writeLegacyPrivatePartition(partition.sourceId, freshGeneration())
             advanceLegacyFence(partition.sourceId)
+        } else if (existed) {
+            lifecycle.mutationCounter.incrementAndGet()
         }
         return existed
     }
@@ -1363,6 +1399,7 @@ class SourceCredentialStore(
             lifecycle.snapshots[file.name] = CachedSnapshot.Absent
             lifecycle.revisions[file.name] = null
         }
+        lifecycle.mutationCounter.incrementAndGet()
     }
 
     private fun fileFor(partition: SourceCredentialPartition): File = lifecycle.files.getOrPut(partition) {
@@ -1384,6 +1421,7 @@ class SourceCredentialStore(
                 StandardCopyOption.ATOMIC_MOVE,
                 StandardCopyOption.REPLACE_EXISTING,
             )
+            lifecycle.mutationCounter.incrementAndGet()
         } finally {
             if (temporary.exists()) temporary.delete()
         }
@@ -1523,7 +1561,7 @@ internal fun SourceCredentialPartition.transportRefreshAad(
     bytes.toByteArray()
 }
 
-private fun ByteArray.toHex(): String = joinToString(separator = "") { byte -> "%02x".format(byte) }
+private fun ByteArray.toHex(): String = toHexString()
 
 private fun sha256(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256").digest(bytes).toHex()
 

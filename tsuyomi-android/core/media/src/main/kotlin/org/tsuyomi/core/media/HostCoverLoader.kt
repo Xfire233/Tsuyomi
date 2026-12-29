@@ -43,6 +43,7 @@ import org.tsuyomi.core.media.api.OFFLINE_MEDIA_DISK_QUOTA
 import org.tsuyomi.core.media.api.OfflineMediaFingerprint
 import org.tsuyomi.core.media.api.OfflineMediaReadback
 import org.tsuyomi.core.media.api.OfflineMediaReadbacks
+import org.tsuyomi.core.media.api.OfflineMediaTarget
 import org.tsuyomi.core.media.api.offlineMediaNamespace
 import org.tsuyomi.shared.sourcecontract.HttpsOrigin
 import org.tsuyomi.shared.sourcecontract.MediaPurpose
@@ -169,13 +170,15 @@ internal class HostCoverLoader(
         var observers: Int,
     )
 
-    private val storageRoots = StorageRoots.from(context)
-    private val disk = QuotaFileStore(
-        roots = storageRoots,
-        root = StorageRoot.CACHE,
-        namespace = cacheNamespace,
-        quota = diskQuota,
-    )
+    private val storageRoots by lazy { StorageRoots.from(context) }
+    private val disk by lazy {
+        QuotaFileStore(
+            roots = storageRoots,
+            root = StorageRoot.CACHE,
+            namespace = cacheNamespace,
+            quota = diskQuota,
+        )
+    }
     private val offlineNamespace = offlineMediaNamespace(cacheNamespace)
     private val offlineDiskDelegate = lazy {
         QuotaFileStore(
@@ -272,21 +275,33 @@ internal class HostCoverLoader(
         val referrer = if (purpose == MediaPurpose.PUBLIC) referrerUrl else referrerUrl?.let(policy::requireAllowed)
         val path = diskPath(normalized, purpose)
         val existingOffline = withContext(Dispatchers.IO) { existingOfflineDisk()?.read(path) }
-        val cached = existingOffline
-            ?: withContext(Dispatchers.IO) { disk.read(path) }
-            ?: legacyPrivateBytes(normalized, purpose)
-        val response = if (cached == null) fetchBoundedToSource(normalized, referrer, sourceFetcher) else null
-        if (response != null && response.contentType !in SOURCE_IMAGE_MIME_TYPES) {
-            throw MediaLoadException(MediaFailure.UNSUPPORTED_CONTENT)
+        suspend fun validated(bytes: ByteArray?): ByteArray? {
+            if (bytes == null) return null
+            return try {
+                decodeValidated(bytes, targetWidthPx, targetHeightPx).recycle()
+                bytes
+            } catch (_: MediaLoadException) {
+                null // Corrupt bytes are not an offline hit. Retain them until a replacement is admitted.
+            }
         }
-        val bytes = cached ?: requireNotNull(response).bytes
-        decodeValidated(bytes, targetWidthPx, targetHeightPx, response?.contentType).recycle()
+        val bytes = validated(existingOffline)
+            ?: validated(withContext(Dispatchers.IO) { disk.read(path) })
+            ?: validated(legacyPrivateBytes(normalized, purpose))
+            ?: run {
+                val response = fetchBoundedToSource(normalized, referrer, sourceFetcher)
+                if (response.contentType !in SOURCE_IMAGE_MIME_TYPES) throw MediaLoadException(MediaFailure.UNSUPPORTED_CONTENT)
+                decodeValidated(response.bytes, targetWidthPx, targetHeightPx, response.contentType).recycle()
+                response.bytes
+            }
         admit(sourceFetcher)
         val digest = withContext(Dispatchers.IO) {
             val expected = MessageDigest.getInstance("SHA-256").digest(bytes)
-            if (existingOffline == null) offlineDisk.writeSuspending(path, bytes) { move ->
-                admit(sourceFetcher)
-                commit { publish(sourceFetcher, move) }
+            OfflineMediaTarget.install(offlineDisk, path, currentCoroutineContext()[OfflineMediaTarget], existingOffline,
+                verified = bytes === existingOffline) {
+                offlineDisk.writeSuspending(path, bytes) { move ->
+                    admit(sourceFetcher)
+                    commit { publish(sourceFetcher, move) }
+                }
             }
             expected
         }
@@ -303,33 +318,43 @@ internal class HostCoverLoader(
         }
     }
 
-    /** Null means this operation has no evidence for the currently admitted path. */
+    /** Null means no verified evidence was reusable; callers should fall back to decode validation. */
     suspend fun verifyOffline(
-        url: String, purpose: MediaPurpose, readbacks: OfflineMediaReadbacks, sourceFetcher: CoverMediaFetcher?,
+        url: String, purpose: MediaPurpose, readbacks: OfflineMediaReadbacks?, sourceFetcher: CoverMediaFetcher?,
     ): Boolean? {
-        val path = diskPath(policy.requireAllowed(url, purpose), purpose)
-        val fingerprint = readbacks.find(this, path) ?: return null
+        val normalized = policy.requireAllowed(url, purpose)
+        val path = diskPath(normalized, purpose)
+        val fingerprint = readbacks?.find(this, path) ?: return null
         admit(sourceFetcher)
         val matches = withContext(Dispatchers.IO) { existingOfflineDisk()?.let { matchesDiskBytes(it, path, fingerprint) } == true }
         admit(sourceFetcher)
         return matches
     }
 
-    private suspend fun matchesDiskBytes(store: QuotaFileStore, path: String, fingerprint: OfflineMediaFingerprint): Boolean {
+    private enum class DiskByteMatch { MATCH, MISMATCH, MISSING }
+
+    private suspend fun matchesDiskBytes(store: QuotaFileStore, path: String, fingerprint: OfflineMediaFingerprint): Boolean =
+        matchDiskBytes(store, path, fingerprint) == DiskByteMatch.MATCH
+
+    private suspend fun matchDiskBytes(store: QuotaFileStore, path: String, fingerprint: OfflineMediaFingerprint): DiskByteMatch {
         val context = currentCoroutineContext()
         return store.readStream(path) { stream ->
             val digest = MessageDigest.getInstance("SHA-256")
-            val chunk = ByteArray(minOf(fingerprint.size, 8 * 1024))
+            val chunk = ByteArray(minOf(fingerprint.size, 8 * 1024).coerceAtLeast(1))
             var remaining = fingerprint.size
             while (remaining > 0) {
                 context.ensureActive()
                 val count = stream.read(chunk, 0, minOf(remaining, chunk.size))
-                if (count == -1) return@readStream false
+                if (count == -1) return@readStream DiskByteMatch.MISMATCH
                 digest.update(chunk, 0, count)
                 remaining -= count
             }
-            stream.read() == -1 && MessageDigest.isEqual(digest.digest(), fingerprint.digest)
-        } == true
+            if (stream.read() == -1 && MessageDigest.isEqual(digest.digest(), fingerprint.digest)) {
+                DiskByteMatch.MATCH
+            } else {
+                DiskByteMatch.MISMATCH
+            }
+        } ?: DiskByteMatch.MISSING
     }
 
     /** Offline reads require disk evidence, including after process restart; no transport fallback. */
@@ -367,7 +392,7 @@ internal class HostCoverLoader(
     private suspend fun coalescedLoad(key: LoadKey, fetcher: CoverMediaFetcher?): Bitmap {
         val entry = inFlightMutex.withLock {
             if (closed.get()) throw CancellationException("media-loader-closed")
-            inFlight[key]?.also { it.observers += 1 } ?: InFlightLoad(
+            inFlight[key]?.takeUnless { it.deferred.isCompleted }?.also { it.observers += 1 } ?: InFlightLoad(
                 deferred = scope.async(start = CoroutineStart.LAZY) { loadUnshared(key, fetcher) },
                 observers = 1,
             ).also { inFlight[key] = it }
@@ -404,14 +429,19 @@ internal class HostCoverLoader(
         if (cached != null) {
             try {
                 val bitmap = decodeValidated(cached, key.targetWidthPx, key.targetHeightPx)
+                var retained = false
                 try {
-                    admit(fetcher)
-                    memory.put(memoryKey, bitmap)
+                    publish(fetcher) {
+                        memory.put(memoryKey, bitmap)
+                        retained = true
+                    }
                     return bitmap
-                } catch (failure: Throwable) { bitmap.recycle(); throw failure }
+                } finally { if (!retained) bitmap.recycle() }
             } catch (_: MediaLoadException) {
                 when {
-                    offlineCached != null && offlineStore != null -> deleteDisk(offlineStore, diskPath)
+                    offlineCached != null && offlineStore != null -> withContext(Dispatchers.IO) {
+                        OfflineMediaTarget.removeCorrupt(offlineStore, diskPath, offlineCached)
+                    }
                     cacheCached != null -> deleteDisk(disk, diskPath)
                     else -> deleteDisk(disk, legacyPrivateDiskPath(key.normalizedUrl))
                 }
@@ -538,8 +568,7 @@ internal class HostCoverLoader(
         if (purpose == MediaPurpose.SOURCE_AUTHENTICATED) readDisk(disk, legacyPrivateDiskPath(url)) else null
 
     private fun sha256(value: String): String = MessageDigest.getInstance("SHA-256")
-        .digest(value.toByteArray(Charsets.UTF_8))
-        .joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
+        .digest(value.toByteArray(Charsets.UTF_8)).toHexString()
 }
 
 /** Shared source/publication decoder. Input bytes and decoded pixels have independent bounds. */
@@ -575,6 +604,8 @@ internal suspend fun decodeValidatedBitmap(
         throw MediaLoadException(MediaFailure.DECODE_FAILED, error)
     } catch (error: IllegalArgumentException) {
         throw MediaLoadException(MediaFailure.DECODE_FAILED, error)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
     } catch (error: IllegalStateException) {
         throw MediaLoadException(MediaFailure.DECODE_FAILED, error)
     }

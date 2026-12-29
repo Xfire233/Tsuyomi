@@ -18,7 +18,9 @@ import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.sourcecontract.*
 import org.tsuyomi.source.extensionmanager.*
 
-internal class ForumReadAuthority(val lease: SourceReadLease, val commit: suspend (suspend () -> Unit) -> Unit)
+internal class ForumReadAuthority(val lease: SourceReadLease,
+    val writeEpoch: NormalizedSourceStore.ExpectedExplicitWriteEpoch? = null,
+    val commit: suspend (suspend () -> Unit) -> Unit)
 
 /** One captured installed SDK owner. Neither a source name nor a directory enables forum reading. */
 internal class InstalledForumReaderSource(
@@ -129,6 +131,8 @@ internal class InstalledForumReaderSource(
     }
 
     override suspend fun captureOperation(): ForumReaderOperation = CapturedOperation(captureReadAuthority()).also { it.admit() }
+
+    fun writeEpoch(acquisition: ForumReaderOperation?) = (acquisition as? CapturedOperation)?.authority?.writeEpoch
 
     private suspend fun networkLease(operation: ForumReaderOperation): SourceReadLease {
         val captured = operation as? CapturedOperation ?: throw CancellationException("Foreign forum operation")

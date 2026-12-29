@@ -7,6 +7,8 @@ version = 1
 path = [
   "README.md",
   "tsuyomi-android/README.md",
+  "tsuyomi-android/app/src/main/baseline-prof.txt",
+  "tsuyomi-android/compose_stability.conf",
   "tsuyomi-android/app/src/main/res/values/strings.xml",
   "tsuyomi-android/app/src/main/res/values/publications.xml",
   "tsuyomi-android/feature/browse/src/main/res/values/strings.xml",

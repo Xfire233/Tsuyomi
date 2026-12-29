@@ -336,7 +336,7 @@ internal class TxtPublicationParser(
         size >= prefix.size && prefix.indices.all { this[it] == prefix[it] }
 
     private fun sha256(bytes: ByteArray): String =
-        MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        MessageDigest.getInstance("SHA-256").digest(bytes).toHexString()
 
     companion object {
         private const val MAX_TEXT_BYTES = 32 * 1024 * 1024L

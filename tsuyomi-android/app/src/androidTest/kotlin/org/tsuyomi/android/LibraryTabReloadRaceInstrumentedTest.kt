@@ -21,8 +21,12 @@ import java.time.Instant
 import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -242,6 +246,356 @@ class LibraryTabReloadRaceInstrumentedTest {
             repository.removeFromLibrary(filler.toSet() + visited).let { }
             scopeJob.cancel()
             preferenceFile.delete()
+        }
+    }
+
+    @Test
+    fun a_write_during_load_and_a_missed_hidden_notification_both_recover_on_the_selected_page() =
+        exerciseInitialRead(switchDuringLoad = false)
+
+    @Test
+    fun switching_tabs_before_the_first_projection_never_publishes_the_initial_page() =
+        exerciseInitialRead(switchDuringLoad = true)
+
+    private fun exerciseInitialRead(switchDuringLoad: Boolean) = runBlocking {
+        val app = composeRule.activity.application as TsuyomiApplication
+        val repository = app.libraryRepository
+        val source = "fixture.return"
+        val id = BookIdentity.Remote(source, UUID.randomUUID().toString())
+        val book = LibraryBook(id, "Return", Instant.EPOCH, Instant.EPOCH)
+        val controller = LibraryFlowController(repository, app.libraryPreferencesRepository)
+        val reading = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        controller.configureSourceReconciliationOwners {
+            if (it == source) {
+                reading.complete(Unit)
+                release.await()
+            }
+            null
+        }
+        fun mount() = launch { controller.observe(Routes.Library, null, "failed") { true } }
+        suspend fun awaitEntry(expected: Boolean) = withTimeout(10_000) {
+            while (controller.state.loading || controller.state.refreshing ||
+                controller.state.entries.none { it.book.identity == id && it.readLater == expected }) delay(10)
+        }
+        repository.addToLibrary(book)
+        val first = mount()
+        try {
+            withTimeout(10_000) { reading.await() }
+            // The startup observer can be in flight before the first interactive
+            // frame. Neither a partial empty projection nor a late ALL result may win.
+            assertTrue(controller.rootScreenState().loading)
+            if (switchDuringLoad) {
+                controller.selectTab(SystemLibraryFilter.READ_LATER)
+                assertTrue(controller.rootScreenState().loading)
+            }
+            repository.setReadLater(id, true)
+            controller.invalidate()
+            release.complete(Unit)
+            awaitEntry(true)
+            if (!switchDuringLoad) {
+                controller.selectTab(SystemLibraryFilter.READ_LATER)
+                awaitEntry(true)
+            }
+            assertEquals(SystemLibraryFilter.READ_LATER, controller.rootScreenState().filter)
+            assertTrue(controller.rootScreenState().entries.any { it.book.identity == id })
+            first.cancelAndJoin()
+            controller.releaseBookLists()
+            repository.setReadLater(id, false)
+            val resumed = mount()
+            try {
+                withTimeout(10_000) { while (controller.state.loading) delay(10) }
+                assertEquals(null, controller.state.failure)
+                assertEquals(SystemLibraryFilter.READ_LATER, controller.state.filter)
+                assertTrue(controller.state.entries.none { it.book.identity == id })
+            } finally {
+                resumed.cancelAndJoin()
+            }
+        } finally {
+            first.cancelAndJoin()
+            repository.setReadLater(id, false)
+            repository.removeFromLibrary(id)
+        }
+    }
+
+    @Test
+    fun retireSourceDisplay_cancels_suspended_openFromShelf_without_falling_back_to_detail() = runBlocking {
+        kotlinx.coroutines.withContext(Dispatchers.Main.immediate) {
+            val app = composeRule.activity.application as TsuyomiApplication
+            val controller = LibraryFlowController(app.libraryRepository, app.libraryPreferencesRepository)
+            controller.selectTab(SystemLibraryFilter.CONTINUE)
+            val source = "fixture.handover.race"
+            val entry = org.tsuyomi.shared.librarydomain.LibraryEntry(
+                book = LibraryBook(
+                    identity = BookIdentity.Remote(source, "book-1"),
+                    title = "切换源竞赛",
+                    addedAt = Instant.EPOCH,
+                    metadataUpdatedAt = Instant.EPOCH,
+                ),
+                libraryAddedAt = Instant.EPOCH,
+                rating = null,
+                localTags = emptySet(),
+                sourceAvailable = true,
+                reconciliation = null,
+            )
+            val entered = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            var detailCalls = 0
+            val scopeJob = SupervisorJob()
+            val scope = CoroutineScope(scopeJob + Dispatchers.Main.immediate)
+            try {
+                controller.openFromShelf(
+                    scope = scope,
+                    entry = entry,
+                    current = { true },
+                    resume = {
+                        entered.complete(Unit)
+                        release.await()
+                        false
+                    },
+                    detail = {
+                        detailCalls++
+                        true
+                    },
+                )
+                withTimeout(5_000) { entered.await() }
+                controller.retireSourceDisplay(setOf(source))
+                release.complete(Unit)
+                kotlinx.coroutines.yield()
+                kotlinx.coroutines.delay(50)
+                assertEquals(0, detailCalls)
+            } finally {
+                release.complete(Unit)
+                scopeJob.cancelAndJoin()
+                controller.releaseBookLists()
+            }
+        }
+    }
+
+    @Test
+    fun switching_tabs_before_async_startup_seed_preserves_restored_tab_positions_and_loading_state() = runBlocking {
+        kotlinx.coroutines.withContext(Dispatchers.Main.immediate) {
+            val app = composeRule.activity.application as TsuyomiApplication
+            val repository = app.libraryRepository
+            val scopeJob = SupervisorJob()
+            val prefFile = File(composeRule.activity.cacheDir, "seed-tab-race-${UUID.randomUUID()}.preferences_pb")
+            val store = PreferenceDataStoreFactory.create(
+                scope = CoroutineScope(Dispatchers.IO + scopeJob),
+                produceFile = { prefFile },
+            )
+            val prefsRepo = LibraryPreferencesRepository(store)
+            val allTab = org.tsuyomi.core.preferences.LibraryTabPresentationPreferences(
+                layout = org.tsuyomi.feature.library.LibraryLayout.GRID.name,
+                sortMode = org.tsuyomi.feature.library.LibrarySortMode.SMART.name,
+                sortDescending = false,
+                firstVisibleIndex = 7,
+                firstVisibleOffset = 120,
+            )
+            val continueTab = org.tsuyomi.core.preferences.LibraryTabPresentationPreferences(
+                layout = org.tsuyomi.feature.library.LibraryLayout.LIST.name,
+                sortMode = org.tsuyomi.feature.library.LibrarySortMode.RECENT.name,
+                sortDescending = true,
+                firstVisibleIndex = 4,
+                firstVisibleOffset = 80,
+            )
+            val readLaterTab = org.tsuyomi.core.preferences.LibraryTabPresentationPreferences(
+                layout = org.tsuyomi.feature.library.LibraryLayout.LIST.name,
+                sortMode = org.tsuyomi.feature.library.LibrarySortMode.ADDED.name,
+                sortDescending = true,
+                firstVisibleIndex = 2,
+                firstVisibleOffset = 40,
+            )
+            val tabMap = mapOf(
+                "STANDARD:${SystemLibraryFilter.ALL.name}" to allTab,
+                "STANDARD:${SystemLibraryFilter.CONTINUE.name}" to continueTab,
+                "STANDARD:${SystemLibraryFilter.READ_LATER.name}" to readLaterTab,
+            )
+            prefsRepo.updateTabPresentation("STANDARD:${SystemLibraryFilter.ALL.name}", allTab)
+            prefsRepo.updateTabPresentation("STANDARD:${SystemLibraryFilter.CONTINUE.name}", continueTab)
+            prefsRepo.updateTabPresentation("STANDARD:${SystemLibraryFilter.READ_LATER.name}", readLaterTab)
+            val presentationPrefs = prefsRepo.preferences.first()
+            fun makeSeed() = LibraryFlowController.StartupLibrarySeed(
+                profileName = "STANDARD",
+                collections = emptyList(),
+                rootEntries = emptyList(),
+                continueEntries = emptyList(),
+                readLaterEntries = emptyList(),
+                tabPresentations = tabMap,
+                presentationPreferences = presentationPrefs,
+                rootNodePlacements = emptyList(),
+                collectionCounts = emptyMap(),
+                mirrorShortcuts = emptyList(),
+            )
+            try {
+                // Case A: hasSavedPresentation = true (restored controller on ALL@7/120), switch to CONTINUE before seed arrives.
+                val seedA = CompletableDeferred<LibraryFlowController.StartupLibrarySeed?>()
+                val restoredController = LibraryFlowController.restored(
+                    repository = repository,
+                    preferencesRepository = prefsRepo,
+                    profileName = "STANDARD",
+                    collectionId = "",
+                    tagDraft = "",
+                    filterName = SystemLibraryFilter.ALL.name,
+                    layoutName = org.tsuyomi.feature.library.LibraryLayout.GRID.name,
+                    sortModeName = org.tsuyomi.feature.library.LibrarySortMode.SMART.name,
+                    sortDescending = "false",
+                    firstVisibleIndex = "7",
+                    firstVisibleOffset = "120",
+                    tagLayoutName = org.tsuyomi.feature.library.LibraryTagLayout.CHIPS.name,
+                )
+                restoredController.attachStartupSeed(seedA)
+                val obsA = launch { restoredController.observe(Routes.Library, null, "failed") { true } }
+                kotlinx.coroutines.yield()
+                restoredController.selectTab(SystemLibraryFilter.CONTINUE)
+                seedA.complete(makeSeed())
+                withTimeout(5_000) { while (restoredController.state.loading) delay(10) }
+                assertEquals(SystemLibraryFilter.CONTINUE, restoredController.state.filter)
+                assertEquals(4, restoredController.state.firstVisibleIndex)
+                assertEquals(80, restoredController.state.firstVisibleOffset)
+                restoredController.selectTab(SystemLibraryFilter.ALL)
+                assertEquals(7, restoredController.state.firstVisibleIndex)
+                assertEquals(120, restoredController.state.firstVisibleOffset)
+                obsA.cancelAndJoin()
+                restoredController.releaseBookLists()
+
+                // Case B: hasSavedPresentation = false, switch ALL -> CONTINUE -> READ_LATER before seed arrives.
+                val seedB = CompletableDeferred<LibraryFlowController.StartupLibrarySeed?>()
+                val owner = TsuyomiApplication.StartupSeedOwner(seedB)
+                val first = requireNotNull(owner.claim())
+                val freshController = LibraryFlowController.create(repository, prefsRepo, "STANDARD", first.initial)
+                freshController.attachStartupSeed(requireNotNull(first.pending))
+                val obsB = launch { freshController.observe(Routes.Library, null, "failed") { true } }
+                kotlinx.coroutines.yield()
+                freshController.selectTab(SystemLibraryFilter.CONTINUE)
+                freshController.selectTab(SystemLibraryFilter.READ_LATER)
+                seedB.complete(makeSeed())
+                kotlinx.coroutines.yield()
+                withTimeout(5_000) { while (freshController.state.loading) delay(10) }
+                assertEquals(SystemLibraryFilter.READ_LATER, freshController.state.filter)
+                assertEquals(2, freshController.state.firstVisibleIndex)
+                assertEquals(40, freshController.state.firstVisibleOffset)
+                freshController.selectTab(SystemLibraryFilter.CONTINUE)
+                assertEquals(4, freshController.state.firstVisibleIndex)
+                assertEquals(80, freshController.state.firstVisibleOffset)
+                freshController.persistViewport(13, 210)
+                freshController.selectTab(SystemLibraryFilter.ALL)
+                assertEquals(7, freshController.state.firstVisibleIndex)
+                assertEquals(120, freshController.state.firstVisibleOffset)
+                val persisted = prefsRepo.preferences.first().tabPresentations
+                assertEquals(allTab, persisted["STANDARD:${SystemLibraryFilter.ALL.name}"])
+                assertEquals(continueTab.copy(firstVisibleIndex = 13, firstVisibleOffset = 210),
+                    persisted["STANDARD:${SystemLibraryFilter.CONTINUE.name}"])
+                obsB.cancelAndJoin()
+                freshController.releaseBookLists()
+
+                val later = owner.claim()
+                val recreated = LibraryFlowController.create(repository, prefsRepo, "STANDARD", later?.initial)
+                try {
+                    recreated.attachStartupSeed(later?.pending)
+                    recreated.reload("failed")
+                    recreated.selectTab(SystemLibraryFilter.CONTINUE)
+                    assertEquals(13, recreated.state.firstVisibleIndex)
+                    assertEquals(210, recreated.state.firstVisibleOffset)
+                    assertEquals(null, later)
+                } finally {
+                    recreated.releaseBookLists()
+                }
+
+                val ready = TsuyomiApplication.StartupSeedOwner(seedB)
+                val instant = LibraryFlowController.create(repository, prefsRepo, "STANDARD", ready.claim()?.initial)
+                try {
+                    assertEquals(7, instant.state.firstVisibleIndex)
+                    assertEquals(120, instant.state.firstVisibleOffset)
+                    assertEquals(null, ready.claim())
+                } finally {
+                    instant.releaseBookLists()
+                }
+            } finally {
+                scopeJob.cancelAndJoin()
+                prefFile.delete()
+            }
+        }
+    }
+
+    @Test
+    fun active_user_settings_changed_while_startup_seed_is_pending_are_preserved() {
+        val application = composeRule.activity.application as TsuyomiApplication
+        val repository = application.libraryRepository
+        runBlocking {
+            val scopeJob = SupervisorJob()
+            val preferenceFile = File(composeRule.activity.cacheDir, "active-settings-seed-${UUID.randomUUID()}.preferences_pb")
+            val store = PreferenceDataStoreFactory.create(
+                scope = CoroutineScope(Dispatchers.IO + scopeJob),
+                produceFile = { preferenceFile },
+            )
+            val prefsRepo = LibraryPreferencesRepository(store)
+            val allKey = "STANDARD:${SystemLibraryFilter.ALL.name}"
+            val continueKey = "STANDARD:${SystemLibraryFilter.CONTINUE.name}"
+            val seedPrefs = org.tsuyomi.core.preferences.LibraryPresentationPreferences(
+                showUpdatesOnly = false,
+                websiteGroupingBySource = mapOf("site.keep" to true, "site.disable" to true),
+                tabPresentations = mapOf(
+                    allKey to org.tsuyomi.core.preferences.LibraryTabPresentationPreferences(
+                        layout = org.tsuyomi.feature.library.LibraryLayout.GRID.name,
+                        sortMode = org.tsuyomi.feature.library.LibrarySortMode.SMART.name,
+                        sortDescending = false,
+                        firstVisibleIndex = 9,
+                        firstVisibleOffset = 150,
+                    ),
+                    continueKey to org.tsuyomi.core.preferences.LibraryTabPresentationPreferences(
+                        layout = org.tsuyomi.feature.library.LibraryLayout.GRID.name,
+                        sortMode = org.tsuyomi.feature.library.LibrarySortMode.RECENT.name,
+                        sortDescending = true,
+                        firstVisibleIndex = 4,
+                        firstVisibleOffset = 80,
+                    ),
+                ),
+            )
+            val seed = LibraryFlowController.StartupLibrarySeed(
+                profileName = "STANDARD",
+                collections = emptyList(),
+                rootEntries = emptyList(),
+                continueEntries = emptyList(),
+                readLaterEntries = emptyList(),
+                tabPresentations = seedPrefs.tabPresentations,
+                presentationPreferences = seedPrefs,
+                rootNodePlacements = emptyList(),
+                collectionCounts = emptyMap(),
+                mirrorShortcuts = emptyList(),
+            )
+            val seedDeferred = CompletableDeferred<LibraryFlowController.StartupLibrarySeed?>()
+            val controller = LibraryFlowController(repository, prefsRepo, "STANDARD")
+            controller.attachStartupSeed(seedDeferred)
+            val obs = launch { controller.observe(Routes.Library, null, "failed") { true } }
+            try {
+                kotlinx.coroutines.yield()
+                controller.setUpdateFilter(org.tsuyomi.feature.library.LibraryUpdateFilter.UPDATES_ONLY)
+                assertTrue(controller.setWebsiteGroupingEnabled("site.disable", false, "failed"))
+                assertTrue(controller.setWebsiteGroupingEnabled("site.enable", true, "failed"))
+                controller.selectTab(SystemLibraryFilter.CONTINUE)
+                controller.cycleLayout()
+                val chosenLayout = controller.state.layout
+                controller.selectSort(org.tsuyomi.feature.library.LibrarySortMode.TITLE)
+                controller.selectSortDirection(false)
+                controller.updateViewport(12, 340)
+
+                seedDeferred.complete(seed)
+                withTimeout(5_000) { while (controller.state.loading) delay(10) }
+
+                assertEquals(SystemLibraryFilter.CONTINUE, controller.state.filter)
+                assertEquals(org.tsuyomi.feature.library.LibraryUpdateFilter.UPDATES_ONLY, controller.state.updateFilter)
+                assertEquals(setOf("site.keep", "site.enable"), controller.state.websiteGroupingSourceIds)
+                assertEquals(chosenLayout, controller.state.layout)
+                assertEquals(org.tsuyomi.feature.library.LibrarySortMode.TITLE, controller.state.sortMode)
+                assertEquals(false, controller.state.sortDescending)
+                assertEquals(12, controller.state.firstVisibleIndex)
+                assertEquals(340, controller.state.firstVisibleOffset)
+            } finally {
+                obs.cancelAndJoin()
+                controller.releaseBookLists()
+                scopeJob.cancel()
+                preferenceFile.delete()
+            }
         }
     }
 }

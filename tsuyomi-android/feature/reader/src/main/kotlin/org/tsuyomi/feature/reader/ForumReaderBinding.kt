@@ -28,6 +28,8 @@ import org.tsuyomi.reader.engine.ForumAdoptionOffer
 import org.tsuyomi.reader.engine.forumRepliesContentId
 import org.tsuyomi.reader.engine.ForumCatalogueState
 import org.tsuyomi.reader.engine.ForumFailureKind
+import org.tsuyomi.reader.engine.ForumImageFailure
+import org.tsuyomi.reader.engine.ForumReaderFailure
 import org.tsuyomi.reader.engine.ForumReaderState
 import org.tsuyomi.reader.engine.ForumReadingUnit
 import org.tsuyomi.shared.sourcecontract.forumOwnerContentId
@@ -138,6 +140,20 @@ fun ForumReaderBinding.adjacentNavigation(): ReaderAdjacentNavigation {
     }
 }
 
+internal val ForumReaderBinding.supportsReplySetting: Boolean
+    get() = !state.retired && state.capabilities.ownerMode && state.capabilities.repliesMode
+
+@Composable
+internal fun ForumReplySetting(binding: ForumReaderBinding) {
+    val state = binding.state
+    val physical = state.unit is ForumReadingUnit.Physical
+    ForumToggle(
+        label = stringResource(if (physical) R.string.reader_forum_replies else R.string.reader_forum_chapter_replies),
+        checked = if (physical) state.repliesEnabled else state.showReplies,
+        enabled = !state.loading,
+    ) { binding.onAction(ForumReaderAction.RepliesEnabled(it)) }
+}
+
 @Composable
 internal fun ForumReaderDirectoryControls(binding: ForumReaderBinding, onDismissDirectory: () -> Unit) {
     if (binding.state.retired || !binding.state.capabilities.ownerMode && !binding.state.rootOnly) return
@@ -149,12 +165,12 @@ internal fun ForumReaderDirectoryControls(binding: ForumReaderBinding, onDismiss
 }
 
 @Composable
-internal fun ForumReaderDialogs(binding: ForumReaderBinding, sourceFailureOwnedExternally: Boolean) {
+internal fun ForumReaderDialogs(binding: ForumReaderBinding, sourceFailureOwnedExternally: Boolean, unfinishedTurns: Int) {
     val state = binding.state
     val controls = buildList {
         if (state.capabilities.ownerCatalogue) add(0)
-        if (state.capabilities.ownerMode && state.capabilities.repliesMode) add(1)
-        if (state.capabilities.ownerMode) add(2)
+        if (binding.supportsReplySetting) add(1)
+        if (state.capabilities.ownerMode && state.unit !is ForumReadingUnit.TrailingReplies) add(2)
         if (state.capabilities.ownerCatalogue) add(3)
         if (state.adoptionAvailable) add(4)
         if (state.capabilities.ownerCatalogue && state.acceptedCatalogue != null && state.unit is ForumReadingUnit.OwnerChapter) add(5)
@@ -197,10 +213,12 @@ internal fun ForumReaderDialogs(binding: ForumReaderBinding, sourceFailureOwnedE
             dismissLabel = stringResource(R.string.reader_forum_keep_physical),
         )
     }
-    state.failure?.takeIf { !state.controlsVisible && state.adoptionOffer == null && (!sourceFailureOwnedExternally || it.sourceFailure == null) }?.let { failure ->
+    state.failure?.takeIf { !state.controlsVisible && state.adoptionOffer == null &&
+        (!sourceFailureOwnedExternally || it.sourceFailure == null && state.adjacentTicket == null) }?.let { failure ->
         TsuyomiDialog(
             title = stringResource(R.string.reader_forum_failed),
-            text = stringResource(forumFailureLabel(failure.kind)),
+            text = stringResource(forumFailureLabel(failure)) + if (unfinishedTurns > 0)
+                "\n" + stringResource(R.string.reader_dropped_turns, unfinishedTurns) else "",
             onDismissRequest = { binding.onAction(ForumReaderAction.DismissFailure) },
             confirmLabel = stringResource(R.string.reader_forum_keep_current),
             onConfirm = { binding.onAction(ForumReaderAction.DismissFailure) },
@@ -215,10 +233,8 @@ private fun ForumControl(binding: ForumReaderBinding, index: Int) {
         0 -> ForumToggle(stringResource(R.string.reader_forum_catalogue), state.catalogueEnabled, !state.loading) {
             binding.onAction(ForumReaderAction.CatalogueEnabled(it))
         }
-        1 -> ForumToggle(stringResource(R.string.reader_forum_replies), state.repliesEnabled, !state.loading) {
-            binding.onAction(ForumReaderAction.RepliesEnabled(it))
-        }
-        2 -> ForumToggle(stringResource(R.string.reader_forum_owner_header), state.ownerHeaderVisible, !state.loading && !state.repliesEnabled) {
+        1 -> ForumReplySetting(binding)
+        2 -> ForumToggle(stringResource(R.string.reader_forum_owner_header), state.ownerHeaderVisible, !state.loading) {
             binding.onAction(ForumReaderAction.OwnerHeaderVisible(it))
         }
         3 -> Column {
@@ -229,9 +245,9 @@ private fun ForumControl(binding: ForumReaderBinding, index: Int) {
                 is ForumCatalogueState.Building -> stringResource(R.string.reader_forum_verifying, catalogue.verified, catalogue.total)
                 is ForumCatalogueState.Complete -> stringResource(if (catalogue.retainedAfterFailure) R.string.reader_forum_retained else R.string.reader_forum_verified,
                     catalogue.catalogue.entries.size)
-                is ForumCatalogueState.Failed -> stringResource(forumFailureLabel(catalogue.failure.kind))
+                is ForumCatalogueState.Failed -> stringResource(forumFailureLabel(catalogue.failure))
             })
-            state.failure?.takeIf { catalogue !is ForumCatalogueState.Failed }?.let { Text(stringResource(forumFailureLabel(it.kind))) }
+            state.failure?.takeIf { catalogue !is ForumCatalogueState.Failed }?.let { Text(stringResource(forumFailureLabel(it))) }
             if (state.loading) TsuyomiButton(stringResource(android.R.string.cancel), { binding.onAction(ForumReaderAction.Cancel) }, style = TsuyomiButtonStyle.TEXT)
             else TsuyomiButton(stringResource(R.string.reader_forum_rebuild), { binding.onAction(ForumReaderAction.RebuildCatalogue) }, style = TsuyomiButtonStyle.SECONDARY)
         }
@@ -270,12 +286,25 @@ private fun ForumToggle(label: String, checked: Boolean, enabled: Boolean, onCha
     }
 }
 
-private fun forumFailureLabel(kind: ForumFailureKind): Int = when (kind) {
-    ForumFailureKind.TRANSIENT -> R.string.reader_forum_transient
-    ForumFailureKind.STRUCTURAL -> R.string.reader_forum_structural
-    ForumFailureKind.INCOMPLETE -> R.string.reader_forum_incomplete
-    ForumFailureKind.CAPPED -> R.string.reader_forum_capped
-    ForumFailureKind.OFFLINE_MISSING -> R.string.reader_forum_offline_missing
-    ForumFailureKind.STALE -> R.string.reader_forum_stale
-    ForumFailureKind.UPGRADE_REQUIRED -> R.string.reader_forum_upgrade_required
+internal fun forumFailureLabel(failure: ForumReaderFailure, adjacent: Boolean = false): Int = when (failure.imageFailure) {
+    ForumImageFailure.DECODE -> R.string.reader_forum_image_decode
+    ForumImageFailure.TIMEOUT -> R.string.reader_forum_image_timeout
+    ForumImageFailure.OFFLINE_MISSING -> R.string.reader_forum_image_missing
+    ForumImageFailure.NOT_GRANTED -> R.string.reader_forum_image_permission
+    ForumImageFailure.INVALID_REFERENCE -> R.string.reader_forum_image_reference
+    ForumImageFailure.RESPONSE_REJECTED -> R.string.reader_forum_image_rejected
+    ForumImageFailure.UNAVAILABLE -> R.string.reader_forum_image_unavailable
+    null -> when (failure.kind) {
+        ForumFailureKind.TRANSIENT -> if (adjacent) R.string.reader_forum_turn_unavailable else R.string.reader_forum_transient
+        ForumFailureKind.STRUCTURAL -> R.string.reader_forum_structural
+        ForumFailureKind.INCOMPLETE -> if (adjacent) R.string.reader_forum_turn_incomplete else R.string.reader_forum_incomplete
+        ForumFailureKind.CAPPED -> when {
+            failure.deadlineExceeded -> R.string.reader_forum_timeout
+            adjacent -> R.string.reader_forum_turn_limit
+            else -> R.string.reader_forum_capped
+        }
+        ForumFailureKind.OFFLINE_MISSING -> R.string.reader_forum_offline_missing
+        ForumFailureKind.STALE -> R.string.reader_forum_stale
+        ForumFailureKind.UPGRADE_REQUIRED -> R.string.reader_forum_upgrade_required
+    }
 }

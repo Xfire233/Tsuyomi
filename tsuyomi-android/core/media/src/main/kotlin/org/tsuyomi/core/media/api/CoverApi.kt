@@ -17,6 +17,7 @@ fun interface CoverMediaFetcher {
     suspend fun fetch(url: String, referrerUrl: String?): CoverMediaPayload
     /** Bind host-owned reference/lifetime once; legacy fetchers retain their original transport. */
     fun prepare(request: CoverRequest): CoverMediaFetcher = this
+    /** Prepared fetchers must retain the original owner check in addition to reference checks. */
     fun checkCurrent() = Unit
     suspend fun admit() = Unit
     /** Rechecks the prepared owner around only the final non-suspending cache mutation. */
@@ -79,7 +80,14 @@ data class CoverRequest(
     }
 }
 
-data class FallbackSpec(val title: String, val sourceLabel: String?)
+/** Opaque lifetime of one retained media reference. Never part of a download or cache key. */
+class CoverPresentationKey
+
+data class FallbackSpec(
+    val title: String,
+    val sourceLabel: String?,
+    val presentationKey: CoverPresentationKey? = null,
+)
 
 enum class CoverFailureReason {
     INVALID_REFERENCE,
@@ -91,7 +99,11 @@ enum class CoverFailureReason {
 
 sealed interface CoverUiState {
     data class Absent(val fallback: FallbackSpec) : CoverUiState
-    data class Loading(val fallback: FallbackSpec) : CoverUiState
+    data class Loading(
+        val fallback: FallbackSpec,
+        /** The same retained reference already resolved to a jacket before this retry. */
+        val retryingJacket: Boolean = false,
+    ) : CoverUiState
     data class Ready(val bitmap: Bitmap) : CoverUiState
     data class StaleReady(val bitmap: Bitmap, val provenance: String) : CoverUiState
     data class Failed(val reason: CoverFailureReason, val fallback: FallbackSpec) : CoverUiState
@@ -137,15 +149,18 @@ class OfflineMediaReadbacks {
 }
 
 interface CoverRepository {
+    /** A retained presentation still belongs to this repository's live display owner. */
+    fun canDisplay(): Boolean = true
+    /** A synchronous hit admits the current display owner and this request. Recheck retained pixels with [canDisplay]. */
     fun cached(request: CoverRequest): CoverUiState.Ready?
     fun observe(request: CoverRequest): Flow<CoverUiState>
     /** Validate and cache one resource; callers must verify every returned readback after all batch writes. */
     suspend fun cacheForOffline(request: CoverRequest, commit: suspend (suspend () -> Unit) -> Unit): OfflineMediaReadback
-    /** Read actual admitted disk bytes only; never fetch missing offline resources or trust memory alone. */
-    suspend fun readOffline(request: CoverRequest, admission: () -> Unit): CoverUiState.Ready?
+    /** Disk only: Ready for admitted pixels, Failed for rejected media, null for a missing entry. */
+    suspend fun readOffline(request: CoverRequest, admission: () -> Unit): CoverUiState?
     /** Independently admits an offline status check, using only this batch's matching byte evidence. */
     suspend fun verifyOffline(request: CoverRequest, readbacks: OfflineMediaReadbacks?, admission: () -> Unit): Boolean =
-        readOffline(request, admission) != null
+        readOffline(request, admission) is CoverUiState.Ready
     fun close() = Unit
 }
 
@@ -188,11 +203,10 @@ object CoverRepositoryFactory {
     /** Copies only a caller-proven old owner; unknown historical namespaces are never enumerated. */
     fun migrateOwnedBytes(context: Context, sourceId: String, packageRevision: String, credentialRevision: String,
         owner: String, previousOwner: String? = null) {
-        fun digest(value: String) = java.security.MessageDigest.getInstance("SHA-256").digest(value.encodeToByteArray())
-            .take(12).joinToString("") { "%02x".format(it.toInt() and 255) }
-        val from = if (previousOwner == null) "cover-${digest("$sourceId\u0000$packageRevision\u0000$credentialRevision")}" else
-            "cover-${digest("$sourceId\u0000owner:$previousOwner")}" 
-        val to = "cover-${digest("$sourceId\u0000owner:$owner")}" 
+        val from = if (previousOwner == null) {
+            "cover-${DefaultCoverRepository.partitionHash(sourceId, packageRevision, credentialRevision)}"
+        } else "cover-${DefaultCoverRepository.ownerHash(sourceId, previousOwner)}"
+        val to = "cover-${DefaultCoverRepository.ownerHash(sourceId, owner)}"
         if (from == to) return
         val roots = org.tsuyomi.core.files.StorageRoots.from(context)
         fun migrateStore(root: org.tsuyomi.core.files.StorageRoot, fromNamespace: String, toNamespace: String, quota: org.tsuyomi.core.files.StorageQuota) {

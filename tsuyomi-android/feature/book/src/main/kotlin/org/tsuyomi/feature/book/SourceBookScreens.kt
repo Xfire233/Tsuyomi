@@ -122,9 +122,11 @@ fun BookDetailScreen(
     onRetryDirectory: () -> Unit = onRetry,
     onOpenDirectoryVerification: () -> Unit = onOpenVerification,
     remoteResyncEnabled: Boolean = true,
+    onVisibleChapters: ((Set<String>) -> Unit)? = null,
     headerBanners: @Composable () -> Unit = {},
 ) {
     StandardBookDetailScreen(
+        onVisibleChapters = onVisibleChapters,
         state = state,
         directoryState = directoryState,
         selectedSummary = selectedSummary,

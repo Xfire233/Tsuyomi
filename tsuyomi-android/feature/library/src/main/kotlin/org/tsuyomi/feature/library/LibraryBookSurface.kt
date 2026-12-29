@@ -40,10 +40,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -137,10 +138,9 @@ internal fun LibraryBookSurface(
 ) {
     val eink = LocalDisplayEnvironment.current.effectiveProfile == org.tsuyomi.core.display.DisplayProfile.EINK
     val projectedItems = rootItems ?: entries.map { LibraryRootItem.Book(it) }
-    val manualOrderBookOffset = if (state.isRootProjection) 0 else {
+    val manualOrderBookOffset = if (!manualReorderEnabled || state.isRootProjection) 0 else {
         projectedItems.indexOfFirst { it is LibraryRootItem.Book }.takeIf { it >= 0 } ?: projectedItems.size
     }
-    val manualOrderItemCount = if (state.isRootProjection) projectedItems.size else projectedItems.size - manualOrderBookOffset
     if (projectedItems.isEmpty() && (!eink || leadingItemCount == 0)) {
         Column(modifier.fillMaxSize()) {
             header?.invoke()
@@ -157,33 +157,28 @@ internal fun LibraryBookSurface(
         for (projectedIndex in manualOrderBookOffset..projectedItems.lastIndex) {
             val item = projectedItems[projectedIndex]
             if (item is LibraryRootItem.Book && item.entry.book.identity in state.selectedBookIds) {
-                val manualOrderIndex = projectedIndex - manualOrderBookOffset
-                if (selectedBookFirstManualOrderIndex < 0) selectedBookFirstManualOrderIndex = manualOrderIndex
-                selectedBookLastManualOrderIndex = manualOrderIndex
+                if (selectedBookFirstManualOrderIndex < 0) selectedBookFirstManualOrderIndex = projectedIndex
+                selectedBookLastManualOrderIndex = projectedIndex
             }
         }
     }
-    val viewportWidth = with(LocalDensity.current) {
-        LocalWindowInfo.current.containerSize.width.toDp()
-    }
-    val initialAnchorKey = if (leadingItemCount > 0) {
-        leadingItemKey(0)
-    } else {
-        projectedItems.getOrNull(state.firstVisibleIndex.coerceAtLeast(0))?.key
-            ?: projectedItems.firstOrNull()?.key
-    }
-    val pagerState = rememberTsuyomiMeasuredPagerState(initialAnchorKey)
     if (eink) {
+        val initialAnchorKey = if (leadingItemCount > 0) {
+            leadingItemKey(0)
+        } else {
+            projectedItems.getOrNull(state.firstVisibleIndex.coerceAtLeast(0))?.key
+                ?: projectedItems.firstOrNull()?.key
+        }
+        val pagerState = rememberTsuyomiMeasuredPagerState(initialAnchorKey)
         val measuredItemCount = leadingItemCount + projectedItems.size
         val pageItemContent: @Composable (Int, Boolean) -> Unit = { itemIndex, grid ->
             if (itemIndex < leadingItemCount) leadingItemContent(itemIndex)
             else {
                 val projectedIndex = itemIndex - leadingItemCount
                 val item = projectedItems[projectedIndex]
-                val manualOrderIndex = if (item is LibraryRootItem.Book && !state.isRootProjection) projectedIndex - manualOrderBookOffset else projectedIndex
                 val movesSelectedBooks = item is LibraryRootItem.Book && bookSelectionActive && item.entry.book.identity in state.selectedBookIds
-                val moveUpIndex = if (movesSelectedBooks && selectedBookFirstManualOrderIndex >= 0) selectedBookFirstManualOrderIndex else manualOrderIndex
-                val moveDownIndex = if (movesSelectedBooks && selectedBookLastManualOrderIndex >= 0) selectedBookLastManualOrderIndex else manualOrderIndex
+                val moveUpIndex = if (movesSelectedBooks && selectedBookFirstManualOrderIndex >= 0) selectedBookFirstManualOrderIndex else projectedIndex
+                val moveDownIndex = if (movesSelectedBooks && selectedBookLastManualOrderIndex >= 0) selectedBookLastManualOrderIndex else projectedIndex
                 val selected = when (item) {
                     is LibraryRootItem.Book -> item.entry.book.identity in state.selectedBookIds
                     is LibraryRootItem.Collection -> item.collection.collectionId in state.selectedCollectionIds
@@ -238,7 +233,7 @@ internal fun LibraryBookSurface(
                             is LibraryRootItem.Mirror -> Unit
                         }
                         LibraryManualOrderControls(
-                            item, moveUpIndex, manualOrderItemCount, moveDownIndex,
+                            item, moveUpIndex, manualOrderBookOffset, projectedItems.size, moveDownIndex,
                             state.isRootProjection,
                             if (item is LibraryRootItem.Book) bookSelectionActive else nodeSelectionActive,
                             state.selectedBookIds, manualReorderEnabled, onManualMove,
@@ -311,7 +306,7 @@ internal fun LibraryBookSurface(
     androidx.compose.runtime.key(scrollKey) {
         when (state.layout) {
             LibraryLayout.GRID -> {
-                val wide = viewportWidth >= 600.dp
+                val wide = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.width.toDp() >= 600.dp }
                 val gridState = rememberLazyGridState(
                     initialFirstVisibleItemIndex = state.firstVisibleIndex.coerceAtMost(items.lastIndex),
                     initialFirstVisibleItemScrollOffset = state.firstVisibleOffset,
@@ -378,7 +373,7 @@ internal fun LibraryBookSurface(
                                             selected = item is LibraryRootItem.Collection &&
                                                 item.collection.collectionId in state.selectedCollectionIds,
                                             selectionActive = nodeSelectionActive,
-                                            reorderEnabled = reorderEnabled,
+                                            reorderEnabled = reorderEnabled && state.isRootProjection,
                                             dragCoordinator = dragCoordinator,
                                             onOpenCollection = onOpenCollection,
                                             onOpenMirror = onOpenMirror,
@@ -471,7 +466,7 @@ internal fun LibraryBookSurface(
                                             selected = item is LibraryRootItem.Collection &&
                                                 item.collection.collectionId in state.selectedCollectionIds,
                                             selectionActive = nodeSelectionActive,
-                                            reorderEnabled = reorderEnabled,
+                                            reorderEnabled = reorderEnabled && state.isRootProjection,
                                             dragCoordinator = dragCoordinator,
                                             onOpenCollection = onOpenCollection,
                                             onOpenMirror = onOpenMirror,
@@ -501,6 +496,7 @@ internal fun LibraryBookSurface(
 private fun LibraryManualOrderControls(
     item: LibraryRootItem,
     moveUpIndex: Int,
+    firstMovableIndex: Int,
     itemCount: Int,
     moveDownIndex: Int = moveUpIndex,
     isRootProjection: Boolean,
@@ -509,7 +505,7 @@ private fun LibraryManualOrderControls(
     enabled: Boolean,
     onMove: (LibraryDragPayload, LibraryDropDestination) -> Unit,
 ) {
-    if (!enabled || itemCount < 2 || (!isRootProjection && item !is LibraryRootItem.Book)) return
+    if (!enabled || itemCount - firstMovableIndex < 2 || (!isRootProjection && item !is LibraryRootItem.Book)) return
     val title = when (item) {
         is LibraryRootItem.Book -> item.entry.book.title
         is LibraryRootItem.Collection -> item.collection.title
@@ -530,7 +526,7 @@ private fun LibraryManualOrderControls(
     } ?: return
     val move: (Int) -> Unit = { delta ->
         val target = if (delta > 0) moveDownIndex + delta + 1 else moveUpIndex + delta
-        if (target in 0..itemCount) {
+        if (target in firstMovableIndex..itemCount) {
             val destination = when (item) {
                 is LibraryRootItem.Book -> LibraryDropDestination.Library(target)
                 is LibraryRootItem.Collection, is LibraryRootItem.Mirror -> LibraryDropDestination.Root(target)
@@ -543,7 +539,7 @@ private fun LibraryManualOrderControls(
         contentDescription = moveUpDescription,
         onClick = { move(-1) },
         modifier = Modifier.testTag("library-eink-move-up-${item.key}"),
-        enabled = moveUpIndex > 0,
+        enabled = moveUpIndex > firstMovableIndex,
     )
     TsuyomiIconButton(
         imageVector = TsuyomiIcons.ToBottom,
@@ -650,21 +646,28 @@ internal fun LibraryBookGridCard(
     val status = entry.libraryStatusLabel()
     val eInk = LocalDisplayEnvironment.current.effectiveProfile == org.tsuyomi.core.display.DisplayProfile.EINK
     val targeted = dragCoordinator.bookTargetIdentity == identity
-    val targetScale = tsuyomiAnimateFloatAsState(
-        target = if (targeted) 1.025f else 1f,
-        instant = LocalDisplayEnvironment.current.instantMotion,
-        label = "libraryBookTargetScale",
-    )
-    val targetContainer = tsuyomiAnimateColorAsState(
-        target = if (selected || targeted) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
-        instant = LocalDisplayEnvironment.current.instantMotion,
-        label = "libraryBookTargetContainer",
-    )
-    val targetOutline = tsuyomiAnimateColorAsState(
-        target = if (selected || targeted) MaterialTheme.colorScheme.primary else Color.Transparent,
-        instant = LocalDisplayEnvironment.current.instantMotion,
-        label = "libraryBookTargetOutline",
-    )
+    val interactiveMotion = selectionActive || selected || targeted || dragCoordinator.activePayload != null
+    val targetScale = if (interactiveMotion) {
+        tsuyomiAnimateFloatAsState(
+            target = if (targeted) 1.025f else 1f,
+            instant = LocalDisplayEnvironment.current.instantMotion,
+            label = "libraryBookTargetScale",
+        )
+    } else 1f
+    val targetContainer = if (interactiveMotion) {
+        tsuyomiAnimateColorAsState(
+            target = if (selected || targeted) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
+            instant = LocalDisplayEnvironment.current.instantMotion,
+            label = "libraryBookTargetContainer",
+        )
+    } else MaterialTheme.colorScheme.surface
+    val targetOutline = if (interactiveMotion) {
+        tsuyomiAnimateColorAsState(
+            target = if (selected || targeted) MaterialTheme.colorScheme.primary else Color.Transparent,
+            instant = LocalDisplayEnvironment.current.instantMotion,
+            label = "libraryBookTargetOutline",
+        )
+    } else Color.Transparent
     Card(
         modifier = Modifier.fillMaxWidth()
             .testTag(libraryBookTestTag(identity))
@@ -685,13 +688,19 @@ internal fun LibraryBookGridCard(
                 },
                 onLongPress = { if (entry.localMembership) onLongPressBook(identity) },
             )
-            .graphicsLayer {
-                scaleX = targetScale
-                scaleY = targetScale
-            },
+            .then(
+                if (!targeted && targetScale == 1f) {
+                    Modifier
+                } else {
+                    Modifier.graphicsLayer {
+                        scaleX = targetScale
+                        scaleY = targetScale
+                    }
+                },
+            ),
         shape = MaterialTheme.shapes.medium,
         colors = CardDefaults.cardColors(containerColor = targetContainer),
-        border = BorderStroke(2.dp, targetOutline),
+        border = if (selected || targeted || targetOutline.alpha > 0f) BorderStroke(2.dp, targetOutline) else null,
     ) {
         ProductionBookCoverSlot(entry, coverState, onCoverVisibility) { resolvedCover, renderCover ->
             val editorialTopOverlayInset = if (!wide && !resolvedCover.hasRenderableArtwork) {
@@ -897,6 +906,14 @@ internal fun ProductionBookCover(
     }
 }
 
+private val LocalCoverPlacement = compositionLocalOf<State<Boolean>?> { null }
+
+/** Only a placed row owns work. Drag previews may render the same artwork without subscribing. */
+@Composable
+fun LibraryCoverVisibilityEffect(effect: @Composable () -> Unit) {
+    if (LocalTsuyomiPagerItemVisible.current && LocalCoverPlacement.current?.value == true) effect()
+}
+
 @Composable
 private fun ProductionBookCoverSlot(
     entry: LibraryEntry,
@@ -904,12 +921,7 @@ private fun ProductionBookCoverSlot(
     onCoverVisibility: (LibraryEntry, Boolean) -> Unit,
     content: @Composable (CoverUiState, @Composable (Modifier) -> Unit) -> Unit,
 ) {
-    var placed by remember(entryKey(entry)) { mutableStateOf(false) }
-    val visible = LocalTsuyomiPagerItemVisible.current && placed
-    DisposableEffect(entryKey(entry), entry.book.coverUrl, entry.book.canonicalUrl, entry.book.coverPurpose, visible) {
-        if (visible) onCoverVisibility(entry, true)
-        onDispose { if (visible) onCoverVisibility(entry, false) }
-    }
+    val placed = remember(entryKey(entry)) { mutableStateOf(false) }
     val unresolved = entry.reconciliation == org.tsuyomi.shared.librarydomain.RemoteReconciliationState.UNRESOLVED
     val unresolvedDescription = if (unresolved) stringResource(
         when (entry.reconciliationOperation?.uppercase()) {
@@ -919,14 +931,22 @@ private fun ProductionBookCoverSlot(
             else -> R.string.remote_library_pending_other_description
         },
     ) else null
-    CompositionLocalProvider(LocalTsuyomiPagerItemVisible provides visible) {
+    CompositionLocalProvider(LocalCoverPlacement provides placed) {
+        LibraryCoverVisibilityEffect {
+            val publication = entry.book.localPublication
+            DisposableEffect(entryKey(entry), entry.book.coverUrl, entry.book.canonicalUrl, entry.book.coverPurpose,
+                publication?.originalSha256, publication?.originalAvailable, publication?.coverResourceId) {
+                onCoverVisibility(entry, true)
+                onDispose { onCoverVisibility(entry, false) }
+            }
+        }
         val resolved = coverState(entry)
         content(resolved) { modifier ->
             CoverImage(
                 state = resolved,
                 modifier = modifier.onGloballyPositioned {
                     val bounds = it.boundsInWindow()
-                    placed = bounds.width > 0f && bounds.height > 0f
+                    placed.value = bounds.width > 0f && bounds.height > 0f
                 },
                 unresolvedBadge = unresolved,
                 unresolvedDescription = unresolvedDescription,

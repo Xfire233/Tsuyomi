@@ -8,10 +8,14 @@ package org.tsuyomi.android
 import android.net.Uri
 import android.os.Bundle
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.lifecycle.compose.currentStateAsState
 import androidx.compose.ui.res.stringResource
 import androidx.navigation.NavBackStackEntry
 import androidx.navigation.NavGraphBuilder
@@ -19,8 +23,6 @@ import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.composable
 import org.tsuyomi.core.ui.components.AppScaffold
-import org.tsuyomi.core.ui.components.TsuyomiInstantEnter
-import org.tsuyomi.core.ui.components.TsuyomiInstantExit
 import org.tsuyomi.core.ui.layout.TsuyomiNavigationLayout
 import org.tsuyomi.core.ui.layout.TsuyomiWindowSize
 import org.tsuyomi.core.ui.components.TsuyomiNavigationItem
@@ -240,35 +242,61 @@ internal fun destinationShowsPrimaryNavigation(route: String, layout: TsuyomiNav
 
 internal class DestinationScaffold(
     val windowSize: TsuyomiWindowSize,
-    val instantNavigation: Boolean,
     val topBar: @Composable (String, NavBackStackEntry) -> Unit,
     val navigation: @Composable (String, NavBackStackEntry, TsuyomiNavigationLayout) -> Unit,
 )
 
-internal val LocalDestinationScaffold = staticCompositionLocalOf<DestinationScaffold> {
+internal val LocalDestinationScaffold = compositionLocalOf<DestinationScaffold> {
     error("Navigation destination has no scaffold owner")
 }
 
-/** Navigation owns destination lifetimes; instant layers are opaque complete-window endpoints. */
+/** Keep every destination opaque across the entire fixed viewport, including its chrome. */
 internal fun NavGraphBuilder.appDestination(
     route: String,
-    instantPopEnter: Boolean = false,
-    instantPopExit: Boolean = false,
+    homeSearchOwner: SourceRouteOwner? = null,
+    detailOwner: SourceRouteOwner? = null,
     content: @Composable (NavBackStackEntry) -> Unit,
 ) {
+    // The navigator can retain a CREATED exit layer above an already committed caller.
+    // Pop direction alone also includes cancelled previews; lifecycle alone includes forward
+    // popUpTo replacements. Only retire this exact outgoing entry when both agree.
+    var popFrom: String? = null
+    fun searchOnly() = homeSearchOwner?.installer?.activePackage?.takeUnless { it.hasSourceHome }
     composable(
         route,
-        popEnterTransition = if (instantPopEnter) ({ TsuyomiInstantEnter }) else null,
-        popExitTransition = if (instantPopExit) ({ TsuyomiInstantExit }) else null,
+        enterTransition = {
+            if (initialState.destination.route == Routes.SourceHome && searchOnly() != null)
+                androidx.compose.animation.EnterTransition.None else null
+        },
+        exitTransition = {
+            popFrom = null
+            if (targetState.destination.route == Routes.Search && searchOnly() != null)
+                androidx.compose.animation.ExitTransition.None else null
+        },
+        popExitTransition = { popFrom = initialState.id; null },
     ) { entry ->
+        if (transition.targetState == androidx.compose.animation.EnterExitState.PostExit &&
+            popFrom == entry.id && entry.lifecycle.currentStateAsState().value == androidx.lifecycle.Lifecycle.State.CREATED
+        ) return@composable
+        // Only the host may redirect a restored entry. Never mount Home for this source,
+        // including an outgoing entry or a parent revealed by predictive back.
+        if (route == Routes.SourceHome && searchOnly() != null) return@composable
+        if (route == Routes.SourceHome && transition.currentState == androidx.compose.animation.EnterExitState.PostExit &&
+            transition.targetState == androidx.compose.animation.EnterExitState.PostExit) return@composable
+        if (detailOwner != null) {
+            val visible = androidx.compose.animation.EnterExitState.Visible
+            DetailCaller(detailOwner, entry, transition.currentState == visible && transition.targetState == visible)
+        }
+        // A predictive preview may draw the caller, but Detail still owns its actions.
+        val input = if (homeSearchOwner != null && !homeSearchOwner.ownsHome(entry)) {
+            Modifier.clearAndSetSemantics {}.focusProperties { canFocus = false }
+        } else Modifier
         val scaffold = LocalDestinationScaffold.current
         AppScaffold(
             windowSize = scaffold.windowSize,
             topBar = { scaffold.topBar(route, entry) },
             navigation = { layout -> scaffold.navigation(route, entry, layout) },
-            modifier = if (scaffold.instantNavigation) {
-                Modifier.background(MaterialTheme.colorScheme.background)
-            } else Modifier,
+            modifier = input.fillMaxSize().background(MaterialTheme.colorScheme.background),
         ) {
             content(entry)
         }

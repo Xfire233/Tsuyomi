@@ -6,8 +6,18 @@ package org.tsuyomi.android
 
 import android.content.Context
 import java.security.MessageDigest
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.CompletableJob
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -28,6 +38,8 @@ import org.tsuyomi.core.files.StorageException
 import org.tsuyomi.core.files.StorageQuota
 import org.tsuyomi.core.files.StorageRoot
 import org.tsuyomi.core.files.StorageRoots
+import org.tsuyomi.core.media.api.OfflineMediaTarget
+import org.tsuyomi.reader.engine.ForumCacheReplaced
 import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.source.extensionmanager.ReaderDocumentJsonCodec
 import org.tsuyomi.shared.sourcecontract.ReaderDocument
@@ -56,16 +68,25 @@ internal data class TimedSourceCacheEntry<T>(
  * validation. Raw HTML and transport responses never enter this store.
  */
 internal open class NormalizedSourceStore(context: Context) {
-    private val files = QuotaFileStore(
-        roots = StorageRoots.from(context),
-        root = StorageRoot.NO_BACKUP,
-        namespace = "normalized-source-content",
-        quota = StorageQuota(maxBytes = 256L * 1024L * 1024L, maxEntries = 20_000),
-    )
+    private val files by lazy {
+        val roots = StorageRoots.from(context)
+        QuotaFileStore(
+            roots = roots,
+            root = StorageRoot.NO_BACKUP,
+            namespace = "normalized-source-content",
+            quota = StorageQuota(maxBytes = 256L * 1024L * 1024L, maxEntries = 20_000),
+            incrementalIndex = true,
+            recoverable = true,
+            reclaim = { group, path -> OfflineMediaTarget.recover(roots, group, path) },
+        )
+    }
+    fun mediaClaims(): QuotaFileStore = files
+
     // The evidence is disposable and cannot consume any of the saved-body quota.
     private val chapterAcquisitions by lazy {
         try {
-            QuotaFileStore(StorageRoots.from(context), StorageRoot.CACHE, "chapter-acquisition", StorageQuota(16 * 1024L, 512))
+            QuotaFileStore(StorageRoots.from(context), StorageRoot.CACHE, "chapter-acquisition",
+                StorageQuota(16 * 1024L, 512), incrementalIndex = true)
         } catch (_: IllegalArgumentException) {
             null // An unavailable cache namespace does not make a saved chapter unreadable.
         } catch (_: java.io.IOException) {
@@ -73,29 +94,260 @@ internal open class NormalizedSourceStore(context: Context) {
         }
     }
 
+    private val aliasLock = Any()
+    private val pendingBindings = ConcurrentHashMap<String, MutableList<Pair<String, () -> Boolean>>>()
+    private val coordinationRootKey: String = runCatching { context.applicationContext.noBackupFilesDir.canonicalFile.path }
+        .getOrElse { System.identityHashCode(this).toString() }
+
+    private class WriteKeyState {
+        val lock = Mutex()
+        val jobs = mutableListOf<Job>()
+        @Volatile var bookStorageKey: String? = null
+        var users = 0
+    }
+
+    private fun rootInFlightWrites(): ConcurrentHashMap<String, WriteKeyState> =
+        inFlightWritesByRoot.computeIfAbsent(coordinationRootKey) { ConcurrentHashMap() }
+
+    private fun isSameOrDescendantJob(registered: Job, current: Job?): Boolean {
+        var cursor = current
+        while (cursor != null) {
+            if (cursor === registered) return true
+            cursor = cursor.parent
+        }
+        return false
+    }
+
+    internal fun registerInFlightWrite(storageKey: String, job: Job, bookStorageKey: String? = null) {
+        val map = rootInFlightWrites()
+        map.compute(storageKey) { _, existing ->
+            val state = existing ?: WriteKeyState()
+            if (bookStorageKey != null) state.bookStorageKey = bookStorageKey
+            state.jobs.add(job)
+            state
+        }
+        job.invokeOnCompletion {
+            map.computeIfPresent(storageKey) { _, state ->
+                state.jobs.removeAll { it === job }
+                if (state.jobs.isEmpty() && state.users == 0) null else state
+            }
+        }
+    }
+
+    internal suspend fun awaitInFlightWrite(storageKey: String) {
+        val self = currentCoroutineContext()[Job]
+        while (true) {
+            val pending = rootInFlightWrites()[storageKey]?.let { state ->
+                var result: List<Job> = emptyList()
+                rootInFlightWrites().computeIfPresent(storageKey) { _, s ->
+                    result = s.jobs.filterNot { isSameOrDescendantJob(it, self) }
+                    s
+                }
+                result
+            }.orEmpty()
+            if (pending.isEmpty()) return
+            for (job in pending) job.join()
+        }
+    }
+
+    private suspend fun <T> withStorageKeyWriteLock(storageKey: String, block: suspend () -> T): T {
+        val map = rootInFlightWrites()
+        val self = currentCoroutineContext()[Job]
+        var prior: List<Job> = emptyList()
+        var barrier: CompletableJob? = null
+        val state = requireNotNull(map.compute(storageKey) { _, existing ->
+            val current = existing ?: WriteKeyState()
+            current.users++
+            val idx = if (self == null) -1 else current.jobs.indexOfFirst { isSameOrDescendantJob(it, self) }
+            if (idx >= 0) {
+                prior = current.jobs.subList(0, idx).toList()
+            } else {
+                prior = current.jobs.toList()
+                barrier = Job().also { current.jobs.add(it) }
+            }
+            current
+        })
+        return try {
+            for (job in prior) job.join()
+            state.lock.withLock {
+                block()
+            }
+        } finally {
+            map.computeIfPresent(storageKey) { _, existing ->
+                barrier?.let { b -> existing.jobs.removeAll { it === b } }
+                existing.users--
+                if (existing.jobs.isEmpty() && existing.users == 0) null else existing
+            }
+            barrier?.complete()
+        }
+    }
+
+    /** Capture before acquiring the body, not when a later consumer schedules its write. */
+    internal fun captureExplicitWriteEpoch(identity: BookIdentity.Remote, chapterId: String, authority: String?): ExpectedExplicitWriteEpoch {
+        val path = documentPath(identity, chapterId, authority)
+        return ExpectedExplicitWriteEpoch(path, currentExplicitWriteEpoch(path))
+    }
+
+    private fun currentExplicitWriteEpoch(storageKey: String): Long =
+        explicitWriteEpochsByRoot[coordinationRootKey]?.get(storageKey)?.get() ?: 0L
+
+    internal fun isCurrent(fence: ExpectedExplicitWriteEpoch): Boolean =
+        currentExplicitWriteEpoch(fence.storageKey) == fence.epoch
+
+    /** A retained body or already published forum graph can still gain several new images. */
+    internal suspend fun acceptDownloadedMedia(target: OfflineMediaTarget, commit: suspend (() -> Unit) -> Unit,
+        onAccepted: () -> Unit = {}) {
+        val claims = target.claims
+        if (claims.isEmpty()) {
+            commit { onAccepted(); target.accept() }
+        } else {
+            files.replaceVerified(emptyMap(), { true }, claims) { publish ->
+                commit { publish(); onAccepted(); target.accept() }
+            }
+        }
+    }
+
+    internal suspend fun markExplicitDownloadAndVerify(
+        identity: BookIdentity.Remote,
+        contentId: String,
+        authority: String?,
+        target: OfflineMediaTarget,
+        commit: suspend (() -> Unit) -> Unit,
+        verify: suspend () -> Boolean,
+    ): Boolean {
+        val path = documentPath(identity, contentId, authority)
+        return withStorageKeyWriteLock(path) {
+            if (!verify()) return@withStorageKeyWriteLock false
+            acceptDownloadedMedia(target, commit) { explicitWriteEpoch(path).incrementAndGet() }
+            true
+        }
+    }
+
+    private fun explicitWriteEpoch(storageKey: String): AtomicLong =
+        explicitWriteEpochsByRoot
+            .computeIfAbsent(coordinationRootKey) { ConcurrentHashMap() }
+            .computeIfAbsent(storageKey) { AtomicLong(0L) }
+
+    internal class ExpectedExplicitWriteEpoch(
+        val storageKey: String,
+        val epoch: Long,
+    ) : AbstractCoroutineContextElement(Key) {
+        companion object Key : CoroutineContext.Key<ExpectedExplicitWriteEpoch>
+    }
+
+    internal fun directoryProofStorageKey(
+        identity: BookIdentity.Remote,
+        packageSha256: String,
+        grantFingerprint: String,
+        credentialPartition: String,
+    ): String = directoryProofPath(identity, packageSha256, grantFingerprint, credentialPartition)
+
+    internal suspend fun awaitDocumentWrites(identity: BookIdentity.Remote, contentId: String, authority: String?) {
+        val keys = (listOf(documentPath(identity, contentId, authority)) +
+            authorityCandidates(authority).map { documentPath(identity, contentId, it) }).distinct()
+        for (key in keys) awaitInFlightWrite(key)
+    }
+
+    internal suspend fun awaitDirectoryProofWrites(
+        identity: BookIdentity.Remote,
+        packageSha256: String,
+        grantFingerprint: String,
+        credentialPartition: String,
+    ) {
+        awaitInFlightWrite(directoryProofPath(identity, packageSha256, grantFingerprint, credentialPartition))
+    }
+
+    internal suspend fun awaitBookDocumentWrites(identity: BookIdentity.Remote) {
+        val expectedBookKey = identity.storageKey
+        while (true) {
+            val map = rootInFlightWrites()
+            val matching = buildList {
+                for (key in map.keys.toList()) {
+                    map.computeIfPresent(key) { _, state ->
+                        if (state.bookStorageKey == expectedBookKey) addAll(state.jobs)
+                        state
+                    }
+                }
+            }
+            if (matching.isEmpty()) return
+            for (job in matching) job.join()
+        }
+    }
+
+    internal companion object {
+        private val inFlightWritesByRoot = ConcurrentHashMap<String, ConcurrentHashMap<String, WriteKeyState>>()
+        private val explicitWriteEpochsByRoot = ConcurrentHashMap<String, ConcurrentHashMap<String, AtomicLong>>()
+
+        internal fun documentWriteTag(identity: BookIdentity.Remote, chapterId: String): String =
+            "doc:${identity.storageKey}:$chapterId"
+
+        internal suspend fun awaitAllInFlightWrites(context: Context) {
+            val key = runCatching { context.applicationContext.noBackupFilesDir.canonicalFile.path }.getOrNull() ?: return
+            while (true) {
+                val map = inFlightWritesByRoot[key] ?: return
+                val jobs = buildList {
+                    for (k in map.keys.toList()) {
+                        map.computeIfPresent(k) { _, state ->
+                            addAll(state.jobs)
+                            state
+                        }
+                    }
+                }
+                if (jobs.isEmpty()) return
+                for (job in jobs) job.join()
+            }
+        }
+    }
+
+    internal fun deferAuthorityBinding(owner: String, previous: String, current: () -> Boolean) {
+        synchronized(aliasLock) {
+            pendingBindings.getOrPut(owner) { mutableListOf() }.add(previous to current)
+        }
+    }
+
+    private fun boundAuthorities(owner: String): List<String> = synchronized(aliasLock) {
+        val pending = pendingBindings.remove(owner)
+        pending?.forEach { (previous, current) ->
+            if (current()) bindAuthority(owner, previous, current)
+        }
+        ordinaryAuthorities(owner)
+    }
+
     /** Only the current installed owner or an explicitly approved signer transfer may add aliases. */
-    fun bindAuthority(owner: String, previous: String) {
+    fun bindAuthority(owner: String, previous: String) = bindAuthority(owner, previous) { true }
+
+    private fun bindAuthority(owner: String, previous: String, admitted: () -> Boolean) {
         require(owner.matches(Regex("[a-f0-9]{64}")) && previous.matches(Regex("[a-f0-9]{64}")))
         if (owner == previous) return
-        val aliases = (ordinaryAuthorities(owner) + ordinaryAuthorities(previous)).distinct().filterNot { it == owner }
-        files.write("owners/$owner.json", JsonArray(aliases.map(::JsonPrimitive)).toString().encodeToByteArray())
+        synchronized(aliasLock) {
+            val current = ordinaryAuthorities(owner)
+            val aliases = (current + ordinaryAuthorities(previous)).distinct().filterNot { it == owner }
+            if (aliases == current.subList(1, current.size)) return
+            files.write("owners/$owner.json", JsonArray(aliases.map(::JsonPrimitive)).toString().encodeToByteArray()) { replace ->
+                if (!admitted()) throw kotlinx.coroutines.CancellationException("Source cache owner retired")
+                replace()
+            }
+        }
     }
 
-    private fun ordinaryAuthorities(owner: String): List<String> {
-        val aliases = files.read("owners/$owner.json")?.let {
-            Json.parseToJsonElement(it.decodeToString()).jsonArray.map { item -> item.jsonPrimitive.content }
-        }.orEmpty()
-        return listOf(owner) + aliases
-    }
+    private fun readStringListJson(path: String): List<String> = files.read(path)?.let { bytes ->
+        runCatching {
+            Json.parseToJsonElement(bytes.decodeToString()).jsonArray.map { item -> item.jsonPrimitive.content }
+        }.getOrNull()
+    }.orEmpty()
+
+    private fun ordinaryAuthorities(owner: String): List<String> = listOf(owner) + readStringListJson("owners/$owner.json")
 
     // Signer-transfer grants direct access to the approved owner's bytes, never that owner's aliases.
-    private fun transferredAuthority(owner: String): Pair<String, String>? = files.read("signer-owners/$owner.json")?.let {
-        val binding = Json.parseToJsonElement(it.decodeToString()).jsonObject
-        binding.getValue("owner").jsonPrimitive.content to binding.getValue("package").jsonPrimitive.content
+    private fun transferredAuthority(owner: String): Pair<String, String>? = files.read("signer-owners/$owner.json")?.let { bytes ->
+        runCatching {
+            val binding = Json.parseToJsonElement(bytes.decodeToString()).jsonObject
+            binding.getValue("owner").jsonPrimitive.content to binding.getValue("package").jsonPrimitive.content
+        }.getOrNull()
     }
 
     private fun authorityCandidates(owner: String?): List<String?> = if (owner == null) listOf(null) else
-        (ordinaryAuthorities(owner) + listOfNotNull(transferredAuthority(owner)?.first)).distinct()
+        (boundAuthorities(owner) + listOfNotNull(transferredAuthority(owner)?.first)).distinct()
 
     fun transferSignerOwner(sourceId: String, oldPackage: String, oldGrant: String, oldOwner: String, newOwner: String) {
         require(listOf(oldPackage, oldOwner, newOwner).all { it.matches(Regex("[a-f0-9]{64}")) } && oldOwner != newOwner)
@@ -113,10 +365,12 @@ internal open class NormalizedSourceStore(context: Context) {
         val identity = "$sourceId\u0000$packageRevision\u0000$credentialRevision"
         val id = SourceSearchStore.digest(identity)
         val path = "home-aliases/$owner.json"
-        val aliases = files.read(path)?.let { Json.parseToJsonElement(it.decodeToString()).jsonArray.map { v -> v.jsonPrimitive.content } }.orEmpty()
-        if (identity !in aliases) files.write(path, JsonArray((aliases + identity).map(::JsonPrimitive)).toString().encodeToByteArray())
-        if (files.read("home-owners/$id.json")?.decodeToString() != owner)
-            files.write("home-owners/$id.json", owner.encodeToByteArray())
+        synchronized(aliasLock) {
+            val aliases = readStringListJson(path)
+            if (identity !in aliases) files.write(path, JsonArray((aliases + identity).map(::JsonPrimitive)).toString().encodeToByteArray())
+            if (files.read("home-owners/$id.json")?.decodeToString() != owner)
+                files.write("home-owners/$id.json", owner.encodeToByteArray())
+        }
     }
 
     /** Forum migration enumerates records only after their complete stored lease proves custody. */
@@ -242,14 +496,62 @@ internal open class NormalizedSourceStore(context: Context) {
     }
 
     private fun readOwned(path: (String?) -> String, authority: String?): ByteArray? {
-        for (candidate in authorityCandidates(authority)) files.read(path(candidate))?.let { return it }
+        files.read(path(authority))?.let { return it }
+        if (authority != null) for (candidate in authorityCandidates(authority)) {
+            if (candidate != authority) files.read(path(candidate))?.let { return it }
+        }
         return null
     }
     internal fun readForumRecord(key: String): ByteArray? = files.read("forum/$key.json")
-    internal suspend fun writeForumRecord(key: String, bytes: ByteArray, commit: suspend (() -> Unit) -> Unit) {
-        require(bytes.size <= 16 * 1024 * 1024)
-        try { files.writeSuspending("forum/$key.json", bytes, commit) }
-        catch (error: org.tsuyomi.core.files.StorageException) { throw java.io.IOException("forum-private-storage", error) }
+    /** Stream only a record's leading metadata; the caller never needs to materialize unrelated documents. */
+    internal suspend fun <T> readForumHeader(key: String, read: (java.io.InputStream) -> T?): T? {
+        currentCoroutineContext().ensureActive()
+        return try { files.readStream("forum/$key.json", read) } catch (_: StorageException) { null }
+    }
+    internal fun forumWriteEpoch(initialKey: String): ExpectedExplicitWriteEpoch {
+        val path = "forum/$initialKey.json"
+        return ExpectedExplicitWriteEpoch(path, currentExplicitWriteEpoch(path))
+    }
+
+    internal suspend fun writeForumRecord(key: String, bytes: ByteArray, epoch: ExpectedExplicitWriteEpoch = forumWriteEpoch(key),
+        commit: suspend (() -> Unit) -> Unit) {
+        withStorageKeyWriteLock(epoch.storageKey) {
+            if (!isCurrent(epoch)) throw ForumCacheReplaced()
+            require(bytes.size <= 16 * 1024 * 1024)
+            try { files.writeSuspending("forum/$key.json", bytes, commit) }
+            catch (error: StorageException) { throw java.io.IOException("forum-private-storage", error) }
+        }
+    }
+
+    /** Reader publication shares the download lock but never advances the explicit download epoch. */
+    internal suspend fun writeForumPage(epoch: ExpectedExplicitWriteEpoch, entries: () -> Map<String, ByteArray>,
+        commit: suspend (() -> Unit) -> Unit) {
+        withStorageKeyWriteLock(epoch.storageKey) {
+            if (!isCurrent(epoch)) throw ForumCacheReplaced()
+            try {
+                val filesByPath = entries().mapKeys { "forum/${it.key}.json" }
+                if (!files.replaceVerified(filesByPath, verify = { true }, commit = commit))
+                    throw java.io.IOException("forum-page-readback")
+            } catch (error: StorageException) { throw java.io.IOException("forum-private-storage", error) }
+        }
+    }
+
+    internal suspend fun replaceForumRecords(
+        entries: Map<String, ByteArray>, epoch: ExpectedExplicitWriteEpoch,
+        compatible: suspend () -> Boolean, verify: suspend () -> Boolean,
+        commit: suspend (() -> Unit) -> Unit,
+    ): Boolean = withStorageKeyWriteLock(epoch.storageKey) {
+        if (!isCurrent(epoch) || !compatible()) return@withStorageKeyWriteLock false
+        val target = currentCoroutineContext()[OfflineMediaTarget]
+        val claims = target?.claims.orEmpty()
+        fun accepted() { explicitWriteEpoch(epoch.storageKey).incrementAndGet(); target?.accept() }
+        if (entries.isEmpty() && claims.isEmpty()) {
+            if (!verify()) return@withStorageKeyWriteLock false
+            commit(::accepted)
+            true
+        } else files.replaceVerified(entries.mapKeys { "forum/${it.key}.json" }, verify, claims) { publish ->
+            commit { publish(); accepted() }
+        }
     }
 
     suspend fun writeDetail(
@@ -317,7 +619,7 @@ internal open class NormalizedSourceStore(context: Context) {
     )
 
     /** The first owned record can seed the summary even when its revision cannot supply Detail. */
-    fun readDetailForRestore(
+    open fun readDetailForRestore(
         identity: BookIdentity.Remote,
         authority: String?,
         expectedPackageRevision: String?,
@@ -356,14 +658,17 @@ internal open class NormalizedSourceStore(context: Context) {
         fetchedAtEpochMillis: Long,
         commit: suspend (() -> Unit) -> Unit = { it() },
     ) {
-        files.writeSuspending(
-            directoryPath(directory.bookIdentity, authority),
-            SourceValueCodec.encodeDirectory(directory, fetchedAtEpochMillis),
-            commit,
-        )
+        val path = directoryPath(directory.bookIdentity, authority)
+        withStorageKeyWriteLock(path) {
+            files.writeSuspending(
+                path,
+                SourceValueCodec.encodeDirectory(directory, fetchedAtEpochMillis),
+                commit,
+            )
+        }
     }
 
-    fun readTimedDirectory(
+    open fun readTimedDirectory(
         identity: BookIdentity.Remote,
         authority: String? = null,
     ): TimedSourceCacheEntry<SourceDirectory>? = runCatching {
@@ -372,6 +677,124 @@ internal open class NormalizedSourceStore(context: Context) {
 
     fun readDirectory(identity: BookIdentity.Remote, authority: String? = null): SourceDirectory? =
         readTimedDirectory(identity, authority)?.value
+
+    private fun directoryProofPath(
+        identity: BookIdentity.Remote,
+        packageSha256: String,
+        grantFingerprint: String,
+        credentialPartition: String,
+    ): String = "directory-proofs/${
+        SourceSearchStore.digest(
+            "${identity.sourceId}\u0000${identity.remoteBookId}\u0000$packageSha256\u0000$grantFingerprint\u0000$credentialPartition",
+        )
+    }.json"
+
+    private fun directoryProofDigest(
+        directory: SourceDirectory,
+        packageSha256: String,
+        grantFingerprint: String,
+        credentialPartition: String,
+    ): String = MessageDigest.getInstance("SHA-256").apply {
+        fun addField(value: String) {
+            update("${value.length}:$value\u0000".encodeToByteArray())
+        }
+        addField("directory-proof-v1")
+        addField(directory.bookIdentity.sourceId)
+        addField(directory.bookIdentity.remoteBookId)
+        addField(packageSha256)
+        addField(grantFingerprint)
+        addField(credentialPartition)
+        addField(directory.complete.toString())
+        addField(directory.chapters.size.toString())
+        for (chapter in directory.chapters) {
+            addField(chapter.chapterId)
+            addField(chapter.title)
+            addField(chapter.url)
+            addField(chapter.volumeTitle.orEmpty())
+        }
+    }.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
+
+    suspend fun writeDirectoryProof(
+        directory: SourceDirectory,
+        packageSha256: String,
+        grantFingerprint: String,
+        credentialPartition: String,
+        commit: suspend (() -> Unit) -> Unit = { it() },
+    ) {
+        val digest = directoryProofDigest(directory, packageSha256, grantFingerprint, credentialPartition)
+        val payload = buildJsonObject {
+            put("version", JsonPrimitive(1))
+            put("sourceId", JsonPrimitive(directory.bookIdentity.sourceId))
+            put("remoteBookId", JsonPrimitive(directory.bookIdentity.remoteBookId))
+            put("packageSha256", JsonPrimitive(packageSha256))
+            put("grantFingerprint", JsonPrimitive(grantFingerprint))
+            put("credentialPartition", JsonPrimitive(credentialPartition))
+            put("complete", JsonPrimitive(directory.complete))
+            put("chapters", buildJsonArray {
+                directory.chapters.forEach { chapter ->
+                    add(buildJsonObject {
+                        put("chapterId", JsonPrimitive(chapter.chapterId))
+                        put("title", JsonPrimitive(chapter.title))
+                        put("url", JsonPrimitive(chapter.url))
+                        chapter.volumeTitle?.let { put("volumeTitle", JsonPrimitive(it)) }
+                    })
+                }
+            })
+            put("proofDigest", JsonPrimitive(digest))
+        }.toString().encodeToByteArray()
+        val path = directoryProofPath(directory.bookIdentity, packageSha256, grantFingerprint, credentialPartition)
+        withStorageKeyWriteLock(path) {
+            files.writeSuspending(
+                path,
+                payload,
+                commit,
+            )
+        }
+    }
+
+    fun readDirectoryProof(
+        identity: BookIdentity.Remote,
+        packageSha256: String,
+        grantFingerprint: String,
+        credentialPartition: String,
+    ): SourceDirectory? = runCatching {
+        val path = directoryProofPath(identity, packageSha256, grantFingerprint, credentialPartition)
+        val bytes = files.read(path) ?: return null
+        val root = Json.parseToJsonElement(bytes.decodeToString()).jsonObject
+        if (root["version"]?.jsonPrimitive?.intOrNull != 1) return null
+        if (root["sourceId"]?.jsonPrimitive?.contentOrNull != identity.sourceId) return null
+        if (root["remoteBookId"]?.jsonPrimitive?.contentOrNull != identity.remoteBookId) return null
+        if (root["packageSha256"]?.jsonPrimitive?.contentOrNull != packageSha256) return null
+        if (root["grantFingerprint"]?.jsonPrimitive?.contentOrNull != grantFingerprint) return null
+        if (root["credentialPartition"]?.jsonPrimitive?.contentOrNull != credentialPartition) return null
+        val complete = root["complete"]?.jsonPrimitive?.booleanOrNull ?: return null
+        val chapters = root["chapters"]?.jsonArray?.map { element ->
+            val obj = element.jsonObject
+            SourceChapter(
+                chapterId = obj.getValue("chapterId").jsonPrimitive.content,
+                title = obj.getValue("title").jsonPrimitive.content,
+                url = obj.getValue("url").jsonPrimitive.content,
+                volumeTitle = obj["volumeTitle"]?.takeUnless { it is JsonNull }?.jsonPrimitive?.contentOrNull,
+            )
+        } ?: return null
+        val expectedDigest = root["proofDigest"]?.jsonPrimitive?.contentOrNull ?: return null
+        val directory = SourceDirectory(bookIdentity = identity, chapters = chapters, complete = complete)
+        val actualDigest = directoryProofDigest(directory, packageSha256, grantFingerprint, credentialPartition)
+        if (!MessageDigest.isEqual(expectedDigest.encodeToByteArray(), actualDigest.encodeToByteArray())) return null
+        directory
+    }.getOrNull()
+
+    suspend fun deleteDirectoryProof(
+        identity: BookIdentity.Remote,
+        packageSha256: String,
+        grantFingerprint: String,
+        credentialPartition: String,
+    ) {
+        val path = directoryProofPath(identity, packageSha256, grantFingerprint, credentialPartition)
+        withStorageKeyWriteLock(path) {
+            files.delete(path)
+        }
+    }
 
     data class ChapterAcquisition(val packageRevision: String, val chapter: SourceChapter) {
         fun digestFor(path: String): MessageDigest = MessageDigest.getInstance("SHA-256").apply {
@@ -383,14 +806,35 @@ internal open class NormalizedSourceStore(context: Context) {
     suspend fun writeDocument(identity: BookIdentity.Remote, document: ReaderDocument, authority: String? = null,
         commit: suspend (() -> Unit) -> Unit = { it() }) = writeDocument(identity, document, authority, null, commit)
 
-    suspend fun writeDocument(identity: BookIdentity.Remote, document: ReaderDocument, authority: String?,
+    open suspend fun writeDocument(identity: BookIdentity.Remote, document: ReaderDocument, authority: String?,
         acquisition: ChapterAcquisition?, commit: suspend (() -> Unit) -> Unit = { it() }) {
+        val chapterId = document.identity.contentId
+        val path = documentPath(identity, chapterId, authority)
+        val fence = currentCoroutineContext()[ExpectedExplicitWriteEpoch]
+        withStorageKeyWriteLock(path) {
+            if (fence != null && fence.storageKey == path && !isCurrent(fence)) {
+                return@withStorageKeyWriteLock
+            }
+            writeDocumentLocked(identity, document, path, acquisition, commit)
+        }
+    }
+
+    private suspend fun writeDocumentLocked(
+        identity: BookIdentity.Remote,
+        document: ReaderDocument,
+        path: String,
+        acquisition: ChapterAcquisition?,
+        commit: suspend (() -> Unit) -> Unit,
+    ) {
         require(document.identity.book == identity) { "Document identity does not match storage identity" }
         val chapterId = document.identity.contentId
         require(acquisition == null || acquisition.chapter.chapterId == chapterId) { "Acquisition does not match chapter" }
         val bytes = SourceValueCodec.encodeDocument(document)
-        val path = documentPath(identity, chapterId, authority)
         files.writeSuspending(path, bytes, commit)
+        recordAcquisition(acquisition, path, bytes)
+    }
+
+    private suspend fun recordAcquisition(acquisition: ChapterAcquisition?, path: String, bytes: ByteArray) {
         if (acquisition != null) {
             // Optional evidence, not a second saved chapter. Preserve the original replay format;
             // a missing/failed/stale sidecar can only make a later download acquire the body again.
@@ -497,10 +941,9 @@ internal open class NormalizedSourceStore(context: Context) {
         fun path(key: String, page: String? = cursor) = "home/${SourceSearchStore.digest("$key\u0000$query\u0000${page.orEmpty()}")}.json"
         if (owner == null) return listOf(path(identity))
         if (forWrite) return listOf(path("$sourceId\u0000owner:$owner"))
-        fun legacyIdentities(alias: String) = files.read("home-aliases/$alias.json")?.let {
-            Json.parseToJsonElement(it.decodeToString()).jsonArray.map { v -> v.jsonPrimitive.content }
-        }.orEmpty()
-        val current = ordinaryAuthorities(owner).map { "$sourceId\u0000owner:$it" } + ordinaryAuthorities(owner).flatMap(::legacyIdentities)
+        fun legacyIdentities(alias: String) = readStringListJson("home-aliases/$alias.json")
+        val authorities = boundAuthorities(owner)
+        val current = authorities.map { "$sourceId\u0000owner:$it" } + authorities.flatMap(::legacyIdentities)
         val currentPaths = current.map { path(it) }.distinct()
         val (old, pkg) = transferredAuthority(owner) ?: return currentPaths
         val oldNamespaces = listOf("$sourceId\u0000owner:$old") +
@@ -519,8 +962,13 @@ internal open class NormalizedSourceStore(context: Context) {
         authority: String? = null, commit: suspend (() -> Unit) -> Unit = { it() }) {
         if (book.coverUrl.isNullOrBlank()) return
         val owner = authority ?: homeCoverAuthorities(book.identity.sourceId, packageRevision, credentialRevision).first()
-        files.writeSuspending("book-covers/${key(book.identity, authority = owner)}.json",
-            SourceValueCodec.encodeSummary(book).toString().encodeToByteArray(), commit)
+        val path = "book-covers/${key(book.identity, authority = owner)}.json"
+        val bytes = SourceValueCodec.encodeSummary(book).toString().encodeToByteArray()
+        if (files.read(path)?.contentEquals(bytes) == true) {
+            // Even a no-op must pass the caller's lease before the in-memory cover is adopted.
+            val coroutine = currentCoroutineContext()
+            commit { coroutine.ensureActive() }
+        } else files.writeSuspending(path, bytes, commit)
     }
 
     fun bookWithPersistedCover(book: SourceBookSummary, authority: String): SourceBookSummary =
@@ -556,13 +1004,26 @@ internal open class NormalizedSourceStore(context: Context) {
         document: ReaderDocument,
         authority: String?,
         acquisition: ChapterAcquisition? = null,
+        expected: ExpectedExplicitWriteEpoch = captureExplicitWriteEpoch(identity, chapterId, authority),
+        verifyMedia: suspend () -> Boolean = { true },
         commit: suspend (() -> Unit) -> Unit,
     ): Boolean {
-        require(document.identity.contentId == chapterId) { "Document content ID does not match chapter" }
-        writeDocument(identity, document, authority, acquisition, commit)
-        return runCatching {
-            files.read(documentPath(identity, chapterId, authority))?.let(SourceValueCodec::decodeDocument) == document
-        }.getOrDefault(false)
+        require(document.identity.book == identity && document.identity.contentId == chapterId)
+        require(acquisition == null || acquisition.chapter.chapterId == chapterId)
+        val path = documentPath(identity, chapterId, authority)
+        require(path == expected.storageKey)
+        return withStorageKeyWriteLock(path) {
+            if (!isCurrent(expected)) return@withStorageKeyWriteLock false
+            val bytes = SourceValueCodec.encodeDocument(document)
+            if (SourceValueCodec.decodeDocument(bytes) != document) return@withStorageKeyWriteLock false
+            // The store verifies media and compares the exact durable bytes before publication.
+            val target = currentCoroutineContext()[OfflineMediaTarget]
+            val accepted = files.replaceVerified(mapOf(path to bytes), verifyMedia, target?.claims.orEmpty()) { publish ->
+                commit { publish(); explicitWriteEpoch(path).incrementAndGet(); target?.accept() }
+            }
+            if (accepted) recordAcquisition(acquisition, path, bytes)
+            accepted
+        }
     }
 
     /** Reads and validates the full normalized document; callers must use a background dispatcher. */
@@ -588,7 +1049,11 @@ internal open class NormalizedSourceStore(context: Context) {
         val stored = files.entries().asSequence()
             .filter { it.byteCount > 0L && it.relativePath.startsWith("forum/") && it.relativePath.endsWith(".json") }
             .mapTo(hashSetOf()) { it.relativePath }
-        return physicalPages.filterTo(linkedSetOf()) { page -> "forum/${ForumCacheCodec.key(lease, "page:$page")}.json" in stored }
+        val legacy = ForumCacheCodec.compatibleV2(lease)
+        return physicalPages.filterTo(linkedSetOf()) { page ->
+            "forum/${ForumCacheCodec.key(lease, "page:$page")}.json" in stored ||
+                legacy != null && "forum/${ForumCacheCodec.key(legacy, "page:$page")}.json" in stored
+        }
     }
 
     private fun detailPath(identity: BookIdentity.Remote, authority: String?): String = "detail/${key(identity, authority = authority)}.json"
@@ -603,7 +1068,7 @@ internal open class NormalizedSourceStore(context: Context) {
     private fun key(identity: BookIdentity.Remote, suffix: String = "", authority: String? = null): String {
         val digest = MessageDigest.getInstance("SHA-256")
             .digest(("${identity.sourceId}\u0000${identity.remoteBookId}\u0000$suffix" + (authority?.let { "\u0000$it" } ?: "")).toByteArray(Charsets.UTF_8))
-        return digest.joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
+        return digest.toHexString()
     }
 }
 

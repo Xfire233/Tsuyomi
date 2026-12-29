@@ -10,6 +10,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import java.io.Closeable
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -18,6 +20,7 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import org.tsuyomi.core.media.api.CoverMediaFetcher
 import org.tsuyomi.core.media.api.CoverMediaPayload
+import org.tsuyomi.core.media.api.CoverPresentationKey
 import org.tsuyomi.core.media.api.CoverRepository
 import org.tsuyomi.core.media.api.CoverRepositoryFactory
 import org.tsuyomi.core.media.api.CoverRequest
@@ -71,6 +74,7 @@ internal class SourceCoverCache(
         (context.applicationContext as TsuyomiApplication).libraryRepository,
 ) {
     private data class Partition(
+        val installation: VerifiedHxpPackage,
         val sourceId: String,
         val packageRevision: String,
         val credentialRevision: String,
@@ -115,6 +119,7 @@ internal class SourceCoverCache(
         }
         val credentialRevision = capturedCredentialPartition ?: durableOwner
         val partition = Partition(
+            installation = packageInfo,
             sourceId = packageInfo.manifest.sourceId.value,
             packageRevision = packageInfo.packageSha256,
             credentialRevision = credentialRevision,
@@ -145,8 +150,7 @@ internal class SourceCoverCache(
             } catch (_: org.tsuyomi.core.security.CredentialStorageException) {
                 throw CancellationException("Source media credentials retired")
             }
-            if (!SourceGatewayFactory.canUseOwner(context, packageInfo) ||
-                currentNativeRevision != nativeCredentialRevision)
+            if (currentNativeRevision != nativeCredentialRevision)
                 throw CancellationException("Source media credentials retired")
         }
         suspend fun admitOwner() {
@@ -176,7 +180,7 @@ internal class SourceCoverCache(
             return capturedClient?.mediaOwner(lease) ?: SourceMediaOwner.capture(packageInfo, gateway, grant, lease)
         }
         val fetcher = object : CoverMediaFetcher, java.io.Closeable {
-            override fun checkCurrent() = requireCurrentOwner()
+            override fun checkCurrent() = requireCurrentAuthority()
             override suspend fun admit() = admitOwner()
             override suspend fun fetch(url: String, referrerUrl: String?): CoverMediaPayload {
                 val admitOptions = captureOptionAdmission()
@@ -196,6 +200,8 @@ internal class SourceCoverCache(
                     null -> null
                 }
                 val chapter = (reference as? SourceMediaReference.Chapter)?.chapter
+                val resource = if (reference is SourceMediaReference.Chapter || reference is SourceMediaReference.Forum)
+                    ReaderResourceRef.RemoteHttps(request.transportUrl, request.purpose) else null
                 fun admitReference() {
                     requireCurrentOwner()
                     when (reference) {
@@ -204,13 +210,13 @@ internal class SourceCoverCache(
                             reference.admission()
                             require(reference.document.identity.contentId == reference.chapter.chapterId && reference.chapter.url == request.referrerUrl &&
                                 reference.document.blocks.any { root -> root.nestedBlocks().any { block ->
-                                    block is ReaderBlock.Image && block.resource == ReaderResourceRef.RemoteHttps(request.transportUrl, request.purpose)
+                                    block is ReaderBlock.Image && block.resource == resource
                                 } })
                         }
                         is SourceMediaReference.Forum -> {
                             reference.admission()
                             require(reference.canonicalReferrer == request.referrerUrl &&
-                                reference.image.resource == ReaderResourceRef.RemoteHttps(request.transportUrl, request.purpose))
+                                reference.image.resource == resource)
                         }
                         null -> Unit // No native permission; the ordinary protected-referrer guard still applies.
                     }
@@ -236,7 +242,10 @@ internal class SourceCoverCache(
                         }
                     }
                     override val ownerIdentity: Any = reference ?: this
-                    override fun checkCurrent() = admitReference()
+                    override fun checkCurrent() {
+                        admitReference()
+                        requireCurrentAuthority()
+                    }
                     override suspend fun admit() {
                         admitReference()
                         val admitOptions = prepareAdmission()
@@ -253,7 +262,7 @@ internal class SourceCoverCache(
                                     SourceGatewayFactory.withSourceCredentialPublication(context) {
                                         requireCurrentAuthority()
                                         publicationAdmission()
-                                        checkCurrent()
+                                        admitReference()
                                         action()
                                     }
                                 }
@@ -323,13 +332,39 @@ internal class SourceCoverCache(
     }
 }
 
+/** Intern one opaque UI lifetime per retained reference. Retirement drops the token. */
+internal class CoverPresentations<K : Any>(private val limit: Int) {
+    private val keys = LinkedHashMap<K, CoverPresentationKey>(16, 0.75f, true)
+
+    fun key(reference: K, visible: Set<K>): CoverPresentationKey {
+        keys[reference]?.let { return it }
+        return CoverPresentationKey().also {
+            keys[reference] = it
+            trim(visible)
+        }
+    }
+
+    fun trim(visible: Set<K>) {
+        if (keys.size <= limit + visible.size) return
+        val entries = keys.keys.iterator()
+        while (keys.size > limit + visible.size && entries.hasNext()) {
+            if (entries.next() !in visible) entries.remove()
+        }
+    }
+
+    fun removeWhere(matches: (K) -> Boolean) { keys.keys.removeAll(matches) }
+    fun clear() = keys.clear()
+}
+
 /**
  * Route-owner presentation state for source covers. Composables report visibility and render this
  * state only; they never own repository flows. Recent ready bitmaps remain renderable while a
  * lifecycle restart or recycled item revalidates the same credential-bound request.
  */
-internal class SourceCoverPresenter : Closeable {
-    private data class RequestKey(
+internal class SourceCoverPresenter(
+    private val presentations: CoverPresentations<RequestKey> = CoverPresentations(MAX_RETAINED_SOURCE_COVERS),
+) : Closeable {
+    internal data class RequestKey(
         val identity: BookIdentity,
         val transportUrl: String,
         val referrerUrl: String?,
@@ -337,6 +372,7 @@ internal class SourceCoverPresenter : Closeable {
     )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val lock = Any()
     private var repository: CoverRepository? = null
     private var sourceId: String? = null
     private var packageRevision: String? = null
@@ -353,58 +389,98 @@ internal class SourceCoverPresenter : Closeable {
         packageRevision: String?,
         credentialRevision: String?,
     ) {
-        if (this.repository === repository && this.sourceId == sourceId &&
-            this.packageRevision == packageRevision && this.credentialRevision == credentialRevision
-        ) return
-        jobs.values.forEach(Job::cancel)
-        jobs.clear()
-        retainedOrder.clear()
-        states = emptyMap()
-        this.repository = repository
-        this.sourceId = sourceId
-        this.packageRevision = packageRevision
-        this.credentialRevision = credentialRevision
-        visibleBooks.forEach { (key, book) -> if (visibleCounts.containsKey(key)) start(key, book) }
+        while (true) {
+            val cancelledJobs = synchronized(lock) {
+                if (this.repository === repository && this.sourceId == sourceId &&
+                    this.packageRevision == packageRevision && this.credentialRevision == credentialRevision
+                ) return
+                if (jobs.isEmpty()) {
+                    // Initial attachment starts the read for the reference already on screen.
+                    // Only leaving a bound partition retires that display lifetime.
+                    if (this.repository != null) presentations.clear()
+                    retainedOrder.clear()
+                    states = emptyMap()
+                    this.repository = repository
+                    this.sourceId = sourceId
+                    this.packageRevision = packageRevision
+                    this.credentialRevision = credentialRevision
+                    visibleBooks.forEach { (key, book) -> if (visibleCounts.containsKey(key)) startLocked(key, book) }
+                    return
+                }
+                jobs.values.toList().also { jobs.clear() }
+            }
+            cancelledJobs.forEach(Job::cancel)
+        }
     }
 
     fun setVisible(book: SourceBookSummary, visible: Boolean) {
         val key = book.requestKey() ?: return
-        if (!visible) {
-            val nextCount = (visibleCounts[key] ?: 1) - 1
-            if (nextCount > 0) {
-                visibleCounts[key] = nextCount
+        val jobToCancel = synchronized(lock) {
+            if (!visible) {
+                val nextCount = (visibleCounts[key] ?: 1) - 1
+                if (nextCount > 0) {
+                    visibleCounts[key] = nextCount
+                    null
+                } else {
+                    visibleCounts.remove(key)
+                    visibleBooks.remove(key)
+                    presentations.trim(visibleCounts.keys)
+                    val job = jobs.remove(key)
+                    // Loading belongs to the live subscription, not the retained reference.
+                    if (states[key] is CoverUiState.Loading) {
+                        states = states - key
+                        retainedOrder.remove(key)
+                    }
+                    trimRetainedStatesLocked()
+                    job
+                }
             } else {
-                visibleCounts.remove(key)
-                visibleBooks.remove(key)
-                jobs.remove(key)?.cancel()
-                trimRetainedStates()
+                val previousCount = visibleCounts[key] ?: 0
+                visibleCounts[key] = previousCount + 1
+                visibleBooks[key] = book
+                retainedOrder.remove(key)
+                retainedOrder += key
+                val state = states[key]
+                if (previousCount == 0 || state !is CoverUiState.Ready && state !is CoverUiState.StaleReady && jobs[key]?.isActive != true) {
+                    startLocked(key, book)
+                }
+                null
             }
-            return
         }
-        val previousCount = visibleCounts[key] ?: 0
-        visibleCounts[key] = previousCount + 1
-        visibleBooks[key] = book
-        retainedOrder.remove(key)
-        retainedOrder += key
-        if (previousCount == 0 || states[key] !is CoverUiState.Ready && states[key] !is CoverUiState.StaleReady && jobs[key]?.isActive != true)
-            start(key, book)
+        jobToCancel?.cancel()
     }
 
     fun retryFailedVisible() {
-        visibleBooks.forEach { (key, book) ->
-            if ((visibleCounts[key] ?: 0) > 0 && states[key] !is CoverUiState.Ready &&
-                jobs[key]?.isActive != true) start(key, book)
+        synchronized(lock) {
+            visibleBooks.forEach { (key, book) ->
+                if ((visibleCounts[key] ?: 0) > 0 && states[key] !is CoverUiState.Ready &&
+                    jobs[key]?.isActive != true) startLocked(key, book)
+            }
         }
     }
 
     fun state(book: SourceBookSummary): CoverUiState {
-        val fallback = FallbackSpec(book.title, book.identity.sourceId)
-        val key = book.requestKey() ?: return CoverUiState.Absent(fallback)
-        states[key]?.let { return it }
-        return cachedReady(key, book, fallback) ?: CoverUiState.Fallback(fallback)
+        val key = book.requestKey() ?: return CoverUiState.Absent(FallbackSpec(book.title, book.identity.sourceId))
+        synchronized(lock) {
+            // Share the observation, not the title supplied by whichever route started it.
+            fun fallback() = FallbackSpec(book.title, book.identity.sourceId,
+                presentations.key(key, visibleCounts.keys))
+            return when (val state = states[key]) {
+                null -> {
+                    val spec = fallback()
+                    cachedReadyLocked(key, book, spec) ?: CoverUiState.Fallback(spec)
+                }
+                is CoverUiState.Ready, is CoverUiState.StaleReady -> if (repository?.canDisplay() == true) state
+                    else CoverUiState.Fallback(FallbackSpec(book.title, book.identity.sourceId))
+                is CoverUiState.Loading -> state.copy(fallback = fallback())
+                is CoverUiState.Failed -> state.copy(fallback = fallback())
+                is CoverUiState.Absent -> CoverUiState.Absent(fallback())
+                is CoverUiState.Fallback -> CoverUiState.Fallback(fallback())
+            }
+        }
     }
 
-    private fun cachedReady(key: RequestKey, book: SourceBookSummary, fallback: FallbackSpec): CoverUiState.Ready? {
+    private fun cachedReadyLocked(key: RequestKey, book: SourceBookSummary, fallback: FallbackSpec): CoverUiState.Ready? {
         val activeRepository = repository ?: return null
         val activeSourceId = sourceId ?: return null
         val activePackageRevision = packageRevision ?: return null
@@ -440,7 +516,7 @@ internal class SourceCoverPresenter : Closeable {
         ),
     )
 
-    private fun start(key: RequestKey, book: SourceBookSummary) {
+    private fun startLocked(key: RequestKey, book: SourceBookSummary) {
         if (jobs[key]?.isActive == true) return
         val activeRepository = repository
         val activeSourceId = sourceId
@@ -450,26 +526,36 @@ internal class SourceCoverPresenter : Closeable {
         if (activeRepository == null || activeSourceId != book.identity.sourceId ||
             activePackageRevision == null || activeCredentialRevision == null
         ) {
-            retain(key, CoverUiState.Fallback(fallback))
+            retainLocked(key, CoverUiState.Fallback(fallback))
             return
         }
         val request = buildCoverRequest(key, book, activeSourceId, activePackageRevision, activeCredentialRevision, fallback)
-        if (states[key] !is CoverUiState.Ready && states[key] !is CoverUiState.StaleReady) {
-            runCatching { activeRepository.cached(request) }.getOrNull()?.let { retain(key, it) }
+        val retained = states[key]
+        if (retained !is CoverUiState.Ready && retained !is CoverUiState.StaleReady) {
+            runCatching { activeRepository.cached(request) }.getOrNull()?.let { retainLocked(key, it) }
         }
-        jobs[key] = scope.launch {
-            activeRepository.observe(request).collect { next -> retain(key, preserveRenderableCover(states[key], next)) }
+        val requestJob = scope.launch(start = CoroutineStart.LAZY) {
+            val owner = coroutineContext.job
+            activeRepository.observe(request).collect { next ->
+                synchronized(lock) {
+                    if (jobs[key] === owner && owner.isActive) {
+                        retainLocked(key, preserveRenderableCover(states[key], next))
+                    }
+                }
+            }
         }
+        jobs[key] = requestJob
+        requestJob.start()
     }
 
-    private fun retain(key: RequestKey, state: CoverUiState) {
-        states = states + (key to state)
+    private fun retainLocked(key: RequestKey, state: CoverUiState) {
+        if (states[key] != state) states = states + (key to state)
         retainedOrder.remove(key)
         retainedOrder += key
-        trimRetainedStates()
+        trimRetainedStatesLocked()
     }
 
-    private fun trimRetainedStates() {
+    private fun trimRetainedStatesLocked() {
         while (states.size > MAX_RETAINED_SOURCE_COVERS) {
             val victim = retainedOrder.firstOrNull { it !in visibleCounts } ?: return
             retainedOrder.remove(victim)
@@ -477,20 +563,29 @@ internal class SourceCoverPresenter : Closeable {
         }
     }
 
-    private fun SourceBookSummary.requestKey(): RequestKey? = coverUrl
-        ?.takeIf(String::isNotBlank)
-        ?.let { RequestKey(identity, it, canonicalUrl, coverPurpose) }
 
     override fun close() {
         scope.cancel()
-        jobs.clear()
-        visibleCounts.clear()
-        visibleBooks.clear()
-        retainedOrder.clear()
-        states = emptyMap()
+        synchronized(lock) {
+            jobs.clear()
+            visibleCounts.clear()
+            visibleBooks.clear()
+            retainedOrder.clear()
+            presentations.clear()
+            states = emptyMap()
+        }
     }
 
     internal companion object {
+        private fun SourceBookSummary.requestKey(): RequestKey? = coverUrl
+            ?.takeIf(String::isNotBlank)
+            ?.let { RequestKey(identity, it, canonicalUrl, coverPurpose) }
+
+        fun initialFallback(book: SourceBookSummary, presentations: CoverPresentations<RequestKey>?) =
+            CoverUiState.Fallback(FallbackSpec(book.title, book.identity.sourceId, book.requestKey()?.let {
+                presentations?.key(it, emptySet())
+            }))
+
         const val SOURCE_COVER_WIDTH_PX = 320
         const val SOURCE_COVER_HEIGHT_PX = 448
         const val MAX_RETAINED_SOURCE_COVERS = 48
@@ -501,6 +596,9 @@ internal fun preserveRenderableCover(previous: CoverUiState?, next: CoverUiState
     next is CoverUiState.Loading && previous is CoverUiState.Ready ->
         CoverUiState.StaleReady(previous.bitmap, "route-retained")
     next is CoverUiState.Loading && previous is CoverUiState.StaleReady -> previous
+    next is CoverUiState.Loading && (previous is CoverUiState.Failed || previous is CoverUiState.Fallback ||
+        previous is CoverUiState.Absent || previous is CoverUiState.Loading && previous.retryingJacket) ->
+        next.copy(retryingJacket = true)
     next is CoverUiState.Failed && previous is CoverUiState.Ready ->
         CoverUiState.StaleReady(previous.bitmap, "reload-failed")
     next is CoverUiState.Failed && previous is CoverUiState.StaleReady -> previous

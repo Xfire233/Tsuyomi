@@ -37,6 +37,7 @@ internal interface SourceSearchSessionProvider {
     fun handoverCurrent(source: UpdateSource): Boolean = true
     fun handoverStamp(sourceId: String): String? = null
     suspend fun installed(): List<VerifiedHxpPackage>
+    suspend fun installed(sourceId: String): VerifiedHxpPackage? = installed().firstOrNull { it.manifest.sourceId.value == sourceId }
     suspend fun evidence(sourceId: String): UpdateSource?
     suspend fun retainedEvidence(sourceId: String): UpdateSource? = evidence(sourceId)
     suspend fun sourceEnabled(sourceId: String): Boolean = true
@@ -78,18 +79,19 @@ internal class InstalledSourceSearchSessionProvider(
     context: Context,
     private val library: RoomLibraryRepository,
     private val installer: SourceInstallController,
+    private val normalizedStore: NormalizedSourceStore = NormalizedSourceStore(context.applicationContext),
 ) : SourceSearchSessionProvider {
     private val context = context.applicationContext
     private val runtime by lazy { UpdateSourceRuntime(this.context, library, SourceGatewayFactory::searchCredentialAuthority) }
     private val sessionGeneration = AtomicLong()
-    private val normalizedStore by lazy { openSearchStorage { NormalizedSourceStore(this.context) } }
     override val handoverChanges get() = (context as TsuyomiApplication).sourceCredentials.handoverChanges
     override fun handoverStamp(sourceId: String): String = (context as TsuyomiApplication).sourceCredentials.handoverState(sourceId).generation
     override fun handoverCurrent(source: UpdateSource): Boolean =
-        source.lease.handoverGeneration != null &&
+        installer.isCurrentInstallation(source.packageInfo) && source.lease.handoverGeneration != null &&
             SourceGatewayFactory.ownerGeneration(context, source.packageInfo) == source.lease.handoverGeneration
 
     override suspend fun installed(): List<VerifiedHxpPackage> = installer.trustedInstalledSources()
+    override suspend fun installed(sourceId: String): VerifiedHxpPackage? = installer.resolveInstalledSource(sourceId)
     override fun decorateSummaries(
         source: UpdateSource,
         items: List<org.tsuyomi.shared.sourcecontract.SourceBookSummary>,
@@ -98,16 +100,17 @@ internal class InstalledSourceSearchSessionProvider(
         return searchStorageOrNull {
             val owner = try { SourceGatewayFactory.durableOwner(context, source.packageInfo) }
             catch (_: CredentialStorageException) { return items }
-            val store = normalizedStore
-            decodeStoredValue { items.map { store.bookWithPersistedCover(it, owner) } }
+            decodeStoredValue { items.map { normalizedStore.bookWithPersistedCover(it, owner) } }
         } ?: items
     }
-    override suspend fun evidence(sourceId: String): UpdateSource? = withContext(Dispatchers.IO) { runtime.currentSource(sourceId) }
+    override suspend fun evidence(sourceId: String): UpdateSource? = withContext(Dispatchers.IO) {
+        runtime.currentSource(sourceId, preverified = installer.trustedInstalledPackage(sourceId))
+    }
     override suspend fun sourceEnabled(sourceId: String): Boolean = withContext(Dispatchers.IO) {
         library.sourceRemotePolicy(sourceId)?.sourceEnabled != false
     }
     override suspend fun retainedEvidence(sourceId: String): UpdateSource? = withContext(Dispatchers.IO) {
-        runtime.currentSource(sourceId, requireEnabled = false)
+        runtime.currentSource(sourceId, requireEnabled = false, preverified = installer.trustedInstalledPackage(sourceId))
     }
     override suspend fun unavailableReason(sourceId: String): String? = withContext(Dispatchers.IO) {
         when (val status = runtime.sourceStatus(sourceId)) {
@@ -120,21 +123,24 @@ internal class InstalledSourceSearchSessionProvider(
         }
     }
     override suspend fun isCurrent(source: UpdateSource): Boolean {
-        val current = evidence(source.lease.sourceId) ?: return false
-        currentCoroutineContext().ensureActive()
-        return current.lease == source.lease && current.packageInfo.packageSha256 == source.packageInfo.packageSha256 &&
-            current.packageInfo.effectiveGrantFingerprint == source.packageInfo.effectiveGrantFingerprint
+        if (!installer.isCurrentInstallation(source.packageInfo) || !handoverCurrent(source)) return false
+        return withContext(Dispatchers.IO) { runtime.matchesCurrentLease(source) }
     }
     private suspend fun withCurrentSource(source: UpdateSource, publish: suspend () -> Unit) {
         SourceGatewayFactory.withSourcePublication(context) {
-            if (!isCurrent(source)) throw CancellationException("Search source retired")
+            if (!installer.isCurrentInstallation(source.packageInfo) || !handoverCurrent(source) ||
+                !runtime.matchesCurrentLeaseWithoutPolicy(source)
+            ) {
+                throw CancellationException("Search source retired")
+            }
             library.withSourceEnabledRevision(source.lease.sourceId, source.lease.sourceEnabledRevision, publish)
         }
     }
 
     private fun requireCurrentCredentials(source: UpdateSource) {
         val current = try {
-            SourceGatewayFactory.credentialStorageRevision(context, source.packageInfo) == source.lease.credentialStorageRevision &&
+            installer.isCurrentInstallation(source.packageInfo) &&
+                SourceGatewayFactory.credentialStorageRevision(context, source.packageInfo) == source.lease.credentialStorageRevision &&
                 SourceGatewayFactory.searchCredentialAuthority(context, source.packageInfo) == source.lease.credentialRevision
         } catch (_: CredentialStorageException) { false }
         if (!current) throw CancellationException("Search credentials retired")
@@ -176,8 +182,7 @@ internal class InstalledSourceSearchSessionProvider(
                 updateReadAuthority = source.lease.updateReadAuthority,
             ) == source.lease &&
                 retained.lease.updateReadAuthority?.scope == source.lease.updateReadAuthority?.scope &&
-                retained.packageInfo.packageSha256 == source.packageInfo.packageSha256 &&
-                retained.packageInfo.effectiveGrantFingerprint == source.packageInfo.effectiveGrantFingerprint
+                retained.packageInfo === source.packageInfo
         }
         if (!current()) return@withContext null
         val storageRevision = try {
@@ -207,7 +212,6 @@ internal class InstalledSourceSearchSessionProvider(
         var opened: SourceSearchSession? = null
         try {
             return withContext(Dispatchers.IO) {
-                if (!isCurrent(source)) throw CancellationException("Search source lease retired")
                 val closed = AtomicBoolean(false)
                 val generation = sessionGeneration.incrementAndGet()
                 val credentialStorageRevision = try {
@@ -246,8 +250,7 @@ internal class InstalledSourceSearchSessionProvider(
                     searchAdmission = { request ->
                         if (request.sourceId != source.lease.sourceId) throw CancellationException("Search source lease retired")
                         admitAuthority()
-                    admission(request)
-                    admitAuthority()
+                        admission(request)
                 }, nativeReadLease = { operation, bookId, chapter ->
                     when (operation) {
                         SourcePolicyNativeReadOperation.SEARCH, SourcePolicyNativeReadOperation.SEARCH_AUTHOR ->

@@ -55,7 +55,7 @@ data class SemanticVersion(
                 major = match.groupValues[1].toInt(),
                 minor = match.groupValues[2].toInt(),
                 patch = match.groupValues[3].toInt(),
-                prerelease = match.groupValues[4].takeIf(String::isNotEmpty)?.split('.') ?: emptyList(),
+                prerelease = java.util.Collections.unmodifiableList(match.groupValues[4].takeIf(String::isNotEmpty)?.split('.') ?: emptyList()),
                 original = value,
             )
         }
@@ -170,12 +170,17 @@ sealed interface HxpPublisherIdentity {
     data object LocalUnsigned : HxpPublisherIdentity
 }
 
-data class PublisherKey(
+/** Immutable resolver value. Only signature verification and key export need a raw copy. */
+class PublisherKey(
     val keyId: String,
-    val publicKey: ByteArray,
+    publicKey: ByteArray,
     val trust: PublisherTrust,
 ) {
-    val fingerprint: String = sha256(publicKey)
+    private val encoded = publicKey.copyOf()
+    val publicKey: ByteArray get() = encoded.copyOf()
+    val fingerprint: String = sha256(encoded)
+
+    internal fun sameMaterial(other: PublisherKey) = this === other || encoded.contentEquals(other.encoded)
 
     init {
         require(KEY_ID.matches(keyId)) { "Invalid publisher key ID" }
@@ -216,7 +221,7 @@ class InMemoryPublisherKeyStore(keys: Iterable<PublisherKey>) : PublisherKeyReso
 
     fun add(key: PublisherKey) {
         val existing = byId[key.keyId]
-        require(existing == null || existing.publicKey.contentEquals(key.publicKey)) { "Publisher key ID collision" }
+        require(existing == null || existing.sameMaterial(key)) { "Publisher key ID collision" }
         byId[key.keyId] = key
     }
 
@@ -250,7 +255,10 @@ enum class HxpVerificationError {
     UNSIGNED_PUBLISHER_KEY_UNAVAILABLE,
 }
 
-class HxpVerificationException(val error: HxpVerificationError) : Exception(error.name)
+class HxpVerificationException(
+    val error: HxpVerificationError,
+    val missingPublisherKeyId: String? = null,
+) : Exception(error.name)
 
 class VerifiedHxpPackage(
     val manifest: HxpManifest,
@@ -294,6 +302,9 @@ class VerifiedHxpPackage(
             "policy" to Json.parseToJsonElement(policy.canonicalJson),
         )).toString()).encodedUTF8)
     }
+    internal val legacyGrantFingerprint by lazy {
+        legacyRemoteCapabilityFingerprint(manifest, publisherFingerprint ?: "local-unsigned:${packageSha256}")
+    }
     private val storedArchiveBytes = archiveBytes.copyOf()
     private val storedEntryModuleBytes = entryModuleBytes.copyOf()
 
@@ -301,8 +312,19 @@ class VerifiedHxpPackage(
         get() = storedArchiveBytes.copyOf()
 
     fun readVerifiedEntryModule(): ByteArray = storedEntryModuleBytes.copyOf()
+
+    /** Compare against the private copy without handing it to the stream or allocating another archive. */
+    internal fun matchesArchive(input: java.io.InputStream, scratch: ByteArray): Boolean {
+        var offset = 0
+        while (true) {
+            val count = input.read(scratch)
+            if (count == -1) return offset == storedArchiveBytes.size
+            if (count <= 0 || count > storedArchiveBytes.size - offset) return false
+            for (i in 0 until count) if (scratch[i] != storedArchiveBytes[offset + i]) return false
+            offset += count
+        }
+    }
 }
 
 internal fun sha256(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256")
-    .digest(bytes)
-    .joinToString(separator = "") { "%02x".format(it) }
+    .digest(bytes).toHexString()

@@ -25,6 +25,26 @@ import org.tsuyomi.shared.model.BookIdentity
 
 class PortableReaderPreferencesRepositoryTest {
     @Test
+    fun forumRepliesSurviveRecreationWithoutCrossingBooksSourcesOrPortableImports() = runBlocking {
+        val store = InMemoryReaderPreferencesDataStore()
+        val first = BookIdentity.Remote("org.tsuyomi.forum", "thread:1")
+        val second = first.copy(remoteBookId = "thread:2")
+        val otherSource = first.copy(sourceId = "org.tsuyomi.other")
+        val repository = PortableReaderPreferencesRepository(store)
+        val imported = PortableReaderPreferences(flow = "paged")
+        repository.beginImport("session", "digest", imported, false)
+        repository.setForumReplies(first, false)
+        repository.applyImport(imported, false, "session", "digest")
+        val restored = PortableReaderPreferencesRepository(store)
+        assertEquals(false, restored.forumReplies(first))
+        assertEquals(null, restored.forumReplies(second))
+        assertEquals(null, restored.forumReplies(otherSource))
+        restored.setForumReplies(first, true)
+        assertEquals(true, repository.forumReplies(first))
+        assertEquals("paged", repository.preferences.first().flow)
+    }
+
+    @Test
     fun import_receipt_is_atomic_per_session_and_new_same_digest_still_applies() = runBlocking {
         val store = InMemoryReaderPreferencesDataStore()
         val repository = PortableReaderPreferencesRepository(store)

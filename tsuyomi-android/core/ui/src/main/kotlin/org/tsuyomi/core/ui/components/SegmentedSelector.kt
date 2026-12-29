@@ -12,6 +12,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
@@ -31,16 +32,13 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CollectionInfo
@@ -170,8 +168,6 @@ fun <T> SegmentedSelector(
     } else {
         MaterialTheme.colorScheme.surfaceContainerLowest
     }
-    var trackWidthPx by remember { mutableIntStateOf(0) }
-    var viewportWidthPx by remember { mutableIntStateOf(0) }
     val density = LocalDensity.current
     val labelStyle = MaterialTheme.typography.labelLarge.let { style ->
         if (eInk) style else style.copy(lineBreak = LineBreak.Heading)
@@ -183,27 +179,6 @@ fun <T> SegmentedSelector(
         with(density) { (textWidth + segmentPaddingPx).coerceAtLeast(48.dp.roundToPx()) }
     }
     val scrollState = rememberScrollState()
-    val overflowing = remember(options, labelStyle, density, viewportWidthPx, eInk) {
-        if (eInk || viewportWidthPx == 0 || options.isEmpty()) false else {
-            val availableTextWidth = viewportWidthPx / options.size - segmentPaddingPx
-            availableTextWidth < 1 || options.any { option ->
-                textMeasurer.measure(
-                    option.label,
-                    style = labelStyle,
-                    maxLines = 2,
-                    constraints = Constraints(maxWidth = availableTextWidth),
-                ).hasVisualOverflow
-            }
-        }
-    }
-    LaunchedEffect(overflowing, selectedIndex, trackWidthPx, viewportWidthPx) {
-        if (overflowing && selectedIndex >= 0 && trackWidthPx > 0) {
-            val segmentWidthPx = trackWidthPx.toFloat() / options.size
-            val centered = (segmentWidthPx * (selectedIndex + 0.5f) - viewportWidthPx / 2f)
-                .roundToInt().coerceIn(0, scrollState.maxValue)
-            scrollState.scrollTo(centered)
-        }
-    }
 
     Column(modifier = modifier.fillMaxWidth()) {
         if (label != null) {
@@ -214,7 +189,30 @@ fun <T> SegmentedSelector(
                 modifier = Modifier.padding(bottom = TsuyomiSpacing.Sm),
             )
         }
-        Box(Modifier.fillMaxWidth().onSizeChanged { viewportWidthPx = it.width }) {
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val viewportWidthPx = constraints.maxWidth
+            val overflowing = remember(options, labelStyle, density, viewportWidthPx, eInk) {
+                if (eInk || viewportWidthPx <= 0 || options.isEmpty()) false else {
+                    val availableTextWidth = viewportWidthPx / options.size - segmentPaddingPx
+                    availableTextWidth < 1 || options.any { option ->
+                        textMeasurer.measure(
+                            option.label,
+                            style = labelStyle,
+                            maxLines = 2,
+                            constraints = Constraints(maxWidth = availableTextWidth),
+                        ).hasVisualOverflow
+                    }
+                }
+            }
+            val trackWidthPx = if (overflowing) minSegmentWidthPx * options.size else viewportWidthPx
+            LaunchedEffect(overflowing, selectedIndex, trackWidthPx, viewportWidthPx) {
+                if (overflowing && selectedIndex >= 0 && trackWidthPx > 0) {
+                    val segmentWidthPx = trackWidthPx.toFloat() / options.size
+                    val centered = (segmentWidthPx * (selectedIndex + 0.5f) - viewportWidthPx / 2f)
+                        .roundToInt().coerceIn(0, scrollState.maxValue)
+                    scrollState.scrollTo(centered)
+                }
+            }
             Box(
                 Modifier.fillMaxWidth()
                     .then(if (overflowing) Modifier.horizontalScroll(scrollState) else Modifier),
@@ -222,10 +220,8 @@ fun <T> SegmentedSelector(
                 Box(
                     modifier = Modifier
                         .then(if (overflowing) Modifier.width(with(density) {
-                            (minSegmentWidthPx * options.size).toDp()
+                            trackWidthPx.toDp()
                         }) else Modifier.fillMaxWidth())
-                        .height(IntrinsicSize.Min)
-                        .onSizeChanged { trackWidthPx = it.width }
                         .then(if (eInk) Modifier else Modifier.background(MaterialTheme.colorScheme.surfaceVariant, shape))
                         .clip(shape),
                 ) {

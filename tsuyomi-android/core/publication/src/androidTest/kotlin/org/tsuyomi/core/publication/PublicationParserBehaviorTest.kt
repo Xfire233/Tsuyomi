@@ -303,6 +303,7 @@ class PublicationParserBehaviorTest {
     fun admitted_epub_reopen_reads_only_requested_body_and_preserves_native_catalog() {
         for (version in listOf(2, 3)) {
             var source = epubSource(version)
+            val body = "0123456789".repeat(500)
             if (version == 3) {
                 val language = "x-" + List(520) { "private" }.joinToString("-")
                 val unusedManifest = buildString {
@@ -312,7 +313,13 @@ class PublicationParserBehaviorTest {
                     .replace("<dc:language>zh-CN</dc:language>", "<dc:language>$language</dc:language>")
                     .replace("</manifest>", "$unusedManifest</manifest>")
                 source = MemorySource(source.archiveEntries.map { (path, bytes) ->
-                    path to if (path == "OEBPS/package.opf") opf.toByteArray(StandardCharsets.UTF_8) else bytes
+                    path to when (path) {
+                        "OEBPS/package.opf" -> opf.toByteArray(StandardCharsets.UTF_8)
+                        "OEBPS/Text/chapter-02.xhtml" -> bytes.toString(StandardCharsets.UTF_8)
+                            .replace("<p>回声。</p>", "<p id=\"body2\">$body</p><p><strong>𠀀回声。 </strong></p>")
+                            .toByteArray(StandardCharsets.UTF_8)
+                        else -> bytes
+                    }
                 }, source.sha256)
             }
             val parser = PublicationParser(PUBLICATION_ID, LocalPublicationFormat.EPUB, source)
@@ -335,6 +342,13 @@ class PublicationParserBehaviorTest {
             assertEquals(listOf("OEBPS/Text/chapter-02.xhtml"), source.openedEntries)
             assertTrue(section.anchors.isEmpty())
             assertNotNull(document.targetForAnchor("scene"))
+            if (version == 3) {
+                val paragraphs = document.blocks.filterIsInstance<ReaderBlock.Paragraph>()
+                assertEquals(body, paragraphs.first().text)
+                assertEquals("a:body2", document.targetForAnchor("body2")?.blockId)
+                assertTrue(paragraphs.first().spans.isEmpty())
+                assertEquals(4, paragraphs.last().spans.single().endCodePoint)
+            }
             assertEquals(admitted.loadSection(section.contentId, identity), document)
         }
     }

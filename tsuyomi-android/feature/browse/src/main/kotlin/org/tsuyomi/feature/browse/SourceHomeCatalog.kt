@@ -26,7 +26,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import org.tsuyomi.core.ui.components.TsuyomiToggleChip
@@ -36,6 +36,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -61,19 +62,27 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.expand
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
 import org.tsuyomi.core.display.LocalDisplayEnvironment
 import org.tsuyomi.core.media.api.CoverUiState
 import org.tsuyomi.core.ui.components.CoverImage
+import org.tsuyomi.core.ui.components.currentCoverCardLayout
 import org.tsuyomi.core.ui.components.hasRenderableArtwork
 import org.tsuyomi.core.ui.components.StateView
 import org.tsuyomi.core.ui.components.TsuyomiAdaptiveListFab
@@ -125,7 +134,7 @@ internal fun SourceHomeStandardContent(
     onOpenVerification: () -> Unit,
     onOpenBook: (SourceBookSummary) -> Unit,
     onOpenFeature: (SourceHomeFeature) -> Unit,
-    onScrollPositionChanged: (primary: String, queryKey: String, index: Int, offset: Int) -> Unit,
+    onScrollPositionChanged: (primary: String, queryKey: String, index: Int, offset: Int, geometry: SourceHomeGridGeometry) -> Unit,
     coverState: @Composable (SourceBookSummary) -> CoverUiState,
     onCoverVisibility: (SourceBookSummary, Boolean) -> Unit,
     modifier: Modifier,
@@ -160,6 +169,7 @@ internal fun SourceHomeStandardContent(
     }
     val initialPage = primaryValues.indexOf(state.selectedPrimary).coerceAtLeast(0)
     val pagerState = rememberPagerState(initialPage = initialPage, pageCount = primaryValues::size)
+    val pageAligned by remember(pagerState) { derivedStateOf { pagerState.currentPageOffsetFraction == 0f } }
     val instantMotion = LocalDisplayEnvironment.current.instantMotion || rememberSystemReducedMotion()
     var primarySelectionRevision by remember { mutableIntStateOf(0) }
     var primaryTransitionPending by remember { mutableStateOf(false) }
@@ -169,7 +179,7 @@ internal fun SourceHomeStandardContent(
     var primaryChromeHeight by remember { mutableIntStateOf(0) }
     var pageChromeHeight by remember { mutableIntStateOf(0) }
     var panelExpanded by remember { mutableStateOf(false) }
-    val chrome = rememberTsuyomiEnterAlwaysChromeState {
+    val chrome = rememberTsuyomiEnterAlwaysChromeState(state.menuPosition) {
         !panelExpanded && pagerState.currentPageOffsetFraction == 0f &&
             pagerState.currentPage == pagerState.settledPage && state.activePageState?.replacing != true
     }
@@ -183,7 +193,6 @@ internal fun SourceHomeStandardContent(
             if (changingPage) chrome.reveal()
         }
     }
-    LaunchedEffect(state.selectedPrimary) { chrome.reveal() }
 
     LaunchedEffect(state.selectedPrimary, primarySelectionRevision, primaryValues, instantMotion) {
         val owner = ++primaryTransitionOwner
@@ -263,6 +272,7 @@ internal fun SourceHomeStandardContent(
             SourceHomeCatalogPage(
                 primary = primary,
                 active = pageIndex == pagerState.settledPage,
+                appendActive = primary == state.selectedPrimary && pageAligned,
                 pageState = pageState,
                 onSelectFilters = onSelectFilters,
                 onRefresh = onRefresh,
@@ -519,6 +529,17 @@ private fun SourceHomeEinkFilters(
 }
 
 @Composable
+private fun SourceHomeCoverSubscription(
+    book: SourceBookSummary, active: Boolean, onCoverVisibility: (SourceBookSummary, Boolean) -> Unit,
+) {
+    if (!active || !LocalTsuyomiPagerItemVisible.current) return
+    DisposableEffect(book.identity, book.coverUrl, book.canonicalUrl, book.coverPurpose) {
+        onCoverVisibility(book, true)
+        onDispose { onCoverVisibility(book, false) }
+    }
+}
+
+@Composable
 fun SourceHomeBookCard(
     book: SourceBookSummary,
     active: Boolean,
@@ -528,11 +549,7 @@ fun SourceHomeBookCard(
     list: Boolean = false,
     onOpenBook: (SourceBookSummary) -> Unit,
 ) {
-    val visible = active && LocalTsuyomiPagerItemVisible.current
-    DisposableEffect(book.identity, book.coverUrl, book.canonicalUrl, book.coverPurpose, visible) {
-        if (visible) onCoverVisibility(book, true)
-        onDispose { if (visible) onCoverVisibility(book, false) }
-    }
+    SourceHomeCoverSubscription(book, active, onCoverVisibility)
     if (list) {
         TsuyomiCoverListRow(
             title = book.title,
@@ -563,6 +580,12 @@ private fun SourceHomePagedText(text: String) {
 
 
 
+private class CatalogAnchor(page: SourceHomePageViewState) {
+    var index = page.firstVisibleItemIndex
+    var offset = page.firstVisibleItemScrollOffset
+    var geometry = page.gridGeometry
+}
+
 @Composable
 private fun SourceHomeCatalogPage(
     primary: String,
@@ -576,9 +599,10 @@ private fun SourceHomeCatalogPage(
     onOpenVerification: () -> Unit,
     onOpenBook: (SourceBookSummary) -> Unit,
     onOpenFeature: (SourceHomeFeature) -> Unit,
-    onScrollPositionChanged: (primary: String, queryKey: String, index: Int, offset: Int) -> Unit,
+    onScrollPositionChanged: (primary: String, queryKey: String, index: Int, offset: Int, geometry: SourceHomeGridGeometry) -> Unit,
     coverState: @Composable (SourceBookSummary) -> CoverUiState,
     onCoverVisibility: (SourceBookSummary, Boolean) -> Unit,
+    appendActive: Boolean = true,
     chrome: TsuyomiEnterAlwaysChromeState? = null,
     onControlsHeightChanged: (Int) -> Unit = {},
     onPanelExpandedChange: (Boolean) -> Unit = {},
@@ -620,39 +644,94 @@ private fun SourceHomeCatalogPage(
         }
         return
     }
-    val wide = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.width.toDp() >= 600.dp }
     val hasPageControls = page.filters.drop(1).isNotEmpty() ||
         pageState.replacing || pageState.replacementFailure != null
 
     key(pageState.queryKey) {
-    val gridState = rememberLazyGridState(
-        initialFirstVisibleItemIndex = pageState.firstVisibleItemIndex,
-        initialFirstVisibleItemScrollOffset = pageState.firstVisibleItemScrollOffset,
-    )
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+    val wide = maxWidth >= 600.dp
+    val density = LocalDensity.current
+    val ratio = currentCoverCardLayout().gridAspectRatio
+    val geometry = remember(constraints.maxWidth, density, ratio) {
+        SourceHomeGridGeometry(constraints.maxWidth, density.density, density.fontScale, ratio)
+    }
+    // The query owner supplies the anchor. A separate saveable grid could reinstate a
+    // stale pixel offset from taller cards before our first layout.
+    val anchor = remember { CatalogAnchor(pageState) }
+    val gridState = remember(geometry) {
+        val compatible = anchor.geometry == null || anchor.geometry == geometry
+        LazyGridState(anchor.index, if (compatible) anchor.offset else 0)
+    }
     var controlsHeight by remember { mutableIntStateOf(0) }
     LaunchedEffect(active, controlsHeight) {
         if (active) onControlsHeightChanged(controlsHeight)
     }
-    LaunchedEffect(active, pageState.replacing, pageState.replacementFailure) {
-        if (active && (pageState.replacing || pageState.replacementFailure != null)) chrome?.reveal()
+    LaunchedEffect(active, pageState.replacing) {
+        if (active && pageState.replacing) chrome?.reveal()
     }
-    LaunchedEffect(gridState, primary, pageState.queryKey, active) {
+    LaunchedEffect(gridState, primary, geometry, active) {
+        if (!active) return@LaunchedEffect
         snapshotFlow { gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset }
             .distinctUntilChanged()
             .collect { (index, offset) ->
-                if (active) onScrollPositionChanged(primary, pageState.queryKey, index, offset)
+                // A new column count can place earlier books beside the retained one.
+                val items = gridState.layoutInfo.visibleItemsInfo
+                if (index != anchor.index) {
+                    val row = items.firstOrNull { it.index == index }?.row
+                    if (row == null || items.none { it.index == anchor.index && it.row == row }) anchor.index = index
+                }
+                anchor.offset = offset
+                anchor.geometry = geometry
+                onScrollPositionChanged(primary, pageState.queryKey, anchor.index, offset, geometry)
             }
     }
-    LaunchedEffect(gridState, active, page.nextCursor, pageState.appending, pageState.appendFailure) {
-        if (!active || page.complete || pageState.appending || pageState.appendFailure != null) return@LaunchedEffect
-        snapshotFlow {
-            val layout = gridState.layoutInfo
-            val lastVisible = layout.visibleItemsInfo.lastOrNull()?.index ?: -1
-            layout.totalItemsCount > 0 && lastVisible >= layout.totalItemsCount - APPEND_THRESHOLD_ITEMS
-        }
-            .distinctUntilChanged()
-            .collect { nearEnd -> if (nearEnd) onLoadMore() }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val window = LocalWindowInfo.current
+    val ready = active && appendActive && !page.complete && page.nextCursor != null &&
+        !pageState.replacing && pageState.replacementFailure == null && !pageState.appending && pageState.appendFailure == null
+    val loadMore by rememberUpdatedState(onLoadMore)
+    var requested by remember(page.nextCursor, ready) { mutableStateOf(false) }
+    fun requestNext(): Boolean {
+        if (!ready || requested || !window.isWindowFocused || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return false
+        requested = true
+        loadMore()
+        return true
     }
+    // A short page or a restored bottom cannot move farther. Observe the unconsumed
+    // upward drag too, without taking any of it from the catalog or collapsing chrome.
+    var forwardInput by remember { mutableIntStateOf(0) }
+    val appendScroll = remember {
+        object : NestedScrollConnection {
+            override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput && (consumed.y < 0f || available.y < 0f)) forwardInput++
+                return Offset.Zero
+            }
+        }
+    }
+    LaunchedEffect(gridState, lifecycle, ready, page.nextCursor) {
+        if (!ready) return@LaunchedEffect
+        var previousIndex = gridState.firstVisibleItemIndex
+        var previousOffset = gridState.firstVisibleItemScrollOffset
+        var previousInput = forwardInput
+        var previousLayout = gridState.layoutInfo
+        snapshotFlow { gridState.layoutInfo to forwardInput }.collect { (layout, input) ->
+            val index = gridState.firstVisibleItemIndex
+            val offset = gridState.firstVisibleItemScrollOffset
+            // Accessibility can jump to an index and finish before the collector runs.
+            val advanced = (index > previousIndex || index == previousIndex && offset > previousOffset) &&
+                (gridState.isScrollInProgress || index > previousIndex && layout.viewportSize == previousLayout.viewportSize &&
+                    layout.totalItemsCount == previousLayout.totalItemsCount)
+            val forward = input != previousInput || advanced
+            previousIndex = index
+            previousOffset = offset
+            previousInput = input
+            previousLayout = layout
+            if (!forward) return@collect
+            val lastVisible = layout.visibleItemsInfo.lastOrNull()?.index ?: return@collect
+            if (lastVisible >= layout.totalItemsCount - APPEND_THRESHOLD_ITEMS) requestNext()
+        }
+    }
+    val nextLabel = stringResource(org.tsuyomi.core.ui.R.string.coreui_pagination_next)
 
     Column(Modifier.fillMaxSize()) {
         if (hasPageControls) {
@@ -682,7 +761,13 @@ private fun SourceHomeCatalogPage(
             LazyVerticalGrid(
                 columns = if (wide) GridCells.Adaptive(150.dp) else GridCells.Fixed(3),
                 state = gridState,
-                modifier = Modifier.fillMaxSize().testTag("source-home-book-grid-$primary"),
+                modifier = Modifier.fillMaxSize().testTag("source-home-book-grid-$primary")
+                    .nestedScroll(appendScroll)
+                    .semantics {
+                        if (ready && !requested && !gridState.canScrollForward) {
+                            customActions = listOf(CustomAccessibilityAction(nextLabel) { requestNext() })
+                        }
+                    },
                 contentPadding = PaddingValues(
                     start = TsuyomiSpacing.Md,
                     top = TsuyomiSpacing.Xs,
@@ -746,6 +831,7 @@ private fun SourceHomeCatalogPage(
                 modifier = Modifier.align(Alignment.BottomEnd).padding(TsuyomiSpacing.Md),
             )
         }
+    }
     }
     }
     }

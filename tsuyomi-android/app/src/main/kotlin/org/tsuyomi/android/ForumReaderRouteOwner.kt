@@ -23,13 +23,17 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import org.tsuyomi.core.media.api.*
 import org.tsuyomi.feature.reader.*
 import org.tsuyomi.reader.engine.*
+import org.tsuyomi.reader.ui.ReaderImageStore
 import org.tsuyomi.shared.locator.*
 import org.tsuyomi.shared.sourcecontract.*
 import org.tsuyomi.source.extensionmanager.VerifiedHxpPackage
@@ -117,6 +121,7 @@ internal suspend fun openForumReader(
 internal class ForumReaderRouteOwner(
     private val flow: SourceFlowController,
     private val savedState: SavedStateHandle,
+    private val prepareAdjacent: (suspend (ReaderDocument, Boolean, List<ForumPostPresentation>, Set<String>) -> Unit)? = null,
 ) : ViewModel() {
     val summary: SourceBookSummary = SourceValueCodec.decodeSummary(
         Json.parseToJsonElement(requireNotNull(savedState.get<String>(ForumReaderSummaryKey))).jsonObject)
@@ -126,7 +131,9 @@ internal class ForumReaderRouteOwner(
     var initialLoading by mutableStateOf(false); private set
     var failure: SourceException? by mutableStateOf(null); private set
     var entryAborted by mutableStateOf(false); private set
-    var imageStates: Map<String, CoverUiState> by mutableStateOf(emptyMap()); private set
+    val imageStore = ReaderImageStore()
+    var imageStates: Map<String, CoverUiState> by mutableStateOf(emptyMap())
+        private set
     var readVerification: org.tsuyomi.source.extensionmanager.SourceReadVerification? by mutableStateOf(null); private set
     var awaitingRenewal by mutableStateOf(false); private set
     private var renewalProgress: ReaderLocator? = null
@@ -138,11 +145,15 @@ internal class ForumReaderRouteOwner(
     private val imageJobs = mutableMapOf<String, Job>()
     private val visibleImageIds = HashSet<String>()
     var imageGeneration: Long by mutableLongStateOf(0L); private set
-    private val retainedImages = ReaderImageStates()
+    private var retainedImages = ReaderImageStates()
+    private var bodyImages: Map<String, ReaderBlock.Image>? = null
+    private var decorationResources: Map<String, ReaderResourceRef> = emptyMap()
+    private val readerPreferences get() = (flow.applicationContext as TsuyomiApplication).readerPreferencesRepository
     private var preloadJob: Job? = null
     private val preloadImageJobs = mutableMapOf<String, Job>()
     private var preloadGeneration = 0L
     private var preloadContext: ReaderPreloadContext? = null
+    private var consecutiveForwardTurn = false
     private data class ReaderPreloadContext(val documentGeneration: Long, val contentId: String,
         val packageRevision: String, val credentialRevision: String)
     private data class MountedObservation(val generation: Long, val document: ReaderDocument, val locator: ReaderLocator, val precision: LocatorPrecision)
@@ -152,6 +163,7 @@ internal class ForumReaderRouteOwner(
     private var started = false
     private var entryAdmissionPending = true
     private var visited = false
+    private val progressWrites = Mutex()
     private var offlineOnly = false
     val packageSha: String? get() = savedState[ForumPackageKey]
     var credentialPartition: String by mutableStateOf(requireNotNull(savedState.get<String>(ForumCredentialKey))); private set
@@ -179,7 +191,7 @@ internal class ForumReaderRouteOwner(
         if (error.code != SourceErrorCode.VERIFICATION_REQUIRED || capability == null) { retire(error); return }
         failure = error
         readVerification = capability
-        renewalProgress = (latestControllerState ?: state)?.locator ?: controller?.state?.locator ?: renewalProgress
+        renewalProgress = (latestControllerState ?: state)?.let { it.hiddenReply ?: it.locator } ?: renewalProgress
         operation?.cancel(); operation = null
         initialJob?.cancel(); initialJob = null
         state = state?.copy(loading = false)
@@ -221,6 +233,7 @@ internal class ForumReaderRouteOwner(
         var entryTarget: ForumNavigationEntry? = null
         var entryOwnerTarget: String? = null
         if (closed || initialLoading || started && !entryAdmissionPending && controller?.state?.document != null) return
+        consecutiveForwardTurn = false
         entryAdmissionPending = true
         state = null
         mountedObservation = null
@@ -258,12 +271,15 @@ internal class ForumReaderRouteOwner(
                 }
             }
             if (!captured.isCurrent()) throw CancellationException("Forum entry retired")
-            val progress = if (entryContentId == null) renewalProgress ?: flow.selectedReadingProgress?.locator else null
+            val progress = if (entryContentId == null) renewalProgress ?: flow.forumResumeLocator(summary) else null
+            if (closed || !captured.isCurrent()) throw CancellationException("Forum entry retired")
             require(progress == null || progress.document.book == summary.identity)
             var targetRequested = false
             val store = flow.forumStore(captured, requireNotNull(mediaCache), summary.canonicalUrl)
             val catalogueIntent = savedState.get<Boolean>(ForumCatalogueKey)
             val restoreCatalogue = catalogueIntent == true
+            val requestedReplies = if (captured.capabilities.ownerMode && captured.capabilities.repliesMode)
+                readerPreferences.forumReplies(summary.identity) else null
             val restoreReplies = savedState.get<Boolean>(ForumRepliesKey)
             val restoreHeader = savedState.get<Boolean>(ForumHeaderKey) == true
             val savedLease = savedState.get<String>(ForumLeaseKey)?.let {
@@ -315,13 +331,14 @@ internal class ForumReaderRouteOwner(
                         }
                         if (!entryAdmissionPending) {
                             savedState[ForumCatalogueKey] = next.catalogueEnabled
-                            savedState[ForumRepliesKey] = next.repliesEnabled
+                            if (next.unit is ForumReadingUnit.Physical) savedState[ForumRepliesKey] = next.repliesEnabled
                             savedState[ForumHeaderKey] = next.ownerHeaderVisible
                         }
                     }
                 }
             }
-            val engine = ForumReaderController(lease, captured, store, onState = publishState)
+            val engine = ForumReaderController(lease, captured, store, onState = publishState,
+                initialReplies = requestedReplies ?: restoreReplies ?: true, prepareAdjacent = ::prepareLanding)
             controller = engine
             started = true
             savedState[ForumLeaseKey] = ForumCacheCodec.lease(lease).toString()
@@ -332,9 +349,6 @@ internal class ForumReaderRouteOwner(
             if (!closed && !captured.isCurrent(lease)) throw CancellationException("Forum initial admission retired")
             if (!closed && engine.state.document == null) state = engine.state
             if (engine.state.document == null || closed) return
-            if (restoreReplies != null && restoreReplies != engine.state.repliesEnabled &&
-                (if (restoreReplies) captured.capabilities.repliesMode else captured.capabilities.ownerMode))
-                engine.setRepliesEnabled(restoreReplies, offlineOnly = true)
             if (!closed && !captured.isCurrent(lease)) throw CancellationException("Forum presentation restoration retired")
             if (closed || engine.state.failure != null) return
             engine.setOwnerHeaderVisible(restoreHeader)
@@ -417,7 +431,9 @@ internal class ForumReaderRouteOwner(
 
     private fun assignVisibleState(next: ForumReaderState) {
         val previous = state
-        if (previous?.document != next.document) clearImages()
+        if (previous != null && previous.document == next.document && previous.documentGeneration == next.documentGeneration &&
+            (previous.ownerHeaderVisible != next.ownerHeaderVisible || previous.replyPostIds != next.replyPostIds ||
+                previous.postPresentation != next.postPresentation)) clearImages()
         if (previous?.documentGeneration != next.documentGeneration) {
             mountedObservation = null
             mountedDocumentGeneration = null
@@ -436,9 +452,16 @@ internal class ForumReaderRouteOwner(
             assignVisibleState(next)
             return
         }
+        // Adjacent targets prepared inside the cancellable engine operation. Retire old media
+        // and publish that exact projection in the same Main turn as the authorized commit.
+        if (next.adjacentTicket != null && next.failure == null) {
+            assignVisibleState(next)
+            return
+        }
+        if (previous?.document != null) clearImages()
         layoutJob = viewModelScope.launch {
             precomputeReaderLayoutItems(flow.applicationContext, document,
-                next.repliesEnabled || next.ownerHeaderVisible, next.postPresentation)
+                next.ownerHeaderVisible, next.postPresentation, next.replyPostIds)
             if (!closed && latestControllerState === next && controller?.state === next && source?.isCurrent(next.lease) == true) {
                 assignVisibleState(next)
             }
@@ -466,6 +489,10 @@ internal class ForumReaderRouteOwner(
             }
         if (!canHandoff && action !is ForumReaderAction.ControlsVisible && action !is ForumReaderAction.OwnerHeaderVisible &&
             action !is ForumReaderAction.ObservedLocator) cancelPreload()
+        if (action !is ForumReaderAction.ControlsVisible && action !is ForumReaderAction.OwnerHeaderVisible &&
+            action !is ForumReaderAction.ObservedLocator && action !is ForumReaderAction.DismissFailure) {
+            consecutiveForwardTurn = action is ForumReaderAction.Adjacent && action.forward
+        }
         when (action) {
             is ForumReaderAction.ControlsVisible -> engine.setControlsVisible(action.visible)
             is ForumReaderAction.OwnerHeaderVisible -> engine.setOwnerHeaderVisible(action.visible)
@@ -490,11 +517,23 @@ internal class ForumReaderRouteOwner(
             ForumReaderAction.Cancel -> if (!abortEntry()) { operation?.cancel(); engine.cancel() }
             else -> {
                 operation?.cancel()
-                if (!canHandoff) engine.cancel()
-                operation = scope.launch(start = if (canHandoff) CoroutineStart.UNDISPATCHED else CoroutineStart.DEFAULT) {
+                val hidingReplies = action is ForumReaderAction.RepliesEnabled && !action.enabled
+                if (!canHandoff && !hidingReplies) engine.cancel()
+                operation = scope.launch(start = if (canHandoff || hidingReplies) CoroutineStart.UNDISPATCHED else CoroutineStart.DEFAULT) {
                     when (action) {
                         is ForumReaderAction.CatalogueEnabled -> engine.setCatalogueEnabled(action.enabled, offlineOnly)
-                        is ForumReaderAction.RepliesEnabled -> engine.setRepliesEnabled(action.enabled, offlineOnly)
+                        is ForumReaderAction.RepliesEnabled -> {
+                            if (!action.enabled && !preserveMountedReply(engine)) return@launch
+                            engine.setRepliesEnabled(action.enabled, offlineOnly)
+                            val applied = engine.state
+                            if (applied.failure == null && applied.showReplies == action.enabled &&
+                                applied.capabilities.ownerMode && applied.capabilities.repliesMode &&
+                                controller === engine && source?.isCurrent(engine.lease) == true) {
+                                flow.applicationContext.withImportMutationFeedback {
+                                    readerPreferences.setForumReplies(summary.identity, action.enabled)
+                                }
+                            }
+                        }
                         ForumReaderAction.RebuildCatalogue -> engine.buildCatalogue(offlineOnly)
                         ForumReaderAction.OfferAdoption -> engine.offerAdoption()
                         is ForumReaderAction.SelectPhysical -> selectPhysical(engine, action)
@@ -516,6 +555,31 @@ internal class ForumReaderRouteOwner(
             }
         }
     }
+
+    /** A queued surface save may not have entered Room yet. Keep its generation mounted until
+     * the exact observation is durable; never submit a requested restore or a parked prose anchor. */
+    private suspend fun preserveMountedReply(engine: ForumReaderController): Boolean {
+        val observed = mountedObservation ?: return true
+        val snapshot = engine.state
+        if (snapshot.unit is ForumReadingUnit.TrailingReplies || observed.locator.blockId !in snapshot.replyPostIds) return true
+        if (observed.precision != LocatorPrecision.EXACT || observed.locator.precision != LocatorPrecision.EXACT) return false
+        val captured = source ?: return false
+        val saved = try {
+            var admitted = false
+            flow.applicationContext.withImportMutationFeedback {
+                admitted = saveProgress(observed.locator, observed.precision, observed.generation)
+            } && admitted
+        } catch (error: android.database.sqlite.SQLiteException) {
+            if (!closed && controller === engine && source === captured && captured.isCurrent(engine.lease)) {
+                failure = SourceException(SourceErrorCode.EXTENSION_RUNTIME_FAILURE,
+                    SourceDiagnostic("forum-progress", "forum-reader", "reply-position-unavailable"))
+            }
+            return false
+        }
+        currentCoroutineContext().ensureActive()
+        return saved && !closed && controller === engine && source === captured && captured.isCurrent(engine.lease) &&
+            engine.state === snapshot && mountedObservation === observed && flow.selectedReadingProgress?.locator == observed.locator
+    }
     private fun abortEntry(): Boolean {
         if (!entryAdmissionPending) return false
         entryAborted = true
@@ -530,6 +594,7 @@ internal class ForumReaderRouteOwner(
     fun selectLocator(scope: CoroutineScope, locator: ReaderLocator) {
         val engine = controller ?: return
         if (closed || locator.document.book != summary.identity) return
+        consecutiveForwardTurn = false
         cancelPreload()
         operation?.cancel(); engine.cancel()
         operation = scope.launch { engine.resume(locator, offlineOnly); layoutJob?.join() }
@@ -537,10 +602,17 @@ internal class ForumReaderRouteOwner(
     fun navigateLink(scope: CoroutineScope, target: ReaderLinkTarget.Internal) {
         val engine = controller ?: return
         if (closed || source?.isCurrent(engine.lease) != true) { invalidateIfRetired(null); return }
+        consecutiveForwardTurn = false
         cancelPreload()
         operation?.cancel(); engine.cancel()
         operation = scope.launch { engine.navigateInternal(target.contentId, target.fragment, offlineOnly); layoutJob?.join() }
     }
+    /** Only real mount observations survive normal UI disposal. Explicit hide requests remain cancellable. */
+    suspend fun commitObservation(locator: ReaderLocator, precision: LocatorPrecision, generation: Long): Boolean {
+        currentCoroutineContext().ensureActive()
+        return withContext(kotlinx.coroutines.NonCancellable) { saveProgress(locator, precision, generation) }
+    }
+
     suspend fun saveProgress(locator: ReaderLocator, precision: LocatorPrecision, expectedDocumentGeneration: Long): Boolean =
         withContext(Dispatchers.Main.immediate) {
         val engine = controller ?: return@withContext false
@@ -548,81 +620,81 @@ internal class ForumReaderRouteOwner(
         val snapshot = latestControllerState ?: state ?: return@withContext false
         val mounted = snapshot.document ?: return@withContext false
         val observed = mountedObservation ?: return@withContext false
-        if (closed || entryAdmissionPending || initialLoading || snapshot.loading || snapshot.documentGeneration != expectedDocumentGeneration ||
+        if (closed || entryAdmissionPending || initialLoading || snapshot.documentGeneration != expectedDocumentGeneration ||
             observed.generation != expectedDocumentGeneration || observed.document != mounted || observed.locator != locator ||
             observed.precision != precision || mounted.identity != locator.document) return@withContext false
-        if (snapshot.rootOnly) return@withContext false
+        if (snapshot.rootOnly || snapshot.hiddenReply != null) return@withContext false
         if (snapshot.tailResumePending && snapshot.unit !is ForumReadingUnit.TrailingReplies) return@withContext false
         if (precision != locator.precision) return@withContext false
-        // Room retains exact body progress, but the first visit still belongs in its transaction.
-        val firstVisit = !visited
-        if (!firstVisit && precision != LocatorPrecision.EXACT &&
-            flow.selectedReadingProgress?.locator?.precision == LocatorPrecision.EXACT) return@withContext false
-        engine.observeDisplayed(mounted, locator, precision)
-        val admittedState = engine.state
-        val selectionGeneration = flow.selectionGeneration
-        val ownerGeneration = flow.mediaOwnerGeneration
-        val retirement = flow.mediaRetirement
-        // Check the engine and credential authority once, inside the publication lock but before
-        // Room's transaction. Transaction callbacks read only immutable/volatile owner snapshots.
-        val admitted = withContext(Dispatchers.IO) {
-            flow.saveForumObservation(locator, firstVisit = firstVisit, beforeSave = {
-                withContext(Dispatchers.Main.immediate) {
-                    if (closed || entryAdmissionPending || controller !== engine || source !== capturedSource ||
-                        engine.state !== admittedState || admittedState.documentGeneration != expectedDocumentGeneration ||
-                        admittedState.document != mounted || !capturedSource.isCurrent(engine.lease))
-                        throw CancellationException("Mounted forum observation retired")
-                }
-            }) {
-                if (closed || controller !== engine || source !== capturedSource ||
-                    latestControllerState !== admittedState || mountedObservation !== observed ||
-                    flow.selectionGeneration != selectionGeneration || flow.mediaOwnerGeneration != ownerGeneration ||
-                    flow.mediaRetirement != retirement)
-                    throw CancellationException("Mounted forum observation retired")
-            }
+        // Capture before suspending. The next position and chrome changes don't retire this
+        // mounted document. Never replay observeDisplayed from a queued save.
+        if (!capturedSource.isCurrent(engine.lease)) return@withContext false
+        val write = flow.captureReaderWrite(summary.identity) ?: return@withContext false
+        progressWrites.withLock {
+            val admitted = flow.saveForumObservation(locator, firstVisit = !visited, write = write)
+            if (admitted) visited = true
+            admitted
         }
-        if (admitted) visited = true
-        admitted
     }
-    internal fun completionTarget(navigationId: String, expectedDocumentGeneration: Long): Pair<String, () -> Boolean>? {
+    internal fun completionTarget(navigationId: String, expectedDocumentGeneration: Long): String? {
         val engine = controller ?: return null
         val capturedSource = source ?: return null
         val snapshot = latestControllerState ?: state ?: return null
         val mounted = snapshot.document ?: return null
+        val observed = mountedObservation ?: return null
+        if (observed.generation != expectedDocumentGeneration || observed.document !== mounted ||
+            observed.locator.document != mounted.identity || state?.document !== mounted) return null
         val matchesUnit = when (val unit = snapshot.unit) {
             is ForumReadingUnit.Physical -> navigationId == unit.selectedEntryId || navigationId == mounted.identity.contentId
             is ForumReadingUnit.OwnerChapter -> navigationId == mounted.identity.contentId
             else -> false
         }
-        val sessionValid = {
-            !closed && controller === engine && source === capturedSource && capturedSource.isCurrent(engine.lease)
-        }
-        if (entryAdmissionPending || initialLoading || snapshot.loading || snapshot.rootOnly ||
-            !matchesUnit || snapshot.documentGeneration != expectedDocumentGeneration || !sessionValid()
+        if (closed || entryAdmissionPending || initialLoading || snapshot.loading || snapshot.rootOnly || snapshot.hiddenReply != null ||
+            !matchesUnit || snapshot.documentGeneration != expectedDocumentGeneration || !capturedSource.isCurrent(engine.lease) ||
+            engine.state.documentGeneration != expectedDocumentGeneration || engine.state.hiddenReply != null
         ) return null
-        return mounted.identity.contentId to sessionValid
+        return mounted.identity.contentId
+    }
+
+    internal fun submitCompletion(navigationId: String, generation: Long, onCommitted: suspend () -> Unit = {}): Job? {
+        val chapter = completionTarget(navigationId, generation) ?: return null
+        val write = flow.captureReaderWrite(summary.identity) ?: return null
+        val at = java.time.Instant.now()
+        return flow.submitReaderObservation {
+            flow.markChapterCompleted(summary.identity, chapter, at, write)
+            if (write.forSelection() && state?.documentGeneration == generation) onCommitted()
+        }
     }
     suspend fun flushMountedObservation(): Boolean {
         val observed = mountedObservation ?: return false
-        return saveProgress(observed.locator, observed.precision, observed.generation)
+        return commitObservation(observed.locator, observed.precision, observed.generation)
     }
     fun dismissFailure() {
         if (!abortEntry()) { failure = null; controller?.dismissFailure() }
     }
     fun retry(scope: CoroutineScope, packageInfo: VerifiedHxpPackage?, offline: Boolean) {
         if (closed) return
+        consecutiveForwardTurn = false
         cancelPreload()
         clearReadVerification()
-        offlineOnly = offline
-        savedState[ForumOfflineKey] = offline
+        val adjacent = controller?.state?.let { it.failure != null && it.adjacentTicket != null } == true
+        if (!adjacent) {
+            offlineOnly = offline
+            savedState[ForumOfflineKey] = offline
+        }
         val engine = controller
         operation?.cancel()
-        operation = scope.launch {
+        operation = scope.launch(start = if (adjacent) CoroutineStart.UNDISPATCHED else CoroutineStart.DEFAULT) {
             failure = null
-            if (engine == null || engine.state.document == null || entryAdmissionPending)
-                start(packageInfo, offline, refreshInitial = !offline)
-            else {
-                val locator = (latestControllerState ?: state)?.locator ?: engine.state.locator
+            if (engine == null || engine.state.document == null || entryAdmissionPending) {
+                // Missing Continue dependencies are not a refresh of the already admitted first page.
+                val missingTarget = engine?.state?.document != null && engine.state.failure?.kind == ForumFailureKind.OFFLINE_MISSING
+                start(packageInfo, offline, refreshInitial = !offline && !missingTarget)
+            } else if (adjacent) {
+                if (source?.isCurrent(engine.lease) != true) { invalidateIfRetired(null); return@launch }
+                engine.retryAdjacent(offline)
+            } else {
+                val locator = (latestControllerState ?: state)?.let { it.hiddenReply ?: it.locator } ?: engine.state.locator
                 if (locator != null) engine.resume(locator, offline, refresh = !offline)
                 else engine.loadPhysical(offlineOnly = offline, refresh = !offline)
             }
@@ -656,21 +728,25 @@ internal class ForumReaderRouteOwner(
                 controller === engine && source === captured && captured.isCurrent(snapshot.lease) &&
                 state?.documentGeneration == context.documentGeneration && state?.document == document &&
                 state?.loading == false && state?.failure == null && mountedFailure == null
-            delay(600L)
+            val settleDelay = if (consecutiveForwardTurn) 0L else 150L
+            if (settleDelay > 0L) delay(settleDelay)
             if (!current()) return@launch
-            document.blocks.asSequence().flatMap { it.nestedBlocks().asSequence() }
+            // Start the bounded story acquisition first. The engine owns cancellation after claim;
+            // speculative images belong to this presentation, never to the handoff.
+            preloadJob = null
+            launch(start = CoroutineStart.UNDISPATCHED) {
+                engine.prefetchAdjacent(offlineOnly = false, isCurrent = ::current)
+            }
+            if (!current()) return@launch
+            val anchor = mountedObservation?.locator?.blockId
+            val start = document.blocks.indexOfFirst { (it as? ReaderBlock.Post)?.postId == anchor }.coerceAtLeast(0)
+            document.blocks.asSequence().drop(start).flatMap { it.nestedBlocks().asSequence() }
                 .filterIsInstance<ReaderBlock.Image>()
                 .filter { !retainedImages.contains(it.blockId) && !imageJobs.containsKey(it.blockId) }
                 .take(2).forEach { image ->
                     if (!current()) return@launch
                     loadImage(image, cache, scope, silentFailure = true)
                 }
-            if (current()) {
-                // The controller now owns cancellation of this job. Effect cleanup can still
-                // cancel the delay and images, but must not cancel an acquired body flight.
-                preloadJob = null
-                engine.prefetchAdjacent(offlineOnly = false, isCurrent = ::current)
-            }
         }
     }
 
@@ -680,51 +756,150 @@ internal class ForumReaderRouteOwner(
         controller?.cancelPrefetch()
         preloadImageJobs.forEach { (blockId, job) ->
             job.cancel()
-            if (imageJobs[blockId] === job) { imageJobs.remove(blockId); retainedImages.remove(blockId) }
+            if (imageJobs[blockId] === job) { imageJobs.remove(blockId); retainedImages.remove(blockId); imageStore.remove(blockId) }
         }
         preloadImageJobs.clear()
         imageStates = retainedImages.values
+    }
+
+    private fun imageRequest(image: ReaderBlock.Image, document: ReaderDocument, resource: ReaderResourceRef.RemoteHttps,
+        cache: SourceCoverCacheState, networkAdmission: (suspend () -> Unit)? = null, admit: () -> Unit): CoverRequest {
+        val (maxWidth, maxHeight) = when {
+            image.blockId.startsWith("forum-avatar:") -> 128 to 128
+            image.blockId.startsWith("forum-signature:") -> 720 to 360
+            else -> 1080 to 2400
+        }
+        return CoverRequest(summary.identity.sourceId, requireNotNull(cache.packageRevision), requireNotNull(cache.credentialRevision),
+            resource.url, summary.canonicalUrl, maxWidth, maxHeight, FallbackSpec(image.altText ?: document.title, null),
+            mediaKind = MediaKind.READER_ILLUSTRATION, purpose = resource.purpose,
+            sourceReference = org.tsuyomi.core.media.api.SourceMediaReference.Forum(summary.identity.sourceId, summary.identity.remoteBookId, image,
+                summary.canonicalUrl, networkAdmission, admit))
+    }
+
+    private suspend fun prepareLanding(target: ForumReaderController.AdjacentLanding): () -> Unit {
+        val captured = source ?: throw CancellationException("Forum source retired")
+        val generation = imageGeneration
+        val cache = mediaCache
+        prepareAdjacent?.invoke(target.document, target.showHeaders, target.presentation, target.replyIds)
+        val image = prepareReaderLanding(flow.applicationContext, target)
+        fun current() = !closed && source === captured && captured.isCurrent(target.fence.lease) &&
+            generation == imageGeneration && mediaCache == cache && target.fence.isCurrent()
+        val staged = if (image == null) null else {
+            target.beginImage()
+            val resource = image.resource as? ReaderResourceRef.RemoteHttps ?: target.imageFailed(ForumImageFailure.INVALID_REFERENCE)
+            val repository = cache?.repository ?: target.imageFailed(ForumImageFailure.UNAVAILABLE)
+            if (cache.sourceId != summary.identity.sourceId || cache.packageRevision != captured.packageInfo.packageSha256 ||
+                cache.credentialRevision != captured.credentialPartition) target.imageFailed(ForumImageFailure.UNAVAILABLE)
+            if (!captured.isMediaGranted(resource.url, resource.purpose)) target.imageFailed(ForumImageFailure.NOT_GRANTED)
+            val context = currentCoroutineContext()
+            fun admit() {
+                context.ensureActive()
+                if (!current()) throw CancellationException("Forum landing retired")
+            }
+            val request = imageRequest(image, target.document, resource, cache, target.fence.networkAdmission, ::admit)
+            val result = try {
+                admit()
+                if (target.offlineOnly) repository.readOffline(request, ::admit)
+                else repository.observe(request).firstOrNull { it is CoverUiState.Ready || it is CoverUiState.Failed }
+            } catch (cancelled: CancellationException) {
+                context.ensureActive()
+                if (!captured.isCurrent(target.fence.lease)) throw cancelled
+                if (cancelled is kotlinx.coroutines.TimeoutCancellationException) target.imageFailed(ForumImageFailure.TIMEOUT)
+                target.imageFailed(ForumImageFailure.UNAVAILABLE)
+            } catch (failure: SourceException) {
+                when (failure.code) {
+                    SourceErrorCode.NETWORK_TIMEOUT, SourceErrorCode.EXTENSION_TIMEOUT -> target.imageFailed(ForumImageFailure.TIMEOUT)
+                    SourceErrorCode.ORIGIN_NOT_GRANTED -> target.imageFailed(ForumImageFailure.NOT_GRANTED)
+                    SourceErrorCode.NETWORK_OFFLINE -> target.imageFailed(ForumImageFailure.UNAVAILABLE)
+                    else -> throw failure
+                }
+            } catch (_: SecurityException) {
+                target.imageFailed(ForumImageFailure.NOT_GRANTED)
+            } catch (_: java.io.IOException) {
+                target.imageFailed(ForumImageFailure.UNAVAILABLE)
+            }
+            if (target.offlineOnly && result == null) target.imageFailed(ForumImageFailure.OFFLINE_MISSING)
+            if (result !is CoverUiState.Ready) target.imageFailed(when ((result as? CoverUiState.Failed)?.reason) {
+                CoverFailureReason.DECODE_FAILED -> ForumImageFailure.DECODE
+                CoverFailureReason.ORIGIN_NOT_GRANTED -> ForumImageFailure.NOT_GRANTED
+                CoverFailureReason.INVALID_REFERENCE -> ForumImageFailure.INVALID_REFERENCE
+                CoverFailureReason.RESPONSE_REJECTED -> ForumImageFailure.RESPONSE_REJECTED
+                CoverFailureReason.NETWORK, null -> ForumImageFailure.UNAVAILABLE
+            })
+            ReaderImageStates().also {
+                it.put(image.blockId, result)
+                if (!it.contains(image.blockId)) target.imageFailed(ForumImageFailure.UNAVAILABLE)
+            }
+        }
+        // Invoked once under the controller's final generation and source authority commit.
+        return {
+            if (image != null && !current()) target.imageFailed(ForumImageFailure.UNAVAILABLE)
+            clearImages()
+            if (staged != null) {
+                retainedImages = staged
+                imageStates = staged.values
+                imageStore.replaceAll(staged.values)
+            }
+            offlineOnly = target.offlineOnly
+            savedState[ForumOfflineKey] = offlineOnly
+        }
     }
 
     fun loadImage(block: ReaderBlock.Image, cache: SourceCoverCacheState, scope: CoroutineScope, retry: Boolean = false,
         silentFailure: Boolean = false) {
         val snapshot = latestControllerState ?: state ?: return
         val document = snapshot.document ?: return
+        if (entryAdmissionPending || state?.document == null || snapshot.documentGeneration != state?.documentGeneration ||
+            snapshot.ownerHeaderVisible != state?.ownerHeaderVisible) return
         val captured = source ?: return
         if (cache.sourceId != summary.identity.sourceId || cache.packageRevision != captured.packageInfo.packageSha256 ||
             cache.credentialRevision != captured.credentialPartition) return
         val resource = block.resource as? ReaderResourceRef.RemoteHttps ?: return
         if (closed || !captured.isCurrent(snapshot.lease) || !captured.isMediaGranted(resource.url, resource.purpose)) return
-        val isBody = document.blocks.any { block in it.nestedBlocks() }
-        val isDecoration = snapshot.postPresentation.any { p ->
-            document.blocks.any { (it as? ReaderBlock.Post)?.postId == p.postId } &&
-                (block.blockId == forumDecorationImageId(p.postId) && resource.url == p.avatarUrl && resource.purpose == p.avatarPurpose ||
-                    p.signature?.any { root -> root.nestedBlocks().any { original -> original is ReaderBlock.Image &&
-                        block.blockId == forumDecorationImageId(p.postId, original.blockId) && block.resource == original.resource } } == true)
+        if (bodyImages == null) {
+            bodyImages = document.blocks.asSequence().flatMap { it.nestedBlocks().asSequence() }
+                .filterIsInstance<ReaderBlock.Image>().associateBy { it.blockId }
+            decorationResources = buildMap {
+                for (post in snapshot.postPresentation) {
+                    if (!snapshot.ownerHeaderVisible && post.postId !in snapshot.replyPostIds) continue
+                    post.avatarUrl?.let { put(forumDecorationImageId(post.postId), ReaderResourceRef.RemoteHttps(it, post.avatarPurpose)) }
+                    post.signature?.forEach { root -> root.nestedBlocks().forEach { item ->
+                        if (item is ReaderBlock.Image) put(forumDecorationImageId(post.postId, item.blockId), item.resource)
+                    } }
+                }
+            }
         }
-        if (!isBody && !isDecoration) return
+        if (bodyImages?.get(block.blockId) != block && decorationResources[block.blockId] != resource) return
         if (!silentFailure) {
             visibleImageIds += block.blockId
             preloadImageJobs.remove(block.blockId)
         }
         val expectedImageGeneration = imageGeneration
-        if (retry) { imageJobs.remove(block.blockId)?.cancel(); retainedImages.remove(block.blockId) }
+        if (retry) {
+            imageJobs.remove(block.blockId)?.cancel()
+            retainedImages.remove(block.blockId)
+            imageStore.remove(block.blockId)
+            imageStates = retainedImages.values
+        }
         else if (retainedImages.contains(block.blockId) || imageJobs[block.blockId]?.isActive == true) return
         val repository = cache.repository ?: return
-        val request = CoverRequest(summary.identity.sourceId, cache.packageRevision ?: return, cache.credentialRevision ?: return,
-            resource.url, summary.canonicalUrl, 1080, 2400, FallbackSpec(block.altText ?: document.title, null), mediaKind = MediaKind.READER_ILLUSTRATION,
-            purpose = resource.purpose,
-            sourceReference = org.tsuyomi.core.media.api.SourceMediaReference.Forum(summary.identity.sourceId, summary.identity.remoteBookId, block, summary.canonicalUrl) {
-                if (closed || !captured.isCurrent(snapshot.lease) || imageGeneration != expectedImageGeneration)
-                    throw CancellationException("Forum image owner retired")
-            })
+        val request = imageRequest(block, document, resource, cache) {
+            if (closed || !captured.isCurrent(snapshot.lease) || imageGeneration != expectedImageGeneration)
+                throw CancellationException("Forum image owner retired")
+        }
         val imageJob = scope.launch(start = CoroutineStart.LAZY) {
             val imageContext = currentCoroutineContext()
             fun publishImage(image: CoverUiState) {
                 imageContext.ensureActive()
                 if (!closed && captured.isCurrent(snapshot.lease) && imageGeneration == expectedImageGeneration) {
-                    if (silentFailure && block.blockId !in visibleImageIds && image is CoverUiState.Failed) retainedImages.remove(block.blockId)
-                    else retainedImages.put(block.blockId, image)
+                    if (silentFailure && block.blockId !in visibleImageIds && image is CoverUiState.Failed) {
+                        retainedImages.remove(block.blockId)
+                        imageStore.remove(block.blockId)
+                    } else {
+                        retainedImages.put(block.blockId, image, imageStore::remove)
+                        if (retainedImages.contains(block.blockId)) imageStore.put(block.blockId, image)
+                        else imageStore.remove(block.blockId)
+                    }
                     imageStates = retainedImages.values
                 }
             }
@@ -740,12 +915,14 @@ internal class ForumReaderRouteOwner(
             } else try {
                 repository.observe(request).collect(::publishImage)
             } catch (cancelled: CancellationException) { throw cancelled }
-            catch (error: Exception) {
-                if (!silentFailure) throw error
+            catch (_: Exception) {
                 currentCoroutineContext().ensureActive()
                 if (!closed && captured.isCurrent(snapshot.lease) && imageGeneration == expectedImageGeneration) {
-                    if (block.blockId in visibleImageIds) publishImage(CoverUiState.Failed(CoverFailureReason.RESPONSE_REJECTED, request.fallback))
-                    else { retainedImages.remove(block.blockId); imageStates = retainedImages.values }
+                    if (silentFailure && block.blockId !in visibleImageIds) {
+                        retainedImages.remove(block.blockId); imageStore.remove(block.blockId); imageStates = retainedImages.values
+                    } else {
+                        publishImage(CoverUiState.Failed(CoverFailureReason.RESPONSE_REJECTED, request.fallback))
+                    }
                 }
             }
         }
@@ -758,15 +935,17 @@ internal class ForumReaderRouteOwner(
         if (imageGeneration != expectedImageGeneration) return
         visibleImageIds.remove(block.blockId)
         preloadImageJobs.remove(block.blockId)
-        imageJobs.remove(block.blockId)?.cancel(); retainedImages.remove(block.blockId); imageStates = retainedImages.values
+        imageJobs.remove(block.blockId)?.cancel(); retainedImages.remove(block.blockId); imageStore.remove(block.blockId); imageStates = retainedImages.values
     }
     private fun clearImages() {
+        bodyImages = null; decorationResources = emptyMap()
         imageGeneration++
         cancelPreload(); preloadContext = null
         imageJobs.values.forEach(Job::cancel); imageJobs.clear(); visibleImageIds.clear()
-        retainedImages.clear(); imageStates = emptyMap()
+        retainedImages.clear(); imageStates = emptyMap(); imageStore.clear()
     }
     private fun retire(error: SourceException?) {
+        consecutiveForwardTurn = false
         layoutJob?.cancel(); layoutJob = null
         latestControllerState = null
         mountedObservation = null
@@ -781,6 +960,7 @@ internal class ForumReaderRouteOwner(
     }
     fun release() {
         if (closed) return
+        consecutiveForwardTurn = false
         layoutJob?.cancel(); layoutJob = null
         latestControllerState = null
         initialJob?.cancel(); initialJob = null

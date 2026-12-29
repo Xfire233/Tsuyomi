@@ -110,7 +110,7 @@ class PackageTrustRegistry(
 
     /** User-entered keys retained only after the explicitly approved archive activates. */
     val publisherKeys: PublisherKeyResolver = object : PublisherKeyResolver {
-        override fun resolve(keyId: String): PublisherKey? = snapshot.keys[keyId]?.let(::copyPublisherKey)
+        override fun resolve(keyId: String): PublisherKey? = snapshot.keys[keyId]
         override fun isRevokedFingerprint(fingerprint: String): Boolean = false
         override fun isRevokedPackage(packageSha256: String): Boolean = false
     }
@@ -171,7 +171,7 @@ class PackageTrustRegistry(
         if (verified.publisherTrust != PublisherTrust.USER_ADDED || verified.publisherFingerprint != key.fingerprint) {
             throw HxpVerificationException(HxpVerificationError.UNKNOWN_PUBLISHER)
         }
-        return VerifiedUserAddedArchive(verified, copyPublisherKey(key))
+        return VerifiedUserAddedArchive(verified, key)
     }
 
     override fun requiresPublisherTransition(packageInfo: VerifiedHxpPackage): Boolean = transaction { state ->
@@ -261,7 +261,7 @@ class PackageTrustRegistry(
             packageSha256 = candidate.packageSha256,
             effectiveGrantFingerprint = candidate.effectiveGrantFingerprint,
         )
-        val approvedPublisher = copyPublisherKey(publisher)
+        val approvedPublisher = publisher
         if (candidate.publisherTrust == PublisherTrust.USER_ADDED ||
             prepared.requiresPublisherTransition && !prepared.isLegacyMigration
         ) {
@@ -426,6 +426,7 @@ class PackageTrustRegistry(
 
     /** Only exact consented unsigned bytes are executable, never future bytes with matching metadata. */
     fun isApproved(packageInfo: VerifiedHxpPackage): Boolean {
+        val snapshot = this.snapshot
         if (packageInfo.publisherTrust == PublisherTrust.LOCAL_UNSIGNED) {
             return snapshot.unsignedPins.contains(packageInfo.manifest.sourceId.value) &&
                 snapshot.unsignedGrants.any {
@@ -848,11 +849,35 @@ class PackageTrustRegistry(
  * Scoped revocations preserve provenance and official root authority through nested resolvers.
  * User-added roots cannot replace or revoke built-in identities.
  */
-class CompositePublisherKeyResolver(
-    private val resolvers: List<PublisherKeyResolver>,
-) : PublisherKeyResolver {
-    init {
+class CompositePublisherKeyResolver internal constructor(private val authorities: () -> List<PublisherKeyResolver>) : PublisherKeyResolver {
+    constructor(resolvers: List<PublisherKeyResolver>) : this({ resolvers }) {
         require(resolvers.isNotEmpty()) { "At least one publisher resolver is required" }
+    }
+
+    private val resolvers get() = authorities()
+
+    // Traverse nested composites as one selection: a conflict is not an absent resolver.
+    private class Selection {
+        var best: PublisherKey? = null
+        var conflict = false
+
+        fun collect(resolvers: List<PublisherKeyResolver>, keyId: String) {
+            for (resolver in resolvers) {
+                if (resolver is CompositePublisherKeyResolver) {
+                    collect(resolver.resolvers, keyId)
+                    continue
+                }
+                val key = resolver.resolve(keyId) ?: continue
+                val prior = best
+                // PublisherTrust is ordered official, test, user; unsigned has no key.
+                if (prior == null || key.trust < prior.trust) {
+                    best = key
+                    conflict = false
+                } else if (key.trust == prior.trust && !key.sameMaterial(prior)) {
+                    conflict = true
+                }
+            }
+        }
     }
 
     override val hasGlobalRevocationAuthority: Boolean
@@ -862,35 +887,36 @@ class CompositePublisherKeyResolver(
         resolvers.any { it.isGloballyRevokedPackage(packageSha256) }
 
     override fun resolve(keyId: String): PublisherKey? {
-        val candidates = resolvers.mapNotNull { it.resolve(keyId) }
-        val trust = when {
-            candidates.any { it.trust == PublisherTrust.BUILT_IN_OFFICIAL } -> PublisherTrust.BUILT_IN_OFFICIAL
-            candidates.any { it.trust == PublisherTrust.BUILT_IN_TEST } -> PublisherTrust.BUILT_IN_TEST
-            else -> PublisherTrust.USER_ADDED
-        }
-        val authorities = candidates.filter { it.trust == trust }
-        val first = authorities.firstOrNull() ?: return null
-        if (authorities.any { !it.publicKey.contentEquals(first.publicKey) }) return null
-        return copyPublisherKey(first)
+        val selection = Selection()
+        selection.collect(resolvers, keyId)
+        return if (selection.conflict) null else selection.best
     }
 
     override fun isRevokedPublisher(keyId: String, fingerprint: String): Boolean =
-        scopedResolvers(keyId, fingerprint).any { it.isRevokedPublisher(keyId, fingerprint) }
+        revoked(keyId, fingerprint, resolve(keyId)?.trust, null)
 
     override fun isRevokedPackage(packageSha256: String, keyId: String, fingerprint: String): Boolean =
-        scopedResolvers(keyId, fingerprint).any { it.isRevokedPackage(packageSha256, keyId, fingerprint) }
+        revoked(keyId, fingerprint, resolve(keyId)?.trust, packageSha256)
 
     /** Callers without provenance retain conservative, fail-closed behavior. */
     override fun isRevokedFingerprint(fingerprint: String): Boolean = resolvers.any { it.isRevokedFingerprint(fingerprint) }
     override fun isRevokedPackage(packageSha256: String): Boolean = resolvers.any { it.isRevokedPackage(packageSha256) }
 
-    private fun scopedResolvers(keyId: String, fingerprint: String): Sequence<PublisherKeyResolver> {
-        val selected = resolve(keyId)
-        return resolvers.asSequence().filter { resolver ->
-            resolver.hasGlobalRevocationAuthority || resolver.resolve(keyId)?.let { key ->
-                key.fingerprint == fingerprint && key.trust == selected?.trust
-            } == true
+    private fun revoked(keyId: String, fingerprint: String, trust: PublisherTrust?, digest: String?): Boolean {
+        for (resolver in resolvers) {
+            if (resolver is CompositePublisherKeyResolver) {
+                if (resolver.revoked(keyId, fingerprint, trust, digest)) return true
+                continue
+            }
+            if (!resolver.hasGlobalRevocationAuthority) {
+                val key = resolver.resolve(keyId) ?: continue
+                if (key.fingerprint != fingerprint || key.trust != trust) continue
+            }
+            if (digest == null) {
+                if (resolver.isRevokedPublisher(keyId, fingerprint)) return true
+            } else if (resolver.isRevokedPackage(digest, keyId, fingerprint)) return true
         }
+        return false
     }
 }
 

@@ -80,5 +80,6 @@
     <string name="publication_compatibility_css_malformed">不完整的样式定义已忽略</string>
     <string name="publication_reader_segment_position">第 %1$d 段</string>
     <string name="publication_progress_write_failed">无法完成阅读进度保存，请稍后重试。</string>
+    <string name="reader_progress_refresh_failed">阅读记录已保存，显示状态未能刷新。请稍后重新打开。</string>
     <string name="publication_bookmark_write_failed">无法完成书签操作，请稍后重试。</string>
 </resources>

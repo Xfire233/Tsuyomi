@@ -11,6 +11,29 @@ import org.junit.Test
 
 class CompositePublisherKeyResolverTest {
     @Test
+    fun resolvedKeyIsStableAndCannotBeMutatedThroughEitherArray() {
+        val bytes = ByteArray(32) { it.toByte() }
+        val expected = bytes.copyOf()
+        val key = PublisherKey("user-key-1", bytes, PublisherTrust.USER_ADDED)
+        val resolver = CompositePublisherKeyResolver(listOf(InMemoryPublisherKeyStore(listOf(key))))
+        bytes.fill(1)
+        val resolved = requireNotNull(resolver.resolve(key.keyId))
+        resolved.publicKey.fill(2)
+        org.junit.Assert.assertSame(resolved, resolver.resolve(key.keyId))
+        org.junit.Assert.assertArrayEquals(expected, resolved.publicKey)
+        assertEquals(sha256(expected), resolved.fingerprint)
+    }
+
+    @Test
+    fun nestedConflictingSubscriptionKeysCannotFallBackToALocalKey() {
+        val local = PublisherKey("user-key-1", ByteArray(32), PublisherTrust.USER_ADDED)
+        val other = PublisherKey(local.keyId, ByteArray(32) { 1 }, PublisherTrust.USER_ADDED)
+        val subscriptions = CompositePublisherKeyResolver(listOf(RevocationFixtureResolver(local), RevocationFixtureResolver(other)))
+        val resolver = CompositePublisherKeyResolver(listOf(subscriptions, RevocationFixtureResolver(local)))
+        org.junit.Assert.assertNull(resolver.resolve(local.keyId))
+    }
+
+    @Test
     fun conflictingUserKeyCannotShadowPinnedBuiltInMaterial() {
         val official = PublisherKey("pinned-official", ByteArray(32) { 1 }, PublisherTrust.BUILT_IN_OFFICIAL)
         val impostor = PublisherKey(official.keyId, ByteArray(32) { 2 }, PublisherTrust.USER_ADDED)

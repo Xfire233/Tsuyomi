@@ -11,6 +11,7 @@
     <string name="browse_topbar_search">聚合搜索</string>
     <string name="browse_topbar_import">导入来源包</string>
     <string name="browse_topbar_refresh">刷新来源列表</string>
+    <string name="browse_inventory_failure">未能读取完整的来源列表。</string>
     <string name="browse_empty_title">尚无可用内容源</string>
     <string name="browse_empty_message">Tsuyomi 不内置任何内容源。可从已验证仓库安装，或自行选择本地内容源包；未签名文件须单独确认风险。</string>
     <string name="browse_import_action">导入本地插件</string>

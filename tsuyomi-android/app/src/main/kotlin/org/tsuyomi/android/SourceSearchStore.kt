@@ -120,7 +120,7 @@ internal class SourceSearchStore(context: Context) {
         })
 
         fun digest(value: String): String = MessageDigest.getInstance("SHA-256")
-            .digest(value.encodeToByteArray()).joinToString("") { "%02x".format(it.toInt() and 0xff) }
+            .digest(value.encodeToByteArray()).toHexString()
 
         fun safeDraft(draft: SearchDraft): SearchDraft? {
             if (draft.query.codePointCount(0, draft.query.length) !in 0..512 || draft.query.any(Char::isISOControl)) return null

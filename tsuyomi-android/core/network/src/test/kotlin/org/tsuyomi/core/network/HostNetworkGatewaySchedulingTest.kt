@@ -18,6 +18,34 @@ import org.tsuyomi.shared.sourcecontract.NetworkCacheMode
 import org.tsuyomi.shared.sourcecontract.NetworkMethod
 
 class HostNetworkGatewaySchedulingTest {
+    @Test fun claimedAdjacentTicketMovesAheadOfBatchWithoutDuplicatingThePhysicalRequest() = runBlocking {
+        withTimeout(5_000) {
+            val source = grant.copy(sourceId = "fixture.claim")
+            val release = CompletableDeferred<Unit>()
+            val sent = mutableListOf<String>()
+            val gateway = HostNetworkGateway(HostHttpTransport { request ->
+                sent += request.url.path
+                if (request.url.path == "/active") release.await()
+                success(request)
+            })
+            val active = async(start = CoroutineStart.UNDISPATCHED) { gateway.request(source, read("active")) }
+            val batch = async(start = CoroutineStart.UNDISPATCHED) {
+                withBackgroundSourceRequests { gateway.request(source, read("batch")) }
+            }
+            val adjacent = AdjacentSourceRequests()
+            val next = async(start = CoroutineStart.UNDISPATCHED) {
+                adjacent.run { gateway.request(source, read("next")) }
+            }
+            adjacent.promote()
+            assertEquals(listOf("/active"), sent)
+            release.complete(Unit)
+            active.await()
+            next.await()
+            batch.await()
+            assertEquals(listOf("/active", "/next", "/batch"), sent)
+        }
+    }
+
     @Test fun foregroundPassesBatchWaitersButBatchGetsItsTurnAndCancelledWaiterDoesNotSend() = runBlocking {
         withTimeout(5_000) {
             val source = grant.copy(sourceId = "fixture.priority")
@@ -50,6 +78,33 @@ class HostNetworkGatewaySchedulingTest {
             later.forEach { it.await() }
             assertEquals(listOf("/active", "/foreground0", "/foreground1", "/foreground2", "/foreground3",
                 "/batch1", "/foreground4", "/foreground5", "/batch2"), sent)
+        }
+    }
+
+    @Test fun claimedChapterPromotesTheQueuedExchangeWithoutRestartingIt() = runBlocking {
+        withTimeout(5_000) {
+            val release = CompletableDeferred<Unit>()
+            val sent = mutableListOf<String>()
+            val source = grant.copy(sourceId = "fixture.chapter")
+            val gateway = HostNetworkGateway(HostHttpTransport { request ->
+                sent += request.url.path
+                if (request.url.path == "/active") release.await()
+                success(request)
+            })
+            val active = async(start = CoroutineStart.UNDISPATCHED) { gateway.request(source, read("active")) }
+            val batch = async(start = CoroutineStart.UNDISPATCHED) {
+                withBackgroundSourceRequests { gateway.request(source, read("batch")) }
+            }
+            val priority = AdjacentSourceRequests()
+            val chapter = async(start = CoroutineStart.UNDISPATCHED) {
+                priority.run { gateway.request(source, read("chapter")) }
+            }
+            val visible = async(start = CoroutineStart.UNDISPATCHED) { gateway.request(source, read("visible")) }
+            priority.promote()
+            assertEquals(listOf("/active"), sent)
+            release.complete(Unit)
+            listOf(active, chapter, visible, batch).forEach { it.await() }
+            assertEquals(listOf("/active", "/chapter", "/visible", "/batch"), sent)
         }
     }
 
@@ -98,6 +153,74 @@ class HostNetworkGatewaySchedulingTest {
             visible.await()
             assertEquals(listOf("/local", "/mutation", "/other", "/readback", "/visible", "/batch"), sent.map { it.first })
             assertEquals(1, sent.count { it.second == NetworkMethod.POST })
+        }
+    }
+
+    @Test fun queuedDefaultMissCannotDisplaceALaterQueuedRefresh() = runBlocking {
+        withTimeout(5_000) {
+            val source = grant.copy(sourceId = "fixture.queued")
+            val ordinary = read("queued", NetworkCacheMode.DEFAULT)
+            val fresh = ordinary.copy(cache = NetworkCacheMode.NETWORK_ONLY)
+            val bodies = listOf("A", "B").iterator()
+            val gateway = HostNetworkGateway(HostHttpTransport {
+                HostHttpResponse(200, it.url, responseHeaders(), bodies.next().encodeToByteArray())
+            }, InMemoryHostNetworkCache())
+            val (first, second) = SourceRequestLanes.run(source.sourceId) {
+                val miss = async(start = CoroutineStart.UNDISPATCHED) { gateway.request(source, ordinary) }
+                val refresh = async(start = CoroutineStart.UNDISPATCHED) {
+                    gateway.beginRefresh(source, fresh).use { order ->
+                        val response = gateway.request(source, fresh)
+                        gateway.rememberLastGood(source, fresh, response, order)
+                        response
+                    }
+                }
+                miss to refresh
+            }
+            assertEquals("A", first.await().text)
+            assertEquals("B", second.await().text)
+            assertEquals("B", gateway.request(source, ordinary.copy(cache = NetworkCacheMode.OFFLINE_ONLY)).text)
+        }
+    }
+
+    @Test fun lateRefreshCannotOverwriteANewerDefaultFill() = runBlocking {
+        val cache = InMemoryHostNetworkCache()
+        val live = read("late", NetworkCacheMode.NETWORK_ONLY)
+        val early = HostNetworkGateway(HostHttpTransport { success(it) }, cache)
+        val fill = HostNetworkGateway(HostHttpTransport {
+            HostHttpResponse(200, it.url, responseHeaders(), "filled".encodeToByteArray())
+        }, cache)
+        early.beginRefresh(grant, live).use { order ->
+            val stale = early.request(grant, live)
+            assertEquals("filled", fill.request(grant, live.copy(cache = NetworkCacheMode.DEFAULT)).text)
+            early.rememberLastGood(grant, live, stale, order)
+        }
+        assertEquals("filled", early.request(grant, live.copy(cache = NetworkCacheMode.OFFLINE_ONLY)).text)
+    }
+
+    @Test fun staleClassificationsCannotOverwriteOrForgetANewerResponse() = runBlocking {
+        withTimeout(5_000) {
+            val cache = InMemoryHostNetworkCache()
+            val ordinary = read("late", NetworkCacheMode.DEFAULT)
+            val old = HostNetworkGateway(HostHttpTransport { success(it) }, cache)
+            val refresh = HostNetworkGateway(HostHttpTransport {
+                HostHttpResponse(200, it.url, responseHeaders(), "new".encodeToByteArray())
+            }, cache)
+            val first = old.request(grant, ordinary)
+            val hit = old.request(grant, ordinary)
+            val release = CompletableDeferred<Unit>()
+            val late = async(start = CoroutineStart.UNDISPATCHED) {
+                release.await()
+                old.rememberLastGood(grant, ordinary, hit, null)
+                old.forgetLastGood(grant, ordinary, first)
+                old.forgetLastGood(grant, ordinary, hit)
+            }
+            val fresh = ordinary.copy(cache = NetworkCacheMode.NETWORK_ONLY)
+            refresh.beginRefresh(grant, fresh).use { order ->
+                refresh.rememberLastGood(grant, fresh, refresh.request(grant, fresh), order)
+            }
+            release.complete(Unit)
+            late.await()
+            assertEquals("new", old.request(grant, ordinary.copy(cache = NetworkCacheMode.OFFLINE_ONLY)).text)
         }
     }
 

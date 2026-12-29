@@ -12,14 +12,14 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
@@ -28,6 +28,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
@@ -67,7 +68,8 @@ fun RemoteMirrorBookSurface(
     onOpenBook: (SourceBookSummary) -> Unit,
     onLongPressBook: (SourceBookSummary) -> Unit,
     onToggleBookSelection: (SourceBookSummary) -> Unit,
-    onCopyToLocal: ((SourceBookSummary) -> Unit)?,
+    dragEnabled: Boolean,
+    onCopyToLocal: (() -> Unit)?,
     onMoveToTarget: (SourceBookSummary, RemoteTarget) -> Unit,
     onRemoveFromWebsite: (SourceBookSummary) -> Unit,
     coverState: @Composable (SourceBookSummary) -> CoverUiState,
@@ -78,8 +80,9 @@ fun RemoteMirrorBookSurface(
 ) {
     val eink = LocalDisplayEnvironment.current.effectiveProfile == org.tsuyomi.core.display.DisplayProfile.EINK
     val summariesByIdentity = remember(books) { books.associateBy { it.identity } }
-    val entries = remember(books, unresolvedBookOperations, metadataChangedBooks) {
-        books.map { summary ->
+    // The lazy surface asks for keys before content. Materialize only requested rows.
+    val rows = remember(books, unresolvedBookOperations, metadataChangedBooks) {
+        fun entry(summary: SourceBookSummary) =
             LibraryEntry(
                 book = LibraryBook(
                     identity = summary.identity,
@@ -103,37 +106,51 @@ fun RemoteMirrorBookSurface(
                 reconciliationOperation = unresolvedBookOperations[summary.identity.remoteBookId],
                 sourceMetadataChanged = summary.identity in metadataChangedBooks,
             )
-        }
-    }
-    val coordinator = remember { LibraryDragCoordinator() }
-    coordinator.onLongPress = { identity -> summariesByIdentity[identity]?.let(onLongPressBook) }
-    coordinator.onDrop = { payload, destination ->
-        val dragged = (payload as? LibraryDragPayload.Books)
-            ?.identities
-            ?.singleOrNull()
-            ?.let(summariesByIdentity::get)
-        if (dragged != null) {
-            when (destination) {
-                is LibraryDropDestination.RemoteMirror -> targets
-                    .firstOrNull { it.targetId == destination.targetId }
-                    ?.let { onMoveToTarget(dragged, it) }
-                LibraryDropDestination.LocalCopy -> onCopyToLocal?.invoke(dragged)
-                LibraryDropDestination.RemoteRemove,
-                LibraryDropDestination.Remove,
-                -> if (websiteRemovalAvailable) onRemoveFromWebsite(dragged)
-                LibraryDropDestination.CreateCollection,
-                is LibraryDropDestination.Book,
-                is LibraryDropDestination.Collection,
-                is LibraryDropDestination.Library,
-                is LibraryDropDestination.Root,
-                -> Unit
+        object : AbstractList<LibraryRootItem.Book>() {
+            private val cache = arrayOfNulls<LibraryRootItem.Book>(books.size)
+            override val size get() = books.size
+            override fun get(index: Int) = cache[index]
+                ?: LibraryRootItem.Book(entry(books[index])).also { cache[index] = it }
+
+            val entries = object : AbstractList<LibraryEntry>() {
+                override val size get() = books.size
+                override fun get(index: Int) = entryAt(index)
+            }
+            private fun entryAt(index: Int) = get(index).entry
+
+            fun previewEntries(ids: Set<BookIdentity>): List<LibraryEntry> {
+                if (ids.isEmpty()) return emptyList()
+                if (ids.size == 1) return listOfNotNull(summariesByIdentity[ids.single()]?.let(::entry))
+                // Preserve shelf order for the lead cover without constructing unselected rows.
+                return buildList(ids.size) {
+                    for (index in books.indices) if (books[index].identity in ids) add(entryAt(index))
+                }
             }
         }
     }
+    val entries = rows.entries
     val pageTargets = remember(targets, groupingEnabled, selectedTargetId) {
         if (!groupingEnabled) emptyList()
         else if (selectedTargetId == null) targets
         else targets.filterNot { it.targetId == selectedTargetId }
+    }
+    val coordinator = remember(books, pageTargets, websiteRemovalAvailable) { LibraryDragCoordinator(acceptsBookDrops = false) }
+    coordinator.onDrop = drop@{ payload, destination ->
+        val ids = (payload as? LibraryDragPayload.Books)?.identities ?: return@drop
+        // The toolbar callback means copy-all with no selection. Never reinterpret a stale drag.
+        if (ids.isEmpty() || ids != selectedBookIds) return@drop
+        if (destination == LibraryDropDestination.LocalCopy) {
+            onCopyToLocal?.invoke()
+            return@drop
+        }
+        val book = ids.singleOrNull()?.let(summariesByIdentity::get) ?: return@drop
+        when (destination) {
+            is LibraryDropDestination.RemoteMirror -> pageTargets
+                .singleOrNull { it.targetId == destination.targetId && it.displayName == destination.targetName }
+                ?.let { onMoveToTarget(book, it) }
+            LibraryDropDestination.RemoteRemove -> if (websiteRemovalAvailable) onRemoveFromWebsite(book)
+            else -> Unit
+        }
     }
     val viewportScopeKey = "remote:$sourceId:${selectedTargetId ?: "root"}"
     val state = LibraryUiState(
@@ -159,12 +176,13 @@ fun RemoteMirrorBookSurface(
         stateHolder.SaveableStateProvider("$viewportScopeKey:$layout:${if (eink) "EINK" else "STANDARD"}") {
             LibraryBookSurface(
                 entries = entries,
+                rootItems = rows,
                 state = surfaceState,
                 onOpenBook = { entry -> summariesByIdentity[entry.book.identity]?.let(onOpenBook) },
                 onLongPressBook = { identity -> summariesByIdentity[identity]?.let(onLongPressBook) },
                 onToggleBookSelection = { identity -> summariesByIdentity[identity]?.let(onToggleBookSelection) },
                 dragCoordinator = coordinator,
-                dragEnabled = !eink,
+                dragEnabled = !eink && dragEnabled,
                 canRemove = false,
                 reorderEnabled = false,
                 coverState = { entry ->
@@ -184,25 +202,24 @@ fun RemoteMirrorBookSurface(
                     summariesByIdentity[entry.book.identity]?.let { onCoverVisibility(it, visible) }
                 },
                 header = {
-                    RemoteMirrorDestinationHeader(
-                        sourceId = sourceId,
-                        sourceName = sourceName,
-                        targets = targets,
-                        selectedTargetId = selectedTargetId,
-                        groupingEnabled = groupingEnabled,
-                        coordinator = coordinator,
-                        onOpenTarget = onOpenTarget,
-                        websiteRemovalAvailable = websiteRemovalAvailable,
-                        copyAvailable = onCopyToLocal != null,
-                    )
-                },
-                viewportScopeKey = viewportScopeKey,
-                onViewportChanged = { viewport ->
-                    if (!eink) {
-                        standardFirstVisibleIndex.intValue = viewport.firstVisibleIndex
-                        standardFirstVisibleOffset.intValue = viewport.firstVisibleOffset
+                    if (selectedTargetId == null && pageTargets.isNotEmpty()) {
+                        // Retain header geometry while its destinations move into the viewport overlay.
+                        Column(
+                            Modifier.fillMaxWidth().padding(12.dp).layout { measurable, constraints ->
+                                val header = measurable.measure(constraints)
+                                layout(header.width, header.height) {
+                                    if (coordinator.activeBookIds.isEmpty()) header.placeRelative(0, 0)
+                                }
+                            },
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text("$sourceName 分类", style = MaterialTheme.typography.titleSmall)
+                            pageTargets.forEach { RemoteMirrorTargetPageItem(it, onOpenTarget) }
+                        }
                     }
                 },
+                viewportScopeKey = viewportScopeKey,
+                onViewportChanged = {},
                 onViewportSettled = { index, offset ->
                     if (!eink) {
                         standardFirstVisibleIndex.intValue = index
@@ -214,9 +231,20 @@ fun RemoteMirrorBookSurface(
             )
         }
         if (!eink) {
+            RemoteMirrorDragDestinations(
+                sourceId = sourceId,
+                sourceName = sourceName,
+                targets = pageTargets,
+                coordinator = coordinator,
+                websiteRemovalAvailable = websiteRemovalAvailable,
+                copyAvailable = onCopyToLocal != null,
+            )
+            val activeIds = coordinator.activeBookIds
             LibraryDragVisualOverlay(
                 coordinator = coordinator,
-                entries = entries,
+                entries = remember(books, unresolvedBookOperations, metadataChangedBooks, activeIds) {
+                    rows.previewEntries(activeIds)
+                },
                 layout = layout,
                 showRemoveTarget = false,
                 coverState = { entry ->
@@ -253,97 +281,78 @@ private fun RemoteMirrorTargetPageItem(
     }
 }
 @Composable
-private fun RemoteMirrorDestinationHeader(
+private fun RemoteMirrorDragDestinations(
     sourceName: String,
     targets: List<RemoteTarget>,
     sourceId: String,
-    selectedTargetId: String?,
-    groupingEnabled: Boolean,
     coordinator: LibraryDragCoordinator,
-    onOpenTarget: (RemoteTarget) -> Unit,
     websiteRemovalAvailable: Boolean,
     copyAvailable: Boolean,
 ) {
-    val draggingBooks = coordinator.activeBookIds.isNotEmpty()
-    if (!groupingEnabled && (!draggingBooks || !copyAvailable && !websiteRemovalAvailable)) return
-    Column(
-        Modifier.fillMaxWidth().libraryShelfDropTarget(coordinator).padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+    val ids = coordinator.activeBookIds
+    if (ids.isEmpty() || !copyAvailable && !websiteRemovalAvailable && targets.isEmpty()) return
+    val single = ids.size == 1
+    Surface(
+        modifier = Modifier.fillMaxWidth().libraryShelfDropTarget(coordinator),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        tonalElevation = 3.dp,
     ) {
-        if (websiteRemovalAvailable && coordinator.activeBookIds.size > 1) {
-            Text(
-                "网站操作仅支持单本",
-                color = MaterialTheme.colorScheme.error,
-                style = MaterialTheme.typography.labelMedium,
-            )
-        }
-        if (draggingBooks && (copyAvailable || websiteRemovalAvailable)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (copyAvailable) RemoteDropAction(
-                    label = "复制到本地书架",
-                    supporting = "网站收藏保持不变",
-                    icon = TsuyomiIcons.Copy,
-                    kind = LibraryShortcutDropKind.LOCAL_COPY,
-                    id = "remote-local-copy",
-                    index = 0,
-                    coordinator = coordinator,
-                    modifier = Modifier.weight(1f),
-                )
-                if (websiteRemovalAvailable) RemoteDropAction(
-                    label = stringResource(R.string.remote_library_unfavorite_site, sourceName.ifBlank { sourceId }),
-                    supporting = "本地书籍与数据保留",
-                    icon = TsuyomiIcons.Delete,
-                    kind = LibraryShortcutDropKind.REMOTE_REMOVE,
-                    id = "remote-remove",
-                    index = 1,
-                    coordinator = coordinator,
-                    modifier = Modifier.weight(1f),
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (!single && (websiteRemovalAvailable || targets.isNotEmpty())) {
+                Text(
+                    "网站操作仅支持单本",
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.labelMedium,
                 )
             }
-        }
-        val visibleTargets = if (!groupingEnabled || selectedTargetId != null && !draggingBooks) {
-            emptyList()
-        } else if (selectedTargetId == null) {
-            targets
-        } else {
-            targets.filterNot { it.targetId == selectedTargetId }
-        }
-        if (visibleTargets.isNotEmpty()) {
-            Text(
-                if (selectedTargetId == null) "$sourceName 分类" else "移至其他网站分类",
-                style = MaterialTheme.typography.titleSmall,
-            )
-            visibleTargets.forEachIndexed { index, target ->
-                val mirror = LibraryMirrorShortcut(
-                    sourceId = sourceId,
-                    targetId = target.targetId,
-                    label = target.displayName,
-                    count = 0,
-                    frozen = false,
-                )
-                Surface(
-                    modifier = Modifier.fillMaxWidth()
-                        .libraryShortcutDropTarget(
-                            coordinator = coordinator,
-                            id = "remote-folder:${target.targetId}",
-                            index = index + 2,
-                            kind = LibraryShortcutDropKind.REMOTE_FOLDER,
-                            bookIdentity = null,
-                            mirror = mirror,
-                        )
-                        .testTag("remote-library-folder-${target.targetId}"),
-                    onClick = { onOpenTarget(target) },
-                    shape = MaterialTheme.shapes.small,
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+            if (copyAvailable || single && websiteRemovalAvailable) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (copyAvailable) RemoteDropAction(
+                        label = "复制到本地书架",
+                        supporting = "网站收藏保持不变",
+                        icon = TsuyomiIcons.Copy,
+                        kind = LibraryShortcutDropKind.LOCAL_COPY,
+                        id = "remote-local-copy",
+                        index = 0,
+                        coordinator = coordinator,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (single && websiteRemovalAvailable) RemoteDropAction(
+                        label = stringResource(R.string.remote_library_unfavorite_site, sourceName.ifBlank { sourceId }),
+                        supporting = "本地书籍与数据保留",
+                        icon = TsuyomiIcons.Delete,
+                        kind = LibraryShortcutDropKind.REMOTE_REMOVE,
+                        id = "remote-remove",
+                        index = 1,
+                        coordinator = coordinator,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+            if (single && targets.isNotEmpty()) {
+                LibraryDragTargetRow(
+                    coordinator = coordinator,
+                    spacing = 8.dp,
+                    modifier = Modifier.testTag("remote-drag-folders"),
                 ) {
-                    Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Icon(TsuyomiIcons.Folder, contentDescription = null)
-                        Text(target.displayName, modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                        Icon(TsuyomiIcons.Next, contentDescription = "打开${target.displayName}")
+                    itemsIndexed(targets, key = { _, target -> target.targetId }) { index, target ->
+                        RemoteDropAction(
+                            label = target.displayName,
+                            supporting = "移至网站分组",
+                            icon = TsuyomiIcons.MoveToFolder,
+                            kind = LibraryShortcutDropKind.REMOTE_FOLDER,
+                            id = "remote-library-folder-${target.targetId}",
+                            index = index + 2,
+                            coordinator = coordinator,
+                            modifier = Modifier.widthIn(max = 240.dp),
+                            mirror = LibraryMirrorShortcut(
+                                sourceId = sourceId,
+                                targetId = target.targetId,
+                                label = target.displayName,
+                                count = 0,
+                                frozen = false,
+                            ),
+                        )
                     }
                 }
             }
@@ -361,12 +370,9 @@ private fun RemoteDropAction(
     index: Int,
     coordinator: LibraryDragCoordinator,
     modifier: Modifier,
+    mirror: LibraryMirrorShortcut? = null,
 ) {
-    val targetActive = when (kind) {
-        LibraryShortcutDropKind.LOCAL_COPY -> coordinator.externalDestination == LibraryDropDestination.LocalCopy
-        LibraryShortcutDropKind.REMOTE_REMOVE -> coordinator.externalDestination == LibraryDropDestination.RemoteRemove
-        else -> false
-    }
+    val targetActive = coordinator.activeRailId == id
     val destructive = kind == LibraryShortcutDropKind.REMOTE_REMOVE
     val instant = LocalDisplayEnvironment.current.instantMotion
     val scale = tsuyomiAnimateFloatAsState(
@@ -395,7 +401,7 @@ private fun RemoteDropAction(
                 scaleX = scale
                 scaleY = scale
             }
-            .libraryShortcutDropTarget(coordinator, id, index, kind, null, null)
+            .libraryShortcutDropTarget(coordinator, id, index, kind, true, mirror)
             .testTag(id)
             .semantics(mergeDescendants = true) {
                 role = Role.Button

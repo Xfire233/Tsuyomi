@@ -128,7 +128,12 @@ fun BookDetailTopBar(
     cacheAvailable: Boolean = directoryAvailable,
     refreshWebsiteFavorites: TsuyomiOverflowAction? = null,
     sourceDisplayName: String? = null,
+    cacheWorking: Boolean = false,
 ) {
+    if (cacheWorking) {
+        TsuyomiTopBar(title = title, onNavigateUp = onNavigateUp)
+        return
+    }
     val actions = buildList {
         if (cacheAvailable) add(
             TsuyomiTopBarAction(

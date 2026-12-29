@@ -17,8 +17,14 @@ import org.json.JSONObject
 import java.time.Instant
 import org.junit.After
 import java.util.concurrent.Executor
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Future
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Before
 import org.tsuyomi.core.database.RoomLibraryRepository
 import org.tsuyomi.core.database.TsuyomiDatabase
@@ -80,6 +86,17 @@ internal abstract class SourceFlowInstrumentedTestFixture {
         return cancelled
     }
 
+    protected fun ExecutorService.parkRoomCaller(release: CountDownLatch): Future<Boolean> {
+        val callerSuspended = CountDownLatch(1)
+        val gate = submit<Boolean> {
+            callerSuspended.countDown()
+            release.await(10, TimeUnit.SECONDS)
+        }
+        // Wait for the gate to run, not just queue: a fast result could otherwise bypass suspension.
+        check(callerSuspended.await(5, TimeUnit.SECONDS)) { "Room caller did not yield its dispatcher" }
+        return gate
+    }
+
     @Before
     fun setUpSourceFlowFixture() {
         // Startup constructs the same credential directory; finish its synchronized lazy before cleanup.
@@ -98,9 +115,16 @@ internal abstract class SourceFlowInstrumentedTestFixture {
     @After
     fun tearDownSourceFlowFixture() {
         queryObserver = null
+        runBlocking {
+            withTimeoutOrNull(2_000L) {
+                NormalizedSourceStore.awaitAllInFlightWrites(context)
+            }
+        }
         database.close()
         cleanFixtureState()
     }
+
+    private val syntheticReplacements = mutableListOf<VerifiedHxpPackage>()
 
     protected fun controller(
         openSession: (suspend (VerifiedHxpPackage) -> SourceFlowSession)? = null,
@@ -115,6 +139,7 @@ internal abstract class SourceFlowInstrumentedTestFixture {
                 directActionTokens = directActionTokens,
             )
         } else {
+            val installed = OfficialRepositoryConfiguration.admission(context)
             SourceFlowController(
                 context = context,
                 library = library,
@@ -122,6 +147,8 @@ internal abstract class SourceFlowInstrumentedTestFixture {
                 remoteCapabilitySetFingerprint = fixtureInstaller::remoteCapabilitySetFingerprint,
                 directActionTokens = directActionTokens,
                 openSession = openSession,
+                // Replacement-session tests use an intentionally non-installable alternate digest.
+                isPackageTrusted = { pkg -> syntheticReplacements.any { it === pkg } || installed(pkg) },
             )
         }
     }
@@ -191,7 +218,7 @@ internal abstract class SourceFlowInstrumentedTestFixture {
         publisherTrust = publisherTrust,
         archiveBytes = archiveBytes,
         entryModuleBytes = readVerifiedEntryModule(),
-    )
+    ).also { syntheticReplacements += it }
 
     protected fun assembleSignedSwitchOverlay(overlayName: String): File {
         require(overlayName in setOf("source-switch-home", "source-switch-search", "source-user-consent"))
@@ -336,7 +363,11 @@ internal abstract class SourceFlowInstrumentedTestFixture {
             remoteBookId: String,
             offlineOnly: Boolean,
             admission: (suspend () -> Unit)?,
-        ): ReaderDocument = read(admission, offlineOnly) { chapterResult(chapter, remoteBookId) }
+            onSubmitted: (() -> Unit)?,
+        ): ReaderDocument = read(admission, offlineOnly) {
+            onSubmitted?.invoke()
+            chapterResult(chapter, remoteBookId)
+        }
 
         override suspend fun chapterVerifiedPage(
             chapter: SourceChapter,

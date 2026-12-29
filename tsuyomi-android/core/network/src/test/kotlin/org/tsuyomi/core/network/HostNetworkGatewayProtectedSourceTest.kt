@@ -90,7 +90,10 @@ class HostNetworkGatewayProtectedSourceTest {
         val transport = RecordingTransport(); val gateway = HostNetworkGateway(transport)
         val ordinary = request().copy(cache = NetworkCacheMode.DEFAULT)
         val cached = SourceNetworkResponse(200, "https://www.wenku8.net/private/42/favorite", emptyMap(), "synthetic", null, DecodeMode.UTF8, NetworkCacheState.MISS, "fixture-id")
-        gateway.rememberLastGood(grant.copy(remoteAddPolicy = null), ordinary, cached)
+        val previous = grant.copy(remoteAddPolicy = null)
+        gateway.beginRefresh(previous, ordinary).use { refresh ->
+            gateway.rememberLastGood(previous, ordinary, cached, refresh)
+        }
         assertHostFailure { gateway.request(protectedGrant, ordinary) }
         assertHostFailure { gateway.request(protectedGrant, ordinary.copy(cache = NetworkCacheMode.OFFLINE_ONLY)) }
         assertTrue(transport.requests.isEmpty())
@@ -286,7 +289,7 @@ class HostNetworkGatewayProtectedSourceTest {
         assertHostFailure { gateway.fetchMedia(protectedGrant, exact.url, null) }
         assertHostFailure { gateway.fetchMedia(protectedGrant, "${origin.canonical}/image.png", exact.referrerUrl) }
         val response = SourceNetworkResponse(200, exact.url, emptyMap(), "fixture", null, DecodeMode.UTF8, NetworkCacheState.MISS, "fixture-id")
-        assertHostFailure { gateway.rememberLastGood(protectedGrant, exact, response) }
+        assertHostFailure { gateway.rememberLastGood(protectedGrant, exact, response, null) }
         assertTrue(transport.requests.isEmpty())
     }
     @Test fun ordinaryRedirectCannotReachReservedPath() = runBlocking {

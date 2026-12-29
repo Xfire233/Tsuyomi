@@ -13,6 +13,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import java.io.IOException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 
 data class LibraryRootNodePreference(
@@ -42,20 +43,27 @@ data class LibraryPresentationPreferences(
 class LibraryPreferencesRepository(private val dataStore: DataStore<Preferences>) {
     val preferences: Flow<LibraryPresentationPreferences> = dataStore.data
         .catch { error -> if (error is IOException) emit(emptyPreferences()) else throw error }
-        .map { values ->
-            LibraryPresentationPreferences(
-                rootNodes = decodeRootNodes(values[RootNodes].orEmpty()),
-                tabPresentations = decodeTabPresentations(values[TabPresentations].orEmpty()),
-                websiteGroupingBySource = decodeWebsiteGrouping(values[WebsiteGrouping].orEmpty()),
-                showUpdatesOnly = values[ShowUpdatesOnly] ?: false,
-                sourceHomeListByContext = decodeWebsiteGrouping(values[SourceHomeLayouts].orEmpty()),
-            )
-        }
+        .map(::presentation)
+
+    private fun presentation(values: Preferences) = LibraryPresentationPreferences(
+        rootNodes = decodeRootNodes(values[RootNodes].orEmpty()),
+        tabPresentations = decodeTabPresentations(values[TabPresentations].orEmpty()),
+        websiteGroupingBySource = decodeWebsiteGrouping(values[WebsiteGrouping].orEmpty()),
+        showUpdatesOnly = values[ShowUpdatesOnly] ?: false,
+        sourceHomeListByContext = decodeWebsiteGrouping(values[SourceHomeLayouts].orEmpty()),
+    )
 
     suspend fun migrateLegacyRootPresentation(
         initialTabPresentations: Map<String, LibraryTabPresentationPreferences>,
-    ) {
-        dataStore.edit { values ->
+    ): LibraryPresentationPreferences {
+        // A migrated profile needs only a read. A new profile still seeds its own missing tabs atomically.
+        val current = dataStore.data.first()
+        if (current[RootMigrationComplete] == true) {
+            val saved = presentation(current)
+            require(saved.tabPresentations.size <= MaxTabPresentationCount)
+            if (saved.tabPresentations.keys.containsAll(initialTabPresentations.keys)) return saved
+        }
+        val migrated = dataStore.edit { values ->
             val tabPresentations = decodeTabPresentations(values[TabPresentations].orEmpty()).toMutableMap()
             initialTabPresentations.forEach { (key, presentation) -> tabPresentations.putIfAbsent(key, presentation) }
             require(tabPresentations.size <= MaxTabPresentationCount)
@@ -84,12 +92,15 @@ class LibraryPreferencesRepository(private val dataStore: DataStore<Preferences>
             values.remove(LegacyShortcutLocked)
             values[RootMigrationComplete] = true
         }
+        return presentation(migrated)
     }
 
-    suspend fun updateRootNodes(nodes: List<LibraryRootNodePreference>) {
+    suspend fun updateRootNodes(nodes: List<LibraryRootNodePreference>, persistBookOrder: suspend () -> Unit = {}) {
         require(nodes.size <= MaxStructuralNodeCount && nodes.map { it.id }.distinct().size == nodes.size)
         require(nodes.all { it.id.isNotBlank() && it.id.length <= MaxEncodedItemLength && it.bookOffset >= 0 })
-        dataStore.edit { values -> values[RootNodes] = encodeRootNodes(nodes) }
+        val encoded = encodeRootNodes(nodes)
+        persistBookOrder()
+        dataStore.edit { values -> values[RootNodes] = encoded }
     }
 
     suspend fun updateTabPresentation(key: String, presentation: LibraryTabPresentationPreferences) {

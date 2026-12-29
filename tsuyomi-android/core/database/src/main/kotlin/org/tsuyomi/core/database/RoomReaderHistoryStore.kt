@@ -30,10 +30,11 @@ internal class RoomReaderHistoryStore(
             lastVisitedAtEpochSecond = visitedAt.epochSecond,
             lastVisitedAtNano = visitedAt.nano,
         )
-        if (dao.insertReaderHistoryIfAbsentByIdentityKey(visit) == -1L) {
-            dao.updateReaderHistoryIfNewerByIdentityKey(identity.storageKey, visitedAt.epochSecond, visitedAt.nano)
-        }
+        val changed = if (dao.insertReaderHistoryIfAbsentByIdentityKey(visit) == -1L) {
+            dao.updateReaderHistoryIfNewerByIdentityKey(identity.storageKey, visitedAt.epochSecond, visitedAt.nano) > 0
+        } else true
         currentCoroutineContext().ensureActive()
         admission?.invoke()
+        Unit
     }
 }

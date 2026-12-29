@@ -20,6 +20,70 @@ import kotlinx.coroutines.runBlocking
 
 class HxpArchiveActivationTest {
     @Test
+    fun activeReadsShareOnlyClosedInputsAndStillCheckBytesTrustAndInstallation() {
+        val fixture = signedFixture()
+        val keys = InMemoryPublisherKeyStore(listOf(fixture.publisher))
+        val verifier = HxpArchiveVerifier(keys)
+        val root = Files.createTempDirectory("hxp-resident").toFile()
+        val store = InstalledExtensionStore(QuotaFileStore(
+            StorageRoots(File(root, "no-backup"), File(root, "cache")), StorageRoot.NO_BACKUP,
+            "extensions", StorageQuota(4L * 1024 * 1024, 16),
+        ))
+        val installer = ExtensionInstaller(verifier, store, File(root, "staging"))
+        val original = verifier.verify(fixture.bytes)
+        store.writeActive(original)
+        val source = original.manifest.sourceId
+        val first = requireNotNull(installer.readVerifiedActive(source))
+        first.readVerifiedEntryModule().fill(0)
+        first.archiveBytes.fill(0)
+        assertThrows(UnsupportedOperationException::class.java) { (first.manifest.files as MutableMap<*, *>).clear() }
+        assertThrows(UnsupportedOperationException::class.java) { (first.manifest.capabilities.network.origins as MutableSet<*>).clear() }
+        val second = ExtensionInstaller(HxpArchiveVerifier(keys), store, File(root, "second"))
+        org.junit.Assert.assertSame(first, second.readVerifiedActive(source))
+        org.junit.Assert.assertArrayEquals(ENTRY_BYTES, first.readVerifiedEntryModule())
+        val stricter = ExtensionInstaller(HxpArchiveVerifier(keys, limits = HxpArchiveLimits(maxFileCount = 1)), store, File(root, "strict"))
+        assertThrows(ExtensionInstallException::class.java) { stricter.readVerifiedActive(source) }
+
+        val file = File(root, "no-backup/extensions/active/${source.value}.hxp")
+        val time = file.lastModified()
+        file.writeBytes(ByteArray(fixture.bytes.size))
+        check(file.setLastModified(time))
+        assertThrows(ExtensionInstallException::class.java) { installer.readVerifiedActive(source) }
+        file.writeBytes(signedFixture(sourceId = "org.tsuyomi.other").bytes)
+        assertThrows(ExtensionInstallException::class.java) { installer.readVerifiedActive(source) }
+        store.writeActive(original)
+        val beforeRemoval = installer.readVerifiedActive(source)
+        val disclosed = installer.prepare(signedFixture(version = "0.2.0").writeToTemporaryFile())
+        check(store.remove(source))
+        store.writeActive(original)
+        org.junit.Assert.assertNotSame(beforeRemoval, installer.readVerifiedActive(source))
+        val stale = assertThrows(ExtensionInstallException::class.java) { installer.beginActivation(disclosed, byteArrayOf()) }
+        assertEquals(ExtensionInstallError.APPROVAL_MISMATCH, stale.error)
+        org.junit.Assert.assertFalse(store.recoveryPending())
+        keys.revokePackage(first.packageSha256)
+        val failure = assertThrows(ExtensionInstallException::class.java) { installer.readVerifiedActive(source) }
+        assertEquals(HxpVerificationError.REVOKED_PACKAGE, (failure.cause as HxpVerificationException).error)
+    }
+
+    @Test
+    fun archiveReplacedDuringVerificationIsNotPublishedAsCurrent() {
+        val fixture = signedFixture()
+        val root = Files.createTempDirectory("hxp-mid-read").toFile()
+        val source = SourceId("org.tsuyomi.wenku8")
+        val file = File(root, "no-backup/extensions/active/${source.value}.hxp")
+        val keys = object : PublisherKeyResolver by InMemoryPublisherKeyStore(listOf(fixture.publisher)) {
+            override fun resolve(keyId: String): PublisherKey {
+                file.writeBytes(ByteArray(fixture.bytes.size))
+                return fixture.publisher
+            }
+        }
+        val installer = newInstaller(root, HxpArchiveVerifier(keys))
+        file.parentFile!!.mkdirs()
+        file.writeBytes(fixture.bytes)
+        assertThrows(ExtensionInstallException::class.java) { installer.readVerifiedActive(source) }
+    }
+
+    @Test
     fun equalVersionReplayIsRejectedWithoutReplacingActivePackage() {
         val fixture = signedFixture()
         val verifier = HxpArchiveVerifier(InMemoryPublisherKeyStore(listOf(fixture.publisher)))

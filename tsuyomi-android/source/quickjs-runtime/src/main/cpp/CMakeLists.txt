@@ -16,7 +16,7 @@ add_library(
 
 target_include_directories(tsuyomi_quickjs PRIVATE quickjs-ng)
 target_compile_definitions(tsuyomi_quickjs PRIVATE _GNU_SOURCE)
-target_compile_options(tsuyomi_quickjs PRIVATE -fvisibility=hidden)
+target_compile_options(tsuyomi_quickjs PRIVATE -fvisibility=hidden $<$<CONFIG:Debug>:-O2> $<$<NOT:$<CONFIG:Debug>>:-O3>)
 if(ANDROID)
     target_link_libraries(tsuyomi_quickjs PRIVATE android log m)
 elseif(NOT WIN32)

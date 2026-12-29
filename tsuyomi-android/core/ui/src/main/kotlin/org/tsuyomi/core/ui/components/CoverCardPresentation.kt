@@ -8,6 +8,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.text.TextMeasurer
+import androidx.compose.ui.text.rememberTextMeasurer
 import org.tsuyomi.core.display.DisplayProfile
 import org.tsuyomi.core.display.LocalDisplayEnvironment
 import org.tsuyomi.shared.model.CoverCardPresentation
@@ -26,8 +28,15 @@ fun CoverCardPresentationProvider(
     presentation: CoverCardPresentation,
     content: @Composable () -> Unit,
 ) {
-    CompositionLocalProvider(LocalCoverCardPresentation provides presentation, content = content)
+    CompositionLocalProvider(
+        LocalCoverCardPresentation provides presentation,
+        LocalCoverGlyphs provides rememberTextMeasurer(),
+        content = content,
+    )
 }
+
+// Only the decorative initial is measured here. Titles remain accessible text in the card.
+internal val LocalCoverGlyphs = staticCompositionLocalOf<TextMeasurer?> { null }
 
 /** Geometry shared by book, structural-node, and drag-preview card renderers. */
 @Immutable

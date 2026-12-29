@@ -130,7 +130,7 @@ internal class PublicationImages(private val publications: LocalPublicationManag
                 if (stream.read() != -1) throw IOException("Publication image byte count changed")
             }
             context.ensureActive()
-            val digest = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it.toInt() and 255) }
+            val digest = MessageDigest.getInstance("SHA-256").digest(bytes).toHexString()
             if (digest != reference.sha256) throw IOException("Publication image digest changed")
             ReaderMediaPayload(bytes, reference.mimeType)
         }

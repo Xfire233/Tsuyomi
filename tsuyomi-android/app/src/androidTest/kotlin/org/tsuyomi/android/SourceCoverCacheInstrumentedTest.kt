@@ -5,9 +5,15 @@
 package org.tsuyomi.android
 
 import android.graphics.Bitmap
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModelStore
@@ -17,6 +23,10 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import java.io.ByteArrayOutputStream
+import java.time.Instant
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.awaitCancellation
@@ -47,14 +57,17 @@ import org.tsuyomi.core.preferences.DisplayPreference
 import org.tsuyomi.core.preferences.DisplayPreferences
 import org.tsuyomi.core.ui.layout.TsuyomiWindowSize
 import org.tsuyomi.core.ui.theme.TsuyomiTheme
+import org.tsuyomi.feature.browse.SourceHomeBookCard
 import org.tsuyomi.shared.backup.PortableReaderPreferences
 import org.tsuyomi.shared.sourcecontract.SourceDirectory
+import org.tsuyomi.core.media.api.CoverFailureReason
 import org.tsuyomi.core.media.api.CoverRepository
 import org.tsuyomi.core.media.api.CoverRequest
 import org.tsuyomi.core.media.api.CoverUiState
 import org.tsuyomi.core.media.api.FallbackSpec
 import org.tsuyomi.core.media.api.MediaKind
 import org.tsuyomi.core.media.api.SourceMediaReference
+import org.tsuyomi.shared.librarydomain.LibraryBook
 import org.tsuyomi.shared.locator.DocumentIdentity
 import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.sourcecontract.ReaderBlock
@@ -83,7 +96,7 @@ internal class SourceCoverCacheInstrumentedTest : SourceFlowInstrumentedTestFixt
                 override fun cached(request: CoverRequest): CoverUiState.Ready? = null
                 override fun observe(request: CoverRequest): Flow<CoverUiState> = flow {
                     observations++
-                    if (observations == 1) emit(CoverUiState.Failed(org.tsuyomi.core.media.api.CoverFailureReason.NETWORK, request.fallback))
+                    if (observations == 1) emit(CoverUiState.Failed(CoverFailureReason.NETWORK, request.fallback))
                     else {
                         secondStarted.complete(Unit)
                         release.await()
@@ -113,6 +126,189 @@ internal class SourceCoverCacheInstrumentedTest : SourceFlowInstrumentedTestFixt
                 presenter.retryFailedVisible()
                 assertEquals(2, observations)
             } finally { release.complete(Unit); presenter.close(); bitmap.recycle() }
+        }
+    }
+
+    @Test
+    fun home_preview_remount_keeps_painted_title_during_first_shared_load_but_not_a_cold_reference() {
+        val home = summary("fixture.cover", "shared", "首页书名").copy(coverUrl = "https://example.com/shared.png")
+        val detail = home.copy(title = "详情书名")
+        val replacement = home.copy(coverUrl = "https://example.com/other.png", title = "新引用")
+        val mounted = mutableStateOf<org.tsuyomi.shared.sourcecontract.SourceBookSummary?>(home)
+        var observations = 0
+        val repository = object : CoverRepository {
+            override fun cached(request: CoverRequest): CoverUiState.Ready? = null
+            override suspend fun cacheForOffline(request: CoverRequest, commit: suspend (suspend () -> Unit) -> Unit) =
+                error("Unexpected offline download")
+            override suspend fun readOffline(request: CoverRequest, admission: () -> Unit): CoverUiState.Ready? =
+                error("Unexpected offline read")
+            override fun observe(request: CoverRequest): Flow<CoverUiState> = flow {
+                observations++
+                emit(CoverUiState.Loading(request.fallback))
+                awaitCancellation()
+            }
+        }
+        val presenter = SourceCoverPresenter()
+        val environment = DisplayEnvironment(
+            preferences = DisplayPreferences(displayPreference = DisplayPreference.STANDARD),
+            effectiveProfile = DisplayProfile.STANDARD, decisionReason = DisplayDecisionReason.MANUAL_STANDARD,
+            detectedDeviceLabel = null, dynamicColorEligible = false, dynamicColorEffective = false,
+            effectiveDarkTheme = false, motionPolicy = MotionPolicy.STANDARD, redrawEpoch = 0L)
+        composeRule.mainClock.autoAdvance = false
+        try {
+            presenter.configure(repository, home.identity.sourceId, "package", "credential")
+            composeRule.setContent {
+                DisplayEnvironmentProvider(environment) { TsuyomiTheme(environment) {
+                    Box(Modifier.width(120.dp)) {
+                        mounted.value?.let { book ->
+                            SourceHomeBookCard(book, true, { presenter.state(it) }, presenter::setVisible, onOpenBook = {})
+                        }
+                    }
+                } }
+            }
+            fun frame() { composeRule.mainClock.advanceTimeByFrame() }
+            frame()
+            composeRule.onNodeWithText(home.title, useUnmergedTree = true).assertIsDisplayed()
+            composeRule.runOnIdle {
+                assertTrue(presenter.state(home) is CoverUiState.Loading)
+                presenter.setVisible(detail, true)
+            }
+            repeat(2) {
+                mounted.value = null
+                frame()
+                composeRule.onNodeWithText(home.title, useUnmergedTree = true).assertDoesNotExist()
+                mounted.value = home
+                frame()
+                composeRule.onNodeWithText(home.title, useUnmergedTree = true).assertIsDisplayed()
+                composeRule.runOnIdle { assertEquals(1, observations) }
+            }
+            // A state lookup and subscription without a draw cannot warm a different reference.
+            composeRule.runOnIdle {
+                presenter.state(replacement)
+                presenter.setVisible(replacement, true)
+                mounted.value = replacement
+            }
+            frame()
+            composeRule.onNodeWithText(replacement.title, useUnmergedTree = true).assertDoesNotExist()
+            composeRule.mainClock.advanceTimeBy(120L)
+            composeRule.onNodeWithText(replacement.title, useUnmergedTree = true).assertIsDisplayed()
+            composeRule.runOnIdle { assertEquals(2, observations) }
+        } finally {
+            composeRule.mainClock.autoAdvance = true
+            composeRule.runOnIdle { presenter.close() }
+        }
+    }
+
+    @Test
+    fun shared_cover_keeps_observer_titles_through_retry_replacement_and_last_disposal() = runBlocking {
+        withContext(Dispatchers.Main.immediate) {
+            val detail = summary("fixture.cover", "shared", "唯一").copy(coverUrl = "https://example.com/shared.png")
+            val home = detail.copy(title = "绝对")
+            val bitmap = Bitmap.createBitmap(4, 6, Bitmap.Config.ARGB_8888)
+            val fail = CompletableDeferred<Unit>()
+            val failRejoin = CompletableDeferred<Unit>()
+            val succeed = CompletableDeferred<Unit>()
+            val cancelled = CompletableDeferred<Unit>()
+            var observations = 0
+            var authorized = true
+            val repository = object : CoverRepository {
+                override fun canDisplay() = authorized
+                override fun cached(request: CoverRequest): CoverUiState.Ready? = null
+                override suspend fun cacheForOffline(request: CoverRequest, commit: suspend (suspend () -> Unit) -> Unit) =
+                    error("Unexpected offline download")
+                override suspend fun readOffline(request: CoverRequest, admission: () -> Unit): CoverUiState.Ready? =
+                    error("Unexpected offline read")
+                override fun observe(request: CoverRequest): Flow<CoverUiState> = flow {
+                    emit(CoverUiState.Loading(request.fallback))
+                    when (++observations) {
+                        1 -> fail.await()
+                        2 -> failRejoin.await()
+                        3 -> {
+                            succeed.await()
+                            emit(CoverUiState.Ready(bitmap))
+                            return@flow
+                        }
+                        else -> try { awaitCancellation() } finally { cancelled.complete(Unit) }
+                    }
+                    emit(CoverUiState.Failed(CoverFailureReason.DECODE_FAILED, request.fallback))
+                }
+            }
+            val presentations = CoverPresentations<SourceCoverPresenter.RequestKey>(48)
+            val presenter = SourceCoverPresenter(presentations)
+            try {
+                presenter.configure(repository, detail.identity.sourceId, "package", "credential")
+                val firstJacket = SourceCoverPresenter.initialFallback(detail, presentations).spec
+                assertEquals(firstJacket, (presenter.state(detail) as CoverUiState.Fallback).spec)
+                presenter.setVisible(detail, true)
+                presenter.setVisible(home, true)
+                withTimeout(5_000) { while (observations == 0) kotlinx.coroutines.yield() }
+                assertEquals(1, observations)
+                val cold = presenter.state(detail) as CoverUiState.Loading
+                assertTrue(!cold.retryingJacket)
+                val first = cold.fallback
+                assertEquals(firstJacket, first)
+                assertEquals("唯一", first.title)
+                assertEquals("绝对", (presenter.state(home) as CoverUiState.Loading).fallback.title)
+                fail.complete(Unit)
+                withTimeout(5_000) { while (presenter.state(detail) !is CoverUiState.Failed) kotlinx.coroutines.yield() }
+                val failed = presenter.state(home) as CoverUiState.Failed
+                assertEquals(CoverFailureReason.DECODE_FAILED, failed.reason)
+                assertEquals("绝对", failed.fallback.title)
+                assertEquals(home.identity.sourceId, failed.fallback.sourceLabel)
+                assertEquals(first, (presenter.state(detail) as CoverUiState.Failed).fallback)
+                presenter.setVisible(home, false)
+                presenter.setVisible(home, true)
+                withTimeout(5_000) { while (observations < 2) kotlinx.coroutines.yield() }
+                assertEquals(first, (presenter.state(detail) as CoverUiState.Loading).fallback)
+                assertTrue((presenter.state(detail) as CoverUiState.Loading).retryingJacket)
+                // Cancel a preview, then reopen it before the detail observer's retry completes.
+                presenter.setVisible(home, false)
+                presenter.setVisible(home, true)
+                val preview = presenter.state(home) as CoverUiState.Loading
+                assertEquals(failed.fallback, preview.fallback)
+                assertTrue(preview.retryingJacket)
+                assertEquals(2, observations)
+                failRejoin.complete(Unit)
+                withTimeout(5_000) { while (presenter.state(home) !is CoverUiState.Failed) kotlinx.coroutines.yield() }
+                assertEquals(first, (presenter.state(detail) as CoverUiState.Failed).fallback)
+                presenter.retryFailedVisible()
+                withTimeout(5_000) { while (observations < 3) kotlinx.coroutines.yield() }
+                assertEquals(first, (presenter.state(detail) as CoverUiState.Loading).fallback)
+                assertEquals(failed.fallback, (presenter.state(home) as CoverUiState.Loading).fallback)
+                presenter.setVisible(home, false)
+                succeed.complete(Unit)
+                withTimeout(5_000) { while (presenter.state(detail) !is CoverUiState.Ready) kotlinx.coroutines.yield() }
+                assertSame(bitmap, (presenter.state(detail) as CoverUiState.Ready).bitmap)
+                assertSame(bitmap, (presenter.state(home) as CoverUiState.Ready).bitmap)
+                authorized = false
+                assertEquals("唯一", (presenter.state(detail) as CoverUiState.Fallback).spec.title)
+                authorized = true
+                presenter.configure(repository, detail.identity.sourceId, "package", "next-credential")
+                withTimeout(5_000) { while (observations < 4) kotlinx.coroutines.yield() }
+                val rebound = presenter.state(detail) as CoverUiState.Loading
+                assertTrue(!rebound.retryingJacket)
+                val next = rebound.fallback
+                assertTrue(first.presentationKey != next.presentationKey)
+                val changed = detail.copy(canonicalUrl = "https://example.com/another")
+                presenter.setVisible(changed, true)
+                withTimeout(5_000) { while (observations < 5) kotlinx.coroutines.yield() }
+                assertTrue(next.presentationKey != (presenter.state(changed) as CoverUiState.Loading).fallback.presentationKey)
+                presenter.setVisible(home, true)
+                presenter.setVisible(detail, false)
+                assertTrue(!cancelled.isCompleted)
+                presenter.setVisible(home, false)
+                withTimeout(5_000) { cancelled.await() }
+                assertEquals(5, observations)
+                assertEquals(next, (presenter.state(detail) as CoverUiState.Fallback).spec)
+                presenter.setVisible(detail, true)
+                withTimeout(5_000) { while (observations < 6) kotlinx.coroutines.yield() }
+                assertEquals(next, (presenter.state(detail) as CoverUiState.Loading).fallback)
+                presenter.setVisible(detail, false)
+                presenter.setVisible(changed, false)
+            } finally {
+                presenter.close()
+                bitmap.recycle()
+            }
         }
     }
 
@@ -161,7 +357,7 @@ internal class SourceCoverCacheInstrumentedTest : SourceFlowInstrumentedTestFixt
                     nav = rememberNavController()
                     routes = remember(nav) { SourceRouteOwner(fixtureInstaller, flow, cache, nav, {}, library, {}) }
                     CompositionLocalProvider(LocalDestinationScaffold provides DestinationScaffold(
-                        TsuyomiWindowSize(412, 892), true, { _, _ -> }, { _, _, _ -> })) {
+                        TsuyomiWindowSize(412, 892), { _, _ -> }, { _, _, _ -> })) {
                         NavHost(nav, startDestination = "cover-origin",
                             enterTransition = { androidx.compose.animation.EnterTransition.None },
                             exitTransition = { androidx.compose.animation.ExitTransition.None },
@@ -169,7 +365,7 @@ internal class SourceCoverCacheInstrumentedTest : SourceFlowInstrumentedTestFixt
                             popExitTransition = { androidx.compose.animation.ExitTransition.None }) {
                             composable("cover-origin") {}
                             sourceRoutes(nav, routes, libraryFlow, PortableReaderPreferences(), {}, { _, _, _, _, _ -> },
-                                { _, _, _ -> }, {}, localBook, imports, sourceHomeList = false)
+                                { _, _, _ -> }, {}, localBook, imports, sourceHomeList = { false })
                         }
                     }
                 } }
@@ -247,7 +443,7 @@ internal class SourceCoverCacheInstrumentedTest : SourceFlowInstrumentedTestFixt
                 url, targetWidthPx = 4, targetHeightPx = 6, fallback = FallbackSpec("Private cover", null),
                 sourceReference = SourceMediaReference.Cover(requireNotNull(state.sourceId), "1234", url, null))
             repository.cacheForOffline(request) { it() }
-            assertTrue(repository.readOffline(request) {} != null)
+            assertTrue(repository.readOffline(request) {} is CoverUiState.Ready)
             val forged = mutableListOf<CoverUiState>()
             repository.observe(request.copy(purpose = MediaPurpose.PUBLIC)).collect { forged += it }
             assertTrue(forged.last() is CoverUiState.Failed)
@@ -257,6 +453,122 @@ internal class SourceCoverCacheInstrumentedTest : SourceFlowInstrumentedTestFixt
             assertEquals(1, Phase2SourceGateway.acceptedCredentialCoverCount())
         } finally {
             cache.clear(); Phase2SourceGateway.clearCredentialCoverFixture(); clearCoverCaches()
+        }
+    }
+
+    private enum class Publication { ON_SHELF, IN_DETAIL, AFTER_RETURN }
+
+    @Test fun shelf_client_ready_while_cards_stay_visible() = publishShelfClient(Publication.ON_SHELF)
+    @Test fun shelf_client_ready_while_in_detail() = publishShelfClient(Publication.IN_DETAIL)
+    @Test fun shelf_client_ready_after_return() = publishShelfClient(Publication.AFTER_RETURN)
+
+    private fun shelfBook(source: String, id: String) = LibraryBook(
+        identity = BookIdentity.Remote(source, id), title = "书架 $id",
+        canonicalUrl = "https://www.wenku8.net/book/$id.htm",
+        coverUrl = "https://www.wenku8.net/files/article/image/12/1234/1234s.jpg?shelf=$id",
+        addedAt = Instant.EPOCH, metadataUpdatedAt = Instant.EPOCH,
+    )
+
+    private fun publishShelfClient(whenReady: Publication) {
+        fun <T> main(block: suspend () -> T) = runBlocking { withContext(Dispatchers.Main.immediate) { block() } }
+        clearCoverCaches()
+        val pkg = main { installFixture() }
+        val source = pkg.manifest.sourceId.value
+        putCredential(source)
+        val books = listOf(shelfBook(source, "1234"), shelfBook(source, "1235"))
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val flow = main { controller { entered.complete(Unit); release.await(); FakeSession() } }
+        val shelf = LibraryFlowController(library, (context.applicationContext as TsuyomiApplication).libraryPreferencesRepository)
+        val parent = SupervisorJob()
+        val scope = CoroutineScope(parent + Dispatchers.Main.immediate)
+        val mounted = mutableStateOf(true)
+        val leases = mutableListOf<SourceFlowSession?>()
+        fun visible(value: Boolean) = main { books.forEach { shelf.setCoverVisible(it, value) } }
+        fun ready() = composeRule.waitUntil(5_000) {
+            composeRule.runOnUiThread { books.all { shelf.coverState(it) is CoverUiState.Ready } }
+        }
+        Phase2SourceGateway.useCredentialCoverFixture(encodedCover())
+        try {
+            val opening = scope.async { flow.open(pkg) }
+            runBlocking { withTimeout(5_000) { entered.await() } }
+            val generation = flow.mediaOwnerGeneration
+            main {
+                shelf.configureCoverRepositories({
+                    leases += flow.sourceMediaSession(pkg)
+                    val cache = SourceCoverCache(context, library = library, sourceSession = flow::sourceMediaSession,
+                        sourceLease = flow::sourceMediaLease, sourceCurrent = flow::sourceMediaCurrent)
+                    LibraryCoverLease(cache.resolve(pkg, ownerGeneration = flow.mediaOwnerGeneration,
+                        retirement = flow.mediaRetirement), cache::clear)
+                }, scope, null)
+            }
+            composeRule.setContent {
+                if (mounted.value) LibraryCoverAuthority(shelf, flow, fixtureInstaller, 0L, 0L)
+            }
+            visible(true)
+            ready()
+            assertEquals(2, Phase2SourceGateway.acceptedCredentialCoverCount())
+            if (whenReady != Publication.ON_SHELF) visible(false)
+            if (whenReady == Publication.AFTER_RETURN) visible(true)
+            release.complete(Unit)
+            runBlocking { withTimeout(5_000) { opening.await() } }
+            composeRule.waitForIdle()
+            assertEquals(generation, flow.mediaOwnerGeneration)
+            if (whenReady == Publication.IN_DETAIL) visible(true)
+            ready()
+            assertEquals(listOf(null, requireNotNull(flow.sourceMediaSession(pkg))), leases)
+            assertEquals(2, Phase2SourceGateway.acceptedCredentialCoverCount())
+        } finally {
+            release.complete(Unit)
+            composeRule.runOnIdle { mounted.value = false }
+            composeRule.waitForIdle()
+            main { shelf.closeCoverRepositories(); parent.cancelAndJoin(); flow.close() }
+            Phase2SourceGateway.clearCredentialCoverFixture()
+            clearCoverCaches()
+        }
+    }
+
+    @Test
+    fun shelf_recovers_memory_only_and_disk_only_but_not_missing_artwork_without_transport() = runBlocking {
+        clearCoverCaches()
+        val pkg = installFixture()
+        val source = pkg.manifest.sourceId.value
+        putCredential(source)
+        val shelf = LibraryFlowController(library, (context.applicationContext as TsuyomiApplication).libraryPreferencesRepository)
+        val book = shelfBook(source, "1234")
+        val parent = SupervisorJob()
+        val scope = CoroutineScope(coroutineContext + parent)
+        suspend fun reopen(): CoverUiState {
+            shelf.configureCoverRepositories({
+                val cache = SourceCoverCache(context, library = library)
+                LibraryCoverLease(cache.resolve(pkg), cache::clear)
+            }, scope, null)
+            withTimeout(5_000) { parent.children.forEach { it.join() } }
+            return shelf.coverState(book).also { shelf.closeCoverRepositories() }
+        }
+        Phase2SourceGateway.useCredentialCoverFixture(encodedCover())
+        try {
+            shelf.setCoverVisible(book, true)
+            val initial = (reopen() as CoverUiState.Ready).bitmap
+            assertEquals(1, Phase2SourceGateway.acceptedCredentialCoverCount())
+            library.setSourceEnabled(source, false)
+            val before = Phase2SourceGateway.sourceRequestCount()
+            org.tsuyomi.core.media.api.CoverRepositoryFactory.evictSourceMemory(source)
+            val disk = (reopen() as CoverUiState.Ready).bitmap
+            assertNotSame(initial, disk)
+            assertEquals(initial.getPixel(0, 0), disk.getPixel(0, 0))
+            val namespace = context.cacheDir.listFiles().orEmpty().single { it.name.startsWith("cover-") }
+            assertTrue(namespace.deleteRecursively())
+            assertSame(disk, (reopen() as CoverUiState.Ready).bitmap)
+            org.tsuyomi.core.media.api.CoverRepositoryFactory.evictSourceMemory(source)
+            assertTrue(reopen() is CoverUiState.Fallback)
+            assertEquals(before, Phase2SourceGateway.sourceRequestCount())
+            assertEquals(1, Phase2SourceGateway.acceptedCredentialCoverCount())
+        } finally {
+            shelf.closeCoverRepositories()
+            parent.cancelAndJoin()
+            Phase2SourceGateway.clearCredentialCoverFixture()
+            clearCoverCaches()
         }
     }
 
@@ -295,6 +607,7 @@ internal class SourceCoverCacheInstrumentedTest : SourceFlowInstrumentedTestFixt
             val requestsBeforeRetirement = Phase2SourceGateway.sourceRequestCount()
 
             trusted.set(false)
+            assertNull("A synchronous memory hit cannot outlive trust", repository.cached(request))
             val revokedStates = mutableListOf<CoverUiState>()
             val revokedFailure = runCatching {
                 repository.observe(request.copy(transportUrl = "${request.transportUrl}?revoked=1"))
@@ -408,7 +721,7 @@ internal class SourceCoverCacheInstrumentedTest : SourceFlowInstrumentedTestFixt
                 val retainedStates = mutableListOf<CoverUiState>()
                 repository.observe(retained).collect { retainedStates += it }
                 assertTrue(retainedStates.last() is CoverUiState.Ready)
-                assertTrue(repository.readOffline(retained) {} != null)
+                assertTrue(repository.readOffline(retained) {} is CoverUiState.Ready)
                 assertTrue(repository.cacheForOffline(retained) { it() }.verify {})
                 assertEquals(false, inheritedNetworkUsed)
                 assertEquals(initialTransportCount, Phase2SourceGateway.acceptedCredentialCoverCount())
@@ -435,7 +748,7 @@ internal class SourceCoverCacheInstrumentedTest : SourceFlowInstrumentedTestFixt
                         }
                     }
                 }
-                assertTrue(repository.readOffline(fresh) {} != null)
+                assertTrue(repository.readOffline(fresh) {} is CoverUiState.Ready)
                 assertEquals(initialTransportCount + 1, Phase2SourceGateway.acceptedCredentialCoverCount())
             }
         } finally {
