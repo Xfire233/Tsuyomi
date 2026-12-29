@@ -411,21 +411,92 @@ internal class SourceHomeSwitchInstrumentedTest : SourceFlowInstrumentedTestFixt
     }
 
     @Test
+    fun choosing_another_home_retires_a_pending_book_open_before_target_session_commit() {
+        exercisePendingHomeOpen(changeSource = true)
+    }
+
+    @Test
+    fun choosing_the_current_home_preserves_a_pending_book_open() {
+        exercisePendingHomeOpen(changeSource = false)
+    }
+
+    private fun exercisePendingHomeOpen(changeSource: Boolean) = runBlocking(Dispatchers.Main) {
+        val first = installFixture()
+        val target = installSignedSwitchOverlay(fixtureInstaller, "source-switch-home")
+        val source = first.manifest.sourceId.value
+        checkNotNull(fixtureInstaller.activateInstalledSource(source))
+        val book = summary(source, "pending-open", "Pending open")
+        val store = PendingDetailStore(book.identity)
+        val preparing = CompletableDeferred<Unit>()
+        val commit = CompletableDeferred<Unit>()
+        val snapshots = SourceFlowSnapshotStore((context.applicationContext as TsuyomiApplication).preferencesDataStore)
+        SourceFlowController(context, library, snapshots, fixtureInstaller::remoteCapabilitySetFingerprint,
+            normalizedStore = store, directActionTokens = directActionTokens, openSession = { candidate ->
+                if (candidate.manifest.sourceId == target.manifest.sourceId) {
+                    preparing.complete(Unit)
+                    commit.await()
+                }
+                FakeSession()
+            }).use { flow ->
+            flow.open(first)
+            val nav = navigationController()
+            nav.navigate(Routes.SourceHome)
+            val origin = requireNotNull(nav.currentBackStackEntry)
+            val owner = routeOwner(fixtureInstaller, flow, nav)
+            val opening = async { owner.openHomeBook(first, book, origin) }
+            try {
+                withTimeout(10_000) {
+                    store.entered.await()
+                    if (changeSource) {
+                        val switching = async { owner.switchSourceHome(target.manifest.sourceId.value) }
+                        preparing.await()
+                        store.release.complete(Unit)
+                        assertEquals(false, opening.await())
+                        assertTrue(nav.currentBackStackEntry === origin)
+                        assertEquals(first.manifest.sourceId, fixtureInstaller.activePackage?.manifest?.sourceId)
+                        commit.complete(Unit)
+                        assertEquals(SourceHomeSwitchResult.OPENED_HOME, switching.await())
+                        assertEquals(target.manifest.sourceId, fixtureInstaller.activePackage?.manifest?.sourceId)
+                        assertTrue(nav.currentBackStackEntry === origin)
+                        val next = summary(target.manifest.sourceId.value, "target-open", "Target open")
+                        assertTrue(owner.openHomeBook(target, next, origin))
+                        assertEquals(next.identity, flow.selectedBook?.identity)
+                    } else {
+                        assertEquals(SourceHomeSwitchResult.CURRENT_SOURCE, owner.switchSourceHome(source))
+                        store.release.complete(Unit)
+                        assertTrue(opening.await())
+                        assertEquals(book.identity, flow.selectedBook?.identity)
+                    }
+                    assertEquals(Routes.Detail, nav.currentDestination?.route)
+                }
+            } finally {
+                store.release.complete(Unit)
+                commit.complete(Unit)
+                opening.cancelAndJoin()
+            }
+        }
+    }
+
+    private inner class PendingDetailStore(private val blocked: org.tsuyomi.shared.model.BookIdentity.Remote) :
+        NormalizedSourceStore(context) {
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+
+        override fun readDetailForRestore(identity: org.tsuyomi.shared.model.BookIdentity.Remote, authority: String?,
+            expectedPackageRevision: String?, requirePackageRevision: Boolean): DetailForRestore? {
+            if (identity == blocked && entered.complete(Unit)) runBlocking { withTimeout(15_000) { release.await() } }
+            return super.readDetailForRestore(identity, authority, expectedPackageRevision, requirePackageRevision)
+        }
+    }
+
+    @Test
     fun switching_home_retires_an_open_even_after_returning_to_the_same_source() = runBlocking(Dispatchers.Main) {
         val first = installFixture()
         val target = installSignedSwitchOverlay(fixtureInstaller, "source-switch-home")
         val source = first.manifest.sourceId.value
         checkNotNull(fixtureInstaller.activateInstalledSource(source))
         val book = summary(source, "late-open", "Late open")
-        val entered = CompletableDeferred<Unit>()
-        val release = CompletableDeferred<Unit>()
-        val store = object : NormalizedSourceStore(context) {
-            override fun readDetailForRestore(identity: org.tsuyomi.shared.model.BookIdentity.Remote, authority: String?,
-                expectedPackageRevision: String?, requirePackageRevision: Boolean): DetailForRestore? {
-                if (identity == book.identity && entered.complete(Unit)) runBlocking { withTimeout(15_000) { release.await() } }
-                return super.readDetailForRestore(identity, authority, expectedPackageRevision, requirePackageRevision)
-            }
-        }
+        val store = PendingDetailStore(book.identity)
         val snapshots = SourceFlowSnapshotStore((context.applicationContext as TsuyomiApplication).preferencesDataStore)
         SourceFlowController(context, library, snapshots, fixtureInstaller::remoteCapabilitySetFingerprint,
             normalizedStore = store, directActionTokens = directActionTokens, openSession = { FakeSession() }).use { flow ->
@@ -436,10 +507,10 @@ internal class SourceHomeSwitchInstrumentedTest : SourceFlowInstrumentedTestFixt
             val owner = routeOwner(fixtureInstaller, flow, nav)
             val opening = async { owner.openHomeBook(first, book, origin) }
             try {
-                withTimeout(10_000) { entered.await() }
+                withTimeout(10_000) { store.entered.await() }
                 assertEquals(SourceHomeSwitchResult.OPENED_HOME, owner.switchSourceHome(target.manifest.sourceId.value))
                 assertEquals(SourceHomeSwitchResult.OPENED_HOME, owner.switchSourceHome(source))
-                release.complete(Unit)
+                store.release.complete(Unit)
                 assertEquals(false, opening.await())
                 assertTrue(nav.currentBackStackEntry === origin)
                 assertTrue(owner.openHomeBook(first, book, origin))
@@ -450,7 +521,7 @@ internal class SourceHomeSwitchInstrumentedTest : SourceFlowInstrumentedTestFixt
                 assertEquals(false, owner.openHomeBook(first, book, origin))
                 assertTrue(nav.currentBackStackEntry === origin)
             } finally {
-                release.complete(Unit)
+                store.release.complete(Unit)
                 opening.cancelAndJoin()
             }
         }

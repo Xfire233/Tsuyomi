@@ -2888,16 +2888,19 @@ internal class SourceFlowController(
         val retirement = modern.readRetirement
         val media = readerMedia
         val context = currentCoroutineContext()
-        fun admitLocal() {
+        fun admitSelection() {
             context.ensureActive()
-            if (!hasCurrentSourceSessionMemory(lease) || !matchesSelection(book, generation) ||
-                modern.readRetirement != retirement || readerMedia != media ||
+            if (!matchesSelection(book, generation) || modern.readRetirement != retirement || readerMedia != media ||
                 directory != null && (directoryState as? SourceBookState.Content)?.value !== directory)
                 throw CancellationException("Chapter download owner retired")
         }
+        fun admitLocal() {
+            admitSelection()
+            if (!hasCurrentSourceSessionMemory(lease)) throw CancellationException("Chapter download owner retired")
+        }
         fun admit() {
-            admitLocal()
-            if (modern.normalizedAuthority(lease.active) != authority)
+            admitSelection()
+            if (!hasCurrentCacheOwner(book.identity.sourceId, lease.active, lease, authority))
                 throw CancellationException("Chapter download credentials retired")
         }
         suspend fun commit(action: () -> Unit) {

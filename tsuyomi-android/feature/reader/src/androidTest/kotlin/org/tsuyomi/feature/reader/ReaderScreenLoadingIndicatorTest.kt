@@ -8,11 +8,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.assertTextEquals
@@ -164,11 +166,53 @@ class ReaderScreenLoadingIndicatorTest {
         composeRule.runOnIdle { assertEquals(listOf("chapter-2", "retry", "cancel"), events) }
     }
 
+    @Test fun scrollReverseSurvivesMountedChapterWhilePublicationReturns() = queuedReverse("scroll")
+
+    @Test fun pagedReverseSurvivesMountedChapterWhilePublicationReturns() = queuedReverse("paged")
+
+    private fun queuedReverse(flow: String) {
+        val book = BookIdentity.Remote("org.tsuyomi.fixture", "queued-reverse")
+        fun chapter(id: String) = ReaderDocument(DocumentIdentity(book, id), id,
+            listOf(ReaderBlock.Paragraph("body-$id", "Body of $id")), kind = ReaderDocumentKind.CHAPTER)
+        val first = chapter("chapter-1")
+        val second = chapter("chapter-2")
+        var active by mutableStateOf(first)
+        var inFlight by mutableStateOf(false)
+        val events = mutableListOf<String>()
+        mountReader(first, flow = flow, current = { active }, inFlight = { inFlight },
+            mounted = { events += "mount:$it" },
+            adjacent = { target, end -> events += "request:${target.contentId}:$end"; inFlight = true })
+        composeRule.onNodeWithText("Body of chapter-1").assertIsDisplayed()
+        composeRule.onNodeWithTag("reader-content-surface").performKeyInput {
+            keyDown(Key.PageDown); keyUp(Key.PageDown)
+            keyDown(Key.PageUp); keyUp(Key.PageUp)
+        }
+        val forward = listOf("mount:chapter-1", "request:chapter-2:false")
+        composeRule.runOnIdle {
+            assertEquals(forward, events)
+            // Main publishes the new document before the outer publication job returns.
+            active = second
+        }
+        composeRule.onNodeWithText("Body of chapter-2").assertIsDisplayed()
+        composeRule.runOnIdle {
+            assertEquals(forward + "mount:chapter-2", events)
+            inFlight = false
+        }
+        composeRule.runOnIdle {
+            assertEquals(forward + listOf("mount:chapter-2", "request:chapter-1:${flow == "scroll"}"), events)
+            active = first
+            inFlight = false
+        }
+        composeRule.onNodeWithText("Body of chapter-1").assertIsDisplayed()
+        composeRule.runOnIdle { assertEquals("mount:chapter-1", events.last()) }
+    }
+
     private fun mountReader(document: ReaderDocument, loading: () -> Boolean = { false },
         select: (ReaderNavigationTarget) -> Unit = {}, cancel: (() -> Unit)? = null,
         flow: String = "scroll", adjacent: ((ReaderNavigationTarget, Boolean) -> Unit)? = null,
         failure: () -> SourceException? = { null }, retry: () -> Unit = {},
-        forum: () -> ForumReaderBinding? = { null }) {
+        forum: () -> ForumReaderBinding? = { null }, current: () -> ReaderDocument = { document },
+        inFlight: () -> Boolean = { false }, mounted: (String) -> Unit = {}) {
         val environment = DisplayEnvironment(
             preferences = DisplayPreferences(
                 displayPreference = DisplayPreference.STANDARD,
@@ -186,9 +230,12 @@ class ReaderScreenLoadingIndicatorTest {
         composeRule.setContent {
             DisplayEnvironmentProvider(environment) {
                 TsuyomiTheme(environment) {
+                    val active = current()
                     ReaderScreen(
-                        document = document,
-                        bookIdentity = document.identity.book,
+                        document = active,
+                        bookIdentity = active.identity.book,
+                        chapterLoadInFlight = inFlight(),
+                        onMountedLocator = { locator, _ -> mounted(locator.document.contentId) },
                         loading = loading(),
                         forum = forum(),
                         failure = failure(),
@@ -198,7 +245,7 @@ class ReaderScreenLoadingIndicatorTest {
                             ReaderNavigationTarget("chapter-1", "第一章"),
                             ReaderNavigationTarget("chapter-2", "第二章"),
                         ),
-                        currentContentId = "chapter-1",
+                        currentContentId = active.identity.contentId,
                         bookmarks = emptyList(),
                         onToggleBookmark = {},
                         onSelectBookmark = {},

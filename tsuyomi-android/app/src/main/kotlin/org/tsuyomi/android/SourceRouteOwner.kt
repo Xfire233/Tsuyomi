@@ -873,6 +873,9 @@ internal class SourceRouteOwner(
         val current = installer.activePackage ?: return@withLock SourceHomeSwitchResult.UNAVAILABLE
         val originId = navController.currentBackStackEntry?.id ?: return@withLock SourceHomeSwitchResult.UNAVAILABLE
         if (current.manifest.sourceId.value == sourceId) return@withLock SourceHomeSwitchResult.CURRENT_SOURCE
+        if (installer.mutationPending || !isStillOnSourceHome(current, originId)) return@withLock SourceHomeSwitchResult.UNAVAILABLE
+        // The new choice supersedes an earlier book tap before even archive resolution can suspend.
+        openingRequest++
         val stagedPackage = installer.resolveInstalledSource(sourceId)
             ?.takeIf { it.manifest.sourceId.value == sourceId }
             ?: return@withLock SourceHomeSwitchResult.UNAVAILABLE
@@ -886,7 +889,7 @@ internal class SourceRouteOwner(
                     candidate.effectiveGrantFingerprint == stagedPackage.effectiveGrantFingerprint &&
                     flow.commitPreparedSourceSession(prepared)
             } ?: return@withLock SourceHomeSwitchResult.UNAVAILABLE
-            // SourceHome reuses its entry, even across an A → B → A switch.
+            // Retire taps made during preparation too: A → B → A reuses the Home entry.
             openingRequest++
             if (selected.hasSourceHome) {
                 SourceHomeSwitchResult.OPENED_HOME

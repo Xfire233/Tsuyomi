@@ -10,6 +10,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.yield
 import java.io.File
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
@@ -20,6 +21,9 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.assertNull
 import org.junit.Test
+import org.tsuyomi.core.security.SourceCredentialPartition
+import org.tsuyomi.core.security.VerifiedBrowserSession
+import org.tsuyomi.core.security.VerifiedBrowserSessionStore
 import org.tsuyomi.feature.book.SourceBookState
 import org.tsuyomi.shared.model.BookIdentity
 import org.tsuyomi.shared.librarydomain.LibraryBook
@@ -84,6 +88,56 @@ internal class NormalizedSourceReplayInstrumentedTest : SourceFlowInstrumentedTe
             assertTrue("Expected cancellation, got $result", result.exceptionOrNull() is CancellationException)
             assertFalse(target.accepted)
             assertNull(withContext(Dispatchers.IO) { NormalizedSourceStore(context).readDocument(book.identity, chapter.chapterId, owner) })
+        }
+    }
+
+    @Test
+    fun retained_download_rejects_legacy_credential_rewrite_at_acceptance() = runBlocking {
+        val pkg = installFixture()
+        assertNull(pkg.sourcePolicy)
+        val source = pkg.manifest.sourceId.value
+        val partition = SourceCredentialPartition(source, pkg.manifest.capabilities.cookies.origins.first())
+        val sessions = VerifiedBrowserSessionStore((context.applicationContext as TsuyomiApplication).sourceCredentials)
+        val session = VerifiedBrowserSession("fixture_session=retained", "fixture-agent")
+        sessions.put(partition, session)
+        val revision = SourceGatewayFactory.credentialStorageRevision(context, pkg)
+        val authority = SourceGatewayFactory.durableOwner(context, pkg)
+        val book = summary(source, "retained-lease", "Retained chapter")
+        val chapter = SourceChapter("cached", "Cached", "https://www.wenku8.net/book/retained-lease/cached.htm")
+        val document = ReaderDocument(DocumentIdentity(book.identity, chapter.chapterId), chapter.title,
+            listOf(ReaderBlock.Paragraph("body", "Previously admitted text")))
+        val store = NormalizedSourceStore(context)
+        store.writeDocument(book.identity, document, authority, NormalizedSourceStore.ChapterAcquisition(pkg.packageSha256, chapter))
+        val epoch = store.captureExplicitWriteEpoch(book.identity, chapter.chapterId, authority)
+        val target = org.tsuyomi.core.media.api.OfflineMediaTarget()
+        val client = object : SourceFlowSession by FakeSession(chapterResult = { _, _ ->
+            throw AssertionError("A proven retained chapter must not be fetched")
+        }) {
+            override val credentialStorageRevision = revision
+        }
+        controller { client }.use { flow ->
+            flow.open(pkg)
+            flow.prepareBook(book)
+            val rewritten = AtomicBoolean()
+            // Only final acceptance reads policy in a transaction, after retained bytes were verified.
+            queryObserver = { sql ->
+                if (sql.startsWith("SELECT", ignoreCase = true) && sql.contains("source_remote_policy", ignoreCase = true) &&
+                    database.inTransaction() && rewritten.compareAndSet(false, true)) {
+                    sessions.put(partition, session)
+                }
+            }
+            val result = try {
+                runCatching { flow.cacheChapter(book, chapter, target = target) }
+            } finally {
+                queryObserver = null
+            }
+            assertTrue(rewritten.get())
+            assertTrue(revision != SourceGatewayFactory.credentialStorageRevision(context, pkg))
+            assertEquals(authority, SourceGatewayFactory.durableOwner(context, pkg))
+            assertFalse(target.accepted)
+            assertTrue(store.isCurrent(epoch))
+            assertEquals(document, store.readDocument(book.identity, chapter.chapterId, authority))
+            assertTrue("Expected cancellation, got $result", result.exceptionOrNull() is CancellationException)
         }
     }
 

@@ -1586,6 +1586,8 @@ private fun ReaderSurfaceContent(
     }
 
     fun resolveBoundaryTurn(command: ReaderSessionCoordinator.Command, atBoundary: Boolean): Boolean {
+        // The new viewport can mount before publication returns. Keep the head until navigation resumes.
+        if (atBoundary && !chapterNavigationEnabled) return true
         // A failed page reconstruction or a blocked scroll is not proof of a chapter edge.
         val handled = atBoundary && selectAdjacentChapter(command.direction,
             scrollBoundary = effectiveFlow == ReaderFlow.SCROLL, command = command)
@@ -2223,8 +2225,8 @@ private fun ReaderSurfaceContent(
                                     (effectiveFlow == ReaderFlow.SCROLL || renderedSpread === displaySpread)
                             }
                             val stableControlsActive = remember { { latestControlsActive() } }
-                            val chapterEdgeEnabled = !eInk && overlay == null && seekPreview == null &&
-                                artworkZoom?.zoomed != true && illustrations?.selected == null && chapterNavigationEnabled &&
+                            val supportsChapterEdge = !eInk && overlay == null && seekPreview == null &&
+                                artworkZoom?.zoomed != true && illustrations?.selected == null &&
                                 (document.kind == org.tsuyomi.shared.sourcecontract.ReaderDocumentKind.CHAPTER ||
                                     adjacentNavigation?.scrollContinuationEnabled == true)
                             val latestScrollStepApplied by rememberUpdatedState { generation: Long, missing: ReaderBlock.Image?, position: ScrollSemanticPosition?, atBoundary: Boolean ->
@@ -2233,7 +2235,7 @@ private fun ReaderSurfaceContent(
                                     scrollStep.generation == generation) {
                                     scrollStep = ReaderScrollStep(0L, 0)
                                     if (missing != null) pending = ReaderPendingTarget(missing, null, command)
-                                    else if (position == null) resolveBoundaryTurn(command, atBoundary && chapterEdgeEnabled)
+                                    else if (position == null) resolveBoundaryTurn(command, atBoundary && supportsChapterEdge)
                                     else {
                                         val forward = position.blockIndex > renderedBlockIndex ||
                                             position.blockIndex == renderedBlockIndex && position.codePointOffset > renderedCodePointOffset
@@ -2319,7 +2321,7 @@ private fun ReaderSurfaceContent(
                                         scrollViewportAtEnd = atEnd
                                     }
                                 },
-                                chapterEdgeEnabled = chapterEdgeEnabled,
+                                chapterEdgeEnabled = supportsChapterEdge && chapterNavigationEnabled,
                                 onChapterEdge = { if (callbackIsCurrent()) selectAdjacentChapter(it, scrollBoundary = true) },
                                 canPreviousChapter = adjacentNavigation?.previousAvailable ?: (currentContentIndex > 0),
                                 canNextChapter = adjacentNavigation?.nextAvailable ?: (currentContentIndex in 0 until navigationTargets.lastIndex),

@@ -8,9 +8,9 @@ All notable changes use semantic versioning. Future Phase baselines use annotate
 ## [Unreleased]
 
 ### Changed
-- Keep the selected source when a previous book opens late. With forum replies hidden, skip discussion-only pages in both directions. Show progress while a prefetched chapter waits for its first illustration.
+- Ignore late book opens as soon as a switch to another source starts. With forum replies hidden, skip discussion-only pages in both directions. Show progress while a prefetched chapter waits for its first illustration. Preserve queued reverse turns across chapter changes in paged and scrolling modes.
 - Keep Read Later available even when a local book cannot open, and wait for website favorites before showing smart folder counts.
-- In Detail → 缓存章节, choose 重新下载 to replace selected downloads without changing ordinary selection. Successful chapters stay downloaded; failed or cancelled replacements keep the previous readable copy and can be retried separately. Reusing saved text no longer reports a successful download after source access is revoked.
+- In Detail → 缓存章节, choose 重新下载 to replace selected downloads without changing ordinary selection. Successful chapters stay downloaded; failed or cancelled replacements keep the previous readable copy and can be retried separately. Reusing saved text no longer reports a successful download after source access is revoked or sign-in credentials change.
 - Filling missing forum pages keeps the saved opening intact. Re-download preserves shared author directories and chapters, and compatible older pages remain visible in download status after upgrading.
 - A forum download no longer replaces unreadable saved pages. Retrying an interrupted chapter turn uses the newer download even if part of the chapter had already been saved.
 - When a simultaneous download leaves the chapter unchanged, switching to the author catalogue from the middle of a chapter keeps your exact reading position.
